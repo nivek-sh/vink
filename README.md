@@ -1,57 +1,57 @@
 # vink
 
-<img src="assets/vink.png" alt="Logo de vink" width="96">
+<img src="assets/vink.png" alt="vink logo" width="96">
 
-**vink** ejecuta y automatiza aplicaciones gráficas de Windows en segundo plano. Abre una *Child Session* con su propio escritorio, foco y dispositivos de entrada, de modo que un agente pueda lanzar una aplicación, ver sus capturas y usar el teclado o el mouse mientras sigues usando tu PC.
+**vink** runs and automates Windows desktop apps in the background. It opens a Windows Child Session with its own desktop, window focus, and keyboard and mouse input. An agent can launch an app, capture screenshots, and interact with it while you keep using your PC.
 
-Está pensado para pruebas de software, juegos y mods. Usa la GPU del equipo a través de Windows Remote Desktop Services y comparte los recursos y el sistema de archivos del host. Puedes manejar una sesión desde PowerShell, desde el área de notificación o con un cliente MCP.
+vink is designed for testing software, games, and mods. It uses the host GPU through Windows Remote Desktop Services and shares the host's resources and file system. Manage a session from PowerShell, the Windows notification area, or an MCP client.
 
-## Compatibilidad
+## Compatibility
 
-- **Windows 11 Pro x64** es la plataforma de esta alfa. Requiere una cuenta con permisos de administrador para la configuración inicial y un controlador gráfico compatible con WDDM para la aceleración por hardware.
-- Windows 10 y otras ediciones de Windows están pendientes de validación. Esta versión solo distribuye binarios x64 para Windows. Linux, macOS y Windows ARM64 quedan fuera de esta alfa.
-- Incluye perfiles para el Bloc de notas y **SP Football Life 2027**. La compatibilidad gráfica y de entrada depende de cada aplicación. Si dos juegos usan la GPU al mismo tiempo, compiten por GPU y VRAM.
+- This alpha targets **Windows 11 Pro x64**. Initial setup requires administrator privileges. Hardware acceleration requires a WDDM-compatible graphics driver.
+- Windows 10 and other Windows editions are unverified. This alpha ships Windows x64 binaries only.
+- vink includes profiles for Notepad and **SP Football Life 2027**. Graphics and input compatibility vary by app. When you run two games at once, they share GPU capacity and VRAM.
 
-Más información sobre el mecanismo de sesión. [Windows Child Sessions](https://learn.microsoft.com/en-us/windows/win32/api/wtsapi32/nf-wtsapi32-wtsenablechildsessions) · [Aceleración gráfica en RDS](https://learn.microsoft.com/en-us/windows-server/remote/remote-desktop-services/rds-supported-config#support-for-graphics-processing-unit-gpu-acceleration)
+Microsoft documents the APIs and graphics support vink uses. [Windows Child Sessions](https://learn.microsoft.com/en-us/windows/win32/api/wtsapi32/nf-wtsapi32-wtsenablechildsessions) · [GPU acceleration in RDS](https://learn.microsoft.com/en-us/windows-server/remote/remote-desktop-services/rds-supported-config#support-for-graphics-processing-unit-gpu-acceleration)
 
-## Instalación
+## Installation
 
-1. Descarga el archivo `vink-v<versión>-windows-x64.zip` de la [página de releases](https://github.com/nivek-sh/vink/releases). Extráelo en una ubicación permanente, por ejemplo `C:\Tools\vink`. Conserva `vink_shim.dll` junto a `vink.exe` y la carpeta `profiles` en la misma ubicación.
-2. Desde esa carpeta, abre **PowerShell como administrador** y habilita la sesión secundaria.
+1. Download `vink-v<version>-windows-x64.zip` from [GitHub Releases](https://github.com/nivek-sh/vink/releases) and extract it to a permanent location, such as `C:\Tools\vink`. Keep `vink_shim.dll` and the `profiles` folder alongside `vink.exe`.
+2. Open **PowerShell as administrator**, switch to that folder, and enable Child Sessions.
 
    ```powershell
    .\vink.exe setup
    ```
 
-3. Desde **PowerShell normal**, registra el inicio automático del agente. Guarda las credenciales en el Administrador de credenciales de Windows mediante el diálogo de la CLI.
+3. Open a regular **PowerShell** window in the same folder, register the agent to start automatically, and follow the prompt to save your credentials in Windows Credential Manager.
 
    ```powershell
    .\vink.exe autostart install
    .\vink.exe auth save
    ```
 
-4. Reinicia Windows si `setup` acaba de habilitar la política gráfica. Para aplicaciones que necesitan permisos de administrador, como algunas instalaciones de FL27, vuelve a registrar el agente con `.\vink.exe autostart install --elevated` desde PowerShell como administrador.
+4. Restart Windows if `setup` just enabled the graphics policy. For apps that require administrator privileges, including some FL27 installations, register the agent again with `.\vink.exe autostart install --elevated` from an administrator PowerShell window.
 
-El agente escucha en `127.0.0.1` y acepta solicitudes de procesos locales. `exec` hereda los privilegios del agente. Usa la instalación elevada únicamente en un equipo de confianza y con aplicaciones que la necesiten.
+The agent listens on `127.0.0.1` and accepts requests from local processes. Commands run through `exec` inherit the agent's privileges. Use elevated autostart only on a trusted machine when a test app requires it.
 
-## Primer uso
+## Quick start
 
 ```powershell
 .\vink.exe profiles
 .\vink.exe up --profile notepad
 .\vink.exe run --profile notepad
-.\vink.exe type "Probando vink" --profile notepad
+.\vink.exe type "Testing vink" --profile notepad
 .\vink.exe screenshot --profile notepad --out frame.png
 .\vink.exe preview show
 .\vink.exe preview hide
 .\vink.exe shutdown
 ```
 
-`up` abre la sesión con la vista previa oculta. Puedes mostrarla desde el icono de vink en el área de notificación. La **X** de la ventana oculta la vista previa y la sesión sigue activa. `stop --profile notepad` termina la aplicación del perfil. `shutdown` también cierra la sesión secundaria.
+`up` opens the session with its preview hidden. Use the vink icon in the Windows notification area to show it. Clicking **X** hides the preview and keeps the session running. `stop --profile notepad` closes the app, while `shutdown` also logs off the Child Session.
 
-## Probar Football Life 2027 u otra aplicación
+## Test Football Life 2027 or another app
 
-Copia `profiles\fl27.toml` como `profiles\fl27.local.toml`. Actualiza `launch_exe`, `working_dir` y las rutas de los registros según tu instalación. El perfil ejecuta el lanzador y espera la ventana de `FL_2027.exe`.
+Copy `profiles\fl27.toml` to `profiles\fl27.local.toml`. Set `launch_exe`, `working_dir`, and the log paths to match your installation. The profile starts the launcher and waits for the `FL_2027.exe` window.
 
 ```powershell
 .\vink.exe run --profile fl27.local --up
@@ -61,13 +61,13 @@ Copia `profiles\fl27.toml` como `profiles\fl27.local.toml`. Actualiza `launch_ex
 .\vink.exe stop --profile fl27.local
 ```
 
-Para otra aplicación, toma `profiles\notepad.toml` como punto de partida. vink busca perfiles en el directorio de trabajo, junto al ejecutable y en `%APPDATA%\vink\profiles\`. También puedes pasar una ruta TOML a `--profile`. La sección `[[deploy]]` permite copiar archivos de prueba y `[logs]` indica qué registros consultar.
+For another app, start with `profiles\notepad.toml`. vink looks for profiles in a `profiles` folder in the working directory or alongside the executable, and in `%APPDATA%\vink\profiles\`. You can also pass a TOML file path to `--profile`. Use `[[deploy]]` to copy test files and `[logs]` to list the logs you want to read.
 
-`vink exec` ejecuta comandos dentro de la sesión y devuelve la salida, los errores y el código de salida. Usa PowerShell 7 si está disponible y Windows PowerShell 5.1 como alternativa. Puedes seleccionar `--shell cmd`.
+`vink exec` runs shell commands inside the session and returns stdout, stderr, and the exit code. It uses PowerShell 7 when available and falls back to Windows PowerShell 5.1. Use `--shell cmd` to select Command Prompt.
 
-## Usar con un cliente MCP
+## Connect an MCP client
 
-Registra `vink.exe mcp` como servidor local con transporte `stdio`. Adapta la siguiente configuración a tu cliente y a tu ruta de instalación.
+Register `vink.exe mcp` as a local server over `stdio`. Adjust the configuration for your client and installation path.
 
 ```json
 {
@@ -80,11 +80,11 @@ Registra `vink.exe mcp` como servidor local con transporte `stdio`. Adapta la si
 }
 ```
 
-El cliente puede iniciar aplicaciones, capturar imágenes, enviar teclado y mouse, ejecutar comandos y consultar registros. `vink_screenshot` entrega el PNG directamente al cliente MCP.
+The client can start apps, capture screenshots, send keyboard and mouse input, run commands, and read logs. `vink_screenshot` returns the PNG directly to the MCP client.
 
-## Compilar desde el código fuente
+## Build from source
 
-Instala Rust estable para Windows MSVC y Visual Studio Build Tools con **Desktop development with C++** y el **SDK de Windows**. Desde una terminal de desarrollo x64, ejecuta lo siguiente.
+Install stable Rust with the Windows MSVC toolchain and Visual Studio Build Tools with **Desktop development with C++** and the **Windows SDK**. Run these commands from an x64 Developer Command Prompt or Developer PowerShell.
 
 ```powershell
 cargo test --workspace --locked
@@ -92,4 +92,4 @@ cargo build --workspace --release --locked
 .\target\release\vink.exe --version
 ```
 
-Cargo genera `target\release\vink.exe` y `target\release\vink_shim.dll`. GitHub Actions compila y publica el ZIP de Windows x64 al subir un tag que coincida con la versión de Cargo, como `v0.1.0-alpha.1`.
+Cargo builds `target\release\vink.exe` and `target\release\vink_shim.dll`. GitHub Actions builds and publishes the Windows x64 ZIP when you push a tag that matches the Cargo version, such as `v0.1.0-alpha.1`.
