@@ -91,10 +91,10 @@ enum Commands {
         /// Automatically start the Child Session host (`vink up`) if vink-agent is not running yet
         #[arg(long)]
         up: bool,
-        /// Run `deploy` entries from the profile before launching
+        /// Run the profile's `[[deploy]]` steps (copies and host commands) before launching
         #[arg(long)]
         deploy: bool,
-        /// Force-copy all deploy files even if unchanged (implies --deploy)
+        /// Like --deploy, but copy files even if unchanged
         #[arg(long)]
         force_deploy: bool,
         /// Stop existing profile processes before launching
@@ -112,7 +112,7 @@ enum Commands {
         profile: String,
     },
 
-    /// Copy modified build/mod files defined in a profile's `[[deploy]]` section
+    /// Run a profile's `[[deploy]]` steps in order: copy changed files (`from`/`to`) and run host commands (`run`)
     Deploy {
         /// Profile name (e.g. fl27) or path to a .toml profile
         #[arg(short = 'P', long)]
@@ -120,7 +120,7 @@ enum Commands {
         /// Overwrite destination files even if size and modified time match
         #[arg(long)]
         force: bool,
-        /// Show what would be copied without modifying any files
+        /// Show what would be copied or run without changing anything
         #[arg(long)]
         dry_run: bool,
     },

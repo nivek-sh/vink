@@ -4,7 +4,8 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
-use crate::protocol::DEFAULT_PORT;
+use crate::process::exec_command;
+use crate::protocol::{DEFAULT_PORT, ExecShell};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Profile {
@@ -93,10 +94,47 @@ pub struct LogsSection {
     pub files: Vec<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// One `[[deploy]]` step: either copy `from` -> `to`, or `run` a shell command
+/// on the host (e.g. a build or install script). Steps run in order.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct DeployEntry {
-    pub from: String,
-    pub to: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to: Option<String>,
+    /// Shell command to run on the host instead of copying files.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run: Option<String>,
+    /// Shell for `run`: auto (pwsh, falling back to powershell), pwsh, powershell, or cmd.
+    #[serde(default)]
+    pub shell: ExecShell,
+    /// Working directory for `run` (defaults to the current directory).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    /// Timeout for `run`, in milliseconds.
+    #[serde(default = "default_deploy_timeout_ms")]
+    pub timeout_ms: u64,
+}
+
+fn default_deploy_timeout_ms() -> u64 {
+    600_000
+}
+
+/// Result of a `run` deploy step. Output is trimmed to its last lines.
+#[derive(Debug, Clone, Serialize)]
+pub struct DeployCommandReport {
+    pub run: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    /// False when skipped by `--dry-run`.
+    pub executed: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub shell_used: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
+    pub duration_ms: u64,
+    pub stdout_tail: String,
+    pub stderr_tail: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -111,6 +149,7 @@ pub struct ProfileSummary {
 #[derive(Debug, Clone, Serialize)]
 pub struct DeployReport {
     pub dry_run: bool,
+    pub commands: Vec<DeployCommandReport>,
     pub copied: Vec<String>,
     pub skipped: Vec<String>,
     pub bytes_copied: u64,
@@ -360,22 +399,87 @@ fn copy_path_recursive(
     Ok(())
 }
 
+const OUTPUT_TAIL_LINES: usize = 60;
+
+fn tail_lines(text: &str, n: usize) -> String {
+    let lines: Vec<&str> = text.lines().collect();
+    lines[lines.len().saturating_sub(n)..].join("\n")
+}
+
+/// Runs a deploy command on the host and fails the deploy if it does not exit with 0.
+fn run_deploy_command(entry: &DeployEntry, cmd: &str, dry_run: bool) -> Result<DeployCommandReport> {
+    let mut report = DeployCommandReport {
+        run: cmd.to_string(),
+        cwd: entry.cwd.clone(),
+        executed: false,
+        shell_used: None,
+        exit_code: None,
+        duration_ms: 0,
+        stdout_tail: String::new(),
+        stderr_tail: String::new(),
+    };
+    if dry_run {
+        return Ok(report);
+    }
+    if let Some(cwd) = &entry.cwd {
+        if !Path::new(cwd).is_dir() {
+            bail!("Deploy command working directory does not exist: {cwd}");
+        }
+    }
+
+    let started = std::time::Instant::now();
+    let res = exec_command(cmd, entry.shell, entry.cwd.as_deref(), entry.timeout_ms)
+        .with_context(|| format!("Failed to start deploy command: {cmd}"))?;
+    report.executed = true;
+    report.duration_ms = started.elapsed().as_millis() as u64;
+    report.shell_used = Some(res.shell_used);
+    report.exit_code = res.exit_code;
+    report.stdout_tail = tail_lines(&res.stdout, OUTPUT_TAIL_LINES);
+    report.stderr_tail = tail_lines(&res.stderr, OUTPUT_TAIL_LINES);
+
+    let failure = if res.timed_out {
+        Some(format!("timed out after {} ms", entry.timeout_ms))
+    } else if res.exit_code != Some(0) {
+        Some(format!(
+            "failed with exit code {}",
+            res.exit_code.map_or("unknown".to_string(), |c| c.to_string())
+        ))
+    } else {
+        None
+    };
+    if let Some(reason) = failure {
+        bail!(
+            "Deploy command {reason}: {cmd}\n--- stdout (tail) ---\n{}\n--- stderr (tail) ---\n{}",
+            report.stdout_tail,
+            report.stderr_tail
+        );
+    }
+    Ok(report)
+}
+
 pub fn run_deploy(profile: &Profile, force: bool, dry_run: bool) -> Result<DeployReport> {
     let mut report = DeployReport {
         dry_run,
+        commands: Vec::new(),
         copied: Vec::new(),
         skipped: Vec::new(),
         bytes_copied: 0,
     };
 
-    for entry in &profile.deploy {
-        copy_path_recursive(
-            Path::new(&entry.from),
-            Path::new(&entry.to),
-            force,
-            dry_run,
-            &mut report,
-        )?;
+    for (i, entry) in profile.deploy.iter().enumerate() {
+        match (&entry.run, &entry.from, &entry.to) {
+            (Some(cmd), None, None) => {
+                let cmd_report = run_deploy_command(entry, cmd, dry_run)?;
+                report.commands.push(cmd_report);
+            }
+            (None, Some(from), Some(to)) => {
+                copy_path_recursive(Path::new(from), Path::new(to), force, dry_run, &mut report)?;
+            }
+            _ => bail!(
+                "Invalid [[deploy]] entry #{}: set either `run`, or both `from` and `to`.",
+                i + 1
+            ),
+        }
     }
 
     Ok(report)
@@ -479,8 +583,9 @@ files = ["C:\\Games\\sider.log"]
             capture: CaptureSection::default(),
             logs: LogsSection::default(),
             deploy: vec![DeployEntry {
-                from: src_dir.display().to_string(),
-                to: dst_dir.display().to_string(),
+                from: Some(src_dir.display().to_string()),
+                to: Some(dst_dir.display().to_string()),
+                ..Default::default()
             }],
         };
 
@@ -497,6 +602,45 @@ files = ["C:\\Games\\sider.log"]
         assert_eq!(r3.copied.len(), 1);
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    fn profile_with_deploy(deploy_toml: &str) -> Profile {
+        let raw = format!("[app]\nname = \"t\"\nlaunch_exe = \"app.exe\"\n\n{deploy_toml}");
+        toml::from_str(&raw).unwrap()
+    }
+
+    #[test]
+    fn deploy_runs_commands_in_order_and_reports_output() {
+        let prof = profile_with_deploy(
+            "[[deploy]]\nrun = \"echo first_step\"\nshell = \"cmd\"\n\n[[deploy]]\nrun = \"echo second_step\"\nshell = \"cmd\"\n",
+        );
+        let dry = run_deploy(&prof, false, true).unwrap();
+        assert_eq!(dry.commands.len(), 2);
+        assert!(dry.commands.iter().all(|c| !c.executed));
+
+        let r = run_deploy(&prof, false, false).unwrap();
+        assert_eq!(r.commands.len(), 2);
+        assert_eq!(r.commands[0].exit_code, Some(0));
+        assert!(r.commands[0].stdout_tail.contains("first_step"));
+        assert!(r.commands[1].stdout_tail.contains("second_step"));
+    }
+
+    #[test]
+    fn deploy_stops_at_failing_command() {
+        let prof = profile_with_deploy(
+            "[[deploy]]\nrun = \"echo build_broke & exit /b 3\"\nshell = \"cmd\"\n\n[[deploy]]\nrun = \"echo must_not_run\"\nshell = \"cmd\"\n",
+        );
+        let err = format!("{:#}", run_deploy(&prof, false, false).unwrap_err());
+        assert!(err.contains("exit code 3"), "{err}");
+        assert!(err.contains("build_broke"), "{err}");
+    }
+
+    #[test]
+    fn deploy_rejects_ambiguous_entries() {
+        let prof = profile_with_deploy("[[deploy]]\nrun = \"echo x\"\nfrom = \"a\"\nto = \"b\"\n");
+        assert!(run_deploy(&prof, false, true).is_err());
+        let prof = profile_with_deploy("[[deploy]]\nfrom = \"a\"\n");
+        assert!(run_deploy(&prof, false, true).is_err());
     }
 
     #[test]

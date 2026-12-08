@@ -87,8 +87,8 @@ fn list_tools_payload() -> Value {
                 json!({
                     "profile": { "type": "string", "description": "Profile name (e.g. 'fl27') or path to .toml" },
                     "up": { "type": "boolean", "description": "Automatically run vink_up if vink-agent is not running yet (default true)" },
-                    "deploy": { "type": "boolean", "description": "Copy modified deploy entries from the profile before launching" },
-                    "force_deploy": { "type": "boolean", "description": "Force copy all deploy files even if unchanged" },
+                    "deploy": { "type": "boolean", "description": "Run the profile [[deploy]] steps (file copies and host commands such as build/install scripts) before launching; a failing command aborts the launch" },
+                    "force_deploy": { "type": "boolean", "description": "Like deploy, but copy files even if unchanged" },
                     "restart": { "type": "boolean", "description": "Stop existing profile processes before launching" },
                     "no_hide_rdp": { "type": "boolean", "description": "Disable vink_shim.dll SM_REMOTESESSION shim" }
                 }),
@@ -104,11 +104,11 @@ fn list_tools_payload() -> Value {
             ),
             tool_def(
                 "vink_deploy",
-                "Copy modified mod/build files defined in a profile's [[deploy]] section.",
+                "Run a profile's [[deploy]] steps in order on the host: copy changed files (from/to) and run commands (run), e.g. a build or install script. Stops at the first failing command and returns its output tail. Use vink_stop first if the app locks the files.",
                 json!({
                     "profile": { "type": "string", "description": "Profile name or path to .toml" },
                     "force": { "type": "boolean", "description": "Overwrite unchanged files" },
-                    "dry_run": { "type": "boolean", "description": "Preview what would be copied without writing" }
+                    "dry_run": { "type": "boolean", "description": "Preview what would be copied or run without changing anything" }
                 }),
                 &["profile"],
             ),

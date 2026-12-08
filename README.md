@@ -104,7 +104,32 @@ For another app, copy `notepad.toml` in the same folder and edit it. vink looks 
 2. `%APPDATA%\vink\profiles\`, where your own profiles live.
 3. The `profiles` folder alongside `vink.exe`, which holds the bundled examples. `vink update` replaces these.
 
-You can also pass a TOML file path to `--profile`. Use `[[deploy]]` to copy test files and `[logs]` to list the logs you want to read.
+You can also pass a TOML file path to `--profile`. Use `[logs]` to list the logs you want to read.
+
+### Deploy your build before each test
+
+`[[deploy]]` steps prepare the app before a test. Each step either copies files or runs a command on your desktop session (not inside the Child Session), and steps run in order.
+
+```toml
+# Run your own build or install script.
+[[deploy]]
+run = '& "C:\Projects\my-mod\install.ps1"'
+# shell = "auto"        # auto (pwsh, then powershell), pwsh, powershell, or cmd
+# cwd = "C:\\Projects\\my-mod"
+# timeout_ms = 600000   # default: 10 minutes
+
+# Or copy files whose size or modification time changed.
+[[deploy]]
+from = "C:\\Projects\\my-mod\\build\\my_mod.dll"
+to = "C:\\Games\\MyGame\\my_mod.dll"
+```
+
+```powershell
+vink run --profile fl27 --deploy --restart   # stops the app, deploys, and launches it again
+vink deploy --profile fl27 --dry-run         # shows what would be copied or run
+```
+
+If a command exits with a non-zero code or times out, vink stops the deploy, does not launch the app, and prints the last lines of the command output. Use `--restart` when the app locks the files you deploy, so vink closes it first.
 
 `vink exec` runs shell commands inside the session and returns stdout, stderr, and the exit code. It uses PowerShell 7 when available and falls back to Windows PowerShell 5.1. Use `--shell cmd` to select Command Prompt.
 
