@@ -1,0 +1,9 @@
+[package]
+name = "vink-shim"
+version.workspace = true
+edition = "2024"
+description = "Lightweight Win64 shim DLL that hides SM_REMOTESESSION in Windows Child Sessions and propagates to child processes"
+
+[lib]
+name = "vink_shim"
+crate-type = ["cdylib"]

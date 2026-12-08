@@ -1,0 +1,60 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-2022
+    timeout-minutes: 20
+
+    steps:
+      - name: Check out the tagged source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust for Windows x64
+        run: rustup toolchain install stable-x86_64-pc-windows-msvc --profile minimal
+
+      - name: Check tag against the package version
+        run: |
+          $metadata = cargo +stable-x86_64-pc-windows-msvc metadata --locked --no-deps --format-version 1 | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $package = $metadata.packages | Where-Object { $_.name -eq 'vink' }
+          if ($env:GITHUB_REF_NAME -cne "v$($package.version)") {
+            throw "Tag $env:GITHUB_REF_NAME does not match vink version $($package.version)."
+          }
+
+      - name: Run tests
+        run: cargo +stable-x86_64-pc-windows-msvc test --workspace --locked
+
+      - name: Build the release
+        run: cargo +stable-x86_64-pc-windows-msvc build --workspace --release --locked
+
+      - name: Package Windows x64 binaries
+        run: |
+          $packageDir = 'dist/vink'
+          New-Item -ItemType Directory -Path "$packageDir/profiles", "$packageDir/assets" -Force | Out-Null
+          Copy-Item -LiteralPath 'target/release/vink.exe', 'target/release/vink_shim.dll', 'README.md' -Destination $packageDir
+          Copy-Item -LiteralPath 'profiles/fl27.toml', 'profiles/notepad.toml' -Destination "$packageDir/profiles"
+          Copy-Item -LiteralPath 'assets/vink.png' -Destination "$packageDir/assets"
+          $archive = "dist/vink-$env:GITHUB_REF_NAME-windows-x64.zip"
+          Compress-Archive -Path "$packageDir/*" -DestinationPath $archive
+
+      - name: Publish GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = $env:GITHUB_REF_NAME
+          $archive = "dist/vink-$tag-windows-x64.zip"
+          $options = @('--verify-tag', '--title', "vink $tag", '--notes-from-tag')
+          if (($tag -split '\+', 2)[0].Contains('-')) {
+            $options += '--prerelease'
+          }
+          gh release create $tag $archive --repo $env:GITHUB_REPOSITORY @options

@@ -1,0 +1,856 @@
+use std::ffi::c_void;
+use std::io::Read;
+use std::os::windows::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result, bail};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, POINT, RECT, STILL_ACTIVE};
+use windows::Win32::Graphics::Gdi::ClientToScreen;
+use windows::Win32::System::Diagnostics::Debug::WriteProcessMemory;
+use windows::Win32::System::Diagnostics::ToolHelp::{
+    CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
+};
+use windows::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
+use windows::Win32::System::Memory::{
+    MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAllocEx, VirtualFreeEx,
+};
+use windows::Win32::System::Threading::{
+    AttachThreadInput, CREATE_SUSPENDED, CreateProcessW, CreateRemoteThread, GetCurrentThreadId,
+    GetExitCodeProcess, GetExitCodeThread, IsWow64Process, OpenProcess, PROCESS_CREATION_FLAGS,
+    PROCESS_INFORMATION, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
+    QueryFullProcessImageNameW, ResumeThread, STARTUPINFOW, TerminateProcess, WaitForSingleObject,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    BringWindowToTop, EnumWindows, GetClientRect, GetForegroundWindow, GetWindowRect,
+    GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
+    SW_RESTORE, SetForegroundWindow, ShowWindow,
+};
+use windows::core::{BOOL, PCWSTR, PWSTR, s};
+
+use crate::protocol::{ExecResult, ExecShell, LaunchResult, ProcessStatusResult, WindowInfo};
+
+const CREATE_NO_WINDOW_FLAG: u32 = 0x0800_0000;
+
+pub fn window_client_screen_rect(hwnd_val: isize) -> Result<RECT> {
+    unsafe {
+        let hwnd = HWND(hwnd_val as *mut _);
+        let mut cr = RECT::default();
+        GetClientRect(hwnd, &mut cr).context("GetClientRect failed")?;
+        let mut tl = POINT {
+            x: cr.left,
+            y: cr.top,
+        };
+        let mut br = POINT {
+            x: cr.right,
+            y: cr.bottom,
+        };
+        if !ClientToScreen(hwnd, &mut tl).as_bool() || !ClientToScreen(hwnd, &mut br).as_bool() {
+            bail!("ClientToScreen failed for HWND {hwnd_val}");
+        }
+        Ok(RECT {
+            left: tl.x,
+            top: tl.y,
+            right: br.x,
+            bottom: br.y,
+        })
+    }
+}
+
+pub fn process_name_for_pid(pid: u32) -> String {
+    unsafe {
+        let Ok(handle) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
+            return String::new();
+        };
+        let mut buf = [0u16; 512];
+        let mut len = buf.len() as u32;
+        let name = if QueryFullProcessImageNameW(
+            handle,
+            PROCESS_NAME_WIN32,
+            PWSTR(buf.as_mut_ptr()),
+            &mut len,
+        )
+        .is_ok()
+        {
+            let full = String::from_utf16_lossy(&buf[..len as usize]);
+            Path::new(&full)
+                .file_name()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or(full)
+        } else {
+            String::new()
+        };
+        let _ = CloseHandle(handle);
+        name
+    }
+}
+
+pub fn list_windows(only_visible: bool) -> Vec<WindowInfo> {
+    struct Ctx {
+        only_visible: bool,
+        windows: Vec<WindowInfo>,
+    }
+
+    unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        unsafe {
+            let ctx = &mut *(lparam.0 as *mut Ctx);
+            let visible = IsWindowVisible(hwnd).as_bool();
+            if ctx.only_visible && !visible {
+                return BOOL(1);
+            }
+
+            let mut rect = RECT::default();
+            if GetWindowRect(hwnd, &mut rect).is_err() {
+                return BOOL(1);
+            }
+            let width = rect.right - rect.left;
+            let height = rect.bottom - rect.top;
+            if ctx.only_visible && (width <= 0 || height <= 0) {
+                return BOOL(1);
+            }
+
+            let text_len = GetWindowTextLengthW(hwnd);
+            let title = if text_len > 0 {
+                let mut buf = vec![0u16; (text_len + 1) as usize];
+                let copied = GetWindowTextW(hwnd, &mut buf);
+                String::from_utf16_lossy(&buf[..copied as usize])
+            } else {
+                String::new()
+            };
+
+            if ctx.only_visible && title.trim().is_empty() {
+                return BOOL(1);
+            }
+
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(hwnd, Some(&mut pid));
+            let process_name = process_name_for_pid(pid);
+
+            let client_rect = window_client_screen_rect(hwnd.0 as isize).unwrap_or(rect);
+
+            ctx.windows.push(WindowInfo {
+                hwnd: hwnd.0 as isize,
+                pid,
+                process_name,
+                title,
+                visible,
+                left: rect.left,
+                top: rect.top,
+                width,
+                height,
+                client_left: client_rect.left,
+                client_top: client_rect.top,
+                client_width: (client_rect.right - client_rect.left).max(0),
+                client_height: (client_rect.bottom - client_rect.top).max(0),
+            });
+            BOOL(1)
+        }
+    }
+
+    let mut ctx = Ctx {
+        only_visible,
+        windows: Vec::new(),
+    };
+    unsafe {
+        let _ = EnumWindows(Some(enum_proc), LPARAM((&mut ctx as *mut Ctx) as isize));
+    }
+    ctx.windows
+}
+
+pub fn find_window(
+    hwnd: Option<isize>,
+    process_name: Option<&str>,
+    title_contains: Option<&str>,
+) -> Option<WindowInfo> {
+    let windows = list_windows(false);
+    if let Some(target_hwnd) = hwnd {
+        return windows.into_iter().find(|w| w.hwnd == target_hwnd);
+    }
+
+    let proc_lower = process_name.map(|s| s.to_lowercase());
+    let title_lower = title_contains.map(|s| s.to_lowercase());
+
+    // Prefer visible windows with non-zero area.
+    let mut matches: Vec<WindowInfo> = windows
+        .into_iter()
+        .filter(|w| {
+            let proc_ok = match &proc_lower {
+                Some(p) => {
+                    let wn = w.process_name.to_lowercase();
+                    wn == *p || wn.strip_suffix(".exe") == Some(p.as_str()) || wn.contains(p)
+                }
+                None => true,
+            };
+            let title_ok = match &title_lower {
+                Some(t) => w.title.to_lowercase().contains(t),
+                None => true,
+            };
+            proc_ok && title_ok && w.width > 0 && w.height > 0
+        })
+        .collect();
+
+    matches.sort_by_key(|w| (!w.visible, -(w.width * w.height)));
+    matches.into_iter().next()
+}
+
+pub fn focus_window(hwnd_val: isize) -> Result<()> {
+    unsafe {
+        let hwnd = HWND(hwnd_val as *mut _);
+        if IsIconic(hwnd).as_bool() {
+            let _ = ShowWindow(hwnd, SW_RESTORE);
+        }
+
+        let fg = GetForegroundWindow();
+        let cur_tid = GetCurrentThreadId();
+        let fg_tid = if !fg.0.is_null() {
+            GetWindowThreadProcessId(fg, None)
+        } else {
+            0
+        };
+        let target_tid = GetWindowThreadProcessId(hwnd, None);
+
+        let attached_fg = fg_tid != 0 && fg_tid != cur_tid
+            && AttachThreadInput(cur_tid, fg_tid, true).as_bool();
+        let attached_target = target_tid != 0 && target_tid != cur_tid
+            && AttachThreadInput(cur_tid, target_tid, true).as_bool();
+
+        let _ = BringWindowToTop(hwnd);
+        let _ = SetForegroundWindow(hwnd);
+
+        if attached_target {
+            let _ = AttachThreadInput(cur_tid, target_tid, false);
+        }
+        if attached_fg {
+            let _ = AttachThreadInput(cur_tid, fg_tid, false);
+        }
+    }
+    Ok(())
+}
+
+pub fn find_pids_by_name(name: &str) -> Vec<u32> {
+    let target = name.to_lowercase();
+    let mut pids = Vec::new();
+    unsafe {
+        let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else {
+            return pids;
+        };
+        let mut entry = PROCESSENTRY32W {
+            dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+            ..Default::default()
+        };
+        if Process32FirstW(snap, &mut entry).is_ok() {
+            loop {
+                let len = entry
+                    .szExeFile
+                    .iter()
+                    .position(|&c| c == 0)
+                    .unwrap_or(entry.szExeFile.len());
+                let exe = String::from_utf16_lossy(&entry.szExeFile[..len]).to_lowercase();
+                if exe == target || exe.strip_suffix(".exe") == Some(target.as_str()) {
+                    pids.push(entry.th32ProcessID);
+                }
+                if Process32NextW(snap, &mut entry).is_err() {
+                    break;
+                }
+            }
+        }
+        let _ = CloseHandle(snap);
+    }
+    pids
+}
+
+fn resolve_shim_dll_path() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let candidate = exe.parent()?.join("vink_shim.dll");
+    if !candidate.exists() {
+        return None;
+    }
+
+    // Stage a versioned copy in %TEMP%\vink\ so target processes never lock
+    // target\release\vink_shim.dll during rebuilds.
+    if let Ok(meta) = std::fs::metadata(&candidate) {
+        let mtime = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let size = meta.len();
+        let stage_dir = std::env::temp_dir().join("vink");
+        if std::fs::create_dir_all(&stage_dir).is_ok() {
+            let staged = stage_dir.join(format!("vink_shim_{size}_{mtime}.dll"));
+            if staged.exists() || std::fs::copy(&candidate, &staged).is_ok() {
+                return Some(staged);
+            }
+        }
+    }
+
+    Some(candidate)
+}
+
+fn quote_win_arg(arg: &str) -> String {
+    if !arg.is_empty() && !arg.chars().any(|c| c == ' ' || c == '\t' || c == '"') {
+        return arg.to_string();
+    }
+    let mut out = String::from("\"");
+    let mut backslashes = 0usize;
+    for ch in arg.chars() {
+        match ch {
+            '\\' => backslashes += 1,
+            '"' => {
+                out.push_str(&"\\".repeat(backslashes * 2 + 1));
+                out.push('"');
+                backslashes = 0;
+            }
+            _ => {
+                if backslashes > 0 {
+                    out.push_str(&"\\".repeat(backslashes));
+                    backslashes = 0;
+                }
+                out.push(ch);
+            }
+        }
+    }
+    if backslashes > 0 {
+        out.push_str(&"\\".repeat(backslashes * 2));
+    }
+    out.push('"');
+    out
+}
+
+unsafe fn inject_dll_into_process(h_process: HANDLE, dll_path: &Path) -> Result<()> {
+    let dll_wide: Vec<u16> = dll_path
+        .to_string_lossy()
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let bytes_len = dll_wide.len() * std::mem::size_of::<u16>();
+
+    let remote_mem = unsafe {
+        VirtualAllocEx(
+            h_process,
+            None,
+            bytes_len,
+            MEM_COMMIT | MEM_RESERVE,
+            PAGE_READWRITE,
+        )
+    };
+    if remote_mem.is_null() {
+        bail!("VirtualAllocEx failed: {}", windows::core::Error::from_thread());
+    }
+
+    let write_res = unsafe {
+        WriteProcessMemory(
+            h_process,
+            remote_mem,
+            dll_wide.as_ptr().cast::<c_void>(),
+            bytes_len,
+            None,
+        )
+    };
+    if let Err(e) = write_res {
+        unsafe {
+            let _ = VirtualFreeEx(h_process, remote_mem, 0, MEM_RELEASE);
+        }
+        bail!("WriteProcessMemory failed: {e}");
+    }
+
+    let k32 = unsafe { GetModuleHandleA(s!("kernel32.dll")) }
+        .context("GetModuleHandleA(kernel32.dll) failed")?;
+    let load_lib = unsafe { GetProcAddress(k32, s!("LoadLibraryW")) }
+        .context("GetProcAddress(LoadLibraryW) failed")?;
+    let start_routine: unsafe extern "system" fn(*mut c_void) -> u32 =
+        unsafe { std::mem::transmute(load_lib) };
+
+    let h_thread = unsafe {
+        CreateRemoteThread(
+            h_process,
+            None,
+            0,
+            Some(start_routine),
+            Some(remote_mem),
+            0,
+            None,
+        )
+    };
+    let h_thread = match h_thread {
+        Ok(t) => t,
+        Err(e) => {
+            unsafe {
+                let _ = VirtualFreeEx(h_process, remote_mem, 0, MEM_RELEASE);
+            }
+            bail!("CreateRemoteThread(LoadLibraryW) failed: {e}");
+        }
+    };
+
+    unsafe {
+        WaitForSingleObject(h_thread, 5_000);
+        let mut exit_code = 0u32;
+        let _ = GetExitCodeThread(h_thread, &mut exit_code);
+        let _ = CloseHandle(h_thread);
+        let _ = VirtualFreeEx(h_process, remote_mem, 0, MEM_RELEASE);
+        if exit_code == 0 {
+            bail!(
+                "LoadLibraryW returned NULL in target process for {}",
+                dll_path.display()
+            );
+        }
+    }
+    Ok(())
+}
+
+fn spawn_with_optional_shim(
+    exe_path: &Path,
+    args: &[String],
+    cwd: Option<&Path>,
+    run_as_invoker: bool,
+    hide_rdp: bool,
+) -> Result<(u32, bool, Option<String>)> {
+    if !hide_rdp {
+        let mut cmd = Command::new(exe_path);
+        cmd.args(args);
+        if run_as_invoker {
+            cmd.env("__COMPAT_LAYER", "RunAsInvoker");
+        }
+        if let Some(dir) = cwd {
+            cmd.current_dir(dir);
+        }
+        let child = cmd
+            .spawn()
+            .with_context(|| format!("Failed to spawn process: {}", exe_path.display()))?;
+        return Ok((child.id(), false, Some("hide-rdp disabled (--no-hide-rdp)".into())));
+    }
+
+    let shim_path = resolve_shim_dll_path();
+
+    let mut cmdline = quote_win_arg(&exe_path.to_string_lossy());
+    for a in args {
+        cmdline.push(' ');
+        cmdline.push_str(&quote_win_arg(a));
+    }
+    let mut cmd_wide: Vec<u16> = cmdline.encode_utf16().chain(std::iter::once(0)).collect();
+    let app_wide: Vec<u16> = exe_path
+        .to_string_lossy()
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let cwd_wide: Option<Vec<u16>> = cwd.map(|p| {
+        p.to_string_lossy()
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect()
+    });
+
+    // If run_as_invoker is requested, set __COMPAT_LAYER temporarily while spawning.
+    let prev_compat = if run_as_invoker {
+        let prev = std::env::var_os("__COMPAT_LAYER");
+        unsafe { std::env::set_var("__COMPAT_LAYER", "RunAsInvoker") };
+        Some(prev)
+    } else {
+        None
+    };
+
+    let si = STARTUPINFOW {
+        cb: std::mem::size_of::<STARTUPINFOW>() as u32,
+        ..Default::default()
+    };
+    let mut pi = PROCESS_INFORMATION::default();
+
+    let create_res = unsafe {
+        CreateProcessW(
+            PCWSTR(app_wide.as_ptr()),
+            Some(PWSTR(cmd_wide.as_mut_ptr())),
+            None,
+            None,
+            false,
+            PROCESS_CREATION_FLAGS(CREATE_SUSPENDED.0),
+            None,
+            cwd_wide
+                .as_ref()
+                .map(|w| PCWSTR(w.as_ptr()))
+                .unwrap_or(PCWSTR::null()),
+            &si,
+            &mut pi,
+        )
+    };
+
+    if let Some(prev) = prev_compat {
+        match prev {
+            Some(v) => unsafe { std::env::set_var("__COMPAT_LAYER", v) },
+            None => unsafe { std::env::remove_var("__COMPAT_LAYER") },
+        }
+    }
+
+    create_res.with_context(|| format!("Failed to spawn process: {}", exe_path.display()))?;
+
+    let pid = pi.dwProcessId;
+    let mut shim_injected = false;
+    let mut shim_note = None;
+
+    let mut is_wow64 = BOOL(0);
+    let target_is_32bit =
+        unsafe { IsWow64Process(pi.hProcess, &mut is_wow64).is_ok() } && is_wow64.as_bool();
+
+    if target_is_32bit {
+        shim_note = Some(
+            "Target executable is 32-bit (WoW64); x64 vink_shim.dll skipped. If it spawns a 64-bit game exe, try launching the 64-bit game exe directly.".into(),
+        );
+    } else if let Some(dll) = shim_path {
+        match unsafe { inject_dll_into_process(pi.hProcess, &dll) } {
+            Ok(()) => {
+                shim_injected = true;
+            }
+            Err(e) => {
+                shim_note = Some(format!("Failed to inject vink_shim.dll: {e:#}"));
+            }
+        }
+    } else {
+        shim_note = Some("vink_shim.dll not found next to vink.exe; launched without hide-rdp shim".into());
+    }
+
+    unsafe {
+        let _ = ResumeThread(pi.hThread);
+        let _ = CloseHandle(pi.hThread);
+        let _ = CloseHandle(pi.hProcess);
+    }
+
+    Ok((pid, shim_injected, shim_note))
+}
+
+pub fn launch_app(
+    exe: &str,
+    args: &[String],
+    working_dir: Option<&str>,
+    wait_process: Option<&str>,
+    timeout_ms: u64,
+    run_as_invoker: bool,
+    hide_rdp: bool,
+) -> Result<LaunchResult> {
+    let exe_path = Path::new(exe);
+    if !exe_path.exists() {
+        bail!("Executable not found: {exe}");
+    }
+
+    let cwd_owned: Option<PathBuf> = if let Some(dir) = working_dir {
+        Some(PathBuf::from(dir))
+    } else {
+        exe_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(Path::to_path_buf)
+    };
+
+    let (launched_pid, shim_injected, shim_note) = spawn_with_optional_shim(
+        exe_path,
+        args,
+        cwd_owned.as_deref(),
+        run_as_invoker,
+        hide_rdp,
+    )?;
+
+    let Some(target_proc) = wait_process else {
+        return Ok(LaunchResult {
+            launched_pid,
+            target_pid: None,
+            target_hwnd: None,
+            shim_injected,
+            shim_note,
+        });
+    };
+
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms.max(1_000));
+    let mut target_pid = None;
+    let mut target_hwnd = None;
+
+    while Instant::now() < deadline {
+        if let Some(win) = find_window(None, Some(target_proc), None) {
+            if win.visible && win.width > 100 && win.height > 100 {
+                target_pid = Some(win.pid);
+                target_hwnd = Some(win.hwnd);
+                break;
+            }
+        }
+        if target_pid.is_none() {
+            target_pid = find_pids_by_name(target_proc).into_iter().next();
+        }
+        thread::sleep(Duration::from_millis(250));
+    }
+
+    Ok(LaunchResult {
+        launched_pid,
+        target_pid,
+        target_hwnd,
+        shim_injected,
+        shim_note,
+    })
+}
+
+pub fn kill_process(pid: Option<u32>, process_name: Option<&str>) -> Result<Vec<u32>> {
+    let mut targets = Vec::new();
+    if let Some(p) = pid {
+        targets.push(p);
+    }
+    if let Some(name) = process_name {
+        targets.extend(find_pids_by_name(name));
+    }
+    targets.sort_unstable();
+    targets.dedup();
+
+    if targets.is_empty() {
+        bail!("No matching processes found to terminate");
+    }
+
+    let mut killed = Vec::new();
+    for p in targets {
+        unsafe {
+            if let Ok(handle) = OpenProcess(PROCESS_TERMINATE, false, p) {
+                if TerminateProcess(handle, 1).is_ok() {
+                    killed.push(p);
+                }
+                let _ = CloseHandle(handle);
+            }
+        }
+    }
+    Ok(killed)
+}
+
+pub fn wait_for_window(
+    process_name: Option<&str>,
+    title_contains: Option<&str>,
+    gone: bool,
+    timeout_ms: u64,
+) -> Result<Option<WindowInfo>> {
+    if process_name.is_none() && title_contains.is_none() {
+        bail!("wait-window requires --process and/or --title");
+    }
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms.max(250));
+    loop {
+        let found = find_window(None, process_name, title_contains)
+            .filter(|w| w.visible && w.width > 0 && w.height > 0);
+        if gone {
+            if found.is_none() {
+                return Ok(None);
+            }
+        } else if let Some(w) = found {
+            return Ok(Some(w));
+        }
+
+        if Instant::now() >= deadline {
+            if gone {
+                bail!("Timed out after {timeout_ms}ms waiting for window to disappear");
+            } else {
+                bail!("Timed out after {timeout_ms}ms waiting for window to appear");
+            }
+        }
+        thread::sleep(Duration::from_millis(150));
+    }
+}
+
+pub fn query_process_status(pid: Option<u32>, process_name: Option<&str>) -> Result<ProcessStatusResult> {
+    if pid.is_none() && process_name.is_none() {
+        bail!("process-status requires --pid and/or --process");
+    }
+
+    if let Some(p) = pid {
+        unsafe {
+            if let Ok(handle) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, p) {
+                let mut code = 0u32;
+                let ok = GetExitCodeProcess(handle, &mut code).is_ok();
+                let _ = CloseHandle(handle);
+                if ok {
+                    let running = code == STILL_ACTIVE.0 as u32;
+                    return Ok(ProcessStatusResult {
+                        running,
+                        pids: if running { vec![p] } else { vec![] },
+                        exit_code: if running { None } else { Some(code) },
+                    });
+                }
+            }
+        }
+        return Ok(ProcessStatusResult {
+            running: false,
+            pids: vec![],
+            exit_code: None,
+        });
+    }
+
+    let pids = process_name.map(find_pids_by_name).unwrap_or_default();
+    Ok(ProcessStatusResult {
+        running: !pids.is_empty(),
+        pids,
+        exit_code: None,
+    })
+}
+
+fn find_in_path(exe_name: &str) -> Option<PathBuf> {
+    if let Ok(path_var) = std::env::var("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            let candidate = dir.join(exe_name);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+fn resolve_pwsh_executable() -> Option<PathBuf> {
+    // Prefer standard MSI/winget installation over WindowsApps Store execution aliases.
+    let standard = PathBuf::from(r"C:\Program Files\PowerShell\7\pwsh.exe");
+    if standard.is_file() {
+        return Some(standard);
+    }
+    if let Some(p) = find_in_path("pwsh.exe") {
+        return Some(p);
+    }
+    None
+}
+
+fn spawn_shell_process(
+    exe_path: &Path,
+    args: &[&str],
+    working_dir: Option<&str>,
+) -> std::io::Result<std::process::Child> {
+    let mut cmd = Command::new(exe_path);
+    cmd.args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .creation_flags(CREATE_NO_WINDOW_FLAG);
+
+    if let Some(dir) = working_dir {
+        cmd.current_dir(dir);
+    }
+    cmd.spawn()
+}
+
+pub fn exec_command(
+    command: &str,
+    shell: ExecShell,
+    working_dir: Option<&str>,
+    timeout_ms: u64,
+) -> Result<ExecResult> {
+    let ps_args = ["-NoProfile", "-NonInteractive", "-Command", command];
+    let (mut child, shell_label): (std::process::Child, &'static str) = match shell {
+        ExecShell::Auto => {
+            if let Some(pwsh) = resolve_pwsh_executable() {
+                match spawn_shell_process(&pwsh, &ps_args, working_dir) {
+                    Ok(c) => (c, "pwsh"),
+                    Err(_) => {
+                        let c = spawn_shell_process(
+                            Path::new("powershell.exe"),
+                            &ps_args,
+                            working_dir,
+                        )
+                        .context("Failed to spawn fallback powershell.exe after pwsh failed")?;
+                        (c, "powershell")
+                    }
+                }
+            } else {
+                let c = spawn_shell_process(Path::new("powershell.exe"), &ps_args, working_dir)
+                    .context("Failed to spawn powershell.exe")?;
+                (c, "powershell")
+            }
+        }
+        ExecShell::Pwsh => {
+            let pwsh = resolve_pwsh_executable().unwrap_or_else(|| PathBuf::from("pwsh.exe"));
+            let c = spawn_shell_process(&pwsh, &ps_args, working_dir)
+                .with_context(|| format!("Failed to spawn pwsh ('{}')", pwsh.display()))?;
+            (c, "pwsh")
+        }
+        ExecShell::Powershell => {
+            let c = spawn_shell_process(Path::new("powershell.exe"), &ps_args, working_dir)
+                .context("Failed to spawn powershell.exe")?;
+            (c, "powershell")
+        }
+        ExecShell::Cmd => {
+            let cmd_args = ["/C", command];
+            let c = spawn_shell_process(Path::new("cmd.exe"), &cmd_args, working_dir)
+                .context("Failed to spawn cmd.exe")?;
+            (c, "cmd")
+        }
+    };
+
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+
+    let stdout_thread = thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut s) = stdout_pipe {
+            let _ = s.read_to_end(&mut buf);
+        }
+        String::from_utf8_lossy(&buf).into_owned()
+    });
+
+    let stderr_thread = thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut s) = stderr_pipe {
+            let _ = s.read_to_end(&mut buf);
+        }
+        String::from_utf8_lossy(&buf).into_owned()
+    });
+
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms.max(500));
+    let mut exit_code: Option<i32> = None;
+    let mut timed_out = false;
+
+    loop {
+        if let Some(status) = child.try_wait()? {
+            exit_code = status.code();
+            break;
+        }
+        if Instant::now() >= deadline {
+            timed_out = true;
+            let _ = child.kill();
+            let _ = child.wait();
+            break;
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+
+    let stdout = stdout_thread.join().unwrap_or_default();
+    let stderr = stderr_thread.join().unwrap_or_default();
+
+    Ok(ExecResult {
+        shell_used: shell_label.to_string(),
+        exit_code,
+        stdout,
+        stderr,
+        timed_out,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quotes_windows_arguments_correctly() {
+        assert_eq!(quote_win_arg("simple"), "simple");
+        assert_eq!(
+            quote_win_arg(r"C:\Games\SP Football Life 2027\FL 2027 start.exe"),
+            r#""C:\Games\SP Football Life 2027\FL 2027 start.exe""#
+        );
+        assert_eq!(quote_win_arg(r#"a "b" c"#), r#""a \"b\" c""#);
+    }
+
+    #[test]
+    fn exec_cmd_captures_stdout_and_exit_code() {
+        let res = exec_command("echo vink_exec_ok", ExecShell::Cmd, None, 10_000).unwrap();
+        assert_eq!(res.shell_used, "cmd");
+        assert_eq!(res.exit_code, Some(0));
+        assert!(!res.timed_out);
+        assert!(res.stdout.contains("vink_exec_ok"));
+    }
+
+    #[test]
+    fn exec_auto_shell_prefers_pwsh_or_powershell() {
+        let res = exec_command("Write-Output 'ps_ok'", ExecShell::Auto, None, 15_000).unwrap();
+        assert!(res.shell_used == "pwsh" || res.shell_used == "powershell");
+        assert_eq!(res.exit_code, Some(0));
+        assert!(!res.timed_out);
+        assert!(res.stdout.contains("ps_ok"));
+    }
+}

@@ -1,0 +1,13 @@
+# Build and release outputs
+/target/
+/dist/
+
+# Local captures and logs
+/*.png
+/captures/
+*.log
+
+# Local configuration
+/.env
+/.env.*
+/profiles/*.local.toml

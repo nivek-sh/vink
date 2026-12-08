@@ -1,0 +1,34 @@
+# Adjust the paths to match your own installation.
+[app]
+name = "fl27"
+description = "SP Football Life 2027 (with Sider & Ultralight DX11 mod)"
+launch_exe = "C:\\Games\\SP Football Life 2027\\FL 2027 start.exe"
+args = []
+working_dir = "C:\\Games\\SP Football Life 2027"
+target_process = "FL_2027.exe"
+wait_timeout_ms = 45000
+hide_rdp = true
+run_as_invoker = false
+stop_processes = ["FL_2027.exe", "sider.exe", "FL 2027 start.exe"]
+
+[session]
+width = 1280
+height = 720
+background = true
+audio = false
+clipboard = false
+
+[capture]
+client_area = true
+max_width = 1280
+
+[logs]
+files = [
+  "C:\\Games\\SP Football Life 2027\\SiderAddons\\sider.log",
+]
+
+# Uncomment and point to your mod build output to use `vink deploy --profile fl27`
+# or `vink run --profile fl27 --deploy --restart`:
+# [[deploy]]
+# from = "C:\\path\\to\\your-mod\\build\\my_mod.dll"
+# to = "C:\\Games\\SP Football Life 2027\\SiderAddons\\modules\\my_mod.dll"

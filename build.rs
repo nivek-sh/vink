@@ -1,0 +1,75 @@
+use std::env;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+fn find_rc_exe() -> Option<PathBuf> {
+    if let Ok(path_var) = env::var("PATH") {
+        for dir in env::split_paths(&path_var) {
+            let candidate = dir.join("rc.exe");
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+
+    let kits_bin = Path::new(r"C:\Program Files (x86)\Windows Kits\10\bin");
+    if let Ok(entries) = fs::read_dir(kits_bin) {
+        let mut versions: Vec<PathBuf> = entries
+            .flatten()
+            .map(|e| e.path().join("x64").join("rc.exe"))
+            .filter(|p| p.is_file())
+            .collect();
+        versions.sort();
+        if let Some(latest) = versions.pop() {
+            return Some(latest);
+        }
+    }
+
+    None
+}
+
+fn main() {
+    println!("cargo:rerun-if-changed=assets/vink.rc");
+    println!("cargo:rerun-if-changed=assets/vink.ico");
+
+    if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
+        return;
+    }
+
+    let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
+    let rc_file = manifest_dir.join("assets").join("vink.rc");
+    let ico_file = manifest_dir.join("assets").join("vink.ico");
+    if !rc_file.is_file() || !ico_file.is_file() {
+        return;
+    }
+
+    let Some(rc_exe) = find_rc_exe() else {
+        println!("cargo:warning=rc.exe not found; building vink.exe without embedded icon resource");
+        return;
+    };
+
+    let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
+    let res_file = out_dir.join("vink.res");
+
+    let status = Command::new(&rc_exe)
+        .args(["/nologo", "/fo"])
+        .arg(&res_file)
+        .arg(&rc_file)
+        .status();
+
+    match status {
+        Ok(s) if s.success() && res_file.is_file() => {
+            println!(
+                "cargo:rustc-link-arg-bin=vink={}",
+                res_file.display()
+            );
+        }
+        Ok(s) => {
+            println!("cargo:warning=rc.exe exited with status {s}; building without embedded icon");
+        }
+        Err(e) => {
+            println!("cargo:warning=Failed running rc.exe: {e}; building without embedded icon");
+        }
+    }
+}

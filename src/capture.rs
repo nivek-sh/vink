@@ -1,0 +1,629 @@
+use std::fs::File;
+use std::io::BufWriter;
+use std::path::Path;
+use std::thread;
+use std::time::Duration;
+
+use anyhow::{Context, Result, bail};
+use windows::Win32::Foundation::{HWND, RECT};
+use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL_11_0};
+use windows::Win32::Graphics::Direct3D11::{
+    D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_MAP_READ,
+    D3D11_MAPPED_SUBRESOURCE, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING,
+    D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D,
+};
+use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
+use windows::Win32::Graphics::Dxgi::{
+    CreateDXGIFactory1, DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO, IDXGIFactory1,
+    IDXGIOutput1, IDXGIResource,
+};
+use windows::Win32::Graphics::Gdi::{
+    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC,
+    DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC, GetDIBits, ReleaseDC, SRCCOPY, SelectObject,
+};
+use windows::Win32::Storage::Xps::{PRINT_WINDOW_FLAGS, PrintWindow};
+use windows::Win32::UI::WindowsAndMessaging::{
+    GetSystemMetrics, GetWindowRect, SM_CXSCREEN, SM_CYSCREEN,
+};
+use windows::core::Interface;
+
+use crate::process::window_client_screen_rect;
+use crate::protocol::{CaptureMethod, CaptureResult};
+
+const PW_CLIENTONLY_FLAG: u32 = 0x0000_0001;
+const PW_RENDERFULLCONTENT_FLAG: u32 = 0x0000_0002;
+
+struct RawImage {
+    width: u32,
+    height: u32,
+    rgba: Vec<u8>,
+    method: &'static str,
+}
+
+fn compute_non_black_ratio(rgba: &[u8]) -> f32 {
+    let total_pixels = rgba.len() / 4;
+    if total_pixels == 0 {
+        return 0.0;
+    }
+    let mut non_black = 0usize;
+    for px in rgba.chunks_exact(4) {
+        if px[0] > 4 || px[1] > 4 || px[2] > 4 {
+            non_black += 1;
+        }
+    }
+    non_black as f32 / total_pixels as f32
+}
+
+fn resize_rgba_bilinear(
+    src: &[u8],
+    src_w: u32,
+    src_h: u32,
+    dst_w: u32,
+    dst_h: u32,
+) -> Vec<u8> {
+    if src_w == dst_w && src_h == dst_h {
+        return src.to_vec();
+    }
+    let mut dst = vec![0u8; (dst_w as usize) * (dst_h as usize) * 4];
+    let x_ratio = (src_w as f32) / (dst_w as f32);
+    let y_ratio = (src_h as f32) / (dst_h as f32);
+
+    for dy in 0..dst_h {
+        let sy = ((dy as f32 + 0.5) * y_ratio - 0.5).clamp(0.0, (src_h - 1) as f32);
+        let y0 = sy.floor() as u32;
+        let y1 = (y0 + 1).min(src_h - 1);
+        let wy = sy - y0 as f32;
+
+        for dx in 0..dst_w {
+            let sx = ((dx as f32 + 0.5) * x_ratio - 0.5).clamp(0.0, (src_w - 1) as f32);
+            let x0 = sx.floor() as u32;
+            let x1 = (x0 + 1).min(src_w - 1);
+            let wx = sx - x0 as f32;
+
+            let i00 = ((y0 * src_w + x0) * 4) as usize;
+            let i10 = ((y0 * src_w + x1) * 4) as usize;
+            let i01 = ((y1 * src_w + x0) * 4) as usize;
+            let i11 = ((y1 * src_w + x1) * 4) as usize;
+            let di = ((dy * dst_w + dx) * 4) as usize;
+
+            for c in 0..3 {
+                let top = src[i00 + c] as f32 * (1.0 - wx) + src[i10 + c] as f32 * wx;
+                let bot = src[i01 + c] as f32 * (1.0 - wx) + src[i11 + c] as f32 * wx;
+                dst[di + c] = (top * (1.0 - wy) + bot * wy).round().clamp(0.0, 255.0) as u8;
+            }
+            dst[di + 3] = 255;
+        }
+    }
+    dst
+}
+
+fn crop_rgba(
+    src: &[u8],
+    src_w: u32,
+    src_h: u32,
+    x0: u32,
+    y0: u32,
+    w: u32,
+    h: u32,
+) -> Result<Vec<u8>> {
+    if w == 0 || h == 0 || x0 + w > src_w || y0 + h > src_h {
+        bail!("RGBA crop rectangle out of bounds");
+    }
+    let mut out = vec![0u8; (w as usize) * (h as usize) * 4];
+    let row_bytes = (w as usize) * 4;
+    for row in 0..h {
+        let src_start = (((y0 + row) * src_w + x0) * 4) as usize;
+        let dst_start = (row * w * 4) as usize;
+        out[dst_start..dst_start + row_bytes]
+            .copy_from_slice(&src[src_start..src_start + row_bytes]);
+    }
+    Ok(out)
+}
+
+fn write_png(out_path: &str, width: u32, height: u32, rgba: &[u8]) -> Result<()> {
+    let path = Path::new(out_path);
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)
+                .with_context(|| format!("Creating parent directory {}", parent.display()))?;
+        }
+    }
+    let file =
+        File::create(path).with_context(|| format!("Creating PNG file {}", path.display()))?;
+    let w = BufWriter::new(file);
+    let mut encoder = png::Encoder::new(w, width, height);
+    encoder.set_color(png::ColorType::Rgba);
+    encoder.set_depth(png::BitDepth::Eight);
+    let mut writer = encoder.write_header().context("Writing PNG header")?;
+    writer.write_image_data(rgba).context("Writing PNG data")?;
+    Ok(())
+}
+
+fn crop_bgra_to_rgba(
+    src: &[u8],
+    src_pitch: usize,
+    src_w: u32,
+    src_h: u32,
+    crop: Option<RECT>,
+) -> Result<(u32, u32, Vec<u8>)> {
+    let (x0, y0, x1, y1) = match crop {
+        Some(r) => {
+            let l = r.left.clamp(0, src_w as i32) as u32;
+            let t = r.top.clamp(0, src_h as i32) as u32;
+            let ri = r.right.clamp(0, src_w as i32) as u32;
+            let b = r.bottom.clamp(0, src_h as i32) as u32;
+            if ri <= l || b <= t {
+                bail!("Crop rectangle is empty or out of bounds");
+            }
+            (l, t, ri, b)
+        }
+        None => (0, 0, src_w, src_h),
+    };
+
+    let w = x1 - x0;
+    let h = y1 - y0;
+    let mut rgba = vec![0u8; (w as usize) * (h as usize) * 4];
+    for row in 0..h {
+        let src_row = &src[((y0 + row) as usize) * src_pitch..];
+        let dst_row = &mut rgba[(row as usize) * (w as usize) * 4..];
+        for col in 0..w {
+            let si = ((x0 + col) as usize) * 4;
+            let di = (col as usize) * 4;
+            dst_row[di] = src_row[si + 2];
+            dst_row[di + 1] = src_row[si + 1];
+            dst_row[di + 2] = src_row[si];
+            dst_row[di + 3] = 255;
+        }
+    }
+    Ok((w, h, rgba))
+}
+
+fn capture_dxgi(crop: Option<RECT>) -> Result<RawImage> {
+    unsafe {
+        let factory: IDXGIFactory1 =
+            CreateDXGIFactory1().context("CreateDXGIFactory1 failed")?;
+
+        let mut last_err = anyhow::anyhow!("No DXGI output available for duplication");
+        let mut adapter_idx = 0u32;
+
+        while let Ok(adapter) = factory.EnumAdapters1(adapter_idx) {
+            let mut output_idx = 0u32;
+            while let Ok(output) = adapter.EnumOutputs(output_idx) {
+                let output1: IDXGIOutput1 = match output.cast() {
+                    Ok(o) => o,
+                    Err(e) => {
+                        last_err = e.into();
+                        output_idx += 1;
+                        continue;
+                    }
+                };
+
+                let mut device: Option<ID3D11Device> = None;
+                let mut context: Option<ID3D11DeviceContext> = None;
+                let feature_levels = [D3D_FEATURE_LEVEL_11_0];
+                if let Err(e) = D3D11CreateDevice(
+                    &adapter,
+                    D3D_DRIVER_TYPE_UNKNOWN,
+                    Default::default(),
+                    D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                    Some(&feature_levels),
+                    D3D11_SDK_VERSION,
+                    Some(&mut device),
+                    None,
+                    Some(&mut context),
+                ) {
+                    last_err = e.into();
+                    output_idx += 1;
+                    continue;
+                }
+                let device = device.context("D3D11CreateDevice returned null device")?;
+                let context = context.context("D3D11CreateDevice returned null context")?;
+
+                let duplication = match output1.DuplicateOutput(&device) {
+                    Ok(d) => d,
+                    Err(e) => {
+                        last_err = e.into();
+                        output_idx += 1;
+                        continue;
+                    }
+                };
+
+                let mut frame_info = DXGI_OUTDUPL_FRAME_INFO::default();
+                let mut resource: Option<IDXGIResource> = None;
+                let mut acquired = false;
+                for _attempt in 0..8 {
+                    match duplication.AcquireNextFrame(250, &mut frame_info, &mut resource) {
+                        Ok(()) => {
+                            acquired = true;
+                            break;
+                        }
+                        Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => {
+                            thread::sleep(Duration::from_millis(40));
+                            continue;
+                        }
+                        Err(e) => {
+                            last_err = e.into();
+                            break;
+                        }
+                    }
+                }
+
+                if !acquired {
+                    output_idx += 1;
+                    continue;
+                }
+
+                let result = (|| -> Result<RawImage> {
+                    let res = resource.context("AcquireNextFrame returned null resource")?;
+                    let tex: ID3D11Texture2D = res.cast().context("Cast resource to Texture2D")?;
+                    let mut desc = D3D11_TEXTURE2D_DESC::default();
+                    tex.GetDesc(&mut desc);
+
+                    let staging_desc = D3D11_TEXTURE2D_DESC {
+                        Width: desc.Width,
+                        Height: desc.Height,
+                        MipLevels: 1,
+                        ArraySize: 1,
+                        Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                        SampleDesc: desc.SampleDesc,
+                        Usage: D3D11_USAGE_STAGING,
+                        BindFlags: 0,
+                        CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+                        MiscFlags: 0,
+                    };
+
+                    let mut staging: Option<ID3D11Texture2D> = None;
+                    device
+                        .CreateTexture2D(&staging_desc, None, Some(&mut staging))
+                        .context("CreateTexture2D staging failed")?;
+                    let staging = staging.context("CreateTexture2D returned null")?;
+
+                    context.CopyResource(&staging, &tex);
+
+                    let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+                    context
+                        .Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+                        .context("Map staging texture failed")?;
+
+                    let total_bytes = (mapped.RowPitch as usize) * (desc.Height as usize);
+                    let src_slice =
+                        std::slice::from_raw_parts(mapped.pData as *const u8, total_bytes);
+                    let cropped = crop_bgra_to_rgba(
+                        src_slice,
+                        mapped.RowPitch as usize,
+                        desc.Width,
+                        desc.Height,
+                        crop,
+                    );
+                    context.Unmap(&staging, 0);
+
+                    let (w, h, rgba) = cropped?;
+                    Ok(RawImage {
+                        width: w,
+                        height: h,
+                        rgba,
+                        method: "dxgi",
+                    })
+                })();
+
+                let _ = duplication.ReleaseFrame();
+                match result {
+                    Ok(img) => return Ok(img),
+                    Err(e) => last_err = e,
+                }
+                output_idx += 1;
+            }
+            adapter_idx += 1;
+        }
+
+        Err(last_err)
+    }
+}
+
+fn capture_print_window_raw(hwnd: HWND, w: u32, h: u32, flags: u32) -> Result<Vec<u8>> {
+    unsafe {
+        let hdc_screen = GetDC(None);
+        if hdc_screen.is_invalid() {
+            bail!("GetDC(NULL) failed");
+        }
+        let hdc_mem = CreateCompatibleDC(Some(hdc_screen));
+        let hbmp = CreateCompatibleBitmap(hdc_screen, w as i32, h as i32);
+        let old = SelectObject(hdc_mem, hbmp.into());
+
+        let ok = PrintWindow(hwnd, hdc_mem, PRINT_WINDOW_FLAGS(flags)).as_bool();
+        let rgba = if ok {
+            read_dib_rgba(hdc_mem, hbmp, w, h)
+        } else {
+            Err(anyhow::anyhow!("PrintWindow(flags=0x{flags:X}) returned FALSE"))
+        };
+
+        SelectObject(hdc_mem, old);
+        let _ = DeleteObject(hbmp.into());
+        let _ = DeleteDC(hdc_mem);
+        ReleaseDC(None, hdc_screen);
+
+        rgba
+    }
+}
+
+fn capture_print_window(hwnd_val: isize, client_area: bool) -> Result<RawImage> {
+    let hwnd = HWND(hwnd_val as *mut _);
+    let mut win_rect = RECT::default();
+    unsafe {
+        GetWindowRect(hwnd, &mut win_rect).context("GetWindowRect failed")?;
+    }
+    let win_w = (win_rect.right - win_rect.left).max(0) as u32;
+    let win_h = (win_rect.bottom - win_rect.top).max(0) as u32;
+    if win_w == 0 || win_h == 0 {
+        bail!("Target window has zero size ({win_w}x{win_h})");
+    }
+
+    if client_area {
+        let cr = window_client_screen_rect(hwnd_val)?;
+        let cw = (cr.right - cr.left).max(0) as u32;
+        let ch = (cr.bottom - cr.top).max(0) as u32;
+        if cw > 0 && ch > 0 {
+            if let Ok(rgba) = capture_print_window_raw(
+                hwnd,
+                cw,
+                ch,
+                PW_CLIENTONLY_FLAG | PW_RENDERFULLCONTENT_FLAG,
+            ) {
+                if compute_non_black_ratio(&rgba) > 0.005 {
+                    return Ok(RawImage {
+                        width: cw,
+                        height: ch,
+                        rgba,
+                        method: "print_window_client",
+                    });
+                }
+            }
+
+            // Fallback: capture full window with PW_RENDERFULLCONTENT and crop to client rect.
+            let full_rgba =
+                capture_print_window_raw(hwnd, win_w, win_h, PW_RENDERFULLCONTENT_FLAG)?;
+            let ox = (cr.left - win_rect.left).clamp(0, win_w as i32) as u32;
+            let oy = (cr.top - win_rect.top).clamp(0, win_h as i32) as u32;
+            let cw_clamped = cw.min(win_w.saturating_sub(ox));
+            let ch_clamped = ch.min(win_h.saturating_sub(oy));
+            let cropped = crop_rgba(&full_rgba, win_w, win_h, ox, oy, cw_clamped, ch_clamped)?;
+            return Ok(RawImage {
+                width: cw_clamped,
+                height: ch_clamped,
+                rgba: cropped,
+                method: "print_window_cropped",
+            });
+        }
+    }
+
+    let rgba = capture_print_window_raw(hwnd, win_w, win_h, PW_RENDERFULLCONTENT_FLAG)?;
+    Ok(RawImage {
+        width: win_w,
+        height: win_h,
+        rgba,
+        method: "print_window",
+    })
+}
+
+fn capture_gdi_screen(crop: Option<RECT>) -> Result<RawImage> {
+    unsafe {
+        let screen_w = GetSystemMetrics(SM_CXSCREEN).max(1);
+        let screen_h = GetSystemMetrics(SM_CYSCREEN).max(1);
+
+        let (x, y, w, h) = match crop {
+            Some(r) => {
+                let l = r.left.clamp(0, screen_w);
+                let t = r.top.clamp(0, screen_h);
+                let ri = r.right.clamp(0, screen_w);
+                let b = r.bottom.clamp(0, screen_h);
+                if ri <= l || b <= t {
+                    bail!("GDI crop rect is empty");
+                }
+                (l, t, (ri - l) as u32, (b - t) as u32)
+            }
+            None => (0, 0, screen_w as u32, screen_h as u32),
+        };
+
+        let hdc_screen = GetDC(None);
+        if hdc_screen.is_invalid() {
+            bail!("GetDC(NULL) failed");
+        }
+        let hdc_mem = CreateCompatibleDC(Some(hdc_screen));
+        let hbmp = CreateCompatibleBitmap(hdc_screen, w as i32, h as i32);
+        let old = SelectObject(hdc_mem, hbmp.into());
+
+        let bitblt_res = BitBlt(
+            hdc_mem,
+            0,
+            0,
+            w as i32,
+            h as i32,
+            Some(hdc_screen),
+            x,
+            y,
+            SRCCOPY,
+        );
+        let rgba = if bitblt_res.is_ok() {
+            read_dib_rgba(hdc_mem, hbmp, w, h)
+        } else {
+            Err(anyhow::anyhow!("BitBlt failed"))
+        };
+
+        SelectObject(hdc_mem, old);
+        let _ = DeleteObject(hbmp.into());
+        let _ = DeleteDC(hdc_mem);
+        ReleaseDC(None, hdc_screen);
+
+        let rgba = rgba?;
+        Ok(RawImage {
+            width: w,
+            height: h,
+            rgba,
+            method: "gdi_bitblt",
+        })
+    }
+}
+
+unsafe fn read_dib_rgba(
+    hdc: windows::Win32::Graphics::Gdi::HDC,
+    hbmp: windows::Win32::Graphics::Gdi::HBITMAP,
+    w: u32,
+    h: u32,
+) -> Result<Vec<u8>> {
+    let mut bmi = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: w as i32,
+            biHeight: -(h as i32),
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+
+    let mut bgra = vec![0u8; (w as usize) * (h as usize) * 4];
+    let lines = unsafe {
+        GetDIBits(
+            hdc,
+            hbmp,
+            0,
+            h,
+            Some(bgra.as_mut_ptr().cast()),
+            &mut bmi,
+            DIB_RGB_COLORS,
+        )
+    };
+    if lines == 0 {
+        bail!("GetDIBits failed");
+    }
+
+    let mut rgba = vec![0u8; bgra.len()];
+    for (src, dst) in bgra.chunks_exact(4).zip(rgba.chunks_exact_mut(4)) {
+        dst[0] = src[2];
+        dst[1] = src[1];
+        dst[2] = src[0];
+        dst[3] = 255;
+    }
+    Ok(rgba)
+}
+
+pub fn capture_to_png(
+    out_path: &str,
+    hwnd: Option<isize>,
+    client_area: bool,
+    max_width: Option<u32>,
+    method: CaptureMethod,
+) -> Result<CaptureResult> {
+    let crop_rect = match hwnd {
+        Some(h) if client_area => Some(window_client_screen_rect(h)?),
+        Some(h) => unsafe {
+            let mut r = RECT::default();
+            GetWindowRect(HWND(h as *mut _), &mut r).context("GetWindowRect failed")?;
+            Some(r)
+        },
+        None => None,
+    };
+
+    let img = match method {
+        CaptureMethod::Dxgi => capture_dxgi(crop_rect)?,
+        CaptureMethod::PrintWindow => {
+            let h = hwnd.context("PrintWindow requires a target window (--hwnd/--process/--title)")?;
+            capture_print_window(h, client_area)?
+        }
+        CaptureMethod::Gdi => capture_gdi_screen(crop_rect)?,
+        CaptureMethod::Auto => {
+            let mut best: Option<RawImage> = None;
+
+            if let Ok(dxgi_img) = capture_dxgi(crop_rect) {
+                best = Some(dxgi_img);
+            }
+
+            let need_fallback = match &best {
+                None => true,
+                Some(img) => compute_non_black_ratio(&img.rgba) <= 0.005,
+            };
+
+            if need_fallback {
+                if let Some(h) = hwnd {
+                    if let Ok(pw_img) = capture_print_window(h, client_area) {
+                        if compute_non_black_ratio(&pw_img.rgba) > 0.005 || best.is_none() {
+                            best = Some(pw_img);
+                        }
+                    }
+                }
+            }
+
+            let still_need_fallback = match &best {
+                None => true,
+                Some(img) => compute_non_black_ratio(&img.rgba) <= 0.005,
+            };
+
+            if still_need_fallback {
+                if let Ok(gdi_img) = capture_gdi_screen(crop_rect) {
+                    if best.is_none() || compute_non_black_ratio(&gdi_img.rgba) > 0.005 {
+                        best = Some(gdi_img);
+                    }
+                }
+            }
+
+            best.context("All capture methods (DXGI, PrintWindow, GDI) failed")?
+        }
+    };
+
+    let orig_width = img.width;
+    let orig_height = img.height;
+
+    let (final_w, final_h, final_rgba) = match max_width {
+        Some(mw) if mw > 0 && img.width > mw => {
+            let scaled_h = ((img.height as u64 * mw as u64) / img.width as u64).max(1) as u32;
+            let resized = resize_rgba_bilinear(&img.rgba, img.width, img.height, mw, scaled_h);
+            (mw, scaled_h, resized)
+        }
+        _ => (img.width, img.height, img.rgba),
+    };
+
+    let non_black_ratio = compute_non_black_ratio(&final_rgba);
+    write_png(out_path, final_w, final_h, &final_rgba)?;
+
+    Ok(CaptureResult {
+        path: out_path.to_string(),
+        width: final_w,
+        height: final_h,
+        orig_width,
+        orig_height,
+        method_used: img.method.to_string(),
+        non_black_ratio,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bilinear_resize_preserves_solid_color_and_dimensions() {
+        let mut src = Vec::with_capacity(4 * 4 * 4);
+        for _ in 0..16 {
+            src.extend_from_slice(&[100, 150, 200, 255]);
+        }
+        let dst = resize_rgba_bilinear(&src, 4, 4, 2, 2);
+        assert_eq!(dst.len(), 2 * 2 * 4);
+        for px in dst.chunks_exact(4) {
+            assert_eq!(px, &[100, 150, 200, 255]);
+        }
+        assert!((compute_non_black_ratio(&dst) - 1.0).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn crop_rgba_extracts_exact_subregion() {
+        // 2x2 image: TL red, TR green, BL blue, BR white
+        let src = vec![
+            255, 0, 0, 255, 0, 255, 0, 255,
+            0, 0, 255, 255, 255, 255, 255, 255,
+        ];
+        let br = crop_rgba(&src, 2, 2, 1, 1, 1, 1).unwrap();
+        assert_eq!(br, vec![255, 255, 255, 255]);
+    }
+}

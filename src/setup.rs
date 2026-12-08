@@ -1,0 +1,316 @@
+use anyhow::{Context, Result, bail};
+use serde::Serialize;
+use windows::Win32::Foundation::{CloseHandle, ERROR_SUCCESS, HANDLE};
+use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory1};
+use windows::Win32::Security::{
+    GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation,
+};
+use windows::Win32::System::Registry::{
+    HKEY, HKEY_LOCAL_MACHINE, KEY_READ, KEY_WRITE, REG_DWORD, REG_OPTION_NON_VOLATILE,
+    REG_VALUE_TYPE, RegCloseKey, RegCreateKeyExW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
+};
+use windows::Win32::System::RemoteDesktop::{
+    ProcessIdToSessionId, WTS_CURRENT_SERVER_HANDLE, WTS_SESSION_INFOW, WTSActive,
+    WTSDisconnected, WTSEnableChildSessions, WTSEnumerateSessionsW, WTSFreeMemory,
+    WTSGetActiveConsoleSessionId, WTSGetChildSessionId, WTSIsChildSessionsEnabled,
+    WTSLogoffSession, WTSQuerySessionInformationW, WTSUserName,
+};
+use windows::Win32::System::Threading::{
+    GetCurrentProcess, GetCurrentProcessId, OpenProcessToken,
+};
+use windows::core::{BOOL, PCWSTR, w};
+
+const TS_POLICY_SUBKEY: PCWSTR = w!(r"SOFTWARE\Policies\Microsoft\Windows NT\Terminal Services");
+const WINSTATIONS_SUBKEY: PCWSTR =
+    w!(r"SYSTEM\CurrentControlSet\Control\Terminal Server\WinStations");
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SystemStatus {
+    pub current_pid: u32,
+    pub current_session_id: u32,
+    pub active_console_session_id: u32,
+    pub child_sessions_enabled: Option<bool>,
+    pub active_child_session_id: Option<u32>,
+    pub rdp_hw_graphics_policy: Option<u32>,
+    pub rdp_wddm_driver_policy: Option<u32>,
+    pub dwm_frame_interval_ms: Option<u32>,
+    pub gpu_adapters: Vec<String>,
+}
+
+pub fn current_session_id() -> u32 {
+    unsafe {
+        let pid = GetCurrentProcessId();
+        let mut session_id = 0u32;
+        if ProcessIdToSessionId(pid, &mut session_id).is_ok() {
+            session_id
+        } else {
+            u32::MAX
+        }
+    }
+}
+
+pub fn active_console_session_id() -> u32 {
+    unsafe { WTSGetActiveConsoleSessionId() }
+}
+
+pub fn child_session_id() -> Option<u32> {
+    unsafe {
+        let mut sid = u32::MAX;
+        if WTSGetChildSessionId(&mut sid).as_bool() && sid != u32::MAX {
+            Some(sid)
+        } else {
+            None
+        }
+    }
+}
+
+/// Find non-console Active/Disconnected sessions belonging to the current Windows user
+/// (covers disconnected Child Sessions left behind after `vink host` closed).
+pub fn find_user_child_sessions() -> Vec<u32> {
+    let mut sessions = Vec::new();
+    let console_sid = active_console_session_id();
+    let cur_sid = current_session_id();
+    let cur_user = std::env::var("USERNAME").unwrap_or_default().to_lowercase();
+
+    if let Some(csid) = child_session_id() {
+        if csid != 0 && csid != console_sid && csid != cur_sid {
+            sessions.push(csid);
+        }
+    }
+
+    unsafe {
+        let mut p_info: *mut WTS_SESSION_INFOW = std::ptr::null_mut();
+        let mut count = 0u32;
+        if WTSEnumerateSessionsW(
+            Some(WTS_CURRENT_SERVER_HANDLE),
+            0,
+            1,
+            &mut p_info,
+            &mut count,
+        )
+        .is_ok()
+            && !p_info.is_null()
+        {
+            let slice = std::slice::from_raw_parts(p_info, count as usize);
+            for info in slice {
+                let sid = info.SessionId;
+                if sid == 0 || sid == console_sid || sid == cur_sid || sessions.contains(&sid) {
+                    continue;
+                }
+                if info.State != WTSActive && info.State != WTSDisconnected {
+                    continue;
+                }
+                let mut p_buf = windows::core::PWSTR::null();
+                let mut bytes = 0u32;
+                if WTSQuerySessionInformationW(
+                    Some(WTS_CURRENT_SERVER_HANDLE),
+                    sid,
+                    WTSUserName,
+                    &mut p_buf,
+                    &mut bytes,
+                )
+                .is_ok()
+                    && !p_buf.is_null()
+                {
+                    let uname = p_buf.to_string().unwrap_or_default().to_lowercase();
+                    WTSFreeMemory(p_buf.0.cast());
+                    if !cur_user.is_empty() && uname == cur_user {
+                        sessions.push(sid);
+                    }
+                }
+            }
+            WTSFreeMemory(p_info.cast());
+        }
+    }
+
+    sessions
+}
+
+/// Safely log off an isolated Child Session. Refuses to ever log off session 0,
+/// the active console session, or the caller's current session.
+pub fn logoff_child_session_safe(session_id: u32) -> Result<()> {
+    let console_sid = active_console_session_id();
+    let cur_sid = current_session_id();
+    if session_id == 0 || session_id == console_sid || session_id == cur_sid {
+        bail!(
+            "Safety guard refused to log off protected session {session_id} (console={console_sid}, current={cur_sid})"
+        );
+    }
+    unsafe {
+        WTSLogoffSession(Some(WTS_CURRENT_SERVER_HANDLE), session_id, true)
+            .with_context(|| format!("WTSLogoffSession({session_id}) failed"))?;
+    }
+    Ok(())
+}
+
+pub fn is_child_sessions_enabled() -> Option<bool> {
+    unsafe {
+        let mut enabled = BOOL(0);
+        if WTSIsChildSessionsEnabled(&mut enabled).as_bool() {
+            Some(enabled.as_bool())
+        } else {
+            None
+        }
+    }
+}
+
+pub fn is_current_process_elevated() -> bool {
+    unsafe {
+        let mut token = HANDLE::default();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token).is_err() {
+            return false;
+        }
+        let mut elevation = TOKEN_ELEVATION::default();
+        let mut ret_len = 0u32;
+        let ok = GetTokenInformation(
+            token,
+            TokenElevation,
+            Some((&mut elevation as *mut TOKEN_ELEVATION).cast()),
+            std::mem::size_of::<TOKEN_ELEVATION>() as u32,
+            &mut ret_len,
+        )
+        .is_ok();
+        let _ = CloseHandle(token);
+        ok && elevation.TokenIsElevated != 0
+    }
+}
+
+pub fn enumerate_gpu_adapters() -> Vec<String> {
+    let mut adapters = Vec::new();
+    let mut seen_luids = Vec::new();
+    unsafe {
+        let Ok(factory) = CreateDXGIFactory1::<IDXGIFactory1>() else {
+            return adapters;
+        };
+        let mut idx = 0u32;
+        while let Ok(adapter) = factory.EnumAdapters1(idx) {
+            if let Ok(desc) = adapter.GetDesc1() {
+                let luid = (desc.AdapterLuid.HighPart, desc.AdapterLuid.LowPart);
+                let has_output = adapter.EnumOutputs(0).is_ok();
+                let len = desc
+                    .Description
+                    .iter()
+                    .position(|&c| c == 0)
+                    .unwrap_or(desc.Description.len());
+                let name = String::from_utf16_lossy(&desc.Description[..len]);
+                let vram_mb = desc.DedicatedVideoMemory / (1024 * 1024);
+
+                // In RDP WDDM sessions, DXGI exposes both the WDDM indirect display adapter
+                // backed by the physical GPU (with an output) and the raw PCI adapter.
+                // Tag each entry clearly instead of looking like an unexplained duplicate.
+                let role = if (desc.Flags & 2) != 0 {
+                    "software"
+                } else if has_output {
+                    "display+render"
+                } else if seen_luids.contains(&luid) {
+                    idx += 1;
+                    continue;
+                } else {
+                    "render-only"
+                };
+                seen_luids.push(luid);
+                adapters.push(format!("{name} ({vram_mb} MB VRAM, {role})"));
+            }
+            idx += 1;
+        }
+    }
+    adapters
+}
+
+fn read_hklm_dword(subkey: PCWSTR, value_name: PCWSTR) -> Option<u32> {
+    unsafe {
+        let mut hkey = HKEY::default();
+        if RegOpenKeyExW(HKEY_LOCAL_MACHINE, subkey, Some(0), KEY_READ, &mut hkey) != ERROR_SUCCESS
+        {
+            return None;
+        }
+        let mut val_type = REG_VALUE_TYPE::default();
+        let mut data = 0u32;
+        let mut data_size = std::mem::size_of::<u32>() as u32;
+        let res = RegQueryValueExW(
+            hkey,
+            value_name,
+            None,
+            Some(&mut val_type),
+            Some((&mut data as *mut u32).cast::<u8>()),
+            Some(&mut data_size),
+        );
+        let _ = RegCloseKey(hkey);
+        if res == ERROR_SUCCESS && val_type == REG_DWORD {
+            Some(data)
+        } else {
+            None
+        }
+    }
+}
+
+fn write_hklm_dword(subkey: PCWSTR, value_name: PCWSTR, value: u32) -> Result<()> {
+    unsafe {
+        let mut hkey = HKEY::default();
+        let err = RegCreateKeyExW(
+            HKEY_LOCAL_MACHINE,
+            subkey,
+            Some(0),
+            None,
+            REG_OPTION_NON_VOLATILE,
+            KEY_WRITE,
+            None,
+            &mut hkey,
+            None,
+        );
+        if err != ERROR_SUCCESS {
+            bail!(
+                "Failed to open/create HKLM registry key (Win32 error {}). Run this command in an elevated Administrator terminal.",
+                err.0
+            );
+        }
+        let bytes = value.to_le_bytes();
+        let set_err = RegSetValueExW(hkey, value_name, Some(0), REG_DWORD, Some(&bytes));
+        let _ = RegCloseKey(hkey);
+        if set_err != ERROR_SUCCESS {
+            bail!(
+                "Failed to write registry DWORD value (Win32 error {}). Run as Administrator.",
+                set_err.0
+            );
+        }
+        Ok(())
+    }
+}
+
+pub fn query_system_status() -> SystemStatus {
+    SystemStatus {
+        current_pid: unsafe { GetCurrentProcessId() },
+        current_session_id: current_session_id(),
+        active_console_session_id: active_console_session_id(),
+        child_sessions_enabled: is_child_sessions_enabled(),
+        active_child_session_id: child_session_id(),
+        rdp_hw_graphics_policy: read_hklm_dword(TS_POLICY_SUBKEY, w!("bEnumerateHWBeforeSW")),
+        rdp_wddm_driver_policy: read_hklm_dword(TS_POLICY_SUBKEY, w!("fEnableWddmDriver")),
+        dwm_frame_interval_ms: read_hklm_dword(WINSTATIONS_SUBKEY, w!("DWMFRAMEINTERVAL")),
+        gpu_adapters: enumerate_gpu_adapters(),
+    }
+}
+
+pub fn run_setup(frame_interval_ms: Option<u32>) -> Result<SystemStatus> {
+    unsafe {
+        let ok = WTSEnableChildSessions(true);
+        if !ok.as_bool() {
+            let err = windows::core::Error::from_thread();
+            bail!(
+                "WTSEnableChildSessions(TRUE) failed: {err}. Make sure you run `vink setup` in an Administrator terminal on Windows 10/11 Pro."
+            );
+        }
+    }
+
+    write_hklm_dword(TS_POLICY_SUBKEY, w!("bEnumerateHWBeforeSW"), 1)
+        .context("Setting bEnumerateHWBeforeSW (hardware GPU for RDP sessions)")?;
+    write_hklm_dword(TS_POLICY_SUBKEY, w!("fEnableWddmDriver"), 1)
+        .context("Setting fEnableWddmDriver (WDDM display driver for RDP sessions)")?;
+
+    if let Some(interval_ms) = frame_interval_ms {
+        write_hklm_dword(WINSTATIONS_SUBKEY, w!("DWMFRAMEINTERVAL"), interval_ms)
+            .context("Setting DWMFRAMEINTERVAL")?;
+    }
+
+    Ok(query_system_status())
+}

@@ -1,0 +1,21 @@
+[app]
+name = "notepad"
+description = "Generic Windows desktop app smoke-test profile"
+launch_exe = "C:\\Windows\\System32\\notepad.exe"
+args = []
+target_process = "notepad.exe"
+wait_timeout_ms = 10000
+hide_rdp = false
+run_as_invoker = false
+stop_processes = ["notepad.exe"]
+
+[session]
+width = 1280
+height = 720
+background = true
+audio = false
+clipboard = false
+
+[capture]
+client_area = true
+max_width = 1280
