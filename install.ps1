@@ -137,8 +137,10 @@ function Select-Release {
         return Invoke-RestMethod -Uri "https://api.github.com/repos/$Repo/releases/tags/$tag" -Headers $headers -UseBasicParsing
     }
     # GitHub lists releases newest first; /releases/latest skips prereleases.
-    $releases = @(Invoke-RestMethod -Uri "https://api.github.com/repos/$Repo/releases?per_page=50" -Headers $headers -UseBasicParsing |
-        Where-Object { -not $_.draft })
+    # Assign first: Invoke-RestMethod writes a JSON array to the pipeline as a
+    # single object, so piping it directly would filter the whole array at once.
+    $all = Invoke-RestMethod -Uri "https://api.github.com/repos/$Repo/releases?per_page=50" -Headers $headers -UseBasicParsing
+    $releases = @($all | Where-Object { -not $_.draft })
     $stable = @($releases | Where-Object { -not $_.prerelease })
     if (-not $Prerelease -and $stable.Count -gt 0) {
         return $stable[0]
@@ -260,12 +262,19 @@ function Uninstall-Vink {
         Write-Step 'Stopping vink'
         & $exe shutdown | Out-Null
 
-        $status = & $exe autostart status | ConvertFrom-Json
-        if ($status.elevated_task_installed -and -not (Test-Administrator)) {
-            throw 'The elevated vink autostart task is installed. Run the uninstall from an administrator PowerShell so it can be removed.'
+        # Autostart is registered per user, not per install: only remove it
+        # when it launches the vink.exe being uninstalled.
+        $targets = @(Get-AutostartTargets)
+        if (@($targets | Where-Object { Test-SamePath $_.Exe $exe }).Count -gt 0) {
+            $status = & $exe autostart status | ConvertFrom-Json
+            if ($status.elevated_task_installed -and -not (Test-Administrator)) {
+                throw 'The elevated vink autostart task is installed. Run the uninstall from an administrator PowerShell so it can be removed.'
+            }
+            Write-Step 'Removing autostart'
+            & $exe autostart remove | Out-Null
+        } elseif ($targets.Count -gt 0) {
+            Write-Host "    Autostart launches another vink.exe ($($targets[0].Exe)); left unchanged."
         }
-        Write-Step 'Removing autostart'
-        & $exe autostart remove | Out-Null
     }
 
     if (Remove-FromUserPath $InstallDir) {
