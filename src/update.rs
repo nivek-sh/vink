@@ -1,0 +1,596 @@
+//! `vink update`: self-update from GitHub Releases.
+//!
+//! Windows cannot overwrite a running executable, but it can rename one. The
+//! updater renames each file it replaces to `<name>.vink-old`, writes the new
+//! file in its place, and deletes the leftovers on a later start.
+
+use std::fs;
+use std::io::{self, Read};
+use std::path::{Component, Path, PathBuf};
+use std::time::Duration;
+
+use anyhow::{Context, Result, bail};
+use semver::Version;
+use serde::Deserialize;
+use sha2::{Digest, Sha256};
+
+use crate::agent::send_request_with_timeout;
+use crate::host::find_running_host_hwnd;
+use crate::ops::shutdown_session;
+use crate::process::{find_pids_by_name, process_image_path_for_pid};
+use crate::profile::user_profiles_dir;
+use crate::protocol::{AgentRequest, AgentResponse};
+
+pub const REPO: &str = "nivek-sh/vink";
+const CHECKSUMS_ASSET: &str = "SHA256SUMS.txt";
+const OLD_SUFFIX: &str = ".vink-old";
+/// Release archives are a few MB; refuse anything wildly larger.
+const MAX_ARCHIVE_BYTES: u64 = 256 * 1024 * 1024;
+
+pub struct UpdateOptions {
+    pub check_only: bool,
+    pub version: Option<String>,
+    pub prerelease: bool,
+    pub force: bool,
+    pub restart: bool,
+    pub port: u16,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct Release {
+    tag_name: String,
+    #[serde(default)]
+    draft: bool,
+    #[serde(default)]
+    prerelease: bool,
+    html_url: String,
+    #[serde(default)]
+    assets: Vec<Asset>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct Asset {
+    name: String,
+    browser_download_url: String,
+}
+
+pub fn current_version() -> Version {
+    Version::parse(env!("CARGO_PKG_VERSION")).expect("CARGO_PKG_VERSION is valid semver")
+}
+
+fn parse_tag(tag: &str) -> Option<Version> {
+    Version::parse(tag.strip_prefix('v').unwrap_or(tag)).ok()
+}
+
+fn archive_name(tag: &str) -> String {
+    format!("vink-{tag}-windows-x64.zip")
+}
+
+fn find_asset<'a>(release: &'a Release, name: &str) -> Option<&'a Asset> {
+    release.assets.iter().find(|a| a.name == name)
+}
+
+/// Picks the release to install: the requested tag, or the newest release on
+/// the channel. Prereleases are only considered when `include_prerelease`.
+fn select_release<'a>(
+    releases: &'a [Release],
+    requested: Option<&str>,
+    include_prerelease: bool,
+) -> Option<(&'a Release, Version)> {
+    if let Some(req) = requested {
+        let want = parse_tag(req)?;
+        return releases.iter().filter(|r| !r.draft).find_map(|r| {
+            parse_tag(&r.tag_name)
+                .filter(|v| *v == want)
+                .map(|v| (r, v))
+        });
+    }
+    releases
+        .iter()
+        .filter(|r| !r.draft && (include_prerelease || !r.prerelease))
+        .filter(|r| find_asset(r, &archive_name(&r.tag_name)).is_some())
+        .filter_map(|r| parse_tag(&r.tag_name).map(|v| (r, v)))
+        .max_by(|a, b| a.1.cmp(&b.1))
+}
+
+fn http_agent() -> ureq::Agent {
+    use ureq::tls::{RootCerts, TlsConfig, TlsProvider};
+    ureq::Agent::config_builder()
+        .tls_config(
+            TlsConfig::builder()
+                .provider(TlsProvider::NativeTls)
+                .root_certs(RootCerts::PlatformVerifier)
+                .build(),
+        )
+        .user_agent(format!("vink-updater/{}", env!("CARGO_PKG_VERSION")))
+        .timeout_global(Some(Duration::from_secs(300)))
+        .build()
+        .new_agent()
+}
+
+fn fetch_releases(agent: &ureq::Agent) -> Result<Vec<Release>> {
+    let url = format!("https://api.github.com/repos/{REPO}/releases?per_page=50");
+    let releases: Vec<Release> = agent
+        .get(&url)
+        .header("Accept", "application/vnd.github+json")
+        .header("X-GitHub-Api-Version", "2022-11-28")
+        .call()
+        .with_context(|| format!("Failed to query GitHub releases for {REPO}"))?
+        .body_mut()
+        .read_json()
+        .context("Failed to parse the GitHub releases response")?;
+    Ok(releases)
+}
+
+fn download_to(agent: &ureq::Agent, url: &str, dest: &Path) -> Result<()> {
+    let resp = agent
+        .get(url)
+        .call()
+        .with_context(|| format!("Failed to download {url}"))?;
+    let mut reader = resp.into_body().into_reader().take(MAX_ARCHIVE_BYTES + 1);
+    let mut file =
+        fs::File::create(dest).with_context(|| format!("Failed to create {}", dest.display()))?;
+    let written = io::copy(&mut reader, &mut file)
+        .with_context(|| format!("Failed while downloading {url}"))?;
+    if written > MAX_ARCHIVE_BYTES {
+        bail!("Download of {url} exceeded {MAX_ARCHIVE_BYTES} bytes; aborting.");
+    }
+    Ok(())
+}
+
+fn sha256_hex(path: &Path) -> Result<String> {
+    let mut file = fs::File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hasher
+        .finalize()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect())
+}
+
+/// Finds the hash for `file_name` in a `sha256sum`-style file (`<hex>  <name>`).
+fn expected_hash(checksums: &str, file_name: &str) -> Option<String> {
+    checksums.lines().find_map(|line| {
+        let mut parts = line.split_whitespace();
+        let hash = parts.next()?;
+        let name = parts.next()?.trim_start_matches('*');
+        (name == file_name && hash.len() == 64).then(|| hash.to_ascii_lowercase())
+    })
+}
+
+/// Converts a ZIP entry name into a safe relative path. Accepts both `/` and
+/// `\` separators (older `Compress-Archive` wrote backslashes) and rejects
+/// absolute paths or `..` components.
+fn safe_relative_path(name: &str) -> Option<PathBuf> {
+    let normalized = name.replace('\\', "/");
+    if normalized.starts_with('/') {
+        return None;
+    }
+    let mut out = PathBuf::new();
+    for part in normalized.split('/') {
+        if part.is_empty() || part == "." {
+            continue;
+        }
+        let comp = Path::new(part).components().next()?;
+        match comp {
+            Component::Normal(p) if Path::new(part).components().count() == 1 => out.push(p),
+            _ => return None,
+        }
+    }
+    (!out.as_os_str().is_empty()).then_some(out)
+}
+
+/// Extracts the archive into `staging` and returns the relative paths of the files.
+fn extract_archive(archive: &Path, staging: &Path) -> Result<Vec<PathBuf>> {
+    let file = fs::File::open(archive)?;
+    let mut zip = zip::ZipArchive::new(file).context("Downloaded file is not a valid ZIP")?;
+    let mut files = Vec::new();
+    for i in 0..zip.len() {
+        let mut entry = zip.by_index(i)?;
+        let name = entry.name()?.into_owned();
+        let Some(rel) = safe_relative_path(&name) else {
+            bail!("Refusing unsafe path in release archive: {name}");
+        };
+        if entry.is_dir() || name.ends_with('/') || name.ends_with('\\') {
+            continue;
+        }
+        let dest = staging.join(&rel);
+        if let Some(parent) = dest.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let mut out = fs::File::create(&dest)?;
+        io::copy(&mut entry, &mut out)?;
+        files.push(rel);
+    }
+    if !files.iter().any(|f| f == Path::new("vink.exe")) {
+        bail!("Release archive does not contain vink.exe");
+    }
+    Ok(files)
+}
+
+fn old_path_for(path: &Path) -> PathBuf {
+    let mut s = path.as_os_str().to_owned();
+    s.push(OLD_SUFFIX);
+    PathBuf::from(s)
+}
+
+/// Moves `path` aside so a new file can take its place, even while it is running.
+fn move_aside(path: &Path) -> Result<PathBuf> {
+    let mut backup = old_path_for(path);
+    if backup.exists() && fs::remove_file(&backup).is_err() {
+        // A previous leftover is still in use; pick a unique name instead.
+        let mut s = backup.into_os_string();
+        s.push(format!(".{}", std::process::id()));
+        backup = PathBuf::from(s);
+    }
+    fs::rename(path, &backup)
+        .with_context(|| format!("Failed to move {} aside", path.display()))?;
+    Ok(backup)
+}
+
+/// Copies staged files over the install, rolling back on the first failure.
+fn apply_files(staging: &Path, install_dir: &Path, files: &[PathBuf]) -> Result<()> {
+    let mut done: Vec<(PathBuf, Option<PathBuf>)> = Vec::new();
+    let result = (|| -> Result<()> {
+        for rel in files {
+            let dest = install_dir.join(rel);
+            if let Some(parent) = dest.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            let backup = if dest.exists() {
+                Some(move_aside(&dest)?)
+            } else {
+                None
+            };
+            done.push((dest.clone(), backup));
+            fs::copy(staging.join(rel), &dest)
+                .with_context(|| format!("Failed to write {}", dest.display()))?;
+        }
+        Ok(())
+    })();
+
+    if result.is_err() {
+        for (dest, backup) in done.into_iter().rev() {
+            let _ = fs::remove_file(&dest);
+            if let Some(b) = backup {
+                let _ = fs::rename(&b, &dest);
+            }
+        }
+    }
+    result
+}
+
+/// Copies bundled example profiles into the user profile folder when missing,
+/// never overwriting profiles the user may have edited.
+fn seed_user_profiles(install_dir: &Path) -> Vec<String> {
+    let mut seeded = Vec::new();
+    let (Some(user_dir), Ok(entries)) = (
+        user_profiles_dir(),
+        fs::read_dir(install_dir.join("profiles")),
+    ) else {
+        return seeded;
+    };
+    if fs::create_dir_all(&user_dir).is_err() {
+        return seeded;
+    }
+    for entry in entries.flatten() {
+        let src = entry.path();
+        if src.extension().and_then(|e| e.to_str()) != Some("toml") {
+            continue;
+        }
+        let Some(name) = src.file_name() else {
+            continue;
+        };
+        let dest = user_dir.join(name);
+        if !dest.exists() && fs::copy(&src, &dest).is_ok() {
+            seeded.push(dest.display().to_string());
+        }
+    }
+    seeded
+}
+
+/// Deletes `*.vink-old` leftovers from a previous update. Files still in use
+/// by an older running vink process are skipped and retried next time.
+pub fn cleanup_stale_update_files() {
+    let Some(dir) = std::env::current_exe()
+        .ok()
+        .and_then(|e| e.parent().map(Path::to_path_buf))
+    else {
+        return;
+    };
+    for d in [dir.clone(), dir.join("profiles"), dir.join("assets")] {
+        let Ok(entries) = fs::read_dir(&d) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let is_old = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.contains(OLD_SUFFIX));
+            if is_old {
+                let _ = fs::remove_file(path);
+            }
+        }
+    }
+}
+
+/// True when running from a Cargo build directory (`<repo>\target\<profile>\vink.exe`).
+fn is_dev_build(exe_dir: &Path) -> bool {
+    let Some(target) = exe_dir.parent() else {
+        return false;
+    };
+    target
+        .file_name()
+        .is_some_and(|n| n.eq_ignore_ascii_case("target"))
+        && target
+            .parent()
+            .is_some_and(|repo| repo.join("Cargo.toml").is_file())
+}
+
+fn session_is_running(port: u16) -> bool {
+    find_running_host_hwnd().is_some()
+        || matches!(
+            send_request_with_timeout(port, &AgentRequest::Status, Duration::from_millis(400)),
+            Ok(AgentResponse::Ok { .. })
+        )
+}
+
+/// Other vink.exe processes started from this install (e.g. `vink mcp`).
+fn other_running_instances(exe: &Path) -> Vec<u32> {
+    let me = std::process::id();
+    let exe = fs::canonicalize(exe).unwrap_or_else(|_| exe.to_path_buf());
+    find_pids_by_name("vink.exe")
+        .into_iter()
+        .filter(|&pid| pid != me)
+        .filter(|&pid| {
+            process_image_path_for_pid(pid)
+                .map(|p| fs::canonicalize(&p).unwrap_or(p) == exe)
+                .unwrap_or(false)
+        })
+        .collect()
+}
+
+pub fn run_update(opts: UpdateOptions) -> Result<serde_json::Value> {
+    let current = current_version();
+    let include_prerelease = opts.prerelease || !current.pre.is_empty();
+    let channel = if include_prerelease {
+        "prerelease"
+    } else {
+        "stable"
+    };
+
+    let agent = http_agent();
+    let releases = fetch_releases(&agent)?;
+    let Some((release, target)) =
+        select_release(&releases, opts.version.as_deref(), include_prerelease)
+    else {
+        match &opts.version {
+            Some(v) => bail!("Release {v} was not found in {REPO}."),
+            None => bail!("No {channel} release of vink was found in {REPO}."),
+        }
+    };
+    let update_available = target > current;
+
+    if opts.check_only {
+        return Ok(serde_json::json!({
+            "current_version": current.to_string(),
+            "latest_version": target.to_string(),
+            "update_available": update_available,
+            "channel": channel,
+            "release_url": release.html_url,
+        }));
+    }
+
+    if target == current && !opts.force {
+        return Ok(serde_json::json!({
+            "updated": false,
+            "current_version": current.to_string(),
+            "message": "vink is already up to date.",
+        }));
+    }
+    if target < current && opts.version.is_none() && !opts.force {
+        return Ok(serde_json::json!({
+            "updated": false,
+            "current_version": current.to_string(),
+            "latest_version": target.to_string(),
+            "message": "The installed version is newer than the latest published release.",
+        }));
+    }
+
+    let exe = std::env::current_exe().context("Could not locate vink.exe")?;
+    let install_dir = exe
+        .parent()
+        .context("vink.exe has no parent directory")?
+        .to_path_buf();
+    if is_dev_build(&install_dir) {
+        bail!(
+            "This vink.exe is a development build in {}. Update it with `git pull` and `cargo build --release`, or install vink with install.ps1.",
+            install_dir.display()
+        );
+    }
+
+    let was_running = session_is_running(opts.port);
+    if was_running && !opts.restart {
+        bail!(
+            "A vink session is running. Run `vink shutdown` first, or use `vink update --restart` to stop it, update, and start it again."
+        );
+    }
+
+    let archive_name = archive_name(&release.tag_name);
+    let archive_asset = find_asset(release, &archive_name)
+        .with_context(|| format!("Release {} has no {archive_name} asset", release.tag_name))?;
+    let checksums_asset = find_asset(release, CHECKSUMS_ASSET).with_context(|| {
+        format!(
+            "Release {} has no {CHECKSUMS_ASSET}; refusing to install an unverified download.",
+            release.tag_name
+        )
+    })?;
+
+    let work_dir = std::env::temp_dir().join(format!("vink-update-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&work_dir);
+    fs::create_dir_all(&work_dir)?;
+    let result = (|| -> Result<serde_json::Value> {
+        let archive_path = work_dir.join(&archive_name);
+        let sums_path = work_dir.join(CHECKSUMS_ASSET);
+        download_to(&agent, &checksums_asset.browser_download_url, &sums_path)?;
+        download_to(&agent, &archive_asset.browser_download_url, &archive_path)?;
+
+        let sums = fs::read_to_string(&sums_path)?;
+        let expected = expected_hash(&sums, &archive_name)
+            .with_context(|| format!("{CHECKSUMS_ASSET} has no entry for {archive_name}"))?;
+        let actual = sha256_hex(&archive_path)?;
+        if actual != expected {
+            bail!("Checksum mismatch for {archive_name}: expected {expected}, got {actual}.");
+        }
+
+        let staging = work_dir.join("staging");
+        let files = extract_archive(&archive_path, &staging)?;
+
+        let shutdown = if was_running {
+            let out = shutdown_session(opts.port, false);
+            std::thread::sleep(Duration::from_millis(1_000));
+            Some(out)
+        } else {
+            None
+        };
+
+        apply_files(&staging, &install_dir, &files)?;
+        let seeded = seed_user_profiles(&install_dir);
+
+        let restarted = if was_running {
+            // Start the session with the new binary, not this (old) process.
+            let status = std::process::Command::new(&exe)
+                .args(["--port", &opts.port.to_string(), "up"])
+                .stdout(std::process::Stdio::null())
+                .status();
+            Some(status.map(|s| s.success()).unwrap_or(false))
+        } else {
+            None
+        };
+
+        let still_running = other_running_instances(&exe);
+        let mut notes = Vec::new();
+        if !still_running.is_empty() {
+            notes.push(format!(
+                "{} other vink process(es) (e.g. `vink mcp`) keep running the previous version until restarted: PIDs {:?}",
+                still_running.len(),
+                still_running
+            ));
+        }
+
+        Ok(serde_json::json!({
+            "updated": true,
+            "from_version": current.to_string(),
+            "to_version": target.to_string(),
+            "install_dir": install_dir.display().to_string(),
+            "files": files.iter().map(|f| f.display().to_string()).collect::<Vec<_>>(),
+            "seeded_user_profiles": seeded,
+            "session_shutdown": shutdown,
+            "session_restarted": restarted,
+            "notes": notes,
+            "release_url": release.html_url,
+        }))
+    })();
+    let _ = fs::remove_dir_all(&work_dir);
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rel(tag: &str, prerelease: bool, with_asset: bool) -> Release {
+        Release {
+            tag_name: tag.into(),
+            draft: false,
+            prerelease,
+            html_url: String::new(),
+            assets: if with_asset {
+                vec![Asset {
+                    name: archive_name(tag),
+                    browser_download_url: String::new(),
+                }]
+            } else {
+                vec![]
+            },
+        }
+    }
+
+    #[test]
+    fn selects_newest_on_channel() {
+        let releases = vec![
+            rel("v0.1.0-alpha.2", true, true),
+            rel("v0.1.0-alpha.10", true, true),
+            rel("v0.0.9", false, true),
+            rel("v0.2.0-alpha.1", true, false),
+        ];
+        let (r, _) = select_release(&releases, None, true).unwrap();
+        assert_eq!(r.tag_name, "v0.1.0-alpha.10");
+        let (r, _) = select_release(&releases, None, false).unwrap();
+        assert_eq!(r.tag_name, "v0.0.9");
+        let (r, _) = select_release(&releases, Some("0.1.0-alpha.2"), false).unwrap();
+        assert_eq!(r.tag_name, "v0.1.0-alpha.2");
+        assert!(select_release(&releases, Some("v9.9.9"), true).is_none());
+    }
+
+    #[test]
+    fn apply_files_moves_existing_files_aside() {
+        let root = std::env::temp_dir().join(format!("vink-apply-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let (staging, install) = (root.join("staging"), root.join("install"));
+        fs::create_dir_all(staging.join("profiles")).unwrap();
+        fs::create_dir_all(&install).unwrap();
+        fs::write(staging.join("vink.exe"), "new").unwrap();
+        fs::write(staging.join("profiles").join("a.toml"), "profile").unwrap();
+        fs::write(install.join("vink.exe"), "old").unwrap();
+
+        let files = vec![PathBuf::from("vink.exe"), PathBuf::from("profiles/a.toml")];
+        apply_files(&staging, &install, &files).unwrap();
+
+        assert_eq!(fs::read_to_string(install.join("vink.exe")).unwrap(), "new");
+        assert_eq!(
+            fs::read_to_string(old_path_for(&install.join("vink.exe"))).unwrap(),
+            "old"
+        );
+        assert_eq!(
+            fs::read_to_string(install.join("profiles").join("a.toml")).unwrap(),
+            "profile"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn parses_checksum_lines() {
+        let hash = "a".repeat(64);
+        let sums = format!(
+            "{hash}  vink-v1-windows-x64.zip\n{}  other.zip\n",
+            "b".repeat(64)
+        );
+        assert_eq!(expected_hash(&sums, "vink-v1-windows-x64.zip"), Some(hash));
+        assert_eq!(expected_hash(&sums, "missing.zip"), None);
+    }
+
+    #[test]
+    fn rejects_unsafe_archive_paths() {
+        assert_eq!(
+            safe_relative_path("profiles\\fl27.toml"),
+            Some(PathBuf::from("profiles/fl27.toml"))
+        );
+        assert_eq!(
+            safe_relative_path("vink.exe"),
+            Some(PathBuf::from("vink.exe"))
+        );
+        assert_eq!(safe_relative_path("../evil.exe"), None);
+        assert_eq!(safe_relative_path("C:\\Windows\\evil.exe"), None);
+        assert_eq!(safe_relative_path("/abs/evil.exe"), None);
+    }
+}

@@ -16,69 +16,114 @@ Microsoft documents the APIs and graphics support vink uses. [Windows Child Sess
 
 ## Installation
 
-1. Download `vink-v<version>-windows-x64.zip` from [GitHub Releases](https://github.com/nivek-sh/vink/releases) and extract it to a permanent location, such as `C:\Tools\vink`. Keep `vink_shim.dll` and the `profiles` folder alongside `vink.exe`.
-2. Open **PowerShell as administrator**, switch to that folder, and enable Child Sessions.
+1. Install vink from a regular **PowerShell** window. No administrator rights are needed.
 
    ```powershell
-   .\vink.exe setup
+   irm https://raw.githubusercontent.com/nivek-sh/vink/main/install.ps1 | iex
    ```
 
-3. Open a regular **PowerShell** window in the same folder, register the agent to start automatically, and follow the prompt to save your credentials in Windows Credential Manager.
+   The script downloads the latest release, verifies its SHA-256 checksum, installs it to `%LOCALAPPDATA%\Programs\vink`, and adds that folder to your user `PATH`. It also copies the example profiles to `%APPDATA%\vink\profiles` without overwriting existing ones. Open a new terminal afterwards so `vink` works from any folder.
+
+2. Open **PowerShell as administrator** and enable Child Sessions.
 
    ```powershell
-   .\vink.exe autostart install
-   .\vink.exe auth save
+   vink setup
    ```
 
-4. Restart Windows if `setup` just enabled the graphics policy. For apps that require administrator privileges, including some FL27 installations, register the agent again with `.\vink.exe autostart install --elevated` from an administrator PowerShell window.
+3. In a regular PowerShell window, register the agent to start automatically and follow the prompt to save your credentials in Windows Credential Manager.
+
+   ```powershell
+   vink autostart install
+   vink auth save
+   ```
+
+4. Restart Windows if `setup` just enabled the graphics policy. For apps that require administrator privileges, including some FL27 installations, register the agent again with `vink autostart install --elevated` from an administrator PowerShell window.
 
 The agent listens on `127.0.0.1` and accepts requests from local processes. Commands run through `exec` inherit the agent's privileges. Use elevated autostart only on a trusted machine when a test app requires it.
+
+### Installer options
+
+To pass options, run the script as a script block:
+
+```powershell
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/nivek-sh/vink/main/install.ps1))) -Version v0.1.0-alpha.2
+```
+
+| Option | Effect |
+|---|---|
+| `-Version <tag>` | Installs a specific release. By default, the script installs the newest stable release, or the newest prerelease if there is no stable release yet. |
+| `-Prerelease` | Installs the newest release even if it is a prerelease. |
+| `-InstallDir <path>` | Installs to another folder. |
+| `-NoPath` | Leaves your `PATH` unchanged. |
+| `-Uninstall` | Stops vink, removes its autostart entries and `PATH` entry, and deletes the installation folder. Your profiles in `%APPDATA%\vink` are kept. If you registered elevated autostart, run it from an administrator PowerShell window. |
+
+You can also download `vink-<tag>-windows-x64.zip` from [GitHub Releases](https://github.com/nivek-sh/vink/releases) and extract it to a permanent folder yourself. Keep `vink_shim.dll` and the `profiles` folder alongside `vink.exe`.
+
+### Updating
+
+```powershell
+vink update --check     # reports whether a newer release exists
+vink update             # installs it
+vink update --restart   # stops a running session, updates, and starts it again
+```
+
+While you run an alpha or beta, `vink update` follows prereleases. Stable versions only update to stable releases unless you pass `--prerelease`. Use `--version <tag>` to install a specific release, including an older one.
+
+`vink update` verifies the release checksum and replaces the files in place, so autostart keeps pointing at the same `vink.exe`. It refuses to update while a session is running unless you pass `--restart`. Other vink processes, such as an MCP client running `vink mcp`, keep the previous version until you restart them.
 
 ## Quick start
 
 ```powershell
-.\vink.exe profiles
-.\vink.exe up --profile notepad
-.\vink.exe run --profile notepad
-.\vink.exe type "Testing vink" --profile notepad
-.\vink.exe screenshot --profile notepad --out frame.png
-.\vink.exe preview show
-.\vink.exe preview hide
-.\vink.exe shutdown
+vink profiles
+vink up --profile notepad
+vink run --profile notepad
+vink type "Testing vink" --profile notepad
+vink screenshot --profile notepad --out frame.png
+vink preview show
+vink preview hide
+vink shutdown
 ```
 
 `up` opens the session with its preview hidden. Use the vink icon in the Windows notification area to show it. Clicking **X** hides the preview and keeps the session running. `stop --profile notepad` closes the app, while `shutdown` also logs off the Child Session.
 
 ## Test Football Life 2027 or another app
 
-Copy `profiles\fl27.toml` to `profiles\fl27.local.toml`. Set `launch_exe`, `working_dir`, and the log paths to match your installation. The profile starts the launcher and waits for the `FL_2027.exe` window.
+Open `%APPDATA%\vink\profiles\fl27.toml` and set `launch_exe`, `working_dir`, and the log paths to match your installation. The profile starts the launcher and waits for the `FL_2027.exe` window.
 
 ```powershell
-.\vink.exe run --profile fl27.local --up
-.\vink.exe key Down Return --profile fl27.local
-.\vink.exe screenshot --profile fl27.local --out fl27.png
-.\vink.exe logs --profile fl27.local --tail 40
-.\vink.exe stop --profile fl27.local
+vink run --profile fl27 --up
+vink key Down Return --profile fl27
+vink screenshot --profile fl27 --out fl27.png
+vink logs --profile fl27 --tail 40
+vink stop --profile fl27
 ```
 
-For another app, start with `profiles\notepad.toml`. vink looks for profiles in a `profiles` folder in the working directory or alongside the executable, and in `%APPDATA%\vink\profiles\`. You can also pass a TOML file path to `--profile`. Use `[[deploy]]` to copy test files and `[logs]` to list the logs you want to read.
+For another app, copy `notepad.toml` in the same folder and edit it. vink looks for profiles in this order, and the first match wins:
+
+1. A `profiles` folder in the working directory.
+2. `%APPDATA%\vink\profiles\`, where your own profiles live.
+3. The `profiles` folder alongside `vink.exe`, which holds the bundled examples. `vink update` replaces these.
+
+You can also pass a TOML file path to `--profile`. Use `[[deploy]]` to copy test files and `[logs]` to list the logs you want to read.
 
 `vink exec` runs shell commands inside the session and returns stdout, stderr, and the exit code. It uses PowerShell 7 when available and falls back to Windows PowerShell 5.1. Use `--shell cmd` to select Command Prompt.
 
 ## Connect an MCP client
 
-Register `vink.exe mcp` as a local server over `stdio`. Adjust the configuration for your client and installation path.
+Register `vink mcp` as a local server over `stdio`. Adjust the configuration for your client.
 
 ```json
 {
   "mcpServers": {
     "vink": {
-      "command": "C:\\Tools\\vink\\vink.exe",
+      "command": "vink",
       "args": ["mcp"]
     }
   }
 }
 ```
+
+A client started before you installed vink does not see the new `PATH` until you restart it. You can also set `command` to the full path, such as `C:\\Users\\<you>\\AppData\\Local\\Programs\\vink\\vink.exe`.
 
 The client can start apps, capture screenshots, send keyboard and mouse input, run commands, and read logs. `vink_screenshot` returns the PNG directly to the MCP client.
 
@@ -92,4 +137,4 @@ cargo build --workspace --release --locked
 .\target\release\vink.exe --version
 ```
 
-Cargo builds `target\release\vink.exe` and `target\release\vink_shim.dll`. GitHub Actions builds and publishes the Windows x64 ZIP when you push a tag that matches the Cargo version, such as `v0.1.0-alpha.1`.
+Cargo builds `target\release\vink.exe` and `target\release\vink_shim.dll`. `vink update` does not update a build inside `target\`; pull and rebuild instead. GitHub Actions builds and publishes the Windows x64 ZIP, its `SHA256SUMS.txt`, and `install.ps1` when you push a tag that matches the Cargo version, such as `v0.1.0-alpha.2`.

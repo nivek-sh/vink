@@ -9,6 +9,7 @@ mod process;
 mod profile;
 mod protocol;
 mod setup;
+mod update;
 
 use std::time::Duration;
 
@@ -441,6 +442,25 @@ enum Commands {
 
     /// Start the Model Context Protocol (MCP) server over stdio for AI agents (T3 Code, Claude, Codex, etc.)
     Mcp,
+
+    /// Update vink to the latest GitHub release (follows prereleases while running an alpha/beta)
+    Update {
+        /// Only report whether a newer release exists
+        #[arg(long)]
+        check: bool,
+        /// Install a specific release tag (e.g. v0.1.0-alpha.2), including older ones
+        #[arg(long)]
+        version: Option<String>,
+        /// Include prereleases even when running a stable version
+        #[arg(long)]
+        prerelease: bool,
+        /// Reinstall even if the selected release is already installed
+        #[arg(long)]
+        force: bool,
+        /// Stop a running vink session before updating and start it again afterwards
+        #[arg(long)]
+        restart: bool,
+    },
 }
 
 #[derive(Clone, Copy, clap::ValueEnum)]
@@ -700,6 +720,7 @@ fn print_agent_response(resp: AgentResponse) -> Result<()> {
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
+    update::cleanup_stale_update_files();
 
     match cli.command {
         Commands::Setup { frame_interval_ms } => {
@@ -1253,5 +1274,23 @@ fn main() -> Result<()> {
             Ok(())
         }
         Commands::Mcp => run_mcp_stdio_server(cli.port),
+        Commands::Update {
+            check,
+            version,
+            prerelease,
+            force,
+            restart,
+        } => {
+            let out = update::run_update(update::UpdateOptions {
+                check_only: check,
+                version,
+                prerelease,
+                force,
+                restart,
+                port: cli.port,
+            })?;
+            println!("{}", serde_json::to_string_pretty(&out)?);
+            Ok(())
+        }
     }
 }

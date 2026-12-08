@@ -170,11 +170,22 @@ impl Profile {
     }
 }
 
+/// `%APPDATA%\vink\profiles`, where users keep their own editable profiles.
+pub fn user_profiles_dir() -> Option<PathBuf> {
+    std::env::var_os("APPDATA").map(|appdata| PathBuf::from(appdata).join("vink").join("profiles"))
+}
+
 pub fn profile_search_dirs() -> Vec<PathBuf> {
     let mut dirs = Vec::new();
 
     if let Ok(cwd) = std::env::current_dir() {
         dirs.push(cwd.join("profiles"));
+    }
+
+    // User profiles take precedence over the examples bundled with the install,
+    // so `vink update` can refresh the bundled copies without hiding user edits.
+    if let Some(dir) = user_profiles_dir() {
+        dirs.push(dir);
     }
 
     if let Ok(exe) = std::env::current_exe() {
@@ -185,10 +196,6 @@ pub fn profile_search_dirs() -> Vec<PathBuf> {
                 dirs.push(repo_root.join("profiles"));
             }
         }
-    }
-
-    if let Ok(appdata) = std::env::var("APPDATA") {
-        dirs.push(PathBuf::from(appdata).join("vink").join("profiles"));
     }
 
     let mut deduped = Vec::new();

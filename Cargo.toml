@@ -2,7 +2,7 @@
 members = [".", "crates/vink-shim"]
 
 [workspace.package]
-version = "0.1.0-alpha.1"
+version = "0.1.0-alpha.2"
 
 [package]
 name = "vink"
@@ -14,10 +14,14 @@ description = "Isolated background Windows Child Session runner and GPU-aware au
 anyhow = "1.0"
 clap = { version = "4.6", features = ["derive"] }
 png = "0.18"
+semver = "1.0.28"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
+sha2 = "0.11.3"
 toml = "0.8"
+ureq = { version = "3.6.0", default-features = false, features = ["native-tls-no-default", "gzip", "json"] }
 windows-core = "0.62"
+zip = { version = "9.9.0", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 
 [dependencies.windows]
 version = "0.62"

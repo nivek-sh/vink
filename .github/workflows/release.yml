@@ -47,6 +47,9 @@ jobs:
           Copy-Item -LiteralPath 'assets/vink.png' -Destination "$packageDir/assets"
           $archive = "dist/vink-$env:GITHUB_REF_NAME-windows-x64.zip"
           Compress-Archive -Path "$packageDir/*" -DestinationPath $archive
+          $hash = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash.ToLowerInvariant()
+          # sha256sum format, read by install.ps1 and `vink update`.
+          [IO.File]::WriteAllText("$PWD/dist/SHA256SUMS.txt", "$hash  $(Split-Path -Leaf $archive)`n")
 
       - name: Publish GitHub release
         env:
@@ -58,4 +61,4 @@ jobs:
           if (($tag -split '\+', 2)[0].Contains('-')) {
             $options += '--prerelease'
           }
-          gh release create $tag $archive @options
+          gh release create $tag $archive dist/SHA256SUMS.txt install.ps1 @options
