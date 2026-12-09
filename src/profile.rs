@@ -1,4 +1,5 @@
-use std::fs;
+use std::fs::{self, File};
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
@@ -160,8 +161,78 @@ pub struct LogFileTail {
     pub path: String,
     pub exists: bool,
     pub size_bytes: u64,
-    pub total_lines: usize,
+    /// Lines in the whole file; null when only its end was read.
+    pub total_lines: Option<usize>,
     pub lines: Vec<String>,
+}
+
+/// Bytes read from the end of a log file at most, to find its last lines.
+const LOG_TAIL_MAX_BYTES: u64 = 4 * 1024 * 1024;
+const LOG_CHUNK: u64 = 64 * 1024;
+
+fn lines_of(bytes: &[u8], drop_partial_first: bool) -> Vec<String> {
+    let text = String::from_utf8_lossy(bytes);
+    let mut lines: Vec<String> = text.lines().map(str::to_string).collect();
+    if drop_partial_first && !lines.is_empty() {
+        lines.remove(0);
+    }
+    lines
+}
+
+/// The last `n` lines of `path`, reading backwards from its end and at most
+/// `max_bytes`, and the number of lines in the file when all of it was read.
+pub fn log_tail(
+    path: &Path,
+    n: usize,
+    max_bytes: u64,
+) -> std::io::Result<(Vec<String>, Option<usize>)> {
+    let mut f = File::open(path)?;
+    let len = f.metadata()?.len();
+    let mut start = len;
+    let mut buf: Vec<u8> = Vec::new();
+    loop {
+        let trailing = usize::from(buf.last() == Some(&b'\n'));
+        let newlines = buf.iter().filter(|&&b| b == b'\n').count();
+        if newlines >= n + trailing || start == 0 || len - start >= max_bytes {
+            break;
+        }
+        let step = LOG_CHUNK.min(start).min(max_bytes - (len - start));
+        start -= step;
+        f.seek(SeekFrom::Start(start))?;
+        let mut chunk = vec![0u8; step as usize];
+        f.read_exact(&mut chunk)?;
+        chunk.extend_from_slice(&buf);
+        buf = chunk;
+    }
+    let whole = start == 0;
+    let lines = lines_of(&buf, !whole);
+    let total = (whole && n > 0).then_some(lines.len());
+    let keep = lines.len().saturating_sub(n);
+    Ok((lines[keep..].to_vec(), total))
+}
+
+/// Lines appended to `path` after byte `offset` (all of it when the file
+/// shrank, i.e. was rotated), at most the last `max_lines` and reading at most
+/// the last `max_bytes`; also the file's new length.
+pub fn lines_since(
+    path: &Path,
+    offset: u64,
+    max_lines: usize,
+    max_bytes: u64,
+) -> std::io::Result<(Vec<String>, u64)> {
+    let mut f = File::open(path)?;
+    let len = f.metadata()?.len();
+    let mut from = if len < offset { 0 } else { offset };
+    let skipped = len - from > max_bytes;
+    if skipped {
+        from = len - max_bytes;
+    }
+    f.seek(SeekFrom::Start(from))?;
+    let mut buf = Vec::with_capacity((len - from) as usize);
+    f.take(len - from).read_to_end(&mut buf)?;
+    let lines = lines_of(&buf, skipped);
+    let keep = lines.len().saturating_sub(max_lines);
+    Ok((lines[keep..].to_vec(), len))
 }
 
 fn default_true() -> bool {
@@ -507,19 +578,15 @@ pub fn read_profile_logs(
                 path: path_str.clone(),
                 exists: false,
                 size_bytes: 0,
-                total_lines: 0,
+                total_lines: Some(0),
                 lines: Vec::new(),
             });
             continue;
         }
 
         let size_bytes = fs::metadata(path).map(|m| m.len()).unwrap_or(0);
-        let raw_bytes = fs::read(path).unwrap_or_default();
-        let text = String::from_utf8_lossy(&raw_bytes);
-        let all_lines: Vec<String> = text.lines().map(|l| l.to_string()).collect();
-        let total_lines = all_lines.len();
-        let start = total_lines.saturating_sub(tail_lines);
-        let lines = all_lines[start..].to_vec();
+        let (lines, total_lines) =
+            log_tail(path, tail_lines, LOG_TAIL_MAX_BYTES).unwrap_or_default();
 
         out.push(LogFileTail {
             path: path_str.clone(),
@@ -667,6 +734,51 @@ files = ["C:\\Games\\sider.log"]
     }
 
     #[test]
+    fn log_tail_reads_only_the_end_of_large_files() {
+        let path = std::env::temp_dir().join(format!("vink_tail_{}.log", std::process::id()));
+        let text: String = (0..20_000).map(|i| format!("line{i}\n")).collect();
+        fs::write(&path, &text).unwrap();
+        assert!(text.len() as u64 > LOG_CHUNK);
+
+        let (lines, total) = log_tail(&path, 3, LOG_TAIL_MAX_BYTES).unwrap();
+        assert_eq!(lines, ["line19997", "line19998", "line19999"]);
+        assert_eq!(total, None, "only the last chunk should be read");
+
+        // A byte cap smaller than the lines asked for: whole lines only.
+        let (lines, _) = log_tail(&path, 100, 30).unwrap();
+        assert!(!lines.is_empty() && lines.len() < 100);
+        assert_eq!(lines.last().unwrap(), "line19999");
+        assert!(lines.iter().all(|l| l.starts_with("line")));
+
+        // Small files are read whole and report their line count.
+        fs::write(&path, "a\nb\nc").unwrap();
+        assert_eq!(
+            log_tail(&path, 2, LOG_TAIL_MAX_BYTES).unwrap(),
+            (vec!["b".into(), "c".into()], Some(3))
+        );
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn lines_since_returns_only_appended_lines() {
+        let path = std::env::temp_dir().join(format!("vink_since_{}.log", std::process::id()));
+        fs::write(&path, "old1\nold2\n").unwrap();
+        let offset = fs::metadata(&path).unwrap().len();
+        let mut f = fs::OpenOptions::new().append(true).open(&path).unwrap();
+        std::io::Write::write_all(&mut f, b"new1\nnew2\n").unwrap();
+        drop(f);
+        let (lines, len) = lines_since(&path, offset, 50, 1 << 20).unwrap();
+        assert_eq!(lines, ["new1", "new2"]);
+        assert_eq!(len, fs::metadata(&path).unwrap().len());
+        assert!(lines_since(&path, len, 50, 1 << 20).unwrap().0.is_empty());
+
+        // Rotated (shorter than before): everything is new.
+        fs::write(&path, "fresh\n").unwrap();
+        assert_eq!(lines_since(&path, len, 50, 1 << 20).unwrap().0, ["fresh"]);
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
     fn reads_tail_of_profile_logs() {
         let tmp = std::env::temp_dir().join(format!("vink_log_test_{}.log", std::process::id()));
         fs::write(&tmp, "line1\nline2\nline3\nline4\n").unwrap();
@@ -695,7 +807,7 @@ files = ["C:\\Games\\sider.log"]
         let tails = read_profile_logs(&prof, 2, None);
         assert_eq!(tails.len(), 2);
         assert!(tails[0].exists);
-        assert_eq!(tails[0].total_lines, 4);
+        assert_eq!(tails[0].total_lines, Some(4));
         assert_eq!(tails[0].lines, vec!["line3", "line4"]);
         assert!(!tails[1].exists);
 

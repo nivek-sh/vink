@@ -898,6 +898,22 @@ fn spawn_shell_process(
     cmd.spawn()
 }
 
+/// Bytes kept of each of an `exec` command's stdout and stderr.
+const EXEC_OUTPUT_CAP: usize = 1024 * 1024;
+
+/// Reads a pipe to the end, keeping the first `cap` bytes. The rest is read
+/// and dropped, so the command never blocks on a full pipe. Returns the text
+/// and whether anything was dropped.
+fn read_capped(pipe: Option<impl Read>, cap: usize) -> (String, bool) {
+    let Some(mut pipe) = pipe else {
+        return (String::new(), false);
+    };
+    let mut kept = Vec::new();
+    let _ = pipe.by_ref().take(cap as u64).read_to_end(&mut kept);
+    let dropped = std::io::copy(&mut pipe, &mut std::io::sink()).unwrap_or(0);
+    (String::from_utf8_lossy(&kept).into_owned(), dropped > 0)
+}
+
 pub fn exec_command(
     command: &str,
     shell: ExecShell,
@@ -947,21 +963,8 @@ pub fn exec_command(
     let stdout_pipe = child.stdout.take();
     let stderr_pipe = child.stderr.take();
 
-    let stdout_thread = thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(mut s) = stdout_pipe {
-            let _ = s.read_to_end(&mut buf);
-        }
-        String::from_utf8_lossy(&buf).into_owned()
-    });
-
-    let stderr_thread = thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(mut s) = stderr_pipe {
-            let _ = s.read_to_end(&mut buf);
-        }
-        String::from_utf8_lossy(&buf).into_owned()
-    });
+    let stdout_thread = thread::spawn(move || read_capped(stdout_pipe, EXEC_OUTPUT_CAP));
+    let stderr_thread = thread::spawn(move || read_capped(stderr_pipe, EXEC_OUTPUT_CAP));
 
     let deadline = Instant::now() + Duration::from_millis(timeout_ms.max(500));
     let mut exit_code: Option<i32> = None;
@@ -981,8 +984,8 @@ pub fn exec_command(
         thread::sleep(Duration::from_millis(25));
     }
 
-    let stdout = stdout_thread.join().unwrap_or_default();
-    let stderr = stderr_thread.join().unwrap_or_default();
+    let (stdout, stdout_truncated) = stdout_thread.join().unwrap_or_default();
+    let (stderr, stderr_truncated) = stderr_thread.join().unwrap_or_default();
 
     Ok(ExecResult {
         shell_used: shell_label.to_string(),
@@ -990,6 +993,8 @@ pub fn exec_command(
         stdout,
         stderr,
         timed_out,
+        stdout_truncated,
+        stderr_truncated,
     })
 }
 
@@ -1030,6 +1035,15 @@ mod tests {
         assert_eq!(text, "A=1\0Path=C:\\bin\0__COMPAT_LAYER=RunAsInvoker\0\0");
         // The agent's own environment is untouched.
         assert!(std::env::var_os("__COMPAT_LAYER").is_none());
+    }
+
+    #[test]
+    fn exec_output_is_capped_without_blocking_the_command() {
+        let (text, cut) = read_capped(Some(&b"0123456789"[..]), 4);
+        assert_eq!((text.as_str(), cut), ("0123", true));
+        let (text, cut) = read_capped(Some(&b"0123"[..]), 4);
+        assert_eq!((text.as_str(), cut), ("0123", false));
+        assert_eq!(read_capped(None::<&[u8]>, 4), (String::new(), false));
     }
 
     #[test]

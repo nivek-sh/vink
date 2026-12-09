@@ -18,7 +18,9 @@ use super::base64_encode;
 pub use crate::frames::{Shot, capture};
 use crate::imagediff::{self, DiffOptions, Image};
 
-use crate::profile::{Profile, read_profile_logs};
+use std::path::Path;
+
+use crate::profile::{Profile, lines_since};
 
 /// Pixels of context kept around a changed region.
 const REGION_PADDING: u32 = 24;
@@ -122,30 +124,39 @@ pub fn screenshot(shot: &Shot, out_path: Option<String>, diff: bool) -> Result<V
     Ok(json!({ "content": content, "isError": false }))
 }
 
-fn log_lengths(profile: &Profile) -> Vec<(String, usize)> {
-    read_profile_logs(profile, 0, None)
-        .into_iter()
-        .map(|l| (l.path, l.total_lines))
+/// Bytes of new log output read per file at most.
+const MAX_NEW_LOG_BYTES: u64 = 1024 * 1024;
+
+/// Current length in bytes of each log file (0 when missing).
+fn log_lengths(profile: &Profile) -> Vec<(String, u64)> {
+    profile
+        .logs
+        .files
+        .iter()
+        .map(|p| {
+            (
+                p.clone(),
+                std::fs::metadata(p).map(|m| m.len()).unwrap_or(0),
+            )
+        })
         .collect()
 }
 
-fn new_log_lines(profile: &Profile, before: &[(String, usize)]) -> Value {
+/// Lines written to each log file since `before`; a file that shrank was
+/// rotated or truncated, so all of it is new. Only the new bytes are read.
+fn new_log_lines(profile: &Profile, before: &[(String, u64)]) -> Value {
     let mut out = serde_json::Map::new();
-    for log in read_profile_logs(profile, MAX_NEW_LOG_LINES, None) {
+    for path in &profile.logs.files {
         let old = before
             .iter()
-            .find(|(p, _)| *p == log.path)
+            .find(|(p, _)| p == path)
             .map(|(_, n)| *n)
             .unwrap_or(0);
-        // A shorter file was rotated or truncated: all of its lines are new.
-        let added = if log.total_lines >= old {
-            log.total_lines - old
-        } else {
-            log.total_lines
-        };
-        if added > 0 {
-            let keep = added.min(log.lines.len());
-            out.insert(log.path, json!(log.lines[log.lines.len() - keep..]));
+        if let Ok((lines, _)) =
+            lines_since(Path::new(path), old, MAX_NEW_LOG_LINES, MAX_NEW_LOG_BYTES)
+            && !lines.is_empty()
+        {
+            out.insert(path.clone(), json!(lines));
         }
     }
     Value::Object(out)
