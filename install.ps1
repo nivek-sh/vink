@@ -265,9 +265,7 @@ function Install-Vink {
     } elseif (-not (Get-AutostartTargets)) {
         Write-Host ''
         Write-Host 'Next steps (see the README for details):'
-        Write-Host '    vink setup                 # once, in an administrator PowerShell'
-        Write-Host '    vink autostart install     # add --elevated from an administrator PowerShell for admin apps'
-        Write-Host '    vink auth save'
+        Write-Host '    vink init                  # one UAC prompt; add --elevated for admin apps'
     }
     if ($hadInstall) {
         Write-Host ''
