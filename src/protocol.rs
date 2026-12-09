@@ -179,7 +179,51 @@ pub enum AgentRequest {
         #[serde(default)]
         process_name: Option<String>,
     },
+    /// List a window's UI Automation controls, or those matching a name/type.
+    UiTree {
+        #[serde(default)]
+        hwnd: Option<isize>,
+        #[serde(default)]
+        process_name: Option<String>,
+        #[serde(default)]
+        title_contains: Option<String>,
+        #[serde(default)]
+        name: Option<String>,
+        #[serde(default)]
+        control_type: Option<String>,
+        #[serde(default = "default_ui_depth")]
+        max_depth: u32,
+        #[serde(default = "default_ui_nodes")]
+        max_nodes: usize,
+    },
+    /// Act on the first control matching a name/type.
+    UiAct {
+        #[serde(default)]
+        hwnd: Option<isize>,
+        #[serde(default)]
+        process_name: Option<String>,
+        #[serde(default)]
+        title_contains: Option<String>,
+        #[serde(default)]
+        name: Option<String>,
+        #[serde(default)]
+        control_type: Option<String>,
+        #[serde(default)]
+        exact: bool,
+        #[serde(default)]
+        action: crate::uia::UiAction,
+        #[serde(default)]
+        value: Option<String>,
+    },
     Shutdown,
+}
+
+fn default_ui_depth() -> u32 {
+    12
+}
+
+fn default_ui_nodes() -> usize {
+    300
 }
 
 fn default_hold_ms() -> u64 {
@@ -454,6 +498,25 @@ mod tests {
                 pid: Some(1),
                 process_name: Some("a.exe".into()),
             },
+            AgentRequest::UiTree {
+                hwnd: Some(5),
+                process_name: Some("a.exe".into()),
+                title_contains: Some("T".into()),
+                name: Some("Save".into()),
+                control_type: Some("button".into()),
+                max_depth: 3,
+                max_nodes: 10,
+            },
+            AgentRequest::UiAct {
+                hwnd: None,
+                process_name: Some("a.exe".into()),
+                title_contains: None,
+                name: Some("Text".into()),
+                control_type: Some("edit".into()),
+                exact: true,
+                action: crate::uia::UiAction::SetValue,
+                value: Some("hi".into()),
+            },
             AgentRequest::Shutdown,
         ]
     }
@@ -469,7 +532,7 @@ mod tests {
     #[test]
     fn every_request_round_trips_through_the_envelope() {
         let reqs = all_requests();
-        assert_eq!(reqs.len(), 17, "add new request kinds to all_requests()");
+        assert_eq!(reqs.len(), 19, "add new request kinds to all_requests()");
         for req in reqs {
             let sent = wire(&req);
             assert_eq!(sent["v"], PROTOCOL_VERSION);
@@ -505,6 +568,8 @@ mod tests {
                 "drag",
                 "scroll",
                 "kill",
+                "ui_tree",
+                "ui_act",
                 "shutdown"
             ]
         );
