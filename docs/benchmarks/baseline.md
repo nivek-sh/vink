@@ -109,7 +109,9 @@ Medido con el cliente y el agente elevado de `feat/roadmap-v2` (reinstalado en P
 
 El objetivo de E1 (0 % de clics fallidos en `notepad`) se cumple usando `coord_space: "image"`. El valor por defecto sigue siendo `window` para no romper a los clientes que ya convierten coordenadas.
 
-Las capturas ahora viajan en línea (base64) y el cliente escribe el archivo; las latencias no cambian (escritorio `gdi` 94 ms, `auto` 250 ms, Notepad 165 ms, dx11 219 ms, tecla → app 156 ms, FPS 32). La latencia de captura es trabajo de E2.4 y los 32 FPS se quitan con `DWMFRAMEINTERVAL` (E1.17).
+Las capturas ahora viajan en línea (base64) y el cliente escribe el archivo; las latencias no cambian (escritorio `gdi` 94 ms, `auto` 250 ms, Notepad 165 ms, dx11 219 ms, tecla → app 156 ms, FPS 32). La latencia de captura es trabajo de E2.4.
+
+Con `DWMFRAMEINTERVAL` a 15 ms (`vink setup --frame-interval-ms 15`, lo que ahora hace `vink init`) y la sesión reiniciada, **dx11-spin pasa de 32 a 66 FPS** y `vink doctor` da `frame_rate: pass`. Tecla → app 166 ms, clic → app 192 ms y 8 de 8 clics exactos: la entrada no cambia. Datos en [`raw/2026-12-09-e1-dx11-15ms.json`](raw/2026-12-09-e1-dx11-15ms.json).
 
 Comprobado en vivo contra el agente elevado nuevo:
 - Rechaza una captura que pide escribir un archivo (no se crea) y devuelve la captura en línea.
