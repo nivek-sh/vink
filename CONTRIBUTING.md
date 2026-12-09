@@ -32,7 +32,7 @@ cargo test --workspace --locked
 
 Also:
 
-- **Tests.** Add unit tests for new logic. Code that needs a live Child Session goes in `tests/e2e.rs`, which runs only with `VINK_E2E=1`; say in the pull request whether you ran it.
+- **Tests.** Add unit tests for new logic. Code that needs a live Child Session goes in `tests/e2e.rs`, which runs only with `VINK_E2E=1`; say in the pull request whether you ran it. `VINK_E2E_REPAIR=1` also breaks the session on purpose (`vink shutdown --keep-session` stops only the agent) and checks that `vink up --repair` recovers it; it closes every app in the Child Session.
 - **Protocol.** If you add or change a request in `src/protocol.rs`, keep the round-trip tests passing. A change that old agents or clients cannot read needs a new protocol version.
 - **MCP tools.** Add tools to the registry in `src/mcp/tools.rs` with a typed arguments struct. The schema tests check that every property in the schema is read.
 - **Input safety.** Anything that sends input must go through the agent's checks that the target is inside the Child Session. Never add a path that sends input to the user's desktop.
