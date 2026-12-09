@@ -1,0 +1,35 @@
+name: Feature request
+description: Suggest something vink should do.
+title: "[feature] "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: The problem
+      description: What are you trying to do, and what stops you today?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: What you would like
+      description: How you would like it to work, from the CLI, MCP or an SDK.
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: What you do now
+      description: Workarounds or other tools you use instead.
+  - type: dropdown
+    id: use
+    attributes:
+      label: What do you use vink for?
+      multiple: true
+      options:
+        - Testing my own app or game
+        - Testing mods
+        - Letting an AI agent drive apps
+        - CI
+        - Other

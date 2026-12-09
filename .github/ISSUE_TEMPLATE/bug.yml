@@ -1,0 +1,53 @@
+name: Bug report
+description: Something in vink does not work as documented.
+title: "[bug] "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Check [Troubleshooting](https://github.com/nivek-sh/vink/blob/main/docs/TROUBLESHOOTING.md) first. For a security problem, use [a private advisory](https://github.com/nivek-sh/vink/security/advisories/new) instead.
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: What you did, what you expected, and what happened instead.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: The exact commands or MCP tool calls, in order.
+      placeholder: |
+        1. vink up --profile notepad
+        2. vink type "hello" --profile notepad
+        3. ...
+    validations:
+      required: true
+  - type: textarea
+    id: output
+    attributes:
+      label: Error output
+      description: Paste the full error. Remove anything private.
+      render: text
+  - type: textarea
+    id: report
+    attributes:
+      label: vink doctor report
+      description: Run `vink doctor --report` and paste the output. It leaves out user names, paths and other private details.
+      render: markdown
+    validations:
+      required: true
+  - type: dropdown
+    id: install
+    attributes:
+      label: How did you install vink?
+      options:
+        - install.ps1
+        - Scoop
+        - winget
+        - ZIP from GitHub Releases
+        - Built from source
+    validations:
+      required: true
