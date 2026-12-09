@@ -1,0 +1,1198 @@
+//! MCP tool registry.
+//!
+//! Each tool is one [`Tool`] entry: its name, description, JSON schema and a
+//! handler that receives serde-typed arguments. Adding a tool means adding an
+//! args struct, a handler and one registry entry; the schema/struct agreement
+//! is checked by the tests at the bottom of this file.
+
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use anyhow::{Context, Result, bail};
+use serde::Deserialize;
+use serde::de::DeserializeOwned;
+use serde_json::{Value, json};
+
+use super::base64_encode;
+use crate::agent::{send_request, send_request_with_timeout};
+use crate::host::{PreviewAction, control_preview};
+use crate::ops::{
+    ensure_session_up, load_optional_profile, shutdown_session, stop_profile_processes,
+};
+use crate::profile::{Profile, list_profiles, load_profile, read_profile_logs, run_deploy};
+use crate::protocol::{AgentRequest, AgentResponse, CaptureMethod, ExecShell, MouseButton};
+use crate::setup::query_system_status;
+
+/// Per-call context shared by every handler.
+pub struct Ctx {
+    pub default_port: u16,
+}
+
+pub struct Tool {
+    pub name: &'static str,
+    pub description: &'static str,
+    properties: fn() -> Value,
+    required: &'static [&'static str],
+    handler: fn(Value, &Ctx) -> Result<Value>,
+    /// Deserializes arguments without running the tool (used by tests).
+    #[cfg_attr(not(test), allow(dead_code))]
+    check: fn(Value) -> Result<()>,
+}
+
+impl Tool {
+    pub fn definition(&self) -> Value {
+        json!({
+            "name": self.name,
+            "description": self.description,
+            "inputSchema": {
+                "type": "object",
+                "properties": (self.properties)(),
+                "required": self.required,
+            }
+        })
+    }
+}
+
+pub fn find(name: &str) -> Option<&'static Tool> {
+    TOOLS.iter().find(|t| t.name == name)
+}
+
+pub fn call(name: &str, args: Value, default_port: u16) -> Result<Value> {
+    let tool = find(name).with_context(|| format!("Unknown MCP tool '{name}'"))?;
+    (tool.handler)(args, &Ctx { default_port })
+}
+
+fn parse<T: DeserializeOwned>(args: Value) -> Result<T> {
+    let args = if args.is_null() { json!({}) } else { args };
+    serde_json::from_value(args).map_err(|e| anyhow::anyhow!("Invalid arguments: {e}"))
+}
+
+fn check<T: DeserializeOwned>(args: Value) -> Result<()> {
+    parse::<T>(args).map(|_| ())
+}
+
+fn text_result(data: Value) -> Value {
+    json!({
+        "content": [{
+            "type": "text",
+            "text": serde_json::to_string_pretty(&data).unwrap_or_else(|_| data.to_string()),
+        }],
+        "isError": false,
+    })
+}
+
+fn unwrap_agent(resp: AgentResponse) -> Result<Value> {
+    match resp {
+        AgentResponse::Ok { data } => Ok(data),
+        AgentResponse::Error { message } => bail!("Agent error: {message}"),
+    }
+}
+
+fn agent(port: u16, req: AgentRequest) -> Result<Value> {
+    Ok(text_result(unwrap_agent(send_request(port, &req)?)?))
+}
+
+/// Window targeting shared by the input/capture tools. A profile supplies the
+/// agent instance, the default process and the default client-area setting.
+#[derive(Debug, Default, Deserialize)]
+struct Target {
+    profile: Option<String>,
+    process: Option<String>,
+    title: Option<String>,
+    hwnd: Option<isize>,
+    client_area: Option<bool>,
+}
+
+struct Resolved {
+    port: u16,
+    process: Option<String>,
+    title: Option<String>,
+    hwnd: Option<isize>,
+    client_area: bool,
+    profile: Option<Profile>,
+}
+
+impl Target {
+    fn resolve(self, ctx: &Ctx) -> Result<Resolved> {
+        let profile = load_optional_profile(self.profile.as_deref())?;
+        let port = profile
+            .as_ref()
+            .map(|p| p.effective_port(ctx.default_port))
+            .unwrap_or(ctx.default_port);
+        let process = self
+            .process
+            .or_else(|| profile.as_ref().and_then(|p| p.app.target_process.clone()));
+        let client_area = self.client_area.unwrap_or_else(|| {
+            profile
+                .as_ref()
+                .map(|p| p.capture.client_area)
+                .unwrap_or(false)
+        });
+        Ok(Resolved {
+            port,
+            process,
+            title: self.title,
+            hwnd: self.hwnd,
+            client_area,
+            profile,
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Argument types
+// ---------------------------------------------------------------------------
+
+#[derive(Deserialize)]
+struct NoArgs {}
+
+#[derive(Deserialize)]
+struct UpArgs {
+    profile: Option<String>,
+    width: Option<i32>,
+    height: Option<i32>,
+    visible: Option<bool>,
+    audio: Option<bool>,
+    clipboard: Option<bool>,
+    wait_ms: Option<u64>,
+}
+
+#[derive(Deserialize)]
+struct RunArgs {
+    profile: String,
+    up: Option<bool>,
+    deploy: Option<bool>,
+    force_deploy: Option<bool>,
+    restart: Option<bool>,
+    no_hide_rdp: Option<bool>,
+}
+
+#[derive(Deserialize)]
+struct ProfileArgs {
+    profile: String,
+}
+
+#[derive(Deserialize)]
+struct DeployArgs {
+    profile: String,
+    force: Option<bool>,
+    dry_run: Option<bool>,
+}
+
+#[derive(Deserialize)]
+struct LogsArgs {
+    profile: String,
+    tail: Option<usize>,
+    file: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct LaunchArgs {
+    exe: String,
+    #[serde(default)]
+    args: Vec<String>,
+    cwd: Option<String>,
+    wait_process: Option<String>,
+    timeout_ms: Option<u64>,
+    run_as_invoker: Option<bool>,
+    hide_rdp: Option<bool>,
+}
+
+#[derive(Deserialize)]
+struct ExecArgs {
+    command: String,
+    #[serde(default)]
+    shell: ExecShell,
+    cwd: Option<String>,
+    timeout_ms: Option<u64>,
+}
+
+#[derive(Deserialize)]
+struct WindowsArgs {
+    all: Option<bool>,
+}
+
+#[derive(Deserialize)]
+struct TargetArgs {
+    #[serde(flatten)]
+    target: Target,
+}
+
+#[derive(Deserialize)]
+struct WaitWindowArgs {
+    #[serde(flatten)]
+    target: Target,
+    gone: Option<bool>,
+    timeout_ms: Option<u64>,
+}
+
+#[derive(Deserialize)]
+struct ProcessStatusArgs {
+    #[serde(flatten)]
+    target: Target,
+    pid: Option<u32>,
+}
+
+#[derive(Deserialize)]
+struct ScreenshotArgs {
+    #[serde(flatten)]
+    target: Target,
+    max_width: Option<u32>,
+    out_path: Option<String>,
+    #[serde(default)]
+    method: CaptureMethod,
+}
+
+#[derive(Deserialize)]
+struct KeyArgs {
+    keys: Vec<String>,
+    #[serde(flatten)]
+    target: Target,
+    hold_ms: Option<u64>,
+    delay_ms: Option<u64>,
+}
+
+#[derive(Deserialize)]
+struct TypeArgs {
+    text: String,
+    #[serde(flatten)]
+    target: Target,
+    hold_ms: Option<u64>,
+    delay_ms: Option<u64>,
+}
+
+#[derive(Deserialize)]
+struct MouseMoveArgs {
+    x: i32,
+    y: i32,
+    #[serde(flatten)]
+    target: Target,
+}
+
+#[derive(Deserialize)]
+struct ClickArgs {
+    x: i32,
+    y: i32,
+    #[serde(default)]
+    button: MouseButton,
+    double: Option<bool>,
+    hold_ms: Option<u64>,
+    #[serde(flatten)]
+    target: Target,
+}
+
+#[derive(Deserialize)]
+struct DragArgs {
+    x1: i32,
+    y1: i32,
+    x2: i32,
+    y2: i32,
+    #[serde(default)]
+    button: MouseButton,
+    steps: Option<u32>,
+    duration_ms: Option<u64>,
+    #[serde(flatten)]
+    target: Target,
+}
+
+#[derive(Deserialize)]
+struct ScrollArgs {
+    delta: i32,
+    horizontal: Option<bool>,
+    x: Option<i32>,
+    y: Option<i32>,
+    #[serde(flatten)]
+    target: Target,
+}
+
+#[derive(Deserialize)]
+struct KillArgs {
+    pid: Option<u32>,
+    process: Option<String>,
+}
+
+#[derive(Deserialize, Default, Clone, Copy)]
+#[serde(rename_all = "lowercase")]
+enum PreviewArg {
+    Show,
+    Hide,
+    Toggle,
+    #[default]
+    Status,
+}
+
+#[derive(Deserialize)]
+struct PreviewArgs {
+    #[serde(default)]
+    action: PreviewArg,
+}
+
+#[derive(Deserialize)]
+struct ShutdownArgs {
+    keep_session: Option<bool>,
+}
+
+// ---------------------------------------------------------------------------
+// Handlers
+// ---------------------------------------------------------------------------
+
+fn status(args: Value, ctx: &Ctx) -> Result<Value> {
+    parse::<NoArgs>(args)?;
+    let sys = query_system_status();
+    let preview = control_preview(PreviewAction::Status).ok();
+    let agent = match send_request_with_timeout(
+        ctx.default_port,
+        &AgentRequest::Status,
+        Duration::from_millis(500),
+    ) {
+        Ok(AgentResponse::Ok { data }) => Some(data),
+        _ => None,
+    };
+    Ok(text_result(json!({
+        "host": sys,
+        "host_window": preview,
+        "agent": agent,
+    })))
+}
+
+fn doctor(args: Value, ctx: &Ctx) -> Result<Value> {
+    parse::<NoArgs>(args)?;
+    Ok(text_result(json!(crate::doctor::run_doctor(
+        ctx.default_port
+    ))))
+}
+
+fn profiles(args: Value, _ctx: &Ctx) -> Result<Value> {
+    parse::<NoArgs>(args)?;
+    Ok(text_result(json!(list_profiles())))
+}
+
+fn up(args: Value, ctx: &Ctx) -> Result<Value> {
+    let a: UpArgs = parse(args)?;
+    let prof = load_optional_profile(a.profile.as_deref())?;
+    let port = prof
+        .as_ref()
+        .map(|p| p.effective_port(ctx.default_port))
+        .unwrap_or(ctx.default_port);
+    let width = a
+        .width
+        .or_else(|| prof.as_ref().map(|p| p.session.width))
+        .unwrap_or(1280);
+    let height = a
+        .height
+        .or_else(|| prof.as_ref().map(|p| p.session.height))
+        .unwrap_or(720);
+    let background = if a.visible.unwrap_or(false) {
+        false
+    } else {
+        prof.as_ref().map(|p| p.session.background).unwrap_or(true)
+    };
+    let audio = a.audio.unwrap_or(false) || prof.as_ref().map(|p| p.session.audio).unwrap_or(false);
+    let clipboard =
+        a.clipboard.unwrap_or(false) || prof.as_ref().map(|p| p.session.clipboard).unwrap_or(false);
+    let res = ensure_session_up(
+        port,
+        width,
+        height,
+        background,
+        audio,
+        clipboard,
+        a.wait_ms.unwrap_or(25_000),
+    )?;
+    Ok(text_result(res))
+}
+
+fn run(args: Value, ctx: &Ctx) -> Result<Value> {
+    let a: RunArgs = parse(args)?;
+    let (prof_path, prof) = load_profile(&a.profile)?;
+    let port = prof.effective_port(ctx.default_port);
+
+    let up_res = if a.up.unwrap_or(true) {
+        Some(ensure_session_up(
+            port,
+            prof.session.width,
+            prof.session.height,
+            prof.session.background,
+            prof.session.audio,
+            prof.session.clipboard,
+            25_000,
+        )?)
+    } else {
+        None
+    };
+
+    let stopped = if a.restart.unwrap_or(false) {
+        let s = stop_profile_processes(port, &prof);
+        std::thread::sleep(Duration::from_millis(500));
+        Some(s)
+    } else {
+        None
+    };
+
+    let force_deploy = a.force_deploy.unwrap_or(false);
+    let deploy_report = if a.deploy.unwrap_or(false) || force_deploy {
+        Some(run_deploy(&prof, force_deploy, false)?)
+    } else {
+        None
+    };
+
+    let hide_rdp = !a.no_hide_rdp.unwrap_or(false) && prof.app.hide_rdp;
+    let launch_data = unwrap_agent(send_request(
+        port,
+        &AgentRequest::Launch {
+            exe: prof.app.launch_exe.clone(),
+            args: prof.app.args.clone(),
+            working_dir: prof.app.working_dir.clone(),
+            wait_process: prof.app.target_process.clone(),
+            timeout_ms: prof.app.wait_timeout_ms,
+            run_as_invoker: prof.app.run_as_invoker,
+            hide_rdp,
+        },
+    )?)?;
+
+    Ok(text_result(json!({
+        "profile": prof.app.name,
+        "profile_path": prof_path.display().to_string(),
+        "up": up_res,
+        "stopped": stopped,
+        "deploy": deploy_report,
+        "launch": launch_data,
+    })))
+}
+
+fn stop(args: Value, ctx: &Ctx) -> Result<Value> {
+    let a: ProfileArgs = parse(args)?;
+    let (_, prof) = load_profile(&a.profile)?;
+    let port = prof.effective_port(ctx.default_port);
+    let stopped = stop_profile_processes(port, &prof);
+    Ok(text_result(json!({
+        "profile": prof.app.name,
+        "results": stopped,
+    })))
+}
+
+fn deploy(args: Value, _ctx: &Ctx) -> Result<Value> {
+    let a: DeployArgs = parse(args)?;
+    let (_, prof) = load_profile(&a.profile)?;
+    let report = run_deploy(&prof, a.force.unwrap_or(false), a.dry_run.unwrap_or(false))?;
+    Ok(text_result(serde_json::to_value(report)?))
+}
+
+fn logs(args: Value, _ctx: &Ctx) -> Result<Value> {
+    let a: LogsArgs = parse(args)?;
+    let (_, prof) = load_profile(&a.profile)?;
+    let logs = read_profile_logs(&prof, a.tail.unwrap_or(80), a.file.as_deref());
+    Ok(text_result(json!({
+        "profile": prof.app.name,
+        "files": logs,
+    })))
+}
+
+fn launch(args: Value, ctx: &Ctx) -> Result<Value> {
+    let a: LaunchArgs = parse(args)?;
+    agent(
+        ctx.default_port,
+        AgentRequest::Launch {
+            exe: a.exe,
+            args: a.args,
+            working_dir: a.cwd,
+            wait_process: a.wait_process,
+            timeout_ms: a.timeout_ms.unwrap_or(30_000),
+            run_as_invoker: a.run_as_invoker.unwrap_or(false),
+            hide_rdp: a.hide_rdp.unwrap_or(true),
+        },
+    )
+}
+
+fn exec(args: Value, ctx: &Ctx) -> Result<Value> {
+    let a: ExecArgs = parse(args)?;
+    agent(
+        ctx.default_port,
+        AgentRequest::Exec {
+            command: a.command,
+            shell: a.shell,
+            working_dir: a.cwd,
+            timeout_ms: a.timeout_ms.unwrap_or(30_000),
+        },
+    )
+}
+
+fn windows(args: Value, ctx: &Ctx) -> Result<Value> {
+    let a: WindowsArgs = parse(args)?;
+    agent(
+        ctx.default_port,
+        AgentRequest::Windows {
+            only_visible: !a.all.unwrap_or(false),
+        },
+    )
+}
+
+fn focus(args: Value, ctx: &Ctx) -> Result<Value> {
+    let a: TargetArgs = parse(args)?;
+    let t = a.target.resolve(ctx)?;
+    agent(
+        t.port,
+        AgentRequest::Focus {
+            hwnd: t.hwnd,
+            process_name: t.process,
+            title_contains: t.title,
+        },
+    )
+}
+
+fn wait_window(args: Value, ctx: &Ctx) -> Result<Value> {
+    let a: WaitWindowArgs = parse(args)?;
+    let t = a.target.resolve(ctx)?;
+    agent(
+        t.port,
+        AgentRequest::WaitWindow {
+            process_name: t.process,
+            title_contains: t.title,
+            gone: a.gone.unwrap_or(false),
+            timeout_ms: a.timeout_ms.unwrap_or(15_000),
+        },
+    )
+}
+
+fn process_status(args: Value, ctx: &Ctx) -> Result<Value> {
+    let a: ProcessStatusArgs = parse(args)?;
+    let t = a.target.resolve(ctx)?;
+    agent(
+        t.port,
+        AgentRequest::ProcessStatus {
+            pid: a.pid,
+            process_name: t.process,
+        },
+    )
+}
+
+fn default_frame_path() -> String {
+    let dir = std::env::temp_dir().join("vink").join("mcp_frames");
+    let _ = std::fs::create_dir_all(&dir);
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    dir.join(format!("frame_{ts}.png"))
+        .to_string_lossy()
+        .into_owned()
+}
+
+fn screenshot(args: Value, ctx: &Ctx) -> Result<Value> {
+    let a: ScreenshotArgs = parse(args)?;
+    let t = a.target.resolve(ctx)?;
+    let max_width = a
+        .max_width
+        .or_else(|| t.profile.as_ref().and_then(|p| p.capture.max_width))
+        .or(Some(1024));
+    let out_path = a.out_path.unwrap_or_else(default_frame_path);
+
+    let data = unwrap_agent(send_request(
+        t.port,
+        &AgentRequest::Screenshot {
+            out_path: out_path.clone(),
+            hwnd: t.hwnd,
+            process_name: t.process,
+            title_contains: t.title,
+            client_area: t.client_area,
+            max_width,
+            method: a.method,
+        },
+    )?)?;
+
+    let png_bytes = std::fs::read(&out_path)
+        .with_context(|| format!("Failed reading captured screenshot at {out_path}"))?;
+
+    Ok(json!({
+        "content": [
+            {
+                "type": "image",
+                "data": base64_encode(&png_bytes),
+                "mimeType": "image/png",
+            },
+            {
+                "type": "text",
+                "text": serde_json::to_string_pretty(&data).unwrap_or_default(),
+            }
+        ],
+        "isError": false,
+    }))
+}
+
+fn key(args: Value, ctx: &Ctx) -> Result<Value> {
+    let a: KeyArgs = parse(args)?;
+    if a.keys.is_empty() {
+        bail!("'keys' array must contain at least one key name");
+    }
+    let t = a.target.resolve(ctx)?;
+    agent(
+        t.port,
+        AgentRequest::Key {
+            keys: a.keys,
+            hold_ms: a.hold_ms.unwrap_or(80),
+            delay_ms: a.delay_ms.unwrap_or(80),
+            focus_process: t.process,
+        },
+    )
+}
+
+fn type_text(args: Value, ctx: &Ctx) -> Result<Value> {
+    let a: TypeArgs = parse(args)?;
+    let t = a.target.resolve(ctx)?;
+    agent(
+        t.port,
+        AgentRequest::TypeText {
+            text: a.text,
+            hold_ms: a.hold_ms.unwrap_or(20),
+            delay_ms: a.delay_ms.unwrap_or(25),
+            focus_process: t.process,
+        },
+    )
+}
+
+fn mouse_move(args: Value, ctx: &Ctx) -> Result<Value> {
+    let a: MouseMoveArgs = parse(args)?;
+    let t = a.target.resolve(ctx)?;
+    agent(
+        t.port,
+        AgentRequest::MouseMove {
+            x: a.x,
+            y: a.y,
+            relative_to_process: t.process,
+            relative_to_hwnd: t.hwnd,
+            client_area: t.client_area,
+        },
+    )
+}
+
+fn click(args: Value, ctx: &Ctx) -> Result<Value> {
+    let a: ClickArgs = parse(args)?;
+    let t = a.target.resolve(ctx)?;
+    agent(
+        t.port,
+        AgentRequest::Click {
+            x: a.x,
+            y: a.y,
+            button: a.button,
+            double: a.double.unwrap_or(false),
+            relative_to_process: t.process,
+            relative_to_hwnd: t.hwnd,
+            client_area: t.client_area,
+            hold_ms: a.hold_ms.unwrap_or(60),
+        },
+    )
+}
+
+fn drag(args: Value, ctx: &Ctx) -> Result<Value> {
+    let a: DragArgs = parse(args)?;
+    let t = a.target.resolve(ctx)?;
+    agent(
+        t.port,
+        AgentRequest::Drag {
+            x1: a.x1,
+            y1: a.y1,
+            x2: a.x2,
+            y2: a.y2,
+            button: a.button,
+            steps: a.steps.unwrap_or(15),
+            duration_ms: a.duration_ms.unwrap_or(250),
+            relative_to_process: t.process,
+            relative_to_hwnd: t.hwnd,
+            client_area: t.client_area,
+        },
+    )
+}
+
+fn scroll(args: Value, ctx: &Ctx) -> Result<Value> {
+    let a: ScrollArgs = parse(args)?;
+    let t = a.target.resolve(ctx)?;
+    agent(
+        t.port,
+        AgentRequest::Scroll {
+            delta: a.delta,
+            horizontal: a.horizontal.unwrap_or(false),
+            x: a.x,
+            y: a.y,
+            relative_to_process: t.process,
+            relative_to_hwnd: t.hwnd,
+            client_area: t.client_area,
+        },
+    )
+}
+
+fn kill(args: Value, ctx: &Ctx) -> Result<Value> {
+    let a: KillArgs = parse(args)?;
+    agent(
+        ctx.default_port,
+        AgentRequest::Kill {
+            pid: a.pid,
+            process_name: a.process,
+        },
+    )
+}
+
+fn preview(args: Value, _ctx: &Ctx) -> Result<Value> {
+    let a: PreviewArgs = parse(args)?;
+    let action = match a.action {
+        PreviewArg::Show => PreviewAction::Show,
+        PreviewArg::Hide => PreviewAction::Hide,
+        PreviewArg::Toggle => PreviewAction::Toggle,
+        PreviewArg::Status => PreviewAction::Status,
+    };
+    Ok(text_result(control_preview(action)?))
+}
+
+fn shutdown(args: Value, ctx: &Ctx) -> Result<Value> {
+    let a: ShutdownArgs = parse(args)?;
+    Ok(text_result(shutdown_session(
+        ctx.default_port,
+        a.keep_session.unwrap_or(false),
+    )))
+}
+
+// ---------------------------------------------------------------------------
+// Registry
+// ---------------------------------------------------------------------------
+
+macro_rules! tool {
+    ($name:literal, $args:ty, $handler:path, $desc:literal, [$($req:literal),*], $props:tt) => {
+        Tool {
+            name: $name,
+            description: $desc,
+            properties: || json!($props),
+            required: &[$($req),*],
+            handler: $handler,
+            check: check::<$args>,
+        }
+    };
+}
+
+pub static TOOLS: &[Tool] = &[
+    tool!(
+        "vink_status",
+        NoArgs,
+        status,
+        "Inspect Windows Child Session status, RDP GPU policies, DXGI GPU adapters, host preview state, and live vink-agent status.",
+        [],
+        {}
+    ),
+    tool!(
+        "vink_doctor",
+        NoArgs,
+        doctor,
+        "Diagnose the vink installation: Windows edition, Child Session setup, GPU policy, autostart, credentials, profiles and the agent. Returns each check with a fix command.",
+        [],
+        {}
+    ),
+    tool!(
+        "vink_profiles",
+        NoArgs,
+        profiles,
+        "List available application/game profiles (profiles/*.toml) such as fl27 and notepad.",
+        [],
+        {}
+    ),
+    tool!(
+        "vink_up",
+        UpArgs,
+        up,
+        "Ensure the isolated Windows Child Session (in the system tray, invisible by default) and vink-agent are up and ready.",
+        [],
+        {
+            "profile": { "type": "string", "description": "Optional profile name (e.g. 'fl27') or path to .toml" },
+            "width": { "type": "integer", "description": "Virtual desktop width (default 1280)" },
+            "height": { "type": "integer", "description": "Virtual desktop height (default 720)" },
+            "visible": { "type": "boolean", "description": "Show preview window immediately instead of starting hidden in tray" },
+            "audio": { "type": "boolean", "description": "Redirect Child Session audio to host speakers" },
+            "clipboard": { "type": "boolean", "description": "Share clipboard between host and Child Session" },
+            "wait_ms": { "type": "integer", "description": "Max ms to wait for vink-agent (default 25000)" }
+        }
+    ),
+    tool!(
+        "vink_run",
+        RunArgs,
+        run,
+        "Launch an application or game defined by a vink profile (optionally bringing up the session, deploying mod files, or restarting first).",
+        ["profile"],
+        {
+            "profile": { "type": "string", "description": "Profile name (e.g. 'fl27') or path to .toml" },
+            "up": { "type": "boolean", "description": "Automatically run vink_up if vink-agent is not running yet (default true)" },
+            "deploy": { "type": "boolean", "description": "Run the profile [[deploy]] steps (file copies and host commands such as build/install scripts) before launching; a failing command aborts the launch" },
+            "force_deploy": { "type": "boolean", "description": "Like deploy, but copy files even if unchanged" },
+            "restart": { "type": "boolean", "description": "Stop existing profile processes before launching" },
+            "no_hide_rdp": { "type": "boolean", "description": "Disable vink_shim.dll SM_REMOTESESSION shim" }
+        }
+    ),
+    tool!(
+        "vink_stop",
+        ProfileArgs,
+        stop,
+        "Stop all processes defined in a profile (e.g. FL_2027.exe and sider.exe) inside the Child Session without closing the Child Session.",
+        ["profile"],
+        {
+            "profile": { "type": "string", "description": "Profile name (e.g. 'fl27') or path to .toml" }
+        }
+    ),
+    tool!(
+        "vink_deploy",
+        DeployArgs,
+        deploy,
+        "Run a profile's [[deploy]] steps in order on the host: copy changed files (from/to) and run commands (run), e.g. a build or install script. Stops at the first failing command and returns its output tail. Use vink_stop first if the app locks the files.",
+        ["profile"],
+        {
+            "profile": { "type": "string", "description": "Profile name or path to .toml" },
+            "force": { "type": "boolean", "description": "Overwrite unchanged files" },
+            "dry_run": { "type": "boolean", "description": "Preview what would be copied or run without changing anything" }
+        }
+    ),
+    tool!(
+        "vink_logs",
+        LogsArgs,
+        logs,
+        "Read the trailing lines of log files configured in a profile's [logs] section (e.g. sider.log).",
+        ["profile"],
+        {
+            "profile": { "type": "string", "description": "Profile name (e.g. 'fl27') or path to .toml" },
+            "tail": { "type": "integer", "description": "Number of trailing lines per file (default 80)" },
+            "file": { "type": "string", "description": "Optional substring filter for log file paths" }
+        }
+    ),
+    tool!(
+        "vink_launch",
+        LaunchArgs,
+        launch,
+        "Launch any executable directly inside the isolated Child Session (with hide_rdp shim enabled by default).",
+        ["exe"],
+        {
+            "exe": { "type": "string", "description": "Absolute path to the executable" },
+            "args": { "type": "array", "items": { "type": "string" } },
+            "cwd": { "type": "string", "description": "Optional working directory" },
+            "wait_process": { "type": "string", "description": "Optional process name to wait for (e.g. FL_2027.exe)" },
+            "timeout_ms": { "type": "integer", "description": "Wait timeout in ms (default 30000)" },
+            "run_as_invoker": { "type": "boolean" },
+            "hide_rdp": { "type": "boolean", "description": "Inject vink_shim.dll to hide SM_REMOTESESSION (default true)" }
+        }
+    ),
+    tool!(
+        "vink_exec",
+        ExecArgs,
+        exec,
+        "Run a hidden shell command (no console window) inside the Child Session and return stdout, stderr, and exit_code.",
+        ["command"],
+        {
+            "command": { "type": "string", "description": "Command to execute" },
+            "shell": { "type": "string", "enum": ["auto", "pwsh", "powershell", "cmd"], "description": "Shell to use (default 'auto': pwsh v7+ or powershell v5)" },
+            "cwd": { "type": "string" },
+            "timeout_ms": { "type": "integer", "description": "Timeout in ms (default 30000)" }
+        }
+    ),
+    tool!(
+        "vink_windows",
+        WindowsArgs,
+        windows,
+        "List active windows inside the Child Session with HWND, PID, process_name, title, outer rect, and client-area rect.",
+        [],
+        {
+            "all": { "type": "boolean", "description": "Include hidden/untitled windows (default false)" }
+        }
+    ),
+    tool!(
+        "vink_focus",
+        TargetArgs,
+        focus,
+        "Focus a window inside the Child Session without affecting the user's main desktop.",
+        [],
+        {
+            "profile": { "type": "string" },
+            "process": { "type": "string" },
+            "title": { "type": "string" },
+            "hwnd": { "type": "integer" }
+        }
+    ),
+    tool!(
+        "vink_wait_window",
+        WaitWindowArgs,
+        wait_window,
+        "Wait for a window to appear (or disappear when gone=true) inside the Child Session.",
+        [],
+        {
+            "profile": { "type": "string" },
+            "process": { "type": "string" },
+            "title": { "type": "string" },
+            "gone": { "type": "boolean" },
+            "timeout_ms": { "type": "integer", "description": "Timeout in ms (default 15000)" }
+        }
+    ),
+    tool!(
+        "vink_process_status",
+        ProcessStatusArgs,
+        process_status,
+        "Check if a process is still running inside the Child Session or retrieve its exit_code if it exited/crashed.",
+        [],
+        {
+            "profile": { "type": "string" },
+            "pid": { "type": "integer" },
+            "process": { "type": "string" }
+        }
+    ),
+    tool!(
+        "vink_screenshot",
+        ScreenshotArgs,
+        screenshot,
+        "Capture a PNG screenshot of the Child Session desktop or a specific window/profile and return the image inline plus metadata.",
+        [],
+        {
+            "profile": { "type": "string", "description": "Optional profile name (applies target_process, client_area, max_width)" },
+            "process": { "type": "string", "description": "Process name to capture (e.g. FL_2027.exe)" },
+            "title": { "type": "string" },
+            "hwnd": { "type": "integer" },
+            "client_area": { "type": "boolean", "description": "Crop to window client area (excludes Windows titlebar)" },
+            "max_width": { "type": "integer", "description": "Downscale width in pixels (default 1024 if omitted and not set by profile)" },
+            "out_path": { "type": "string", "description": "Optional file path to save the PNG" },
+            "method": { "type": "string", "enum": ["auto", "dxgi", "print_window", "gdi"] }
+        }
+    ),
+    tool!(
+        "vink_key",
+        KeyArgs,
+        key,
+        "Send hardware scancode key presses or combos (e.g. ['Down', 'Down', 'Return'] or ['Alt+Return']) to the Child Session. Game-compatible.",
+        ["keys"],
+        {
+            "keys": { "type": "array", "items": { "type": "string" }, "description": "Sequence of key names/combos (Return, Escape, Up, Down, Left, Right, Space, F1-F12, A-Z, 0-9, Alt+Return, 0x1C)" },
+            "profile": { "type": "string" },
+            "process": { "type": "string", "description": "Optional process to focus before sending keys" },
+            "hold_ms": { "type": "integer", "description": "Key hold duration in ms (default 80; games need ~60-100ms)" },
+            "delay_ms": { "type": "integer", "description": "Delay between keys in ms (default 80)" }
+        }
+    ),
+    tool!(
+        "vink_type",
+        TypeArgs,
+        type_text,
+        "Type Unicode text into the Child Session (for forms, search boxes, terminals).",
+        ["text"],
+        {
+            "text": { "type": "string" },
+            "profile": { "type": "string" },
+            "process": { "type": "string" },
+            "hold_ms": { "type": "integer" },
+            "delay_ms": { "type": "integer" }
+        }
+    ),
+    tool!(
+        "vink_mouse_move",
+        MouseMoveArgs,
+        mouse_move,
+        "Move the mouse cursor inside the Child Session without clicking (useful for UI hovers).",
+        ["x", "y"],
+        {
+            "x": { "type": "integer" },
+            "y": { "type": "integer" },
+            "profile": { "type": "string" },
+            "process": { "type": "string" },
+            "hwnd": { "type": "integer" },
+            "client_area": { "type": "boolean" }
+        }
+    ),
+    tool!(
+        "vink_click",
+        ClickArgs,
+        click,
+        "Click inside the Child Session (optionally relative to a window/profile client area).",
+        ["x", "y"],
+        {
+            "x": { "type": "integer" },
+            "y": { "type": "integer" },
+            "button": { "type": "string", "enum": ["left", "right", "middle"] },
+            "double": { "type": "boolean" },
+            "profile": { "type": "string" },
+            "process": { "type": "string" },
+            "hwnd": { "type": "integer" },
+            "client_area": { "type": "boolean" },
+            "hold_ms": { "type": "integer" }
+        }
+    ),
+    tool!(
+        "vink_drag",
+        DragArgs,
+        drag,
+        "Smoothly drag the mouse from (x1, y1) to (x2, y2) inside the Child Session.",
+        ["x1", "y1", "x2", "y2"],
+        {
+            "x1": { "type": "integer" },
+            "y1": { "type": "integer" },
+            "x2": { "type": "integer" },
+            "y2": { "type": "integer" },
+            "button": { "type": "string", "enum": ["left", "right", "middle"] },
+            "steps": { "type": "integer" },
+            "duration_ms": { "type": "integer" },
+            "profile": { "type": "string" },
+            "process": { "type": "string" },
+            "hwnd": { "type": "integer" },
+            "client_area": { "type": "boolean" }
+        }
+    ),
+    tool!(
+        "vink_scroll",
+        ScrollArgs,
+        scroll,
+        "Scroll the mouse wheel inside the Child Session (positive = up/right, negative = down/left).",
+        ["delta"],
+        {
+            "delta": { "type": "integer" },
+            "horizontal": { "type": "boolean" },
+            "x": { "type": "integer" },
+            "y": { "type": "integer" },
+            "profile": { "type": "string" },
+            "process": { "type": "string" },
+            "hwnd": { "type": "integer" },
+            "client_area": { "type": "boolean" }
+        }
+    ),
+    tool!(
+        "vink_kill",
+        KillArgs,
+        kill,
+        "Terminate a process inside the Child Session by pid or process name.",
+        [],
+        {
+            "pid": { "type": "integer" },
+            "process": { "type": "string" }
+        }
+    ),
+    tool!(
+        "vink_preview",
+        PreviewArgs,
+        preview,
+        "Show, hide to system tray, toggle, or check status of the `vink host` preview window.",
+        ["action"],
+        {
+            "action": { "type": "string", "enum": ["show", "hide", "toggle", "status"] }
+        }
+    ),
+    tool!(
+        "vink_shutdown",
+        ShutdownArgs,
+        shutdown,
+        "Stop vink-agent, close vink host, and log off the Child Session cleanly (frees RAM/VRAM/file locks).",
+        [],
+        {
+            "keep_session": { "type": "boolean", "description": "If true, only stop vink-agent without closing host or logging off" }
+        }
+    ),
+];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A value of the schema's declared type (first enum entry when present).
+    fn sample(prop: &Value) -> Value {
+        if let Some(first) = prop.get("enum").and_then(|e| e.get(0)) {
+            return first.clone();
+        }
+        match prop["type"].as_str().unwrap() {
+            "string" => json!("x"),
+            "integer" => json!(1),
+            "boolean" => json!(true),
+            "array" => json!(["x"]),
+            other => panic!("unexpected schema type {other}"),
+        }
+    }
+
+    /// A value of the wrong type for the property.
+    fn wrong(prop: &Value) -> Value {
+        match prop["type"].as_str().unwrap() {
+            "string" | "array" => json!(7),
+            _ => json!("not-a-number-or-bool"),
+        }
+    }
+
+    fn props(tool: &Tool) -> serde_json::Map<String, Value> {
+        (tool.properties)().as_object().unwrap().clone()
+    }
+
+    #[test]
+    fn tool_names_are_unique_and_prefixed() {
+        let mut names: Vec<_> = TOOLS.iter().map(|t| t.name).collect();
+        assert!(names.iter().all(|n| n.starts_with("vink_")));
+        let len = names.len();
+        names.sort();
+        names.dedup();
+        assert_eq!(names.len(), len);
+    }
+
+    #[test]
+    fn required_fields_are_declared_properties() {
+        for tool in TOOLS {
+            let props = props(tool);
+            for req in tool.required {
+                assert!(props.contains_key(*req), "{}: {req}", tool.name);
+            }
+        }
+    }
+
+    #[test]
+    fn every_schema_accepts_full_and_minimal_arguments() {
+        for tool in TOOLS {
+            let props = props(tool);
+            let full: serde_json::Map<_, _> =
+                props.iter().map(|(k, p)| (k.clone(), sample(p))).collect();
+            (tool.check)(Value::Object(full))
+                .unwrap_or_else(|e| panic!("{} full args: {e:#}", tool.name));
+
+            let minimal: serde_json::Map<_, _> = tool
+                .required
+                .iter()
+                .map(|k| (k.to_string(), sample(&props[*k])))
+                .collect();
+            (tool.check)(Value::Object(minimal))
+                .unwrap_or_else(|e| panic!("{} minimal args: {e:#}", tool.name));
+        }
+    }
+
+    #[test]
+    fn every_schema_property_is_read_by_the_args_type() {
+        // A field the args struct doesn't know is ignored, so a wrong-typed
+        // value would slip through. Rejection proves the struct reads it.
+        for tool in TOOLS {
+            let props = props(tool);
+            for (name, prop) in &props {
+                let mut args: serde_json::Map<_, _> = tool
+                    .required
+                    .iter()
+                    .map(|k| (k.to_string(), sample(&props[*k])))
+                    .collect();
+                args.insert(name.clone(), wrong(prop));
+                assert!(
+                    (tool.check)(Value::Object(args)).is_err(),
+                    "{}: property '{name}' is not read by its args type",
+                    tool.name
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn missing_required_fields_are_rejected() {
+        for tool in TOOLS.iter().filter(|t| !t.required.is_empty()) {
+            // vink_preview's action has a default; it is required in the
+            // schema only to guide clients.
+            if tool.name == "vink_preview" {
+                continue;
+            }
+            assert!((tool.check)(json!({})).is_err(), "{}", tool.name);
+        }
+    }
+
+    #[test]
+    fn unknown_tool_is_an_error() {
+        let err = call("vink_nope", json!({}), 47291).unwrap_err();
+        assert!(format!("{err}").contains("Unknown MCP tool"));
+    }
+
+    #[test]
+    fn null_arguments_are_treated_as_empty() {
+        assert!(check::<WindowsArgs>(Value::Null).is_ok());
+    }
+}
