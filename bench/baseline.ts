@@ -166,11 +166,28 @@ async function notepad(vink: Vink) {
   const controls = (tree?.nodes ?? []).filter(
     (n: any) => n.depth > 0 && n.name && n.width > 0 && n.height > 0 && n.enabled,
   );
-  const misses = controls.filter((n: any) => {
-    const x = n.center_x / scale;
-    const y = n.center_y / scale;
-    return x < n.x || x >= n.x + n.width || y < n.y || y >= n.y + n.height;
-  });
+  const outside = (n: any, x: number, y: number) => x < n.x || x >= n.x + n.width || y < n.y || y >= n.y + n.height;
+  const misses = controls.filter((n: any) => outside(n, n.center_x / scale, n.center_y / scale));
+
+  // The same clicks with coord_space "image": vink maps the image pixel the
+  // agent read back to the window, using the scale the screenshot reports.
+  const scaled = await vink.call("vink_screenshot", target);
+  const coords = (scaled.data as any)?.coordinates;
+  let imageSpace: Record<string, unknown> = { skipped: "no coordinates block in vink_screenshot (vink older than E1.11)" };
+  if (coords?.scale) {
+    const [sx, sy] = coords.scale as [number, number];
+    const map = (v: number, s: number) => Math.round((v + 0.5) * s - 0.5);
+    const missed = controls.filter((n: any) => {
+      const ix = Math.round(n.center_x / sx);
+      const iy = Math.round(n.center_y / sy);
+      return outside(n, map(ix, sx), map(iy, sy));
+    });
+    imageSpace = {
+      controls_missed: missed.length,
+      click_miss_rate: controls.length ? Math.round((missed.length / controls.length) * 1000) / 1000 : null,
+      missed: missed.map((n: any) => `${n.type}:${n.name}`),
+    };
+  }
 
   await vink.call("vink_key", { ...target, keys: ["Ctrl+A", "Delete"] });
   await vink.call("vink_kill", { process: "notepad.exe" });
@@ -189,6 +206,7 @@ async function notepad(vink: Vink) {
       controls_missed: misses.length,
       click_miss_rate: controls.length ? Math.round((misses.length / controls.length) * 1000) / 1000 : null,
       missed: misses.map((n: any) => `${n.type}:${n.name}`),
+      with_coord_space_image: imageSpace,
     },
   };
 }
@@ -263,9 +281,46 @@ async function dx11(vink: Vink) {
     const got = t?.click ?? null;
     errors.push({ sent: [x, y], got, dx: got ? got[0] - x : null, dy: got ? got[1] - y : null });
   }
+  // Clicks at points read off a downscaled screenshot (what an agent sees).
+  // With coord_space "image" vink maps them to the window; the app reports
+  // where they landed. A miss is more than 1 px from the mapped point.
+  const imageClicks: Record<string, unknown> = {};
+  const shot = await vink.call("vink_screenshot", target);
+  const coords = (shot.data as any)?.coordinates;
+  if (coords?.scale) {
+    const [sx, sy] = coords.scale as [number, number];
+    const [iw, ih] = coords.image_size as [number, number];
+    const imagePoints: [number, number][] = [
+      [Math.round(iw * 0.1), Math.round(ih * 0.1)],
+      [Math.round(iw * 0.5), Math.round(ih * 0.5)],
+      [Math.round(iw * 0.75), Math.round(ih * 0.25)],
+      [Math.round(iw * 0.9), Math.round(ih * 0.9)],
+      [Math.round(iw * 0.3), Math.round(ih * 0.8)],
+    ];
+    for (const space of ["window", "image"]) {
+      let misses = 0;
+      const worst: number[] = [];
+      for (const [x, y] of imagePoints) {
+        const before = (await spinTitle(vink))?.inputs ?? 0;
+        await vink.call("vink_click", { ...target, x, y, ...(space === "image" ? { coord_space: "image" } : {}) });
+        await untilTitle(vink, performance.now(), (t) => t.inputs > before);
+        const got = (await spinTitle(vink))?.click;
+        const want = [Math.round((x + 0.5) * sx - 0.5), Math.round((y + 0.5) * sy - 0.5)];
+        const err = got ? Math.max(Math.abs(got[0] - want[0]), Math.abs(got[1] - want[1])) : Infinity;
+        worst.push(err);
+        if (err > 1) misses++;
+      }
+      imageClicks[space] = { points: imagePoints.length, misses, max_error_px: Math.max(...worst) };
+    }
+    imageClicks.scale = coords.scale;
+  } else {
+    imageClicks.skipped = "vink_screenshot returned no coordinates block (vink older than the coord_space fix)";
+  }
+
   const fps = (await spinTitle(vink))?.fps ?? null;
   await vink.call("vink_kill", { process: "dx11-spin.exe" }).catch(() => undefined);
   return {
+    clicks_from_downscaled_screenshot: imageClicks,
     launch_call_ms: Math.round(launch),
     fps_reported_by_app: fps,
     capture: [native, scaled, dxgi],
