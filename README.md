@@ -10,7 +10,7 @@ vink is designed for testing software, games, and mods. It uses the host GPU thr
 
 - This alpha targets **Windows 11 Pro x64**. Initial setup requires administrator privileges. Hardware acceleration requires a WDDM-compatible graphics driver.
 - Windows 10 and other Windows editions are unverified. This alpha ships Windows x64 binaries only.
-- vink includes profiles for Notepad and **SP Football Life 2027**. Graphics and input compatibility vary by app. When you run two games at once, they share GPU capacity and VRAM.
+- vink includes profiles for Notepad and **SP Football Life 2027** (see the [profile gallery](profiles/README.md)). Graphics and input compatibility vary by app. When you run two games at once, they share GPU capacity and VRAM.
 
 Microsoft documents the APIs and graphics support vink uses. [Windows Child Sessions](https://learn.microsoft.com/en-us/windows/win32/api/wtsapi32/nf-wtsapi32-wtsenablechildsessions) · [GPU acceleration in RDS](https://learn.microsoft.com/en-us/windows-server/remote/remote-desktop-services/rds-supported-config#support-for-graphics-processing-unit-gpu-acceleration)
 
@@ -219,6 +219,8 @@ vink records nothing by default. `vink metrics enable` starts writing one line p
 - [Compatibility](COMPATIBILITY.md): Windows setups and apps that have been tried. Share yours with `vink doctor --report`.
 - [Architecture](docs/ARCHITECTURE.md): how the host, agent, CLI, MCP server and shim fit together.
 - [Security](SECURITY.md): what vink protects, what it does not, and how to report a vulnerability.
+- [Profile gallery](profiles/README.md): the bundled profiles, the profile format, and how to add yours.
+- [Contributing](CONTRIBUTING.md): how to report bugs, share profiles and send changes.
 
 ## Build from source
 
