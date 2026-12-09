@@ -1,0 +1,34 @@
+{
+  "version": "0.1.0-alpha.3",
+  "description": "Run and automate GPU-accelerated Windows apps and games in an isolated Child Session, for testing and AI agents.",
+  "homepage": "https://github.com/nivek-sh/vink",
+  "license": "Proprietary",
+  "notes": [
+    "Run `vink init` to finish the setup (one UAC prompt).",
+    "Update vink with `scoop update vink`, not `vink update`."
+  ],
+  "architecture": {
+    "64bit": {
+      "url": "https://github.com/nivek-sh/vink/releases/download/v0.1.0-alpha.3/vink-v0.1.0-alpha.3-windows-x64.zip",
+      "hash": "fd450848f3ebd2e5cb5eb60b399898ce1e0ad7338431c471df625876a6867459"
+    }
+  },
+  "bin": [
+    "vink.exe"
+  ],
+  "checkver": {
+    "url": "https://api.github.com/repos/nivek-sh/vink/releases",
+    "jsonpath": "$[0].tag_name",
+    "regex": "v([\\w.+-]+)"
+  },
+  "autoupdate": {
+    "architecture": {
+      "64bit": {
+        "url": "https://github.com/nivek-sh/vink/releases/download/v$version/vink-v$version-windows-x64.zip",
+        "hash": {
+          "url": "https://github.com/nivek-sh/vink/releases/download/v$version/SHA256SUMS.txt"
+        }
+      }
+    }
+  }
+}

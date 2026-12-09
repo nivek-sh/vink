@@ -340,6 +340,22 @@ pub fn cleanup_stale_update_files() {
 }
 
 /// True when running from a Cargo build directory (`<repo>\target\<profile>\vink.exe`).
+/// The package manager that owns an installation folder, with its update command.
+fn package_manager(exe_dir: &Path) -> Option<(&'static str, &'static str)> {
+    let parts: Vec<String> = exe_dir
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy().to_ascii_lowercase())
+        .collect();
+    let has = |a: &str, b: &str| parts.windows(2).any(|w| w[0] == a && w[1] == b);
+    if has("scoop", "apps") {
+        Some(("Scoop", "scoop update vink"))
+    } else if has("winget", "packages") {
+        Some(("winget", "winget upgrade nivek-sh.vink"))
+    } else {
+        None
+    }
+}
+
 fn is_dev_build(exe_dir: &Path) -> bool {
     let Some(target) = exe_dir.parent() else {
         return false;
@@ -431,6 +447,11 @@ pub fn run_update(opts: UpdateOptions) -> Result<serde_json::Value> {
         bail!(
             "This vink.exe is a development build in {}. Update it with `git pull` and `cargo build --release`, or install vink with install.ps1.",
             install_dir.display()
+        );
+    }
+    if let Some((manager, command)) = package_manager(&install_dir) {
+        bail!(
+            "This vink was installed with {manager}. Update it with `{command}` so {manager} keeps track of it."
         );
     }
 
@@ -644,5 +665,26 @@ mod signature_tests {
         verify_checksums_signature(sums, &sig, &key).unwrap();
         let err = verify_checksums_signature(b"evil  vink.zip\n", &sig, &key).unwrap_err();
         assert!(err.to_string().contains("does not match"), "{err:#}");
+    }
+}
+
+#[cfg(test)]
+mod package_manager_tests {
+    use super::*;
+
+    #[test]
+    fn detects_package_managed_installs() {
+        assert_eq!(
+            package_manager(Path::new(r"C:\Users\a\scoop\apps\vink\current")).map(|m| m.0),
+            Some("Scoop")
+        );
+        assert_eq!(
+            package_manager(Path::new(
+                r"C:\Users\a\AppData\Local\Microsoft\WinGet\Packages\nivek-sh.vink_Microsoft.Winget.Source_8wekyb3d8bbwe"
+            ))
+            .map(|m| m.0),
+            Some("winget")
+        );
+        assert!(package_manager(Path::new(r"C:\Users\a\AppData\Local\Programs\vink")).is_none());
     }
 }
