@@ -13,7 +13,9 @@ use windows::core::{HSTRING, w};
 
 use crate::autostart::{AutostartAction, AutostartOptions, handle_autostart};
 use crate::process::quote_win_arg;
-use crate::setup::{is_current_process_elevated, run_setup};
+use crate::setup::{
+    dwm_frame_interval_ms, init_frame_interval, is_current_process_elevated, run_setup,
+};
 
 #[derive(Debug, Clone, Default)]
 pub struct InitOptions {
@@ -23,6 +25,8 @@ pub struct InitOptions {
     pub allow_apps: Vec<String>,
     /// Skip saving credentials.
     pub no_auth: bool,
+    /// DWMFRAMEINTERVAL to set; see `setup::init_frame_interval`.
+    pub frame_interval_ms: Option<u32>,
 }
 
 /// Arguments for the elevated child (`vink init --as-admin ...`).
@@ -43,6 +47,10 @@ fn admin_args(port: u16, opts: &InitOptions) -> Vec<String> {
     for a in &opts.allow_apps {
         args.push("--allow-app".into());
         args.push(a.clone());
+    }
+    if let Some(ms) = opts.frame_interval_ms {
+        args.push("--frame-interval-ms".into());
+        args.push(ms.to_string());
     }
     args
 }
@@ -90,7 +98,11 @@ pub fn run_admin_phase(port: u16, opts: &InitOptions) -> Result<()> {
     }
     let result = (|| -> Result<()> {
         println!("==> Enabling Child Sessions and the GPU policy (vink setup)");
-        run_setup(None)?;
+        let interval = init_frame_interval(opts.frame_interval_ms, dwm_frame_interval_ms());
+        if let Some(ms) = interval {
+            println!("==> Setting the session frame interval to {ms} ms (DWMFRAMEINTERVAL)");
+        }
+        run_setup(interval)?;
         if opts.elevated {
             println!("==> Registering the elevated agent");
             handle_autostart(
@@ -162,6 +174,7 @@ mod tests {
             allow_profiles: vec!["fl27".into()],
             allow_apps: vec![r"C:\Games\My Game\start.exe".into()],
             no_auth: false,
+            frame_interval_ms: Some(8),
         };
         assert_eq!(
             admin_args(5, &opts),
@@ -174,8 +187,18 @@ mod tests {
                 "--allow-profile",
                 "fl27",
                 "--allow-app",
-                r"C:\Games\My Game\start.exe"
+                r"C:\Games\My Game\start.exe",
+                "--frame-interval-ms",
+                "8"
             ]
         );
+    }
+
+    #[test]
+    fn init_sets_60_fps_only_when_nothing_is_set() {
+        assert_eq!(init_frame_interval(None, None), Some(15));
+        assert_eq!(init_frame_interval(None, Some(8)), None);
+        assert_eq!(init_frame_interval(Some(8), Some(15)), Some(8));
+        assert_eq!(init_frame_interval(Some(0), None), None);
     }
 }

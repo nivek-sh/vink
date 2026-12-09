@@ -55,6 +55,9 @@ pub enum Commands {
         /// Do not ask for credentials
         #[arg(long)]
         no_auth: bool,
+        /// DWMFRAMEINTERVAL in ms. Default: 15 (about 60 FPS) when none is set; 0 keeps Windows' ~30 FPS
+        #[arg(long, value_name = "MS")]
+        frame_interval_ms: Option<u32>,
         /// Internal: run the administrator half inside the elevated process
         #[arg(long, hide = true)]
         as_admin: bool,

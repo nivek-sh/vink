@@ -13,8 +13,8 @@ use crate::autostart::{
 use crate::profile::{Profile, profile_search_dirs};
 use crate::protocol::{AgentRequest, AgentResponse, PROTOCOL_VERSION};
 use crate::setup::{
-    enumerate_gpu_adapters, is_child_sessions_enabled, rdp_gpu_policies, reboot_pending,
-    windows_version,
+    dwm_frame_interval_ms, enumerate_gpu_adapters, is_child_sessions_enabled, rdp_gpu_policies,
+    reboot_pending, windows_version,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -231,6 +231,29 @@ fn check_gpu_policy() -> Check {
             "The hardware GPU policy for remote sessions is not set; apps render in software",
         )
         .fix(Fix::admin("vink setup").then("Restart Windows.")),
+    }
+}
+
+fn check_frame_rate() -> Check {
+    frame_rate_check(dwm_frame_interval_ms())
+}
+
+fn frame_rate_check(interval_ms: Option<u32>) -> Check {
+    match interval_ms {
+        Some(ms) if ms > 0 => Check::new(
+            "frame_rate",
+            CheckStatus::Pass,
+            format!("Sessions render up to about {} FPS", 1000 / ms),
+        ),
+        _ => Check::new(
+            "frame_rate",
+            CheckStatus::Warn,
+            "Sessions are capped at about 30 FPS (DWMFRAMEINTERVAL is not set)",
+        )
+        .fix(
+            Fix::admin("vink setup --frame-interval-ms 15")
+                .note("Sessions started afterwards render up to about 60 FPS."),
+        ),
     }
 }
 
@@ -562,6 +585,7 @@ pub fn run_doctor(port: u16) -> Report {
         check_windows(),
         check_child_sessions(),
         check_gpu_policy(),
+        check_frame_rate(),
         check_reboot(),
         check_gpu(),
         check_credentials(),
@@ -699,6 +723,15 @@ mod tests {
         assert!(md.contains("Windows 11 Pro (build 1)"));
         assert!(md.contains("| credentials | ok |  |"));
         assert!(!md.contains("alice"), "{md}");
+    }
+
+    #[test]
+    fn unset_frame_interval_is_a_warning() {
+        assert_eq!(frame_rate_check(None).status, CheckStatus::Warn);
+        assert_eq!(frame_rate_check(Some(0)).status, CheckStatus::Warn);
+        let ok = frame_rate_check(Some(15));
+        assert_eq!(ok.status, CheckStatus::Pass);
+        assert!(ok.summary.contains("66"));
     }
 
     #[test]
