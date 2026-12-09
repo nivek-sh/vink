@@ -172,3 +172,18 @@ Medido directamente contra el pipe del agente estándar de desarrollo (sin arran
   - Un id desconocido también devuelve `stale_frame`.
   - Un punto fuera de la imagen da error.
   - `vink key --frame` enfoca la ventana del frame antes de enviar.
+
+### Con el agente elevado
+
+Reinstalado en Program Files (`vink autostart install --elevated`), sesión nueva, medido contra el pipe, p50 / p95 ms:
+
+| Captura | WGC (`auto`) | DXGI |
+|---|---|---|
+| Escritorio, 1024 px | 8 / 14 | 45 / 47 |
+| dx11, área cliente | 7 / 22 | 44 / 50 |
+| Notepad, área cliente | 7 / 28 | — |
+| Notepad, `since_frame` sin cambios | 2,7 / 5,4 | — |
+
+- Las imágenes son correctas, sin borde amarillo.
+- El clic y la escritura con `frame_id` funcionan como con el agente estándar.
+- **Corrección de un hallazgo anterior:** esta vez DXGI tampoco salió negro con el agente elevado (0,996 de píxeles no negros en el escritorio). El negro de las mediciones anteriores no se debe a estar elevado. Puede depender de cómo arranca la sesión, pero no se ha podido reproducir. WGC es la vía principal en ambos casos.

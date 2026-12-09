@@ -107,7 +107,7 @@ Todo lo demás se apoya aquí. Hacerlo antes evita seguir construyendo sobre la 
   - Negociación de **capacidades** en vez de igualdad exacta de versión.
   - Suscripción a eventos: ventana creada/destruida/en primer plano (`SetWinEventHook`), proceso terminado (Job), línea de log nueva, pantalla estable.
   - **MCP 2026-07-28:** sin `initialize`; versión por petición en `_meta`, descubrimiento con `server/discover` y error `UnsupportedProtocolVersionError`. Mantener las versiones actuales (2025-11-25, 2025-06-18, 2025-03-26, 2024-11-05) mientras los clientes migran.
-- [ ] **2.4 Motor de captura persistente.**
+- [x] **2.4 Motor de captura persistente.**
   - `CaptureEngine` vivo en el agente: **Windows.Graphics.Capture** por HWND como vía principal; `IDXGIOutputDuplication` persistente como respaldo.
   - Usar `DirtyRects`, `MoveRects`, `LastPresentTime` y `AccumulatedFrames` (hoy se ignoran).
   - Reescalado en GPU; JPEG/WebP vía WIC además de PNG; sin archivos temporales.
@@ -123,7 +123,10 @@ Todo lo demás se apoya aquí. Hacerlo antes evita seguir construyendo sobre la 
     - `blank` sustituye a `non_black_ratio`, también en la elección del respaldo.
     - `diff` y `observe` del servidor MCP migrados a `since_frame`: un `diff` sin cambios pasa de 24 a 3 ms.
     - Decisiones: el reescalado sigue en CPU (2,4 ms, no compensa la GPU) y no se hace DXGI persistente (WGC lo sustituye y DXGI sale negro en la sesión). El "vídeo en bucle" del v1 no existe en el código, así que no había nada que migrar. Cifras en `docs/benchmarks/baseline.md`.
-    - **Pendiente: probar WGC con el agente elevado** (con él DXGI sale negro; con el estándar, no). Se hará al restaurar la instalación elevada al cerrar E2.
+    - **WGC probado con el agente elevado** (reinstalado en Program Files):
+      - Captura el escritorio, dx11-spin y Notepad con imagen correcta, en 7–8 ms p50.
+      - JPEG, `since_frame` y las acciones con `frame_id` funcionan igual.
+      - DXGI tampoco salió negro esta vez (44 ms), así que el negro de antes no depende de estar elevado.
 - [x] **2.5 Contrato de coordenadas y precondiciones.**
   - Las acciones aceptan `frame_id`; el agente deshace recorte y escala.
   - Antes de inyectar input se comprueba: misma sesión, PID, HWND, geometría, primer plano y `WindowFromPoint`. Si algo cambió, se devuelve `stale_frame` y se pide nueva observación.
