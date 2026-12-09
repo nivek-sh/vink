@@ -92,11 +92,26 @@ Todos encontrados leyendo el código. **E0.1 (2026-12-09, alpha.9 `fd18c1b`):** 
 
 Todo lo demás se apoya aquí. Hacerlo antes evita seguir construyendo sobre la captura "de un disparo".
 
-- [ ] **2.1 Identidad de ejecución (`run_id`).**
+- [x] **2.1 Identidad de ejecución (`run_id`).**
   - Cada lanzamiento crea un **Job Object** (`AssignProcessToJobObject` + puerto de finalización) y conserva los handles.
   - Código de salida real (hoy se pierde: `src/process.rs:540`), stdout/stderr en buffer circular, árbol de procesos descendientes.
   - `stop`, `kill`, `status` y `logs` operan sobre un `run_id`, no sobre un nombre.
   - Para launchers que delegan en otro proceso: asociar por sesión + hora de creación y avisar cuando no se pueda demostrar la propiedad.
+  - **Hecho** (`src/runs.rs`):
+    - El proceso se crea suspendido, entra en un job nuevo y solo entonces arranca, así que ningún hijo escapa del job.
+    - Un único puerto de finalización recibe los eventos de todos los jobs (proceso nuevo, salida, job vacío).
+    - `--capture-output` hereda solo los extremos de los pipes (`PROC_THREAD_ATTRIBUTE_HANDLE_LIST`), da stdin `NUL` y guarda 256 KB por flujo.
+    - `stop` envía `WM_CLOSE` a las ventanas del run, espera `grace_ms` y después `TerminateJobObject` más `TerminateProcess` para los procesos inferidos.
+    - `--wait-process` prefiere procesos o ventanas nuevos frente a los que ya existían antes del lanzamiento.
+    - `stop --profile` detiene los runs con la etiqueta del perfil. Solo cae a nombres de proceso, con una nota, si el agente no conoce ningún run de ese perfil.
+    - Expuesto en la CLI (`launch --capture-output --label`, `runs`, `stop|kill|process-status|logs --run`) y en MCP (`run_id`/`label` en `vink_launch`, `vink_stop`, `vink_kill`, `vink_process_status` y `vink_logs`).
+  - **Verificado en la Child Session:**
+    - `cmd /c ... exit 7` devuelve `exit_code: 7` con stdout y stderr separados.
+    - `cmd` sin argumentos termina por EOF.
+    - dx11-spin se cierra con `WM_CLOSE`.
+    - Notepad con cambios sin guardar se termina tras el plazo.
+    - Lanzar vía `explorer.exe` da `target_ownership: inferred` con aviso, y `kill --run` lo termina.
+    - Un dx11-spin arrancado fuera de vink sobrevivió a `stop --run`, `stop --profile` (dos veces) y `kill --run` de los demás.
 - [ ] **2.2 Concurrencia y recibos.**
   - Sustituir el mutex único `busy` (`src/agent.rs:144`) por: lock de input, captura sin lock sobre el último frame, pool de `exec`, `kill` prioritario.
   - Cada operación lleva un ID y un plazo comprobado al salir de la cola. Estados: `queued → started → done | expired | indeterminate`.
