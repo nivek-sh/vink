@@ -7,11 +7,13 @@ on:
 
 permissions:
   contents: write
+  id-token: write
+  attestations: write
 
 jobs:
   release:
     runs-on: windows-2022
-    timeout-minutes: 20
+    timeout-minutes: 30
 
     steps:
       - name: Check out the tagged source
@@ -38,12 +40,32 @@ jobs:
       - name: Build the release
         run: cargo +stable-x86_64-pc-windows-msvc build --workspace --release --locked
 
+      # Optional Authenticode signing. Set WINDOWS_SIGNING_CERT (base64 PFX) and
+      # WINDOWS_SIGNING_CERT_PASSWORD to enable it; signed binaries trigger far
+      # fewer SmartScreen and antivirus warnings.
+      - name: Sign the binaries (Authenticode)
+        env:
+          CERT_B64: ${{ secrets.WINDOWS_SIGNING_CERT }}
+          CERT_PASSWORD: ${{ secrets.WINDOWS_SIGNING_CERT_PASSWORD }}
+        if: env.CERT_B64 != ''
+        run: |
+          $pfx = Join-Path $env:RUNNER_TEMP 'signing.pfx'
+          [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:CERT_B64))
+          try {
+            $signtool = Get-ChildItem 'C:\Program Files (x86)\Windows Kits\10\bin\*\x64\signtool.exe' | Sort-Object FullName | Select-Object -Last 1
+            & $signtool.FullName sign /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 /f $pfx /p $env:CERT_PASSWORD `
+              target/release/vink.exe target/release/vinkw.exe target/release/vink_shim.dll
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } finally {
+            Remove-Item -LiteralPath $pfx -Force
+          }
+
       - name: Package Windows x64 binaries
         run: |
           $packageDir = 'dist/vink'
           New-Item -ItemType Directory -Path "$packageDir/profiles", "$packageDir/assets" -Force | Out-Null
           Copy-Item -LiteralPath 'target/release/vink.exe', 'target/release/vinkw.exe', 'target/release/vink_shim.dll', 'README.md' -Destination $packageDir
-          Copy-Item -LiteralPath 'profiles/fl27.toml', 'profiles/notepad.toml' -Destination "$packageDir/profiles"
+          Copy-Item -Path 'profiles/*.toml' -Destination "$packageDir/profiles"
           Copy-Item -LiteralPath 'assets/vink.png' -Destination "$packageDir/assets"
           $archive = "dist/vink-$env:GITHUB_REF_NAME-windows-x64.zip"
           Compress-Archive -Path "$packageDir/*" -DestinationPath $archive
@@ -51,14 +73,50 @@ jobs:
           # sha256sum format, read by install.ps1 and `vink update`.
           [IO.File]::WriteAllText("$PWD/dist/SHA256SUMS.txt", "$hash  $(Split-Path -Leaf $archive)`n")
 
+      # Builds that embed keys/minisign.pub refuse unsigned updates, so a
+      # repository with a public key must also have the secret.
+      - name: Sign the checksums (minisign)
+        env:
+          MINISIGN_SECRET_KEY: ${{ secrets.MINISIGN_SECRET_KEY }}
+        run: |
+          if (-not $env:MINISIGN_SECRET_KEY) {
+            if (Test-Path -LiteralPath 'keys/minisign.pub') {
+              throw 'keys/minisign.pub exists but the MINISIGN_SECRET_KEY secret is not set.'
+            }
+            Write-Host 'No signing key configured; publishing checksums without a signature.'
+            exit 0
+          }
+          $key = Join-Path $env:RUNNER_TEMP 'minisign.key'
+          [IO.File]::WriteAllText($key, $env:MINISIGN_SECRET_KEY)
+          try {
+            cargo +stable-x86_64-pc-windows-msvc run --release --locked -p vink-release -- sign $key dist/SHA256SUMS.txt
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            if (Test-Path -LiteralPath 'keys/minisign.pub') {
+              cargo +stable-x86_64-pc-windows-msvc run --release --locked -p vink-release -- verify keys/minisign.pub dist/SHA256SUMS.txt
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            }
+          } finally {
+            Remove-Item -LiteralPath $key -Force
+          }
+
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            dist/vink-*-windows-x64.zip
+            target/release/vink.exe
+            target/release/vinkw.exe
+            target/release/vink_shim.dll
+
       - name: Publish GitHub release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           $tag = $env:GITHUB_REF_NAME
-          $archive = "dist/vink-$tag-windows-x64.zip"
+          $assets = @("dist/vink-$tag-windows-x64.zip", 'dist/SHA256SUMS.txt', 'install.ps1')
+          if (Test-Path -LiteralPath 'dist/SHA256SUMS.txt.minisig') { $assets += 'dist/SHA256SUMS.txt.minisig' }
           $options = @('--verify-tag', '--title', "vink $tag", '--notes-from-tag')
           if (($tag -split '\+', 2)[0].Contains('-')) {
             $options += '--prerelease'
           }
-          gh release create $tag $archive dist/SHA256SUMS.txt install.ps1 @options
+          gh release create $tag @assets @options
