@@ -469,11 +469,24 @@ fn dispatch_id(disp: &IDispatch, name: &str) -> Result<i32> {
     Ok(dispid)
 }
 
+/// Overwrites a BSTR's characters in place, so a secret does not linger in
+/// freed memory.
+fn wipe_bstr(b: &BSTR) {
+    if !b.is_empty() {
+        unsafe { std::ptr::write_bytes(b.as_ptr() as *mut u16, 0, b.len()) };
+    }
+}
+
 fn dispatch_put(disp: &IDispatch, name: &str, mut value: VARIANT) -> Result<()> {
+    dispatch_put_ref(disp, name, &mut value)
+}
+
+/// Like `dispatch_put`, but leaves `value` with the caller so it can wipe it.
+fn dispatch_put_ref(disp: &IDispatch, name: &str, value: &mut VARIANT) -> Result<()> {
     let dispid = dispatch_id(disp, name)?;
     let mut named_arg = DISPID_PROPERTYPUT;
     let params = DISPPARAMS {
-        rgvarg: &mut value,
+        rgvarg: value,
         rgdispidNamedArgs: &mut named_arg,
         cArgs: 1,
         cNamedArgs: 1,
@@ -827,8 +840,10 @@ fn run_host_inner(opts: &HostOptions) -> Result<()> {
         }
         if let Some(creds) = &saved_creds {
             let pass_bstr = BSTR::from(creds.password.as_str());
-            let adv_ok =
-                dispatch_put(&adv, "ClearTextPassword", VARIANT::from(pass_bstr.clone())).is_ok();
+            let mut pass_variant = VARIANT::from(pass_bstr.clone());
+            let adv_ok = dispatch_put_ref(&adv, "ClearTextPassword", &mut pass_variant).is_ok();
+            // The control keeps its own copy; wipe ours before they are freed.
+            wipe_bstr(unsafe { &pass_variant.Anonymous.Anonymous.Anonymous.bstrVal });
             if !adv_ok && let Ok(non_script) = unk.cast::<IMsTscNonScriptable>() {
                 let hr = unsafe { non_script.put_clear_text_password(pass_bstr.as_ptr()) };
                 if hr.is_err() {
@@ -837,6 +852,7 @@ fn run_host_inner(opts: &HostOptions) -> Result<()> {
                     );
                 }
             }
+            wipe_bstr(&pass_bstr);
         }
         let _ = dispatch_put(&adv, "NetworkConnectionType", VARIANT::from(6i32));
         let _ = dispatch_put(&adv, "Compress", VARIANT::from(0i32));
