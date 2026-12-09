@@ -63,6 +63,7 @@ pub fn is_recordable(req: &AgentRequest) -> bool {
             | AgentRequest::Runs { .. }
             | AgentRequest::RunOutput { .. }
             | AgentRequest::UiTree { .. }
+            | AgentRequest::Receipt { .. }
             | AgentRequest::Shutdown
     )
 }

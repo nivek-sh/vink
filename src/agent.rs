@@ -1,4 +1,4 @@
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
@@ -21,7 +21,8 @@ use crate::process::{
     query_process_status, wait_for_window, window_client_screen_rect,
 };
 use crate::protocol::{
-    AgentRequest, AgentResponse, AgentStatus, PROTOCOL_VERSION, RequestEnvelope, RequestEnvelopeRef,
+    AgentRequest, AgentResponse, AgentStatus, PROTOCOL_VERSION, RequestEnvelope,
+    RequestEnvelopeRef, ResponseEnvelope,
 };
 use crate::provenance::{self, Checked, Plan};
 use crate::setup::{
@@ -97,6 +98,7 @@ fn build_agent_status() -> AgentStatus {
         protocol_version: PROTOCOL_VERSION,
         exec_enabled: None,
         launch_restricted: None,
+        lanes: None,
     }
 }
 
@@ -229,8 +231,8 @@ fn with_frame(mut data: serde_json::Value, checked: Option<&Checked>) -> AgentRe
 
 struct AgentState {
     config: AgentConfig,
-    /// Serializes requests that drive the session (input, launch, capture).
-    busy: Mutex<()>,
+    /// Lanes and receipts (see `dispatch.rs`).
+    dispatcher: crate::dispatch::Dispatcher,
 }
 
 pub fn run_agent_server(config: AgentConfig) -> Result<()> {
@@ -269,7 +271,7 @@ pub fn run_agent_server(config: AgentConfig) -> Result<()> {
 
     let state = Arc::new(AgentState {
         config,
-        busy: Mutex::new(()),
+        dispatcher: crate::dispatch::Dispatcher::default(),
     });
     loop {
         match listener.accept() {
@@ -292,7 +294,7 @@ pub fn run_agent_server(config: AgentConfig) -> Result<()> {
 }
 
 /// Parses one request line and checks that the client speaks this protocol.
-pub fn decode_request(line: &str) -> Result<AgentRequest, AgentResponse> {
+pub fn decode_request(line: &str) -> Result<RequestEnvelope, AgentResponse> {
     let env = serde_json::from_str::<RequestEnvelope>(line.trim())
         .map_err(|e| AgentResponse::err(format!("Invalid JSON request: {e}")))?;
     if env.v != PROTOCOL_VERSION {
@@ -302,7 +304,7 @@ pub fn decode_request(line: &str) -> Result<AgentRequest, AgentResponse> {
             env.v
         )));
     }
-    Ok(env.req)
+    Ok(env)
 }
 
 fn handle_connection(mut conn: PipeConnection, state: &AgentState) -> Result<()> {
@@ -312,20 +314,32 @@ fn handle_connection(mut conn: PipeConnection, state: &AgentState) -> Result<()>
     }
 
     let mut shutdown = false;
-    let response = match decode_request(&line) {
-        Ok(req) => {
-            shutdown = matches!(req, AgentRequest::Shutdown);
-            if matches!(req, AgentRequest::Ping | AgentRequest::Status) {
-                handle_request(req, &state.config)
-            } else {
-                let _guard = state.busy.lock().unwrap_or_else(|p| p.into_inner());
-                handle_request(req, &state.config)
+    let (response, receipt) = match decode_request(&line) {
+        Ok(env) => {
+            shutdown = matches!(env.req, AgentRequest::Shutdown);
+            match env.req {
+                AgentRequest::Receipt { request_id } => {
+                    (receipt_response(&state.dispatcher, &request_id), None)
+                }
+                AgentRequest::Status => {
+                    let mut resp = handle_request(AgentRequest::Status, &state.config);
+                    if let AgentResponse::Ok { data } = &mut resp {
+                        data["lanes"] = state.dispatcher.lanes();
+                    }
+                    (resp, None)
+                }
+                req => state.dispatcher.run(env.id, env.deadline_ms, req, |r| {
+                    handle_request(r, &state.config)
+                }),
             }
         }
-        Err(resp) => resp,
+        Err(resp) => (resp, None),
     };
 
-    conn.write_line(&serde_json::to_string(&response)?)?;
+    conn.write_line(&serde_json::to_string(&ResponseEnvelope {
+        resp: &response,
+        receipt: receipt.as_ref(),
+    })?)?;
     if shutdown {
         eprintln!("[vink-agent] Shutting down.");
         std::process::exit(0);
@@ -333,11 +347,29 @@ fn handle_connection(mut conn: PipeConnection, state: &AgentState) -> Result<()>
     Ok(())
 }
 
+/// The `receipt` op: what happened to a request, without waiting for it.
+fn receipt_response(dispatcher: &crate::dispatch::Dispatcher, id: &str) -> AgentResponse {
+    match dispatcher.receipt(id) {
+        Some((receipt, response)) => {
+            AgentResponse::ok(serde_json::json!({ "receipt": receipt, "response": response }))
+        }
+        None => AgentResponse::err_code(
+            "unknown_id",
+            format!(
+                "This agent knows no request with id {id}: it restarted since, or the request is older than the receipts it keeps."
+            ),
+        ),
+    }
+}
+
 fn handle_request(req: AgentRequest, config: &AgentConfig) -> AgentResponse {
     let allow_console_input = config.allow_console_input;
     let allow_exec = config.allow_exec;
     match req {
         AgentRequest::Ping => AgentResponse::ok(serde_json::json!({ "pong": true })),
+        AgentRequest::Receipt { .. } => {
+            AgentResponse::err("receipt is answered before requests are dispatched")
+        }
         AgentRequest::Status => {
             let mut status = build_agent_status();
             status.exec_enabled = Some(config.allow_exec);
@@ -760,6 +792,43 @@ fn handle_request(req: AgentRequest, config: &AgentConfig) -> AgentResponse {
     }
 }
 
+/// How long an input or exec request may wait for its lane before the agent
+/// drops it unrun.
+const QUEUE_DEADLINE: Duration = Duration::from_secs(15);
+
+fn new_request_id() -> String {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let started = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    format!("c{}-{started}-{n}", std::process::id())
+}
+
+/// After a lost response: the result of request `id` from its receipt, or
+/// an error saying it is still running. `None` when the agent does not know
+/// the id (the request never arrived, or the agent restarted).
+fn recover_from_receipt(port: u16, id: &str, waited: Duration) -> Result<Option<AgentResponse>> {
+    let Ok(AgentResponse::Ok { data }) = send_request(
+        port,
+        &AgentRequest::Receipt {
+            request_id: id.to_string(),
+        },
+    ) else {
+        return Ok(None);
+    };
+    let state = data["receipt"]["state"].as_str().unwrap_or_default();
+    if matches!(state, "queued" | "started") {
+        bail!(
+            "No answer from the agent within {} s: it is still running {} (request {id}). It was not sent again.",
+            waited.as_secs(),
+            data["receipt"]["op"].as_str().unwrap_or("the request")
+        );
+    }
+    Ok(serde_json::from_value(data["response"].clone()).ok())
+}
+
 pub fn send_request(port: u16, req: &AgentRequest) -> Result<AgentResponse> {
     send_request_with_timeout(port, req, Duration::from_secs(3))
 }
@@ -781,14 +850,33 @@ pub fn send_request_with_timeout(
         }
         _ => Duration::from_secs(60),
     };
+    // Actions get an id, so a lost response can be recovered from the
+    // receipt without acting twice. Queued requests give up after
+    // QUEUE_DEADLINE rather than run when nobody expects them.
+    let id = crate::dispatch::is_action(req).then(new_request_id);
+    let deadline_ms = (crate::dispatch::lane_of(req) != crate::dispatch::Lane::Free)
+        .then_some(QUEUE_DEADLINE.as_millis() as u64);
     let payload = serde_json::to_string(&RequestEnvelopeRef {
         v: PROTOCOL_VERSION,
+        id: id.as_deref(),
+        deadline_ms,
         req,
     })?;
     client.write_line(&payload, Duration::from_secs(10))?;
-    let line = client
-        .read_line(read_timeout)
-        .context("Failed reading response from vink agent")?;
+    let line = match client.read_line(read_timeout) {
+        Ok(line) => line,
+        Err(e) => {
+            if let Some(id) = &id
+                && let Some(resp) = recover_from_receipt(port, id, read_timeout)?
+            {
+                if let AgentResponse::Ok { data } = &resp {
+                    crate::recorder::record(port, req, data);
+                }
+                return Ok(resp);
+            }
+            return Err(e).context("Failed reading response from vink agent");
+        }
+    };
 
     let resp: AgentResponse = serde_json::from_str(line.trim())
         .with_context(|| format!("Invalid JSON response from agent: {line}"))?;
@@ -804,7 +892,7 @@ mod tests {
 
     #[test]
     fn decodes_versioned_requests() {
-        let req = decode_request(r#"{"v":2,"op":"ping"}"#).unwrap();
+        let req = decode_request(r#"{"v":2,"op":"ping"}"#).unwrap().req;
         assert!(matches!(req, AgentRequest::Ping));
     }
 
