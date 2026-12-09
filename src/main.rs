@@ -6,6 +6,7 @@ mod host;
 mod input;
 mod mcp;
 mod ops;
+mod policy;
 mod process;
 mod profile;
 mod protocol;
@@ -18,8 +19,8 @@ use std::time::Duration;
 use anyhow::{Result, bail};
 use clap::{Parser, Subcommand};
 
-use crate::agent::{AgentConfig, run_agent_server, send_request};
-use crate::autostart::{AutostartAction, handle_autostart};
+use crate::agent::{AgentConfig, ExecFlags, run_agent_server, send_request};
+use crate::autostart::{AutostartAction, AutostartOptions, handle_autostart};
 use crate::host::{
     HostOptions, PreviewAction, control_preview, run_child_session_host, stop_running_host,
 };
@@ -184,6 +185,9 @@ enum Commands {
         /// Disable remote shell command execution (`vink exec`) on this agent
         #[arg(long)]
         disable_exec: bool,
+        /// Allow `exec` on an elevated agent that accepts standard clients (off by default)
+        #[arg(long)]
+        allow_exec: bool,
         /// Only accept requests from elevated administrators (the pipe rejects standard processes)
         #[arg(long)]
         admin_clients_only: bool,
@@ -196,6 +200,18 @@ enum Commands {
         /// Register an elevated Windows Scheduled Task (run once as Admin) so vink-agent can launch UAC/Admin apps without UAC prompts
         #[arg(long)]
         elevated: bool,
+        /// With --elevated: allow the elevated agent to launch this executable (pins its SHA-256; repeatable)
+        #[arg(long, value_name = "EXE")]
+        allow_app: Vec<String>,
+        /// With --elevated: allow the `launch_exe` of this profile (repeatable)
+        #[arg(long, value_name = "PROFILE")]
+        allow_profile: Vec<String>,
+        /// With --elevated: let standard clients run `exec` commands as administrator
+        #[arg(long)]
+        allow_exec: bool,
+        /// With --elevated: only accept requests from elevated administrator clients
+        #[arg(long)]
+        admin_clients_only: bool,
     },
 
     /// Save, inspect, or remove unattended Child Session credentials in Windows Credential Manager
@@ -730,15 +746,37 @@ fn main() -> Result<()> {
             allow_console_input,
             only_child_session,
             disable_exec,
+            allow_exec,
             admin_clients_only,
-        } => run_agent_server(AgentConfig {
-            port: cli.port,
+        } => run_agent_server(AgentConfig::resolve(
+            cli.port,
             allow_console_input,
             only_child_session,
-            allow_exec: !disable_exec,
+            ExecFlags {
+                disable_exec,
+                allow_exec,
+            },
             admin_clients_only,
-        }),
-        Commands::Autostart { action, elevated } => handle_autostart(action, elevated, cli.port),
+            setup::is_current_process_elevated(),
+        )),
+        Commands::Autostart {
+            action,
+            elevated,
+            allow_app,
+            allow_profile,
+            allow_exec,
+            admin_clients_only,
+        } => handle_autostart(
+            action,
+            AutostartOptions {
+                elevated,
+                allow_apps: allow_app,
+                allow_profiles: allow_profile,
+                allow_exec,
+                admin_clients_only,
+            },
+            cli.port,
+        ),
         Commands::Auth { action, user } => handle_auth(action, user),
         Commands::Ping => print_agent_response(send_request(cli.port, &AgentRequest::Ping)?),
         Commands::Windows { all } => print_agent_response(send_request(

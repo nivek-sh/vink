@@ -39,6 +39,17 @@ Microsoft documents the APIs and graphics support vink uses. [Windows Child Sess
 
 4. Restart Windows if `setup` just enabled the graphics policy. For apps that require administrator privileges, including some FL27 installations, register the agent again with `vink autostart install --elevated` from an administrator PowerShell window. This copies vink to `%ProgramFiles%\vink`, which only administrators can change, and registers a Scheduled Task that starts the agent from there. Run the same command again after `vink update` so the elevated copy matches your version.
 
+   Because standard processes can reach an elevated agent, it only launches apps an administrator allowed, and refuses `exec`:
+
+   ```powershell
+   vink autostart install --elevated --allow-profile fl27                  # allow a profile's launch_exe
+   vink autostart install --elevated --allow-app "C:\Games\FL27\start.exe" # or an executable
+   vink autostart install --elevated --allow-exec                          # also allow `exec` (runs as administrator)
+   vink autostart install --elevated --admin-clients-only                  # no limits, but only elevated clients may connect
+   ```
+
+   vink records each allowed app's SHA-256 and refuses to launch it after it changes; allow it again after you update the app. `vink autostart status` lists the allowed apps.
+
 The agent listens on a named pipe, `\\.\pipe\vink\<your SID>\<port>`, that only your Windows account can open; other accounts and low-integrity processes such as browser sandboxes are rejected, and clients refuse a pipe served by another account. Any process running as you can still send requests, and commands run through `exec` inherit the agent's privileges. Use elevated autostart only on a trusted machine when a test app requires it.
 
 ### Installer options

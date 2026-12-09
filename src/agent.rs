@@ -37,6 +37,41 @@ pub struct AgentConfig {
     pub only_child_session: bool,
     pub allow_exec: bool,
     pub admin_clients_only: bool,
+    /// Launch only administrator-allowed apps (elevated agent, standard clients).
+    pub restrict_launch: bool,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ExecFlags {
+    pub disable_exec: bool,
+    pub allow_exec: bool,
+}
+
+impl AgentConfig {
+    /// Applies the elevated-agent policy (see `policy.rs`) to the CLI flags.
+    pub fn resolve(
+        port: u16,
+        allow_console_input: bool,
+        only_child_session: bool,
+        exec: ExecFlags,
+        admin_clients_only: bool,
+        elevated: bool,
+    ) -> Self {
+        let serves_standard_clients_elevated = elevated && !admin_clients_only;
+        let allow_exec = if serves_standard_clients_elevated {
+            exec.allow_exec && !exec.disable_exec
+        } else {
+            !exec.disable_exec
+        };
+        Self {
+            port,
+            allow_console_input,
+            only_child_session,
+            allow_exec,
+            admin_clients_only,
+            restrict_launch: serves_standard_clients_elevated,
+        }
+    }
 }
 
 fn build_agent_status() -> AgentStatus {
@@ -59,6 +94,8 @@ fn build_agent_status() -> AgentStatus {
         screen_height,
         vink_version: env!("CARGO_PKG_VERSION").to_string(),
         protocol_version: PROTOCOL_VERSION,
+        exec_enabled: None,
+        launch_restricted: None,
     }
 }
 
@@ -212,7 +249,12 @@ fn handle_request(req: AgentRequest, config: &AgentConfig) -> AgentResponse {
     let allow_exec = config.allow_exec;
     match req {
         AgentRequest::Ping => AgentResponse::ok(serde_json::json!({ "pong": true })),
-        AgentRequest::Status => AgentResponse::ok(build_agent_status()),
+        AgentRequest::Status => {
+            let mut status = build_agent_status();
+            status.exec_enabled = Some(config.allow_exec);
+            status.launch_restricted = Some(config.restrict_launch);
+            AgentResponse::ok(status)
+        }
         AgentRequest::Windows { only_visible } => AgentResponse::ok(list_windows(only_visible)),
         AgentRequest::Launch {
             exe,
@@ -222,18 +264,25 @@ fn handle_request(req: AgentRequest, config: &AgentConfig) -> AgentResponse {
             timeout_ms,
             run_as_invoker,
             hide_rdp,
-        } => match launch_app(
-            &exe,
-            &args,
-            working_dir.as_deref(),
-            wait_process.as_deref(),
-            timeout_ms,
-            run_as_invoker,
-            hide_rdp,
-        ) {
-            Ok(res) => AgentResponse::ok(res),
-            Err(e) => AgentResponse::err(format!("{e:#}")),
-        },
+        } => {
+            if config.restrict_launch
+                && let Err(e) = crate::policy::check_launch_allowed(std::path::Path::new(&exe))
+            {
+                return AgentResponse::err(format!("{e:#}"));
+            }
+            match launch_app(
+                &exe,
+                &args,
+                working_dir.as_deref(),
+                wait_process.as_deref(),
+                timeout_ms,
+                run_as_invoker,
+                hide_rdp,
+            ) {
+                Ok(res) => AgentResponse::ok(res),
+                Err(e) => AgentResponse::err(format!("{e:#}")),
+            }
+        }
         AgentRequest::Exec {
             command,
             shell,
@@ -241,9 +290,11 @@ fn handle_request(req: AgentRequest, config: &AgentConfig) -> AgentResponse {
             timeout_ms,
         } => {
             if !allow_exec {
-                return AgentResponse::err(
-                    "Remote `exec` is disabled on this vink-agent (--disable-exec).",
-                );
+                return AgentResponse::err(if config.restrict_launch {
+                    "`exec` is disabled on this elevated vink-agent because standard processes can reach it. Register it with `vink autostart install --elevated --allow-exec` (or `--admin-clients-only`) from an administrator PowerShell to enable it."
+                } else {
+                    "Remote `exec` is disabled on this vink-agent (--disable-exec)."
+                });
             }
             match exec_command(&command, shell, working_dir.as_deref(), timeout_ms) {
                 Ok(res) => AgentResponse::ok(res),
@@ -552,5 +603,50 @@ mod tests {
     #[test]
     fn rejects_http_requests() {
         assert!(decode_request("POST / HTTP/1.1").is_err());
+    }
+}
+
+#[cfg(test)]
+mod policy_tests {
+    use super::*;
+
+    fn resolve(exec: ExecFlags, admin_only: bool, elevated: bool) -> AgentConfig {
+        AgentConfig::resolve(1, false, false, exec, admin_only, elevated)
+    }
+
+    #[test]
+    fn standard_agent_keeps_exec_unless_disabled() {
+        let c = resolve(ExecFlags::default(), false, false);
+        assert!(c.allow_exec && !c.restrict_launch);
+        let c = resolve(
+            ExecFlags {
+                disable_exec: true,
+                allow_exec: false,
+            },
+            false,
+            false,
+        );
+        assert!(!c.allow_exec);
+    }
+
+    #[test]
+    fn elevated_agent_for_standard_clients_is_restricted() {
+        let c = resolve(ExecFlags::default(), false, true);
+        assert!(!c.allow_exec && c.restrict_launch);
+        let c = resolve(
+            ExecFlags {
+                disable_exec: false,
+                allow_exec: true,
+            },
+            false,
+            true,
+        );
+        assert!(c.allow_exec && c.restrict_launch);
+    }
+
+    #[test]
+    fn elevated_agent_for_admins_only_is_unrestricted() {
+        let c = resolve(ExecFlags::default(), true, true);
+        assert!(c.allow_exec && !c.restrict_launch);
     }
 }
