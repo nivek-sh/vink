@@ -53,34 +53,36 @@ El plan v1 cambió mucho código (diff, observe, OCR, UIA, record, `cli/`, `mcp/
 
 Todos encontrados leyendo el código. **E0.1 (2026-12-09, alpha.9 `fd18c1b`):** se revisaron uno por uno y siguen abiertos todos salvo 1.14; las referencias de línea están actualizadas a ese commit.
 
+**Cerrada el 2026-12-09** en `feat/roadmap-v2`. Los cambios del agente (1.1, 1.2, 1.5, 1.6, 1.7) necesitan reinstalar el agente elevado para verse en vivo.
+
 **Aislamiento**
-- [ ] **1.1** ✅ `find_pids_by_name` (`src/process.rs:251`) busca en todas las sesiones. Filtrar por `ProcessIdToSessionId == sesión actual` en `kill_process`, `launch_app`, `query_process_status` y `scaffold --detect`. `vink stop --profile notepad` hoy cierra el Bloc de notas del escritorio principal.
-- [ ] **1.2** `find_window` usa `contains` en el nombre de proceso (`"code"` casa con `"codec.exe"`): comparar nombre exacto. Comprobar el resultado de `SetForegroundWindow` y no enviar teclado si la ventana pedida no existe.
-- [ ] **1.3** `shutdown` cierra sesiones por `USERNAME` sin dominio (`src/setup.rs:67`, `cur_user = USERNAME`): comparar por SID.
+- [x] **1.1** ✅ (hecho en `a75cfa3`: sesión por `WTSEnumerateProcessesW`) `find_pids_by_name` (`src/process.rs:251`) busca en todas las sesiones. Filtrar por `ProcessIdToSessionId == sesión actual` en `kill_process`, `launch_app`, `query_process_status` y `scaffold --detect`. `vink stop --profile notepad` hoy cierra el Bloc de notas del escritorio principal.
+- [x] **1.2** (hecho en `a75cfa3`: nombre exacto y foco verificado) `find_window` usa `contains` en el nombre de proceso (`"code"` casa con `"codec.exe"`): comparar nombre exacto. Comprobar el resultado de `SetForegroundWindow` y no enviar teclado si la ventana pedida no existe.
+- [x] **1.3** (hecho en `ebec061`) `shutdown` cierra sesiones por `USERNAME` sin dominio (`src/setup.rs:67`, `cur_user = USERNAME`): comparar por SID.
 
 **Seguridad**
-- [ ] **1.4** ✅ `resolve_shim_dll_path` (`src/process.rs:283`) reutiliza `%TEMP%\vink\vink_shim_{size}_{mtime}.dll` si existe, sin verificarlo. Nombre predecible + carpeta escribible = DLL arbitraria inyectada por el agente elevado. Verificar hash siempre y, en modo elevado, cargar solo desde la carpeta protegida.
-- [ ] **1.5** Agente elevado: restringir `out_path` de capturas a la carpeta de vink; `kill` solo a procesos de la sesión; `args` y `working_dir` dentro de la allowlist (hoy permiten DLL hijacking sobre un exe permitido).
-- [ ] **1.6** TOCTOU en la verificación SHA-256 de la allowlist (`src/policy.rs`): mantener el exe abierto sin `FILE_SHARE_WRITE` entre la verificación y `CreateProcessW`.
-- [ ] **1.7** `__COMPAT_LAYER` se pone con `std::env::set_var` global: pasarlo en el bloque `lpEnvironment` de `CreateProcessW`.
-- [ ] **1.8** Documentar en `SECURITY.md` que la contraseña se guarda como credencial genérica, legible por cualquier proceso del usuario (con cuenta Microsoft es la contraseña de la cuenta).
+- [x] **1.4** ✅ (hecho en `1d27d07`: copia nombrada por SHA-256 y verificada; elevado carga solo desde Program Files) `resolve_shim_dll_path` (`src/process.rs:283`) reutiliza `%TEMP%\vink\vink_shim_{size}_{mtime}.dll` si existe, sin verificarlo. Nombre predecible + carpeta escribible = DLL arbitraria inyectada por el agente elevado. Verificar hash siempre y, en modo elevado, cargar solo desde la carpeta protegida.
+- [x] **1.5** (hecho en `230adb6`: capturas en línea (base64), `args`/`working_dir` en la allowlist) Agente elevado: restringir `out_path` de capturas a la carpeta de vink; `kill` solo a procesos de la sesión; `args` y `working_dir` dentro de la allowlist (hoy permiten DLL hijacking sobre un exe permitido).
+- [x] **1.6** (hecho en `230adb6`: exe abierto con `FILE_SHARE_READ` hasta lanzar) TOCTOU en la verificación SHA-256 de la allowlist (`src/policy.rs`): mantener el exe abierto sin `FILE_SHARE_WRITE` entre la verificación y `CreateProcessW`.
+- [x] **1.7** (hecho en `1945ec1`) `__COMPAT_LAYER` se pone con `std::env::set_var` global: pasarlo en el bloque `lpEnvironment` de `CreateProcessW`.
+- [x] **1.8** (hecho en `6cdc233`) Documentar en `SECURITY.md` que la contraseña se guarda como credencial genérica, legible por cualquier proceso del usuario (con cuenta Microsoft es la contraseña de la cuenta).
 
 **Compatibilidad futura**
-- [ ] **1.9** ✅ El autostart estándar sigue escribiendo `vink-child-agent.vbs` (`src/autostart.rs:72`). Usar `vinkw.exe` (clave Run o tarea no elevada). Microsoft desactiva VBScript por defecto hacia 2027.
-- [ ] **1.10** MCP `initialize` devuelve la versión que pida el cliente: negociar solo versiones soportadas. Revisar el changelog de la especificación MCP 2026-07-28 (Fable indica que cambia `initialize`).
+- [x] **1.9** ✅ (hecho en `d934460`: clave Run con `vinkw.exe`; `doctor` avisa del VBScript antiguo) El autostart estándar sigue escribiendo `vink-child-agent.vbs` (`src/autostart.rs:72`). Usar `vinkw.exe` (clave Run o tarea no elevada). Microsoft desactiva VBScript por defecto hacia 2027.
+- [x] **1.10** (hecho en `01dada4`; el soporte de 2026-07-28 queda en E2.3) MCP `initialize` devuelve la versión que pida el cliente: negociar solo versiones soportadas. Revisar el changelog de la especificación MCP 2026-07-28 (Fable indica que cambia `initialize`).
 
 **Agentes**
-- [ ] **1.11** ✅ Captura reducida a 1024 px por defecto (`src/frames.rs:36`) pero clic en píxeles reales (`src/input.rs:285`). Arreglo inmediato: devolver `scale_x/scale_y/origin` en cada captura y aceptar `coord_space: "image" | "window"` en clic/arrastre. (El contrato completo con `frame_id` llega en E2.5.)
+- [x] **1.11** ✅ (hecho en `ee5f407`: `coordinates` en cada captura y `coord_space`; 0 % de clics fallidos medido) Captura reducida a 1024 px por defecto (`src/frames.rs:36`) pero clic en píxeles reales (`src/input.rs:285`). Arreglo inmediato: devolver `scale_x/scale_y/origin` en cada captura y aceptar `coord_space: "image" | "window"` en clic/arrastre. (El contrato completo con `frame_id` llega en E2.5.)
 
 **Recursos**
-- [ ] **1.12** Los PNG de `%TEMP%\vink\mcp_frames` nunca se borran: limpieza por antigüedad/tamaño (desaparecerá con E2.4).
-- [ ] **1.13** `read_profile_logs` carga el archivo entero: leer la cola con seek. `exec` sin tope de bytes en stdout/stderr: añadir tope.
+- [x] **1.12** (hecho en `8e0e0bc`: 1 h / 200 archivos) Los PNG de `%TEMP%\vink\mcp_frames` nunca se borran: limpieza por antigüedad/tamaño (desaparecerá con E2.4).
+- [x] **1.13** (hecho en `d97d483`: cola por bloques (4 MiB), deltas de `observe` por bytes, `exec` con 1 MiB por flujo) `read_profile_logs` carga el archivo entero: leer la cola con seek. `exec` sin tope de bytes en stdout/stderr: añadir tope.
 
 **Producto**
 - [x] **1.14** ✅ Licencia decidida en `main`: AGPL-3.0-or-later para vink y MIT para los SDK (`572024d`, `d0dfff9`).
-- [ ] **1.15** Documentar limitaciones nuevas: juegos lanzados por Steam/Epic se abren en la sesión del launcher; apps de Store/Game Pass no se lanzan por ruta; cuentas con PIN/Entra sin contraseña probablemente fallen.
-- [ ] **1.16** `vink up --width/--height` ignora la resolución sin avisar cuando queda una Child Session desconectada (se reconecta a la anterior; hallazgo de E0.3). Avisar o cerrar la sesión antes de aplicar la nueva resolución.
-- [ ] **1.17** La sesión va a ~30 FPS por defecto (`DWMFRAMEINTERVAL` sin configurar; dx11-spin con vsync da 32 FPS). Que `vink init` ofrezca 15 ms (~60 FPS) y que `vink doctor` avise si no está puesto.
+- [x] **1.15** (hecho: `docs/TROUBLESHOOTING.md`) Documentar limitaciones nuevas: juegos lanzados por Steam/Epic se abren en la sesión del launcher; apps de Store/Game Pass no se lanzan por ruta; cuentas con PIN/Entra sin contraseña probablemente fallen.
+- [x] **1.16** (hecho en `edc9b7a`: `up` y `run --up` devuelven `warning`) `vink up --width/--height` ignora la resolución sin avisar cuando queda una Child Session desconectada (se reconecta a la anterior; hallazgo de E0.3). Avisar o cerrar la sesión antes de aplicar la nueva resolución.
+- [x] **1.17** (hecho en `d757557`: `init` pone 15 ms si no hay valor (`--frame-interval-ms`), `doctor` avisa) La sesión va a ~30 FPS por defecto (`DWMFRAMEINTERVAL` sin configurar; dx11-spin con vsync da 32 FPS). Que `vink init` ofrezca 15 ms (~60 FPS) y que `vink doctor` avise si no está puesto.
 
 **Hecho cuando:** cada punto tiene test de regresión (unitario o e2e opt-in) y la tasa de clics fallidos del escenario `notepad` es 0.
 
@@ -104,6 +106,7 @@ Todo lo demás se apoya aquí. Hacerlo antes evita seguir construyendo sobre la 
   - Cargas binarias en banda (frames) para no depender de disco compartido.
   - Negociación de **capacidades** en vez de igualdad exacta de versión.
   - Suscripción a eventos: ventana creada/destruida/en primer plano (`SetWinEventHook`), proceso terminado (Job), línea de log nueva, pantalla estable.
+  - **MCP 2026-07-28:** sin `initialize`; versión por petición en `_meta`, descubrimiento con `server/discover` y error `UnsupportedProtocolVersionError`. Mantener las versiones actuales (2025-11-25, 2025-06-18, 2025-03-26, 2024-11-05) mientras los clientes migran.
 - [ ] **2.4 Motor de captura persistente.**
   - `CaptureEngine` vivo en el agente: **Windows.Graphics.Capture** por HWND como vía principal; `IDXGIOutputDuplication` persistente como respaldo.
   - Usar `DirtyRects`, `MoveRects`, `LastPresentTime` y `AccumulatedFrames` (hoy se ignoran).
