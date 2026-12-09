@@ -1,0 +1,75 @@
+# Profile gallery
+
+A profile is a TOML file that tells vink how to start an app, which window to wait for, how to stop it, and where its logs are. vink looks for profiles in `.\profiles` under the current folder, then in `%APPDATA%\vink\profiles`, then in the `profiles` folder next to `vink.exe`. The installer copies the profiles below to your folder without overwriting your changes.
+
+| Profile | App | Notes |
+| --- | --- | --- |
+| [`notepad`](notepad.toml) | Windows Notepad | Smoke test. Works on any Windows 11 Pro install with no changes. |
+| [`fl27`](fl27.toml) | SP Football Life 2027 with Sider | Edit the paths to match your install. Needs `hide_rdp = true`. Shows a `[logs]` section and commented `[[deploy]]` steps. |
+
+Results for other apps, including ones without a profile here, are in [COMPATIBILITY.md](../COMPATIBILITY.md).
+
+## Write a profile
+
+Let vink write one for you:
+
+```powershell
+vink profile new mygame --exe "C:\Games\MyGame\launcher.exe"           # target_process = launcher.exe
+vink profile new mygame --exe "C:\Games\MyGame\launcher.exe" --detect  # launch once and find the real game window
+```
+
+`--detect` needs a running session (`vink up`). It is useful when a launcher starts a different process that owns the game window.
+
+## Format
+
+Only `[app].name` and `[app].launch_exe` are required. Everything else has the default shown.
+
+```toml
+[app]
+name = "mygame"                 # must match the file name (mygame.toml)
+description = "My game"         # optional, shown by `vink profiles`
+launch_exe = "C:\\Games\\MyGame\\launcher.exe"
+args = []
+working_dir = "C:\\Games\\MyGame"   # optional; defaults to the folder of launch_exe
+target_process = "MyGame.exe"   # process that owns the window to wait for
+wait_timeout_ms = 30000         # how long `vink run` waits for that window
+hide_rdp = false                # inject vink_shim.dll for apps that refuse remote sessions
+run_as_invoker = false          # skip an unneeded UAC prompt (sets __COMPAT_LAYER=RunAsInvoker)
+stop_processes = ["MyGame.exe", "launcher.exe"]   # what `vink stop` ends
+
+[session]
+width = 1280
+height = 720
+background = true               # keep the host window behind your other windows
+audio = false
+clipboard = false
+# port = 47292                  # use a separate agent instance for this profile
+
+[capture]
+client_area = true              # screenshots without the window frame
+# max_width = 1280              # scale screenshots down to this width (default 1024)
+
+[logs]
+files = []                      # files `vink logs` and `observe` read
+
+# Optional steps for `vink run --deploy`, in order. Each copies a file or runs a command on your desktop session.
+# [[deploy]]
+# run = '& "C:\path\to\build.ps1"'
+# shell = "auto"                # auto, pwsh, powershell or cmd
+# timeout_ms = 600000
+#
+# [[deploy]]
+# from = "C:\\path\\to\\build\\mod.dll"
+# to = "C:\\Games\\MyGame\\mods\\mod.dll"
+```
+
+`hide_rdp = true` hooks Windows APIs inside the app. Leave it off unless the app refuses to start in a Child Session, and never use it with online games that have anti-cheat. See [SECURITY.md](../SECURITY.md).
+
+## Add a profile to the gallery
+
+1. Test the profile: `vink run --profile mygame --up`, then a screenshot, some input and `vink stop --profile mygame`.
+2. Use paths from a default install, and add a comment at the top if users have to change them.
+3. Don't include anything personal: user names in paths, license keys, tokens or save files.
+4. Open a pull request that adds `profiles/<name>.toml`, a row in the table above, and a row in [COMPATIBILITY.md](../COMPATIBILITY.md) with your `vink doctor --report` details.
+
+`cargo test` checks that every bundled profile parses and that its file name matches `[app].name`.
