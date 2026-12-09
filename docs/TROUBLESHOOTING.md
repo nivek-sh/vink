@@ -6,9 +6,9 @@ Start with `vink doctor`. It checks the setup and prints the command that fixes 
 
 | Symptom | Cause | Fix |
 |---|---|---|
-| `Could not connect to vink agent on \\.\pipe\vink\...` | No session is running, or the agent did not start in it. | `vink up`. If it times out, run `vink doctor` and check `autostart` and `credentials`. `vink preview show` shows the Child Session desktop. |
+| `Could not connect to vink agent on \\.\pipe\vink\...` | No session is running, or the agent did not start in it. | `vink up`. If it times out, run `vink doctor` and check `autostart` and `credentials`. `vink preview show` shows the Child Session desktop. If a session is open but its agent is gone, `vink up --repair` logs it off and starts a new one. |
 | `Timed out ... waiting for vink-agent` after `vink up` | Autostart is missing or points to another `vink.exe`, Windows is waiting for a password, or the session is still logging on. | `vink autostart install`, then `vink auth save`. Open `vink preview show` to see a logon prompt. |
-| `Protocol mismatch: this vink-agent ... speaks protocol N` | The agent and the CLI are different vink versions, usually after an update. | `vink shutdown`, then `vink up`. For the elevated agent, also run `vink autostart install --elevated` from an administrator PowerShell. |
+| `Protocol mismatch: this vink-agent ... speaks protocol N` | The agent and the CLI are different vink versions, usually after an update. | `vink up --repair` (or `vink shutdown`, then `vink up`). For the elevated agent, also run `vink autostart install --elevated` from an administrator PowerShell. |
 | `This elevated vink-agent only launches apps an administrator allowed` | The elevated agent limits launches for standard clients. | `vink autostart install --elevated --allow-profile <name>` (or `--allow-app <exe>`) from an administrator PowerShell. |
 | `... changed since an administrator allowed it` | The app was updated, so its SHA-256 no longer matches. | Allow it again with the same command. |
 | `` `exec` is disabled on this elevated vink-agent `` | `exec` would run as administrator for any process. | Re-register with `--allow-exec`, or with `--admin-clients-only` and run your client elevated. |
@@ -19,6 +19,7 @@ Start with `vink doctor`. It checks the setup and prints the command that fixes 
 | Antivirus flags `vink_shim.dll` or `vink.exe` | DLL injection and API hooking look like malware techniques. | Use signed releases, keep `hide_rdp = false` where possible, or add an exclusion for the vink folder. |
 | `This vink was installed with Scoop` (or winget) from `vink update` | The package manager owns the files. | `scoop update vink` or `winget upgrade nivek-sh.vink`. |
 | `Release ... has no SHA256SUMS.txt.minisig` | Your build verifies release signatures and the release was published before signing started. | Install that release with `install.ps1 -Version <tag>`. |
+| `[vink-supervisor] vink-agent exited ...; restarting` in the agent log | The agent crashed. The supervisor started by `vink host` and autostart restarts it, and gives up after 5 crashes within a minute. | Open an issue with `vink doctor --report` and the steps that crashed it. |
 
 ## Known limitations
 

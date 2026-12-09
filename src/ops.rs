@@ -92,6 +92,8 @@ pub struct UpOptions {
     pub audio: bool,
     pub clipboard: bool,
     pub wait_ms: u64,
+    /// Close a session whose agent is gone or outdated before starting.
+    pub repair: bool,
 }
 
 pub fn up(default_port: u16, opts: &UpOptions) -> Result<serde_json::Value> {
@@ -111,7 +113,12 @@ pub fn up(default_port: u16, opts: &UpOptions) -> Result<serde_json::Value> {
     let background = !opts.visible && prof.as_ref().map(|p| p.session.background).unwrap_or(true);
     let audio = opts.audio || prof.as_ref().map(|p| p.session.audio).unwrap_or(false);
     let clipboard = opts.clipboard || prof.as_ref().map(|p| p.session.clipboard).unwrap_or(false);
-    ensure_session_up(
+    let repaired = if opts.repair {
+        repair_session(port)
+    } else {
+        None
+    };
+    let mut res = ensure_session_up(
         port,
         width,
         height,
@@ -119,7 +126,11 @@ pub fn up(default_port: u16, opts: &UpOptions) -> Result<serde_json::Value> {
         audio,
         clipboard,
         opts.wait_ms,
-    )
+    )?;
+    if let Some(closed) = repaired {
+        res["repaired"] = closed;
+    }
+    Ok(res)
 }
 
 /// `vink run` / `vink_run` options.
@@ -220,9 +231,7 @@ pub fn ensure_session_up(
     clipboard: bool,
     wait_ms: u64,
 ) -> Result<serde_json::Value> {
-    if let Ok(AgentResponse::Ok { data }) =
-        send_request_with_timeout(port, &AgentRequest::Status, Duration::from_millis(400))
-    {
+    if let Some(data) = probe_agent(port)? {
         return Ok(serde_json::json!({
             "already_running": true,
             "host_spawned": false,
@@ -267,9 +276,7 @@ pub fn ensure_session_up(
 
     let deadline = Instant::now() + Duration::from_millis(wait_ms.max(2_000));
     while Instant::now() < deadline {
-        if let Ok(AgentResponse::Ok { data }) =
-            send_request_with_timeout(port, &AgentRequest::Status, Duration::from_millis(400))
-        {
+        if let Some(data) = probe_agent(port)? {
             return Ok(serde_json::json!({
                 "already_running": false,
                 "host_spawned": host_spawned,
@@ -281,8 +288,46 @@ pub fn ensure_session_up(
     }
 
     bail!(
-        "Timed out after {wait_ms}ms waiting for vink-agent (instance {port}). Check `vink auth status` and `vink autostart status`, or inspect the session with `vink preview show`."
+        "Timed out after {wait_ms}ms waiting for vink-agent (instance {port}). Check `vink auth status` and `vink autostart status`, or inspect the session with `vink preview show`. If a session is open but its agent is gone, `vink up --repair` restarts it."
     );
+}
+
+/// The agent's status if it answers. A version mismatch is an error right
+/// away instead of a timeout, because waiting will not fix it.
+fn probe_agent(port: u16) -> Result<Option<serde_json::Value>> {
+    match send_request_with_timeout(port, &AgentRequest::Status, Duration::from_millis(400)) {
+        Ok(AgentResponse::Ok { data }) => Ok(Some(data)),
+        Ok(AgentResponse::Error { message }) if message.contains("Protocol mismatch") => bail!(
+            "{message}\nRun `vink up --repair` to restart the session with this version (apps running in it are closed)."
+        ),
+        _ => Ok(None),
+    }
+}
+
+/// True when a session or host exists but no compatible agent answers.
+fn session_needs_repair(port: u16) -> bool {
+    let agent_ok = matches!(
+        send_request_with_timeout(port, &AgentRequest::Status, Duration::from_millis(400)),
+        Ok(AgentResponse::Ok { .. })
+    );
+    !agent_ok && (find_running_host_hwnd().is_some() || !find_user_child_sessions().is_empty())
+}
+
+/// Closes a half-started session (host running or Child Session open, but no
+/// compatible agent) so the next `up` starts a fresh one.
+fn repair_session(port: u16) -> Option<serde_json::Value> {
+    if !session_needs_repair(port) {
+        return None;
+    }
+    let closed = shutdown_session(port, false);
+    // Give the host and the logoff a moment before starting again.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline
+        && (find_running_host_hwnd().is_some() || !find_user_child_sessions().is_empty())
+    {
+        std::thread::sleep(Duration::from_millis(250));
+    }
+    Some(closed)
 }
 
 pub fn stop_profile_processes(port: u16, prof: &Profile) -> Vec<serde_json::Value> {

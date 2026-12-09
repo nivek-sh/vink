@@ -53,11 +53,18 @@ pub fn run() -> Result<()> {
         ),
         C::Auth { action, user } => admin::auth(action, user),
         C::Agent {
+            supervise: true, ..
+        } => crate::supervise::run_supervised(
+            port,
+            crate::supervise::child_args(std::env::args_os().skip(1)),
+        ),
+        C::Agent {
             allow_console_input,
             only_child_session,
             disable_exec,
             allow_exec,
             admin_clients_only,
+            supervise: false,
         } => admin::agent(
             port,
             allow_console_input,
@@ -92,6 +99,7 @@ pub fn run() -> Result<()> {
             audio,
             clipboard,
             wait_ms,
+            repair,
         } => print_json(&crate::ops::up(
             port,
             &crate::ops::UpOptions {
@@ -102,6 +110,7 @@ pub fn run() -> Result<()> {
                 audio,
                 clipboard,
                 wait_ms,
+                repair,
             },
         )?),
         C::Run {
