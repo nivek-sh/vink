@@ -273,7 +273,7 @@ pub fn collect(paths: &[PathBuf]) -> Result<Vec<PathBuf>> {
 fn agent_ok(port: u16, req: AgentRequest) -> Result<serde_json::Value> {
     match send_request(port, &req)? {
         AgentResponse::Ok { data } => Ok(data),
-        AgentResponse::Error { message } => bail!("{message}"),
+        AgentResponse::Error { message, .. } => bail!("{message}"),
     }
 }
 
@@ -452,6 +452,7 @@ impl Runner<'_> {
                         hold_ms: 80,
                         delay_ms: 80,
                         focus_process: t.process,
+                        frame_id: None,
                     },
                 )?;
             }
@@ -463,6 +464,7 @@ impl Runner<'_> {
                         hold_ms: 20,
                         delay_ms: 25,
                         focus_process: t.process,
+                        frame_id: None,
                     },
                 )?;
             }
@@ -483,6 +485,7 @@ impl Runner<'_> {
                         relative_to_hwnd: t.hwnd,
                         client_area: t.client_area,
                         hold_ms: 60,
+                        frame_id: None,
                     },
                 )?;
             }

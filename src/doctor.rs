@@ -528,13 +528,13 @@ fn check_agent(port: u16) -> Check {
                 .unwrap_or(false);
             running_agent_check(version, isolated, env!("CARGO_PKG_VERSION"))
         }
-        Ok(AgentResponse::Error { message }) if message.contains("Protocol mismatch") => Check::new(
+        Ok(AgentResponse::Error { message, .. }) if message.contains("Protocol mismatch") => Check::new(
             "agent",
             CheckStatus::Fail,
             format!("The running agent speaks another protocol than this vink (protocol {PROTOCOL_VERSION})"),
         )
         .fix(Fix::restart_session()),
-        Ok(AgentResponse::Error { message }) => {
+        Ok(AgentResponse::Error { message, .. }) => {
             Check::new("agent", CheckStatus::Warn, format!("vink-agent answered with an error: {message}"))
         }
         Err(_) => Check::new(

@@ -9,7 +9,8 @@
 //! frame on the GPU into a "latest" texture, and a request copies that
 //! texture to the CPU. Captures unused for [`IDLE_TIMEOUT`] are closed.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -40,6 +41,7 @@ use windows::Win32::UI::WindowsAndMessaging::IsWindow;
 use windows::core::Interface;
 
 use crate::capture::{RawImage, crop_bgra_to_rgba};
+use crate::provenance::Area;
 
 /// How long to wait for the first frame of a new capture.
 const FIRST_FRAME_TIMEOUT: Duration = Duration::from_millis(1500);
@@ -53,6 +55,12 @@ const MAX_CAPTURES: usize = 8;
 const RETRY_AFTER_FAILURE: Duration = Duration::from_secs(10);
 const PIXEL_FORMAT: DirectXPixelFormat = DirectXPixelFormat::B8G8R8A8UIntNormalized;
 const BUFFERS: i32 = 2;
+/// Frames whose redrawn region is remembered, for `changed since`.
+const HISTORY: usize = 512;
+
+/// Numbers every frame of every capture, so a number never names two
+/// frames, even across captures that were closed and started again.
+static FRAME_SEQ: AtomicU64 = AtomicU64::new(1);
 
 pub fn is_supported() -> bool {
     GraphicsCaptureSession::IsSupported().unwrap_or(false)
@@ -152,7 +160,78 @@ struct Latest {
     height: u32,
     /// Frames received so far; 0 until the first one.
     frames: u64,
+    /// Number of the newest frame (see [`FRAME_SEQ`]).
+    seq: u64,
+    /// Region each recent frame redrew (texture pixels), by frame number;
+    /// `None` when unknown.
+    history: VecDeque<(u64, Option<RECT>)>,
     error: Option<String>,
+}
+
+impl Latest {
+    /// Region redrawn by the frames after frame `since` (texture pixels):
+    /// an empty rectangle when none came, `None` when unknown (`since` is
+    /// not one of this capture's recent frames).
+    fn changed_since(&self, since: u64) -> Option<RECT> {
+        if since == self.seq {
+            return Some(RECT::default());
+        }
+        let at = self.history.iter().position(|(n, _)| *n == since)?;
+        self.history
+            .iter()
+            .skip(at + 1)
+            .try_fold(RECT::default(), |acc, (_, r)| Some(union(acc, (*r)?)))
+    }
+}
+
+fn is_empty(r: &RECT) -> bool {
+    r.right <= r.left || r.bottom <= r.top
+}
+
+fn union(a: RECT, b: RECT) -> RECT {
+    if is_empty(&a) {
+        return b;
+    }
+    if is_empty(&b) {
+        return a;
+    }
+    RECT {
+        left: a.left.min(b.left),
+        top: a.top.min(b.top),
+        right: a.right.max(b.right),
+        bottom: a.bottom.max(b.bottom),
+    }
+}
+
+/// The part of `r` inside `crop`, relative to `crop`.
+fn clip_to(r: RECT, crop: RECT) -> RECT {
+    let c = RECT {
+        left: r.left.max(crop.left) - crop.left,
+        top: r.top.max(crop.top) - crop.top,
+        right: r.right.min(crop.right) - crop.left,
+        bottom: r.bottom.min(crop.bottom) - crop.top,
+    };
+    if is_empty(&c) { RECT::default() } else { c }
+}
+
+/// Union of the regions a frame redrew, when Windows reports them
+/// (Windows 11 24H2 and later).
+fn dirty_region(frame: &Direct3D11CaptureFrame) -> Option<RECT> {
+    let regions = frame.DirtyRegions().ok()?;
+    let mut acc = RECT::default();
+    for i in 0..regions.Size().ok()? {
+        let r = regions.GetAt(i).ok()?;
+        acc = union(
+            acc,
+            RECT {
+                left: r.X,
+                top: r.Y,
+                right: r.X + r.Width,
+                bottom: r.Y + r.Height,
+            },
+        );
+    }
+    Some(acc)
 }
 
 struct Shared {
@@ -209,9 +288,19 @@ impl Shared {
             }
         };
         unsafe { self.gpu.context().CopyResource(&texture, &source) };
-        latest.width = (content.Width.max(0) as u32).min(desc.Width);
-        latest.height = (content.Height.max(0) as u32).min(desc.Height);
+        let width = (content.Width.max(0) as u32).min(desc.Width);
+        let height = (content.Height.max(0) as u32).min(desc.Height);
+        let resized = (width, height) != (latest.width, latest.height);
+        latest.width = width;
+        latest.height = height;
         latest.frames += 1;
+        let n = FRAME_SEQ.fetch_add(1, Ordering::Relaxed);
+        latest.seq = n;
+        let dirty = if resized { None } else { dirty_region(frame) };
+        if latest.history.len() >= HISTORY {
+            latest.history.pop_front();
+        }
+        latest.history.push_back((n, dirty));
         drop(latest);
 
         // The window was resized: later frames use buffers of the new size.
@@ -275,7 +364,7 @@ impl Capture {
     }
 
     /// Copies the newest frame to the CPU, waiting for the first one.
-    fn read(&mut self, crop: Option<RECT>) -> Result<(RawImage, u64)> {
+    fn read(&mut self, crop: Option<RECT>, since: Option<u64>) -> Result<RawImage> {
         let deadline = Instant::now() + FIRST_FRAME_TIMEOUT;
         let mut latest = self.shared.latest();
         while latest.frames == 0 {
@@ -295,7 +384,8 @@ impl Capture {
         }
         let texture = latest.texture.clone().context("No frame texture")?;
         let desc = latest.desc;
-        let (width, height, frames) = (latest.width, latest.height, latest.frames);
+        let (width, height, seq) = (latest.width, latest.height, latest.seq);
+        let changed = since.and_then(|n| latest.changed_since(n));
 
         let gpu = &self.shared.gpu;
         let staging = match &self.staging {
@@ -329,15 +419,15 @@ impl Capture {
         let cropped = crop_bgra_to_rgba(bytes, mapped.RowPitch as usize, width, height, Some(crop));
         unsafe { context.Unmap(&staging, 0) };
         let (width, height, rgba) = cropped?;
-        Ok((
-            RawImage {
-                width,
-                height,
-                rgba,
-                method: "wgc",
-            },
-            frames,
-        ))
+        Ok(RawImage {
+            width,
+            height,
+            rgba,
+            method: "wgc",
+            area: None,
+            content_seq: Some(seq),
+            changed: changed.map(|r| clip_to(r, crop)),
+        })
     }
 }
 
@@ -423,14 +513,19 @@ impl Engine {
         }
     }
 
-    fn capture(&mut self, target: Target, client_area: bool) -> Result<(RawImage, u64)> {
+    fn capture(
+        &mut self,
+        target: Target,
+        client_area: bool,
+        since: Option<u64>,
+    ) -> Result<RawImage> {
         let now = Instant::now();
         self.failed
             .retain(|_, at| now.duration_since(*at) < RETRY_AFTER_FAILURE);
         if self.failed.contains_key(&target) {
             bail!("Windows.Graphics.Capture failed on this target moments ago");
         }
-        let result = self.capture_now(target, client_area, now);
+        let result = self.capture_now(target, client_area, since, now);
         if result.is_err() {
             self.failed.insert(target, now);
         }
@@ -441,35 +536,42 @@ impl Engine {
         &mut self,
         target: Target,
         client_area: bool,
+        since: Option<u64>,
         now: Instant,
-    ) -> Result<(RawImage, u64)> {
+    ) -> Result<RawImage> {
         if !self.captures.contains_key(&target) {
             self.prune(now);
             let gpu = self.gpu()?;
             let capture = Capture::start(&gpu, target)?;
             self.captures.insert(target, capture);
         }
-        let crop = match target {
-            Target::Window(h) if client_area => Some(client_crop(h)?),
-            _ => None,
+        let (crop, area) = match target {
+            Target::Window(h) if client_area => (Some(client_crop(h)?), Area::Client),
+            Target::Window(_) => (None, Area::FrameBounds),
+            Target::Monitor => (None, Area::Screen),
         };
         let capture = self.captures.get_mut(&target).context("capture vanished")?;
         capture.last_used = now;
-        let result = capture.read(crop);
+        let result = capture.read(crop, since);
         if result.is_err() {
             // Start over next time (the window may have been recreated).
             self.captures.remove(&target);
         }
-        result
+        result.map(|img| RawImage {
+            area: Some(area),
+            ..img
+        })
     }
 }
 
 static ENGINE: Mutex<Option<Engine>> = Mutex::new(None);
 
 /// Captures the newest frame of `hwnd` (or the primary monitor when `None`).
-/// Also returns how many frames the target has presented since vink started
-/// capturing it, which grows only when its content changes.
-pub fn capture(hwnd: Option<isize>, client_area: bool) -> Result<(RawImage, u64)> {
+/// The image's `content_seq` counts the frames the target has presented
+/// since vink began capturing it, which grows only when its content
+/// changes. With `since` (an earlier `content_seq`), `changed` is the
+/// region redrawn after it, when known.
+pub fn capture(hwnd: Option<isize>, client_area: bool, since: Option<u64>) -> Result<RawImage> {
     if !is_supported() {
         bail!("Windows.Graphics.Capture is not supported on this system");
     }
@@ -477,7 +579,18 @@ pub fn capture(hwnd: Option<isize>, client_area: bool) -> Result<(RawImage, u64)
     let mut engine = ENGINE.lock().unwrap_or_else(|e| e.into_inner());
     engine
         .get_or_insert_with(Engine::default)
-        .capture(target, client_area)
+        .capture(target, client_area, since)
+}
+
+/// How many frames the target has presented, when vink is already capturing
+/// it; does not start a capture.
+pub fn content_seq(hwnd: Option<isize>) -> Option<u64> {
+    let target = hwnd.map_or(Target::Monitor, Target::Window);
+    let mut engine = ENGINE.lock().unwrap_or_else(|e| e.into_inner());
+    let capture = engine.as_mut()?.captures.get_mut(&target)?;
+    capture.last_used = Instant::now();
+    let latest = capture.shared.latest();
+    (latest.frames > 0 && latest.error.is_none()).then_some(latest.seq)
 }
 
 #[cfg(test)]
@@ -489,17 +602,59 @@ mod tests {
     #[ignore]
     fn captures_the_primary_monitor_and_reuses_the_session() {
         let started = Instant::now();
-        let (img, _) = capture(None, false).unwrap();
+        let img = capture(None, false, None).unwrap();
         let first = started.elapsed();
         assert!(img.width > 0 && img.height > 0);
         assert_eq!(img.rgba.len(), (img.width * img.height * 4) as usize);
         let started = Instant::now();
-        let (again, _) = capture(None, false).unwrap();
+        let again = capture(None, false, img.content_seq).unwrap();
         let second = started.elapsed();
         assert_eq!((again.width, again.height), (img.width, img.height));
         assert!(
             second < first,
             "second capture {second:?} not faster than {first:?}"
         );
+        assert!(again.content_seq >= img.content_seq);
+        assert_eq!(content_seq(None), again.content_seq.or(content_seq(None)));
+    }
+
+    fn r(l: i32, t: i32, rr: i32, b: i32) -> RECT {
+        RECT {
+            left: l,
+            top: t,
+            right: rr,
+            bottom: b,
+        }
+    }
+
+    #[test]
+    fn changed_regions_accumulate_over_frames() {
+        let mut latest = Latest {
+            frames: 4,
+            seq: 50,
+            ..Default::default()
+        };
+        latest.history.extend([
+            (20, None),
+            (30, Some(r(0, 0, 10, 10))),
+            (40, Some(RECT::default())),
+            (50, Some(r(20, 20, 30, 40))),
+        ]);
+        assert_eq!(latest.changed_since(50), Some(RECT::default()));
+        assert_eq!(latest.changed_since(40), Some(r(20, 20, 30, 40)));
+        assert_eq!(latest.changed_since(20), Some(r(0, 0, 30, 40)));
+        // Not a frame of this capture, or too old: unknown.
+        assert_eq!(latest.changed_since(10), None);
+        assert_eq!(latest.changed_since(35), None);
+        latest.history.push_back((60, None));
+        latest.seq = 60;
+        assert_eq!(latest.changed_since(40), None);
+    }
+
+    #[test]
+    fn changed_regions_are_clipped_to_the_crop() {
+        let crop = r(8, 30, 108, 130);
+        assert_eq!(clip_to(r(0, 0, 50, 40), crop), r(0, 0, 42, 10));
+        assert_eq!(clip_to(r(0, 0, 5, 5), crop), RECT::default());
     }
 }

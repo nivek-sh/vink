@@ -65,8 +65,136 @@ pub fn is_recordable(req: &AgentRequest) -> bool {
     )
 }
 
-/// Called for every request sent to an agent. Never fails the request.
-pub fn record(port: u16, req: &AgentRequest) {
+/// A point of an action's response, as `[x, y]`.
+fn point(v: &serde_json::Value) -> Option<(i32, i32)> {
+    let a = v.as_array()?;
+    Some((a.first()?.as_i64()? as i32, a.get(1)?.as_i64()? as i32))
+}
+
+/// Where a recorded action on a frame points instead: window coordinates
+/// when the request named a process (and the frame showed a window), screen
+/// coordinates otherwise.
+fn retarget(
+    data: &serde_json::Value,
+    screen: Vec<(i32, i32)>,
+    process: &mut Option<String>,
+    hwnd: &mut Option<isize>,
+    client_area: &mut bool,
+) -> Vec<(i32, i32)> {
+    let window: Vec<(i32, i32)> = data["window_points"]
+        .as_array()
+        .map(|a| a.iter().filter_map(point).collect())
+        .unwrap_or_default();
+    *hwnd = None;
+    if process.is_some() && window.len() == screen.len() && !window.is_empty() {
+        *client_area = data["client_area"].as_bool().unwrap_or(false);
+        window
+    } else {
+        *process = None;
+        *client_area = false;
+        screen
+    }
+}
+
+/// The request to record for one the agent answered with `data`. A frame id
+/// does not exist when the recording is replayed, so actions on a frame are
+/// stored with the coordinates the agent resolved.
+fn replayable(req: &AgentRequest, data: &serde_json::Value) -> AgentRequest {
+    use AgentRequest as R;
+    let mut req = req.clone();
+    let screen_xy = data["screen_x"]
+        .as_i64()
+        .zip(data["screen_y"].as_i64())
+        .map(|(x, y)| (x as i32, y as i32));
+    match &mut req {
+        R::Key { frame_id, .. } | R::TypeText { frame_id, .. } => *frame_id = None,
+        R::MouseMove {
+            x,
+            y,
+            relative_to_process,
+            relative_to_hwnd,
+            client_area,
+            frame_id,
+        }
+        | R::Click {
+            x,
+            y,
+            relative_to_process,
+            relative_to_hwnd,
+            client_area,
+            frame_id,
+            ..
+        } if frame_id.is_some() => {
+            *frame_id = None;
+            let screen = screen_xy.into_iter().collect();
+            let p = retarget(
+                data,
+                screen,
+                relative_to_process,
+                relative_to_hwnd,
+                client_area,
+            );
+            if let Some(&(px, py)) = p.first() {
+                (*x, *y) = (px, py);
+            }
+        }
+        R::Drag {
+            x1,
+            y1,
+            x2,
+            y2,
+            relative_to_process,
+            relative_to_hwnd,
+            client_area,
+            frame_id,
+            ..
+        } if frame_id.is_some() => {
+            *frame_id = None;
+            let screen = [&data["from"], &data["to"]]
+                .into_iter()
+                .filter_map(point)
+                .collect();
+            let p = retarget(
+                data,
+                screen,
+                relative_to_process,
+                relative_to_hwnd,
+                client_area,
+            );
+            if let [(a, b), (c, d)] = p[..] {
+                (*x1, *y1, *x2, *y2) = (a, b, c, d);
+            }
+        }
+        R::Scroll {
+            x,
+            y,
+            relative_to_process,
+            relative_to_hwnd,
+            client_area,
+            frame_id,
+            ..
+        } if frame_id.is_some() => {
+            *frame_id = None;
+            let screen = point(&data["at"]).into_iter().collect();
+            let p = retarget(
+                data,
+                screen,
+                relative_to_process,
+                relative_to_hwnd,
+                client_area,
+            );
+            if let Some(&(px, py)) = p.first() {
+                (*x, *y) = (Some(px), Some(py));
+            }
+        }
+        _ => {}
+    }
+    req
+}
+
+/// Called for every request an agent carried out, with its response data.
+/// Never fails the request.
+pub fn record(port: u16, req: &AgentRequest, data: &serde_json::Value) {
     if !is_recordable(req) {
         return;
     }
@@ -76,7 +204,7 @@ pub fn record(port: u16, req: &AgentRequest) {
     let entry = Recorded {
         t_ms: now_ms().saturating_sub(rec.started_ms),
         port,
-        req: req.clone(),
+        req: replayable(req, data),
     };
     if let Ok(line) = serde_json::to_string(&entry)
         && let Ok(mut f) = OpenOptions::new().create(true).append(true).open(&rec.path)
@@ -185,7 +313,7 @@ pub fn replay(path: &Path, opts: &ReplayOptions) -> Result<serde_json::Value> {
         let outcome = send_request(port, &rec.req);
         let (ok, detail) = match outcome {
             Ok(AgentResponse::Ok { data }) => (true, data),
-            Ok(AgentResponse::Error { message }) => (false, serde_json::json!(message)),
+            Ok(AgentResponse::Error { message, .. }) => (false, serde_json::json!(message)),
             Err(e) => (false, serde_json::json!(format!("{e:#}"))),
         };
         let op = serde_json::to_value(&rec.req)
@@ -235,8 +363,84 @@ mod tests {
             text: "x".into(),
             hold_ms: 1,
             delay_ms: 1,
-            focus_process: None
+            focus_process: None,
+            frame_id: None,
         }));
+    }
+
+    #[test]
+    fn actions_on_frames_are_recorded_with_resolved_coordinates() {
+        let click = |process: Option<&str>| AgentRequest::Click {
+            x: 10,
+            y: 20,
+            button: Default::default(),
+            double: false,
+            relative_to_process: process.map(str::to_string),
+            relative_to_hwnd: Some(99),
+            client_area: false,
+            hold_ms: 60,
+            frame_id: Some("1-2".into()),
+        };
+        let data = serde_json::json!({
+            "screen_x": 500, "screen_y": 400,
+            "frame_id": "1-2", "client_area": true, "window_points": [[40, 30]]
+        });
+        match replayable(&click(Some("app.exe")), &data) {
+            AgentRequest::Click {
+                x,
+                y,
+                relative_to_process,
+                relative_to_hwnd,
+                client_area,
+                frame_id,
+                ..
+            } => {
+                assert_eq!((x, y), (40, 30));
+                assert_eq!(relative_to_process.as_deref(), Some("app.exe"));
+                assert_eq!(relative_to_hwnd, None);
+                assert!(client_area);
+                assert_eq!(frame_id, None);
+            }
+            other => panic!("{other:?}"),
+        }
+        // Without a process to be relative to, the screen point is kept.
+        match replayable(&click(None), &data) {
+            AgentRequest::Click {
+                x, y, client_area, ..
+            } => {
+                assert_eq!((x, y), (500, 400));
+                assert!(!client_area);
+            }
+            other => panic!("{other:?}"),
+        }
+        let drag = AgentRequest::Drag {
+            x1: 0,
+            y1: 0,
+            x2: 1,
+            y2: 1,
+            button: Default::default(),
+            steps: 2,
+            duration_ms: 3,
+            relative_to_process: None,
+            relative_to_hwnd: None,
+            client_area: false,
+            frame_id: Some("1-2".into()),
+        };
+        let data = serde_json::json!({ "from": [5, 6], "to": [7, 8], "frame_id": "1-2" });
+        match replayable(&drag, &data) {
+            AgentRequest::Drag {
+                x1,
+                y1,
+                x2,
+                y2,
+                frame_id,
+                ..
+            } => {
+                assert_eq!((x1, y1, x2, y2), (5, 6, 7, 8));
+                assert_eq!(frame_id, None);
+            }
+            other => panic!("{other:?}"),
+        }
     }
 
     #[test]
@@ -260,6 +464,7 @@ mod tests {
                     hold_ms: 80,
                     delay_ms: 80,
                     focus_process: Some("a.exe".into()),
+                    frame_id: None,
                 },
             },
             rec(9),

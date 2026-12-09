@@ -10,7 +10,7 @@ use crate::protocol::{AgentRequest, AgentResponse};
 fn send(port: u16, req: AgentRequest) -> Result<()> {
     match send_request(port, &req)? {
         AgentResponse::Ok { data } => super::print_json(&data),
-        AgentResponse::Error { message } => bail!("Agent error: {message}"),
+        AgentResponse::Error { message, .. } => bail!("Agent error: {message}"),
     }
 }
 
@@ -147,6 +147,9 @@ pub fn run(port: u16, command: Commands) -> Result<()> {
             client_area,
             max_width,
             method,
+            format,
+            quality,
+            since_frame,
         } => {
             let t = target(profile, process, title, hwnd, client_area).resolve(port)?;
             let max_width =
@@ -161,13 +164,16 @@ pub fn run(port: u16, command: Commands) -> Result<()> {
                 client_area: t.client_area,
                 max_width,
                 method,
+                format: format.unwrap_or_else(|| crate::frames::format_for_path(&out_path)),
+                quality,
+                since_frame,
             };
             match send_request(t.port, &req)? {
                 AgentResponse::Ok { mut data } => {
-                    crate::frames::save_inline_png(&mut data, &out_path)?;
+                    crate::frames::save_inline_image(&mut data, &out_path)?;
                     super::print_json(&data)
                 }
-                AgentResponse::Error { message } => bail!("Agent error: {message}"),
+                AgentResponse::Error { message, .. } => bail!("Agent error: {message}"),
             }
         }
         C::Key {
@@ -176,6 +182,7 @@ pub fn run(port: u16, command: Commands) -> Result<()> {
             hold_ms,
             delay_ms,
             process,
+            frame,
         } => {
             let t = target(profile, process, None, None, false).resolve(port)?;
             send(
@@ -185,6 +192,7 @@ pub fn run(port: u16, command: Commands) -> Result<()> {
                     hold_ms,
                     delay_ms,
                     focus_process: t.process,
+                    frame_id: frame,
                 },
             )
         }
@@ -194,6 +202,7 @@ pub fn run(port: u16, command: Commands) -> Result<()> {
             hold_ms,
             delay_ms,
             process,
+            frame,
         } => {
             let t = target(profile, process, None, None, false).resolve(port)?;
             send(
@@ -203,6 +212,7 @@ pub fn run(port: u16, command: Commands) -> Result<()> {
                     hold_ms,
                     delay_ms,
                     focus_process: t.process,
+                    frame_id: frame,
                 },
             )
         }
@@ -213,6 +223,7 @@ pub fn run(port: u16, command: Commands) -> Result<()> {
             process,
             hwnd,
             client_area,
+            frame,
         } => {
             let t = target(profile, process, None, hwnd, client_area).resolve(port)?;
             send(
@@ -223,6 +234,7 @@ pub fn run(port: u16, command: Commands) -> Result<()> {
                     relative_to_process: t.process,
                     relative_to_hwnd: t.hwnd,
                     client_area: t.client_area,
+                    frame_id: frame,
                 },
             )
         }
@@ -236,6 +248,7 @@ pub fn run(port: u16, command: Commands) -> Result<()> {
             hwnd,
             client_area,
             hold_ms,
+            frame,
         } => {
             let t = target(profile, process, None, hwnd, client_area).resolve(port)?;
             send(
@@ -249,6 +262,7 @@ pub fn run(port: u16, command: Commands) -> Result<()> {
                     relative_to_hwnd: t.hwnd,
                     client_area: t.client_area,
                     hold_ms,
+                    frame_id: frame,
                 },
             )
         }
@@ -264,6 +278,7 @@ pub fn run(port: u16, command: Commands) -> Result<()> {
             process,
             hwnd,
             client_area,
+            frame,
         } => {
             let t = target(profile, process, None, hwnd, client_area).resolve(port)?;
             send(
@@ -279,6 +294,7 @@ pub fn run(port: u16, command: Commands) -> Result<()> {
                     relative_to_process: t.process,
                     relative_to_hwnd: t.hwnd,
                     client_area: t.client_area,
+                    frame_id: frame,
                 },
             )
         }
@@ -291,6 +307,7 @@ pub fn run(port: u16, command: Commands) -> Result<()> {
             process,
             hwnd,
             client_area,
+            frame,
         } => {
             let t = target(profile, process, None, hwnd, client_area).resolve(port)?;
             send(
@@ -303,6 +320,7 @@ pub fn run(port: u16, command: Commands) -> Result<()> {
                     relative_to_process: t.process,
                     relative_to_hwnd: t.hwnd,
                     client_area: t.client_area,
+                    frame_id: frame,
                 },
             )
         }

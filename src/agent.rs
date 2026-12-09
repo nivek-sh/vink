@@ -11,7 +11,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetSystemMetrics, GetWindowRect, SM_CXSCREEN, SM_CYSCREEN,
 };
 
-use crate::capture::capture_to_png;
+use crate::capture::{CaptureRequest, capture_frame};
 use crate::input::{
     send_key_sequence, send_mouse_click, send_mouse_drag, send_mouse_move, send_mouse_scroll,
     send_unicode_text,
@@ -23,6 +23,7 @@ use crate::process::{
 use crate::protocol::{
     AgentRequest, AgentResponse, AgentStatus, PROTOCOL_VERSION, RequestEnvelope, RequestEnvelopeRef,
 };
+use crate::provenance::{self, Checked, Plan};
 use crate::setup::{
     active_console_session_id, child_session_id, current_session_id, enumerate_gpu_adapters,
     is_current_process_elevated,
@@ -147,6 +148,83 @@ fn resolve_relative_rect(
         }
     };
     Ok(Some(rect))
+}
+
+/// A pointer action's points, the rectangle they are relative to, and the
+/// checked frame they came from.
+type Resolved = (Vec<(i32, i32)>, Option<RECT>, Option<Checked>);
+
+/// Where a pointer action's x/y point: pixels of a captured frame, or of a
+/// window (or the screen) as legacy requests give them.
+struct PointerTarget<'a> {
+    frame_id: Option<&'a str>,
+    relative_to_hwnd: Option<isize>,
+    relative_to_process: Option<&'a str>,
+    client_area: bool,
+}
+
+impl PointerTarget<'_> {
+    /// The points to send and the rectangle they are relative to. With a
+    /// frame, the points are screen pixels, every precondition is checked,
+    /// and the first `hit_test` points must not be covered.
+    fn resolve(&self, points: &[(i32, i32)], hit_test: usize, focus: bool) -> Result<Resolved> {
+        if let Some(frame_id) = self.frame_id {
+            let checked = provenance::check(Plan {
+                frame_id,
+                points,
+                hit_test,
+                focus,
+            })?;
+            return Ok((checked.screen.clone(), None, Some(checked)));
+        }
+        let rect = resolve_relative_rect(
+            self.relative_to_hwnd,
+            self.relative_to_process,
+            self.client_area,
+            focus,
+        )?;
+        Ok((points.to_vec(), rect, None))
+    }
+}
+
+/// Focuses the window keys go to: the frame's (checked), or the process's.
+fn focus_for_keys(frame_id: Option<&str>, focus_process: Option<&str>) -> Result<()> {
+    if let Some(frame_id) = frame_id {
+        provenance::check(Plan {
+            frame_id,
+            points: &[],
+            hit_test: 0,
+            focus: true,
+        })?;
+    } else if let Some(name) = focus_process {
+        focus_process_window(name)?;
+    }
+    Ok(())
+}
+
+/// A failed action; a stale frame carries the `stale_frame` code.
+fn action_error(e: anyhow::Error) -> AgentResponse {
+    if e.downcast_ref::<provenance::StaleFrame>().is_some() {
+        AgentResponse::err_code("stale_frame", format!("{e:#}"))
+    } else {
+        AgentResponse::err(format!("{e:#}"))
+    }
+}
+
+/// Adds the frame an action used and its points relative to the window, so
+/// a recording can replay the action without the frame.
+fn with_frame(mut data: serde_json::Value, checked: Option<&Checked>) -> AgentResponse {
+    if let Some(c) = checked {
+        data["frame_id"] = serde_json::json!(c.record.info.id);
+        data["client_area"] = serde_json::json!(c.record.info.client_area);
+        data["window_points"] = serde_json::json!(
+            c.window_points()
+                .iter()
+                .map(|&(x, y)| [x, y])
+                .collect::<Vec<_>>()
+        );
+    }
+    AgentResponse::ok(data)
 }
 
 struct AgentState {
@@ -368,6 +446,9 @@ fn handle_request(req: AgentRequest, config: &AgentConfig) -> AgentResponse {
             client_area,
             max_width,
             method,
+            format,
+            quality,
+            since_frame,
         } => {
             let resolved_hwnd = if hwnd.is_some()
                 || process_name.is_some()
@@ -383,14 +464,23 @@ fn handle_request(req: AgentRequest, config: &AgentConfig) -> AgentResponse {
 
             // A file written by an elevated agent at a path a standard client
             // chose could overwrite protected files (through a junction, for
-            // example), so such an agent only returns the PNG.
+            // example), so such an agent only returns the image.
             if !inline && config.restrict_launch {
                 return AgentResponse::err(
                     "This elevated vink-agent does not write files for standard clients; it returns screenshots inline. Update vink on the client side (the CLI or MCP server) to the agent's version.",
                 );
             }
-            let out = (!inline).then_some(out_path.as_str());
-            match capture_to_png(out, resolved_hwnd, client_area, max_width, method) {
+            let req = CaptureRequest {
+                out_path: (!inline).then_some(out_path.as_str()),
+                hwnd: resolved_hwnd,
+                client_area,
+                max_width,
+                method,
+                format,
+                quality,
+                since_frame: since_frame.as_deref(),
+            };
+            match capture_frame(&req) {
                 Ok(res) => AgentResponse::ok(res),
                 Err(e) => AgentResponse::err(format!("{e:#}")),
             }
@@ -400,14 +490,13 @@ fn handle_request(req: AgentRequest, config: &AgentConfig) -> AgentResponse {
             hold_ms,
             delay_ms,
             focus_process,
+            frame_id,
         } => {
             if let Err(e) = ensure_safe_for_input(allow_console_input) {
                 return AgentResponse::err(format!("{e:#}"));
             }
-            if let Some(proc_name) = focus_process.as_deref()
-                && let Err(e) = focus_process_window(proc_name)
-            {
-                return AgentResponse::err(format!("{e:#}"));
+            if let Err(e) = focus_for_keys(frame_id.as_deref(), focus_process.as_deref()) {
+                return action_error(e);
             }
             match send_key_sequence(&keys, hold_ms, delay_ms) {
                 Ok(()) => AgentResponse::ok(serde_json::json!({ "sent": keys })),
@@ -419,14 +508,13 @@ fn handle_request(req: AgentRequest, config: &AgentConfig) -> AgentResponse {
             hold_ms,
             delay_ms,
             focus_process,
+            frame_id,
         } => {
             if let Err(e) = ensure_safe_for_input(allow_console_input) {
                 return AgentResponse::err(format!("{e:#}"));
             }
-            if let Some(proc_name) = focus_process.as_deref()
-                && let Err(e) = focus_process_window(proc_name)
-            {
-                return AgentResponse::err(format!("{e:#}"));
+            if let Err(e) = focus_for_keys(frame_id.as_deref(), focus_process.as_deref()) {
+                return action_error(e);
             }
             match send_unicode_text(&text, hold_ms, delay_ms) {
                 Ok(chars) => AgentResponse::ok(serde_json::json!({ "typed_chars": chars })),
@@ -439,23 +527,26 @@ fn handle_request(req: AgentRequest, config: &AgentConfig) -> AgentResponse {
             relative_to_process,
             relative_to_hwnd,
             client_area,
+            frame_id,
         } => {
             if let Err(e) = ensure_safe_for_input(allow_console_input) {
                 return AgentResponse::err(format!("{e:#}"));
             }
-            let relative_rect = match resolve_relative_rect(
+            let target = PointerTarget {
+                frame_id: frame_id.as_deref(),
                 relative_to_hwnd,
-                relative_to_process.as_deref(),
+                relative_to_process: relative_to_process.as_deref(),
                 client_area,
-                false,
-            ) {
-                Ok(r) => r,
-                Err(e) => return AgentResponse::err(format!("{e:#}")),
             };
-            match send_mouse_move(x, y, relative_rect) {
-                Ok((sx, sy)) => {
-                    AgentResponse::ok(serde_json::json!({ "screen_x": sx, "screen_y": sy }))
-                }
+            let (points, rect, checked) = match target.resolve(&[(x, y)], 1, false) {
+                Ok(t) => t,
+                Err(e) => return action_error(e),
+            };
+            match send_mouse_move(points[0].0, points[0].1, rect) {
+                Ok((sx, sy)) => with_frame(
+                    serde_json::json!({ "screen_x": sx, "screen_y": sy }),
+                    checked.as_ref(),
+                ),
                 Err(e) => AgentResponse::err(format!("{e:#}")),
             }
         }
@@ -468,23 +559,26 @@ fn handle_request(req: AgentRequest, config: &AgentConfig) -> AgentResponse {
             relative_to_hwnd,
             client_area,
             hold_ms,
+            frame_id,
         } => {
             if let Err(e) = ensure_safe_for_input(allow_console_input) {
                 return AgentResponse::err(format!("{e:#}"));
             }
-            let relative_rect = match resolve_relative_rect(
+            let target = PointerTarget {
+                frame_id: frame_id.as_deref(),
                 relative_to_hwnd,
-                relative_to_process.as_deref(),
+                relative_to_process: relative_to_process.as_deref(),
                 client_area,
-                true,
-            ) {
-                Ok(r) => r,
-                Err(e) => return AgentResponse::err(format!("{e:#}")),
             };
-            match send_mouse_click(x, y, button, double, relative_rect, hold_ms) {
-                Ok((sx, sy)) => {
-                    AgentResponse::ok(serde_json::json!({ "screen_x": sx, "screen_y": sy }))
-                }
+            let (points, rect, checked) = match target.resolve(&[(x, y)], 1, true) {
+                Ok(t) => t,
+                Err(e) => return action_error(e),
+            };
+            match send_mouse_click(points[0].0, points[0].1, button, double, rect, hold_ms) {
+                Ok((sx, sy)) => with_frame(
+                    serde_json::json!({ "screen_x": sx, "screen_y": sy }),
+                    checked.as_ref(),
+                ),
                 Err(e) => AgentResponse::err(format!("{e:#}")),
             }
         }
@@ -499,31 +593,30 @@ fn handle_request(req: AgentRequest, config: &AgentConfig) -> AgentResponse {
             relative_to_process,
             relative_to_hwnd,
             client_area,
+            frame_id,
         } => {
             if let Err(e) = ensure_safe_for_input(allow_console_input) {
                 return AgentResponse::err(format!("{e:#}"));
             }
-            let relative_rect = match resolve_relative_rect(
+            let target = PointerTarget {
+                frame_id: frame_id.as_deref(),
                 relative_to_hwnd,
-                relative_to_process.as_deref(),
+                relative_to_process: relative_to_process.as_deref(),
                 client_area,
-                true,
-            ) {
-                Ok(r) => r,
-                Err(e) => return AgentResponse::err(format!("{e:#}")),
             };
-            match send_mouse_drag(
-                (x1, y1),
-                (x2, y2),
-                button,
-                steps,
-                duration_ms,
-                relative_rect,
-            ) {
-                Ok(((sx1, sy1), (sx2, sy2))) => AgentResponse::ok(serde_json::json!({
-                    "from": [sx1, sy1],
-                    "to": [sx2, sy2],
-                })),
+            // Only the start must be on the window: a drag may end elsewhere.
+            let (points, rect, checked) = match target.resolve(&[(x1, y1), (x2, y2)], 1, true) {
+                Ok(t) => t,
+                Err(e) => return action_error(e),
+            };
+            match send_mouse_drag(points[0], points[1], button, steps, duration_ms, rect) {
+                Ok(((sx1, sy1), (sx2, sy2))) => with_frame(
+                    serde_json::json!({
+                        "from": [sx1, sy1],
+                        "to": [sx2, sy2],
+                    }),
+                    checked.as_ref(),
+                ),
                 Err(e) => AgentResponse::err(format!("{e:#}")),
             }
         }
@@ -535,29 +628,31 @@ fn handle_request(req: AgentRequest, config: &AgentConfig) -> AgentResponse {
             relative_to_process,
             relative_to_hwnd,
             client_area,
+            frame_id,
         } => {
             if let Err(e) = ensure_safe_for_input(allow_console_input) {
                 return AgentResponse::err(format!("{e:#}"));
             }
-            let relative_rect = match resolve_relative_rect(
+            let target = PointerTarget {
+                frame_id: frame_id.as_deref(),
                 relative_to_hwnd,
-                relative_to_process.as_deref(),
+                relative_to_process: relative_to_process.as_deref(),
                 client_area,
-                false,
-            ) {
-                Ok(r) => r,
-                Err(e) => return AgentResponse::err(format!("{e:#}")),
             };
-            let pos = match (x, y) {
-                (Some(px), Some(py)) => Some((px, py)),
-                _ => None,
+            let at: Vec<(i32, i32)> = x.zip(y).into_iter().collect();
+            let (points, rect, checked) = match target.resolve(&at, at.len(), false) {
+                Ok(t) => t,
+                Err(e) => return action_error(e),
             };
-            match send_mouse_scroll(delta, horizontal, pos, relative_rect) {
-                Ok(moved) => AgentResponse::ok(serde_json::json!({
-                    "delta": delta,
-                    "horizontal": horizontal,
-                    "at": moved,
-                })),
+            match send_mouse_scroll(delta, horizontal, points.first().copied(), rect) {
+                Ok(moved) => with_frame(
+                    serde_json::json!({
+                        "delta": delta,
+                        "horizontal": horizontal,
+                        "at": moved,
+                    }),
+                    checked.as_ref(),
+                ),
                 Err(e) => AgentResponse::err(format!("{e:#}")),
             }
         }
@@ -653,8 +748,8 @@ pub fn send_request_with_timeout(
 
     let resp: AgentResponse = serde_json::from_str(line.trim())
         .with_context(|| format!("Invalid JSON response from agent: {line}"))?;
-    if matches!(resp, AgentResponse::Ok { .. }) {
-        crate::recorder::record(port, req);
+    if let AgentResponse::Ok { data } = &resp {
+        crate::recorder::record(port, req, data);
     }
     Ok(resp)
 }
@@ -673,7 +768,7 @@ mod tests {
     fn rejects_unversioned_or_mismatched_requests() {
         for line in [r#"{"op":"ping"}"#, r#"{"v":99,"op":"ping"}"#] {
             match decode_request(line) {
-                Err(AgentResponse::Error { message }) => {
+                Err(AgentResponse::Error { message, .. }) => {
                     assert!(message.contains("Protocol mismatch"), "{message}")
                 }
                 other => panic!("expected a protocol error, got {other:?}"),
@@ -740,11 +835,16 @@ mod policy_tests {
                 client_area: false,
                 max_width: Some(64),
                 method: crate::protocol::CaptureMethod::Gdi,
+                format: Default::default(),
+                quality: None,
+                since_frame: None,
             },
             &c,
         );
         match res {
-            AgentResponse::Error { message } => assert!(message.contains("inline"), "{message}"),
+            AgentResponse::Error { message, .. } => {
+                assert!(message.contains("inline"), "{message}")
+            }
             AgentResponse::Ok { .. } => panic!("restricted agent wrote a screenshot file"),
         }
         assert!(!out.exists());

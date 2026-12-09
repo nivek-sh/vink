@@ -6,6 +6,10 @@
 //! before and after an input action and return what the action changed
 //! (`observe: true` on click, key, type, scroll, drag and mouse_move),
 //! together with new lines in the profile's log files.
+//!
+//! Each remembered frame keeps the agent's frame id, so the next capture
+//! asks for `since_frame`: when the target drew nothing since, the agent
+//! answers without an image and nothing is captured, encoded or compared.
 
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -14,9 +18,13 @@ use std::time::Duration;
 use anyhow::Result;
 use serde_json::{Value, json};
 
+use anyhow::Context;
+
 use super::base64_encode;
-pub use crate::frames::{Shot, capture};
+pub use crate::frames::Shot;
+use crate::frames::{self, Frame};
 use crate::imagediff::{self, DiffOptions, Image};
+use crate::protocol::ImageFormat;
 
 use std::path::Path;
 
@@ -29,22 +37,58 @@ const CHANGE_THRESHOLD: u8 = 12;
 /// At most this many new log lines per file are returned.
 const MAX_NEW_LOG_LINES: usize = 50;
 
-static LAST_FRAMES: Mutex<Option<HashMap<String, Image>>> = Mutex::new(None);
+/// The last frame of a target: its pixels and the agent's id for it.
+#[derive(Debug, Clone, PartialEq)]
+struct Remembered {
+    image: Image,
+    frame_id: Option<String>,
+}
 
-/// Stores `frame` as the target's latest frame and returns the previous one.
-fn remember(shot: &Shot, image: &Image) -> Option<Image> {
-    let mut guard = LAST_FRAMES.lock().unwrap_or_else(|e| e.into_inner());
-    guard
-        .get_or_insert_with(HashMap::new)
-        .insert(shot.key(), image.clone())
+static LAST_FRAMES: Mutex<Option<HashMap<String, Remembered>>> = Mutex::new(None);
+
+fn frames_map() -> std::sync::MutexGuard<'static, Option<HashMap<String, Remembered>>> {
+    LAST_FRAMES.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Stores `image` as the target's latest frame and returns the previous one.
+fn remember(shot: &Shot, image: &Image, frame_id: Option<String>) -> Option<Remembered> {
+    frames_map().get_or_insert_with(HashMap::new).insert(
+        shot.key(),
+        Remembered {
+            image: image.clone(),
+            frame_id,
+        },
+    )
+}
+
+fn last(shot: &Shot) -> Option<Remembered> {
+    frames_map().as_ref()?.get(&shot.key()).cloned()
+}
+
+fn forget(shot: &Shot) {
+    if let Some(map) = frames_map().as_mut() {
+        map.remove(&shot.key());
+    }
+}
+
+/// A new frame of `shot`, or `None` when it still shows `since`.
+fn capture_unless_unchanged(shot: &Shot, since: Option<&Remembered>) -> Result<Option<Frame>> {
+    frames::capture_since(shot, since.and_then(|r| r.frame_id.as_deref()))
 }
 
 fn image_content(img: &Image) -> Result<Value> {
-    Ok(json!({
+    Ok(encoded_content(
+        &imagediff::encode_png(img)?,
+        ImageFormat::Png,
+    ))
+}
+
+fn encoded_content(bytes: &[u8], format: ImageFormat) -> Value {
+    json!({
         "type": "image",
-        "data": base64_encode(&imagediff::encode_png(img)?),
-        "mimeType": "image/png",
-    }))
+        "data": base64_encode(bytes),
+        "mimeType": format.mime(),
+    })
 }
 
 fn text_content(v: &Value) -> Value {
@@ -103,24 +147,64 @@ fn coordinates_hint(scale: &crate::frames::FrameScale) -> Value {
     v
 }
 
-/// vink_screenshot: the full frame, or with `diff` only what changed since
-/// the last screenshot of the same target.
-pub fn screenshot(shot: &Shot, out_path: Option<String>, diff: bool) -> Result<Value> {
-    let frame = capture(shot, out_path)?;
-    let previous = remember(shot, &frame.image);
-    let mut content = Vec::new();
-    let mut info = json!({ "capture": frame.meta, "path": frame.path });
+fn capture_info(meta: Value, path: Option<String>) -> Value {
+    let mut info = json!({ "capture": meta });
+    if let Some(path) = path {
+        info["path"] = json!(path);
+    }
     if let Some(scale) = crate::frames::FrameScale::from_meta(&info["capture"]) {
         info["coordinates"] = coordinates_hint(&scale);
     }
+    info
+}
+
+/// vink_screenshot: the full frame, or with `diff` only what changed since
+/// the last screenshot of the same target.
+pub fn screenshot(
+    shot: &Shot,
+    out_path: Option<String>,
+    diff: bool,
+    format: ImageFormat,
+    quality: Option<u8>,
+) -> Result<Value> {
+    let mut content = Vec::new();
     if diff {
-        let (image, change) = change_contents(previous.as_ref(), &frame.image)?;
-        content.extend(image);
-        info["diff"] = change;
-    } else {
-        content.push(image_content(&frame.image)?);
+        let previous = last(shot);
+        let since = previous.as_ref().and_then(|r| r.frame_id.as_deref());
+        let captured = frames::request(shot, out_path, ImageFormat::Png, None, since)?;
+        let path = captured.bytes.is_some().then(|| captured.path.clone());
+        let meta = captured.meta.clone();
+        let mut info = capture_info(meta, path);
+        match Frame::decode(captured)? {
+            // The agent saw no new frame: nothing to capture or compare.
+            None => info["diff"] = json!({ "change": "none" }),
+            Some(frame) => {
+                remember(shot, &frame.image, frame.frame_id.clone());
+                let before = previous.map(|r| r.image);
+                let (image, change) = change_contents(before.as_ref(), &frame.image)?;
+                content.extend(image);
+                info["diff"] = change;
+            }
+        }
+        content.push(text_content(&info));
+        return Ok(json!({ "content": content, "isError": false }));
     }
-    content.push(text_content(&info));
+
+    let captured = frames::request(shot, out_path, format, quality, None)?;
+    let bytes = captured.bytes.context("The agent sent no image")?;
+    match format {
+        ImageFormat::Png => {
+            let image = imagediff::decode_png(&bytes)?;
+            remember(shot, &image, frames::frame_id(&captured.meta));
+        }
+        // Diffs compare lossless frames; the next one starts over.
+        ImageFormat::Jpeg => forget(shot),
+    }
+    content.push(encoded_content(&bytes, format));
+    content.push(text_content(&capture_info(
+        captured.meta,
+        Some(captured.path),
+    )));
     Ok(json!({ "content": content, "isError": false }))
 }
 
@@ -170,19 +254,37 @@ pub fn observed(
     settle: Duration,
     action: impl FnOnce() -> Result<Value>,
 ) -> Result<Value> {
-    let before = capture(shot, None)?;
+    // The last remembered frame serves as "before" when the target has not
+    // drawn anything since.
+    let previous = last(shot);
+    let before = match capture_unless_unchanged(shot, previous.as_ref())? {
+        Some(frame) => Remembered {
+            image: frame.image,
+            frame_id: frame.frame_id,
+        },
+        None => previous.context("The agent reported no change but no frame is remembered")?,
+    };
     let logs_before = profile.map(log_lengths);
     let result = action()?;
     std::thread::sleep(settle);
-    let after = capture(shot, None)?;
-    remember(shot, &after.image);
-
-    let (image, change) = change_contents(Some(&before.image), &after.image)?;
+    let (image, change, frame_path) = match capture_unless_unchanged(shot, Some(&before))? {
+        Some(after) => {
+            remember(shot, &after.image, after.frame_id.clone());
+            let (image, change) = change_contents(Some(&before.image), &after.image)?;
+            (image, change, Some(after.path))
+        }
+        None => {
+            remember(shot, &before.image, before.frame_id.clone());
+            (None, json!({ "change": "none" }), None)
+        }
+    };
     let mut info = json!({
         "result": result,
         "observed": change,
-        "frame_path": after.path,
     });
+    if let Some(path) = frame_path {
+        info["frame_path"] = json!(path);
+    }
     if let (Some(p), Some(lb)) = (profile, logs_before.as_deref()) {
         info["new_log_lines"] = new_log_lines(p, lb);
     }
@@ -245,12 +347,16 @@ mod tests {
             max_width: Some(10),
             method: CaptureMethod::Auto,
         };
-        assert!(remember(&shot, &img(2, 2, 1)).is_none());
-        assert_eq!(remember(&shot, &img(2, 2, 2)), Some(img(2, 2, 1)));
+        assert!(remember(&shot, &img(2, 2, 1), None).is_none());
+        let previous = remember(&shot, &img(2, 2, 2), Some("1-1".into())).unwrap();
+        assert_eq!(previous.image, img(2, 2, 1));
+        assert_eq!(last(&shot).unwrap().frame_id.as_deref(), Some("1-1"));
         let other = Shot {
             process: Some("other.exe".into()),
             ..shot.clone()
         };
-        assert!(remember(&other, &img(2, 2, 3)).is_none());
+        assert!(remember(&other, &img(2, 2, 3), None).is_none());
+        forget(&shot);
+        assert!(last(&shot).is_none());
     }
 }

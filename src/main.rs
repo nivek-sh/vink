@@ -19,6 +19,7 @@ mod policy;
 mod process;
 mod profile;
 mod protocol;
+mod provenance;
 mod recorder;
 mod scaffold;
 mod scenario;
@@ -28,6 +29,7 @@ mod transport;
 mod uia;
 mod update;
 mod wgc;
+mod wic;
 
 fn main() -> anyhow::Result<()> {
     cli::run()

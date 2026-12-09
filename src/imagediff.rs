@@ -77,15 +77,24 @@ pub struct DiffResult {
 
 pub fn load_png(path: &Path) -> Result<Image> {
     let file = File::open(path).with_context(|| format!("Could not open {}", path.display()))?;
-    let mut decoder = png::Decoder::new(BufReader::new(file));
+    decode(BufReader::new(file), &path.display().to_string())
+}
+
+/// Decodes PNG bytes held in memory.
+pub fn decode_png(bytes: &[u8]) -> Result<Image> {
+    decode(std::io::Cursor::new(bytes), "the image")
+}
+
+fn decode<R: std::io::BufRead + std::io::Seek>(input: R, what: &str) -> Result<Image> {
+    let mut decoder = png::Decoder::new(input);
     decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
     let mut reader = decoder
         .read_info()
-        .with_context(|| format!("{} is not a PNG file", path.display()))?;
+        .with_context(|| format!("{what} is not a PNG file"))?;
     let mut buf = vec![0; reader.output_buffer_size().context("PNG is too large")?];
     let info = reader
         .next_frame(&mut buf)
-        .with_context(|| format!("Could not decode {}", path.display()))?;
+        .with_context(|| format!("Could not decode {what}"))?;
     buf.truncate(info.buffer_size());
     let rgba = match info.color_type {
         png::ColorType::Rgba => buf,

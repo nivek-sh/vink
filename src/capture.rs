@@ -26,16 +26,43 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::Interface;
 
 use crate::process::window_client_screen_rect;
-use crate::protocol::{CaptureMethod, CaptureResult};
+use crate::protocol::{CaptureMethod, CaptureResult, ImageFormat};
+use crate::provenance::{self, Area};
 
 const PW_CLIENTONLY_FLAG: u32 = 0x0000_0001;
 const PW_RENDERFULLCONTENT_FLAG: u32 = 0x0000_0002;
 
+#[derive(Default)]
 pub(crate) struct RawImage {
     pub width: u32,
     pub height: u32,
     pub rgba: Vec<u8>,
     pub method: &'static str,
+    /// The screen area the image shows; `None` means the one the request
+    /// named (the client area with `client_area`, else the window rect, or
+    /// the screen).
+    pub area: Option<Area>,
+    /// Frames the target has presented (Windows.Graphics.Capture only).
+    pub content_seq: Option<u64>,
+    /// Region redrawn since the requested earlier frame, in image pixels
+    /// before downscaling; `None` when unknown.
+    pub changed: Option<RECT>,
+}
+
+/// The capture shows nothing: every pixel is the same near-black color,
+/// which is what failed captures (PrintWindow or DXGI on a GPU window) look
+/// like. Unlike a share of dark pixels, a dark but real scene is not blank.
+fn is_blank(rgba: &[u8]) -> bool {
+    let pixels = rgba.as_chunks::<4>().0;
+    let Some(first) = pixels.first() else {
+        return true;
+    };
+    if first[..3].iter().any(|&c| c > 8) {
+        return false;
+    }
+    pixels
+        .iter()
+        .all(|p| (0..3).all(|i| p[i].abs_diff(first[i]) <= 2))
 }
 
 fn compute_non_black_ratio(rgba: &[u8]) -> f32 {
@@ -313,6 +340,7 @@ fn capture_dxgi(crop: Option<RECT>) -> Result<RawImage> {
                         height: h,
                         rgba,
                         method: "dxgi",
+                        ..Default::default()
                     })
                 })();
 
@@ -380,13 +408,14 @@ fn capture_print_window(hwnd_val: isize, client_area: bool) -> Result<RawImage> 
                 cw,
                 ch,
                 PW_CLIENTONLY_FLAG | PW_RENDERFULLCONTENT_FLAG,
-            ) && compute_non_black_ratio(&rgba) > 0.005
+            ) && !is_blank(&rgba)
             {
                 return Ok(RawImage {
                     width: cw,
                     height: ch,
                     rgba,
                     method: "print_window_client",
+                    ..Default::default()
                 });
             }
 
@@ -403,6 +432,7 @@ fn capture_print_window(hwnd_val: isize, client_area: bool) -> Result<RawImage> 
                 height: ch_clamped,
                 rgba: cropped,
                 method: "print_window_cropped",
+                ..Default::default()
             });
         }
     }
@@ -413,6 +443,7 @@ fn capture_print_window(hwnd_val: isize, client_area: bool) -> Result<RawImage> 
         height: win_h,
         rgba,
         method: "print_window",
+        ..Default::default()
     })
 }
 
@@ -471,6 +502,7 @@ fn capture_gdi_screen(crop: Option<RECT>) -> Result<RawImage> {
             height: h,
             rgba,
             method: "gdi_bitblt",
+            ..Default::default()
         })
     }
 }
@@ -525,47 +557,137 @@ unsafe fn read_dib_rgba(
     Ok(rgba)
 }
 
-/// Captures and encodes a PNG. With `out_path` the PNG is written there;
-/// without it, it is returned in `png_base64`.
 /// Used when Windows.Graphics.Capture cannot capture the target: PrintWindow,
 /// then a GDI screen copy, then DXGI duplication (black inside a Child
-/// Session), keeping the first that is not black.
+/// Session), keeping the first that is not blank.
 fn capture_fallback(
     hwnd: Option<isize>,
     client_area: bool,
     crop_rect: Option<RECT>,
 ) -> Result<RawImage> {
-    let not_black = |img: &RawImage| compute_non_black_ratio(&img.rgba) > 0.005;
+    let shows_something = |img: &RawImage| !is_blank(&img.rgba);
     let mut best: Option<RawImage> = None;
     if let Some(h) = hwnd
         && let Ok(img) = capture_print_window(h, client_area)
     {
-        if not_black(&img) {
+        if shows_something(&img) {
             return Ok(img);
         }
         best = Some(img);
     }
     if let Ok(img) = capture_gdi_screen(crop_rect) {
-        if not_black(&img) {
+        if shows_something(&img) {
             return Ok(img);
         }
         best.get_or_insert(img);
     }
     if let Ok(img) = capture_dxgi(crop_rect)
-        && (best.is_none() || not_black(&img))
+        && (best.is_none() || shows_something(&img))
     {
         return Ok(img);
     }
     best.context("All capture methods (Windows.Graphics.Capture, PrintWindow, GDI, DXGI) failed")
 }
 
-pub fn capture_to_png(
-    out_path: Option<&str>,
-    hwnd: Option<isize>,
-    client_area: bool,
-    max_width: Option<u32>,
-    method: CaptureMethod,
-) -> Result<CaptureResult> {
+/// One screenshot request, as the agent received it.
+pub struct CaptureRequest<'a> {
+    /// Write the image here instead of returning it.
+    pub out_path: Option<&'a str>,
+    pub hwnd: Option<isize>,
+    pub client_area: bool,
+    pub max_width: Option<u32>,
+    pub method: CaptureMethod,
+    pub format: ImageFormat,
+    pub quality: Option<u8>,
+    /// An earlier frame id: answer `unchanged` when nothing new was drawn.
+    pub since_frame: Option<&'a str>,
+}
+
+impl CaptureRequest<'_> {
+    fn key(&self) -> provenance::Request {
+        provenance::Request {
+            hwnd: self.hwnd,
+            client_area: self.client_area,
+            max_width: self.max_width,
+            method: self.method,
+            format: self.format,
+            quality: self.quality,
+        }
+    }
+
+    fn uses_wgc(&self) -> bool {
+        matches!(self.method, CaptureMethod::Auto | CaptureMethod::Wgc)
+    }
+}
+
+/// The screen area a non-WGC capture of the request shows.
+fn requested_area(hwnd: Option<isize>, client_area: bool) -> Area {
+    match (hwnd, client_area) {
+        (None, _) => Area::Screen,
+        (Some(_), true) => Area::Client,
+        (Some(_), false) => Area::Window,
+    }
+}
+
+fn unchanged_result(rec: provenance::Record) -> CaptureResult {
+    let (orig_width, orig_height) = rec.source_size();
+    CaptureResult {
+        path: String::new(),
+        width: rec.image_size.0,
+        height: rec.image_size.1,
+        orig_width,
+        orig_height,
+        method_used: rec.method_used,
+        non_black_ratio: rec.non_black_ratio,
+        blank: rec.blank,
+        png_base64: None,
+        jpeg_base64: None,
+        frame: Some(rec.info),
+        unchanged: true,
+        changed_region: Some(crate::imagediff::Rect {
+            x: 0,
+            y: 0,
+            width: 0,
+            height: 0,
+        }),
+    }
+}
+
+/// `changed` (source pixels) scaled to the output image.
+fn scale_region(r: RECT, from: (u32, u32), to: (u32, u32)) -> crate::imagediff::Rect {
+    let sx = to.0 as f64 / from.0.max(1) as f64;
+    let sy = to.1 as f64 / from.1.max(1) as f64;
+    let x0 = (r.left.max(0) as f64 * sx).floor() as u32;
+    let y0 = (r.top.max(0) as f64 * sy).floor() as u32;
+    let x1 = ((r.right.max(0) as f64 * sx).ceil() as u32).min(to.0);
+    let y1 = ((r.bottom.max(0) as f64 * sy).ceil() as u32).min(to.1);
+    crate::imagediff::Rect {
+        x: x0.min(x1),
+        y: y0.min(y1),
+        width: x1.saturating_sub(x0),
+        height: y1.saturating_sub(y0),
+    }
+}
+
+/// Captures the request's target, encodes it and registers the frame's
+/// provenance. With `since_frame`, a target that drew nothing new since that
+/// frame is answered `unchanged`, without capturing or encoding.
+pub fn capture_frame(req: &CaptureRequest) -> Result<CaptureResult> {
+    let key = req.key();
+    let since = req.since_frame.and_then(provenance::lookup);
+    if let Some(since_id) = req.since_frame
+        && req.uses_wgc()
+        && let Some(rec) =
+            provenance::unchanged_since(since_id, &key, crate::wgc::content_seq(req.hwnd))
+    {
+        return Ok(unchanged_result(rec));
+    }
+    // Only a frame of the same request has a comparable content counter.
+    let since_seq = since
+        .filter(|r| r.request == key)
+        .and_then(|r| r.info.content_seq);
+
+    let (hwnd, client_area) = (req.hwnd, req.client_area);
     let crop_rect = match hwnd {
         Some(h) if client_area => Some(window_client_screen_rect(h)?),
         Some(h) => unsafe {
@@ -576,7 +698,7 @@ pub fn capture_to_png(
         None => None,
     };
 
-    let img = match method {
+    let img = match req.method {
         CaptureMethod::Dxgi => capture_dxgi(crop_rect)?,
         CaptureMethod::PrintWindow => {
             let h =
@@ -584,19 +706,33 @@ pub fn capture_to_png(
             capture_print_window(h, client_area)?
         }
         CaptureMethod::Gdi => capture_gdi_screen(crop_rect)?,
-        CaptureMethod::Wgc => crate::wgc::capture(hwnd, client_area)?.0,
+        CaptureMethod::Wgc => crate::wgc::capture(hwnd, client_area, since_seq)?,
         // WGC sees what DWM composes, so a dark frame is a dark scene, not a
-        // failed capture; the black-pixel check only guides the fallbacks.
-        CaptureMethod::Auto => match crate::wgc::capture(hwnd, client_area) {
-            Ok((img, _)) => img,
+        // failed capture; blankness only guides the fallbacks.
+        CaptureMethod::Auto => match crate::wgc::capture(hwnd, client_area, since_seq) {
+            Ok(img) => img,
             Err(_) => capture_fallback(hwnd, client_area, crop_rect)?,
         },
+    };
+    let area = img
+        .area
+        .unwrap_or_else(|| requested_area(hwnd, client_area));
+    let rect = provenance::area_rect(hwnd, area).unwrap_or(RECT {
+        left: 0,
+        top: 0,
+        right: img.width as i32,
+        bottom: img.height as i32,
+    });
+    // PrintWindow and GDI may clamp the area; the image is what was shown.
+    let rect = RECT {
+        right: rect.left + img.width as i32,
+        bottom: rect.top + img.height as i32,
+        ..rect
     };
 
     let orig_width = img.width;
     let orig_height = img.height;
-
-    let (final_w, final_h, final_rgba) = match max_width {
+    let (final_w, final_h, final_rgba) = match req.max_width {
         Some(mw) if mw > 0 && img.width > mw => {
             let scaled_h = ((img.height as u64 * mw as u64) / img.width as u64).max(1) as u32;
             let resized = resize_rgba_bilinear(&img.rgba, img.width, img.height, mw, scaled_h);
@@ -604,26 +740,57 @@ pub fn capture_to_png(
         }
         _ => (img.width, img.height, img.rgba),
     };
+    let changed_region = img
+        .changed
+        .map(|r| scale_region(r, (orig_width, orig_height), (final_w, final_h)));
 
     let non_black_ratio = compute_non_black_ratio(&final_rgba);
-    let png = encode_png(final_w, final_h, &final_rgba)?;
-    let png_base64 = match out_path {
-        Some(p) => {
-            write_png_file(p, &png)?;
-            None
-        }
-        None => Some(crate::base64::encode(&png)),
+    let blank = is_blank(&final_rgba);
+    let bytes = match req.format {
+        ImageFormat::Png => encode_png(final_w, final_h, &final_rgba)?,
+        ImageFormat::Jpeg => crate::wic::encode_jpeg(
+            final_w,
+            final_h,
+            &final_rgba,
+            req.quality.unwrap_or(crate::wic::DEFAULT_QUALITY),
+        )?,
     };
+    let frame = provenance::register(
+        key,
+        area,
+        rect,
+        (final_w, final_h),
+        img.method,
+        blank,
+        non_black_ratio,
+        img.content_seq,
+    );
+    let (mut png_base64, mut jpeg_base64) = (None, None);
+    match req.out_path {
+        Some(p) => write_png_file(p, &bytes)?,
+        None => {
+            let b64 = Some(crate::base64::encode(&bytes));
+            match req.format {
+                ImageFormat::Png => png_base64 = b64,
+                ImageFormat::Jpeg => jpeg_base64 = b64,
+            }
+        }
+    }
 
     Ok(CaptureResult {
-        path: out_path.unwrap_or_default().to_string(),
+        path: req.out_path.unwrap_or_default().to_string(),
         width: final_w,
         height: final_h,
         orig_width,
         orig_height,
         method_used: img.method.to_string(),
         non_black_ratio,
+        blank,
         png_base64,
+        jpeg_base64,
+        frame: Some(frame),
+        unchanged: false,
+        changed_region,
     })
 }
 

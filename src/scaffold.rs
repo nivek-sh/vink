@@ -105,7 +105,7 @@ files = []
 fn list_windows(port: u16) -> Result<Vec<WindowInfo>> {
     match send_request(port, &AgentRequest::Windows { only_visible: true })? {
         AgentResponse::Ok { data } => Ok(serde_json::from_value(data)?),
-        AgentResponse::Error { message } => bail!("Agent error: {message}"),
+        AgentResponse::Error { message, .. } => bail!("Agent error: {message}"),
     }
 }
 
@@ -151,7 +151,7 @@ fn detect_target_process(port: u16, exe: &Path, timeout: Duration) -> Result<Str
             hide_rdp: false,
         },
     )?;
-    if let AgentResponse::Error { message } = launch {
+    if let AgentResponse::Error { message, .. } = launch {
         bail!("Could not launch {}: {message}", exe.display());
     }
 
