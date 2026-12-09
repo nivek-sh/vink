@@ -42,7 +42,7 @@ jobs:
         run: |
           $packageDir = 'dist/vink'
           New-Item -ItemType Directory -Path "$packageDir/profiles", "$packageDir/assets" -Force | Out-Null
-          Copy-Item -LiteralPath 'target/release/vink.exe', 'target/release/vink_shim.dll', 'README.md' -Destination $packageDir
+          Copy-Item -LiteralPath 'target/release/vink.exe', 'target/release/vinkw.exe', 'target/release/vink_shim.dll', 'README.md' -Destination $packageDir
           Copy-Item -LiteralPath 'profiles/fl27.toml', 'profiles/notepad.toml' -Destination "$packageDir/profiles"
           Copy-Item -LiteralPath 'assets/vink.png' -Destination "$packageDir/assets"
           $archive = "dist/vink-$env:GITHUB_REF_NAME-windows-x64.zip"

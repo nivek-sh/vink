@@ -1,4 +1,11 @@
-use anyhow::{Result, bail};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use anyhow::{Context, Result, bail};
+
+use crate::setup::is_current_process_elevated;
+use crate::update::move_aside;
 
 #[derive(Clone, Copy, clap::ValueEnum)]
 pub enum AutostartAction {
@@ -7,22 +14,47 @@ pub enum AutostartAction {
     Status,
 }
 
-const ELEVATED_TASK_NAME: &str = "vink-child-agent";
+pub const ELEVATED_TASK_NAME: &str = "vink-child-agent";
 
-fn startup_vbs_path() -> Result<std::path::PathBuf> {
+/// Files copied into the protected folder that the elevated task runs from.
+const ELEVATED_FILES: &[&str] = &["vink.exe", "vinkw.exe", "vink_shim.dll"];
+
+/// Records which user installation registered the elevated copy.
+const SOURCE_MARKER: &str = "installed-from.txt";
+
+/// Full path of a tool in System32, so an elevated vink never resolves it
+/// through the application directory or a user-controlled PATH entry.
+pub fn system_tool(name: &str) -> PathBuf {
+    let root = std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
+    PathBuf::from(root).join("System32").join(name)
+}
+
+fn startup_vbs_path() -> Result<PathBuf> {
     let appdata = std::env::var("APPDATA")
         .map_err(|_| anyhow::anyhow!("APPDATA environment variable not set"))?;
-    Ok(std::path::PathBuf::from(appdata)
+    Ok(PathBuf::from(appdata)
         .join(r"Microsoft\Windows\Start Menu\Programs\Startup")
         .join("vink-child-agent.vbs"))
 }
 
-fn elevated_vbs_path() -> Result<std::path::PathBuf> {
-    let local_appdata = std::env::var("LOCALAPPDATA")
-        .map_err(|_| anyhow::anyhow!("LOCALAPPDATA environment variable not set"))?;
-    Ok(std::path::PathBuf::from(local_appdata)
-        .join("vink")
-        .join("vink-child-agent.vbs"))
+/// Launcher used by vink 0.1.0-alpha.3 and earlier. Any user process could
+/// rewrite it, so it is removed whenever autostart is installed or removed.
+fn legacy_elevated_vbs_path() -> Option<PathBuf> {
+    std::env::var_os("LOCALAPPDATA")
+        .map(|d| PathBuf::from(d).join("vink").join("vink-child-agent.vbs"))
+}
+
+/// Folder the elevated task runs vink from. Only administrators can write to
+/// Program Files, so a standard process cannot swap the binaries it starts.
+pub fn elevated_install_dir() -> PathBuf {
+    let root = std::env::var_os("ProgramW6432")
+        .or_else(|| std::env::var_os("ProgramFiles"))
+        .unwrap_or_else(|| r"C:\Program Files".into());
+    PathBuf::from(root).join("vink")
+}
+
+pub fn elevated_exe_path() -> PathBuf {
+    elevated_install_dir().join("vink.exe")
 }
 
 fn current_windows_user_id() -> String {
@@ -37,16 +69,16 @@ fn current_windows_user_id() -> String {
     }
 }
 
-fn write_hidden_launcher_vbs(path: &std::path::Path, port: u16) -> Result<()> {
+fn write_hidden_launcher_vbs(path: &Path, port: u16) -> Result<()> {
     if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
+        fs::create_dir_all(parent)?;
     }
     let exe = std::env::current_exe()?;
     let exe_str = exe.to_string_lossy().replace('"', "\"\"");
     let vbs = format!(
         "Set sh = CreateObject(\"WScript.Shell\")\r\nsh.Run \"\"\"{exe_str}\"\" agent --only-child-session --port {port}\", 0, False\r\n"
     );
-    std::fs::write(path, vbs)?;
+    fs::write(path, vbs)?;
     Ok(())
 }
 
@@ -58,20 +90,76 @@ fn xml_escape(s: &str) -> String {
         .replace('\'', "&apos;")
 }
 
-fn is_elevated_task_installed() -> bool {
-    std::process::Command::new("schtasks.exe")
-        .args(["/Query", "/TN", ELEVATED_TASK_NAME])
+fn query_elevated_task_xml() -> Option<String> {
+    let out = Command::new(system_tool("schtasks.exe"))
+        .args(["/Query", "/TN", ELEVATED_TASK_NAME, "/XML"])
         .output()
-        .map(|o| o.status.success())
+        .ok()?;
+    out.status
+        .success()
+        .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+pub fn is_elevated_task_installed() -> bool {
+    query_elevated_task_xml().is_some()
+}
+
+/// True when the registered elevated task still runs a launcher from a
+/// user-writable folder (the layout used before 0.1.0-alpha.4).
+pub fn elevated_task_is_legacy() -> bool {
+    query_elevated_task_xml().is_some_and(|xml| xml.to_ascii_lowercase().contains("wscript.exe"))
+}
+
+fn is_reparse_point(path: &Path) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+    fs::symlink_metadata(path)
+        .map(|m| m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0)
         .unwrap_or(false)
 }
 
-fn install_elevated_task(port: u16) -> Result<()> {
-    let vbs_path = elevated_vbs_path()?;
-    write_hidden_launcher_vbs(&vbs_path, port)?;
+/// Copies vink into the protected folder, replacing files that may be running.
+fn copy_to_elevated_dir(src_dir: &Path, dest_dir: &Path) -> Result<()> {
+    if is_reparse_point(dest_dir) {
+        bail!(
+            "{} is a link, not a folder. Remove it before installing elevated autostart.",
+            dest_dir.display()
+        );
+    }
+    fs::create_dir_all(dest_dir)
+        .with_context(|| format!("Could not create {}", dest_dir.display()))?;
+    for name in ELEVATED_FILES {
+        let src = src_dir.join(name);
+        if !src.is_file() {
+            bail!(
+                "{} is missing next to vink.exe. Reinstall vink or rebuild the workspace.",
+                src.display()
+            );
+        }
+        let dest = dest_dir.join(name);
+        if dest.exists() {
+            move_aside(&dest)?;
+        }
+        fs::copy(&src, &dest)
+            .with_context(|| format!("Failed to copy {} to {}", src.display(), dest.display()))?;
+    }
+    let source = src_dir.join("vink.exe");
+    fs::write(
+        dest_dir.join(SOURCE_MARKER),
+        source.display().to_string().as_bytes(),
+    )?;
+    Ok(())
+}
 
-    let user_id = current_windows_user_id();
-    let xml = format!(
+/// The vink.exe that registered the elevated copy, if any.
+pub fn elevated_source_exe() -> Option<PathBuf> {
+    fs::read_to_string(elevated_install_dir().join(SOURCE_MARKER))
+        .ok()
+        .map(|s| PathBuf::from(s.trim()))
+}
+
+fn task_xml(user_id: &str, command: &Path, port: u16) -> String {
+    format!(
         "<?xml version=\"1.0\" encoding=\"UTF-16\"?>\r\n\
 <Task version=\"1.2\" xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\">\r\n\
   <RegistrationInfo>\r\n\
@@ -105,49 +193,95 @@ fn install_elevated_task(port: u16) -> Result<()> {
   </Settings>\r\n\
   <Actions Context=\"Author\">\r\n\
     <Exec>\r\n\
-      <Command>wscript.exe</Command>\r\n\
-      <Arguments>//B &quot;{vbs}&quot;</Arguments>\r\n\
+      <Command>{command}</Command>\r\n\
+      <Arguments>agent --only-child-session --port {port}</Arguments>\r\n\
     </Exec>\r\n\
   </Actions>\r\n\
 </Task>\r\n",
-        user = xml_escape(&user_id),
-        vbs = xml_escape(&vbs_path.display().to_string()),
-    );
+        user = xml_escape(user_id),
+        command = xml_escape(&command.display().to_string()),
+    )
+}
 
-    let xml_path = vbs_path.with_extension("xml");
+fn install_elevated_task(port: u16) -> Result<()> {
+    if !is_current_process_elevated() {
+        bail!(
+            "Elevated autostart must be installed from an administrator PowerShell: `vink autostart install --elevated`."
+        );
+    }
+    let exe = std::env::current_exe().context("Could not locate vink.exe")?;
+    let src_dir = exe
+        .parent()
+        .context("vink.exe has no parent folder")?
+        .to_path_buf();
+    let dest_dir = elevated_install_dir();
+    copy_to_elevated_dir(&src_dir, &dest_dir)?;
+
+    let xml = task_xml(
+        &current_windows_user_id(),
+        &dest_dir.join("vinkw.exe"),
+        port,
+    );
+    // Keep the task definition in the protected folder so no standard process
+    // can change it between writing and registering.
+    let xml_path = dest_dir.join("vink-child-agent.xml");
     let mut utf16_bytes = vec![0xFFu8, 0xFEu8];
     for u in xml.encode_utf16() {
         utf16_bytes.extend_from_slice(&u.to_le_bytes());
     }
-    std::fs::write(&xml_path, &utf16_bytes)?;
+    fs::write(&xml_path, &utf16_bytes)?;
 
-    let out = std::process::Command::new("schtasks.exe")
-        .args([
-            "/Create",
-            "/TN",
-            ELEVATED_TASK_NAME,
-            "/XML",
-            &xml_path.display().to_string(),
-            "/F",
-        ])
+    let out = Command::new(system_tool("schtasks.exe"))
+        .args(["/Create", "/TN", ELEVATED_TASK_NAME, "/XML"])
+        .arg(&xml_path)
+        .arg("/F")
         .output()?;
-    let _ = std::fs::remove_file(&xml_path);
+    let _ = fs::remove_file(&xml_path);
 
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr);
         let stdout = String::from_utf8_lossy(&out.stdout);
         bail!(
-            "Failed to register elevated Scheduled Task '{ELEVATED_TASK_NAME}'. Run this command once in an Administrator PowerShell.\nstdout: {stdout}\nstderr: {stderr}"
+            "Failed to register elevated Scheduled Task '{ELEVATED_TASK_NAME}'.\nstdout: {stdout}\nstderr: {stderr}"
         );
     }
 
     if let Ok(non_elev_vbs) = startup_vbs_path()
         && non_elev_vbs.exists()
     {
-        let _ = std::fs::remove_file(non_elev_vbs);
+        let _ = fs::remove_file(non_elev_vbs);
     }
-
+    remove_legacy_launcher();
     Ok(())
+}
+
+fn remove_legacy_launcher() {
+    if let Some(vbs) = legacy_elevated_vbs_path()
+        && vbs.exists()
+    {
+        let _ = fs::remove_file(vbs);
+    }
+}
+
+/// Refreshes the protected copy after an update, when this process may write it.
+/// Returns a hint for the user when the copy is outdated and cannot be refreshed.
+pub fn refresh_elevated_copy() -> Option<String> {
+    let dest_dir = elevated_install_dir();
+    if !dest_dir.join("vink.exe").is_file() {
+        return None;
+    }
+    let exe = std::env::current_exe().ok()?;
+    let src_dir = exe.parent()?.to_path_buf();
+    if elevated_source_exe().is_some_and(|s| !s.eq(&src_dir.join("vink.exe"))) {
+        return None;
+    }
+    if is_current_process_elevated() && copy_to_elevated_dir(&src_dir, &dest_dir).is_ok() {
+        return None;
+    }
+    Some(format!(
+        "The elevated agent in {} still runs the previous version. Run `vink autostart install --elevated` from an administrator PowerShell to update it.",
+        dest_dir.display()
+    ))
 }
 
 pub fn handle_autostart(action: AutostartAction, elevated: bool, port: u16) -> Result<()> {
@@ -157,11 +291,13 @@ pub fn handle_autostart(action: AutostartAction, elevated: bool, port: u16) -> R
             if elevated {
                 install_elevated_task(port)?;
                 println!(
-                    "Installed ELEVATED Child Session autostart task ('{ELEVATED_TASK_NAME}') for user '{}'.\n(Exits immediately in your main console session; starts vink-agent elevated without UAC whenever a Child Session opens.)",
-                    current_windows_user_id()
+                    "Installed ELEVATED Child Session autostart task ('{ELEVATED_TASK_NAME}') for user '{}'.\nIt runs vink from {}, which only administrators can change.\n(Exits immediately in your main console session; starts vink-agent elevated without UAC whenever a Child Session opens.)",
+                    current_windows_user_id(),
+                    elevated_install_dir().display()
                 );
             } else {
                 write_hidden_launcher_vbs(&vbs_path, port)?;
+                remove_legacy_launcher();
                 println!(
                     "Installed standard (non-elevated) Child Session autostart launcher:\n  {}\n(Tip: for UAC/Admin apps like FL 2027, run `vink autostart install --elevated` once as Administrator.)",
                     vbs_path.display()
@@ -171,32 +307,48 @@ pub fn handle_autostart(action: AutostartAction, elevated: bool, port: u16) -> R
         AutostartAction::Remove => {
             let mut removed = false;
             if vbs_path.exists() {
-                std::fs::remove_file(&vbs_path)?;
+                fs::remove_file(&vbs_path)?;
                 println!("Removed Startup launcher: {}", vbs_path.display());
                 removed = true;
             }
             if is_elevated_task_installed() {
-                let _ = std::process::Command::new("schtasks.exe")
+                let out = Command::new(system_tool("schtasks.exe"))
                     .args(["/Delete", "/TN", ELEVATED_TASK_NAME, "/F"])
-                    .output();
+                    .output()?;
+                if !out.status.success() {
+                    bail!(
+                        "Could not remove the elevated Scheduled Task. Run `vink autostart remove` from an administrator PowerShell."
+                    );
+                }
                 println!("Removed elevated Scheduled Task: {ELEVATED_TASK_NAME}");
                 removed = true;
             }
-            if let Ok(evbs) = elevated_vbs_path()
-                && evbs.exists()
-            {
-                let _ = std::fs::remove_file(evbs);
+            let dest_dir = elevated_install_dir();
+            if dest_dir.join("vink.exe").exists() {
+                match fs::remove_dir_all(&dest_dir) {
+                    Ok(()) => println!("Removed {}", dest_dir.display()),
+                    Err(e) => eprintln!(
+                        "Could not delete {} ({e}). Delete it from an administrator PowerShell after the agent stops.",
+                        dest_dir.display()
+                    ),
+                }
+                removed = true;
             }
+            remove_legacy_launcher();
             if !removed {
                 println!("No autostart launcher or Scheduled Task was installed.");
             }
         }
         AutostartAction::Status => {
+            let task_installed = is_elevated_task_installed();
             println!(
                 "{}",
                 serde_json::json!({
-                    "elevated_task_installed": is_elevated_task_installed(),
+                    "elevated_task_installed": task_installed,
                     "elevated_task_name": ELEVATED_TASK_NAME,
+                    "elevated_task_legacy": task_installed && elevated_task_is_legacy(),
+                    "elevated_exe": elevated_exe_path().is_file().then(|| elevated_exe_path().display().to_string()),
+                    "elevated_source_exe": elevated_source_exe().map(|p| p.display().to_string()),
                     "startup_vbs_installed": vbs_path.exists(),
                     "startup_vbs_path": vbs_path.display().to_string(),
                 })
@@ -204,4 +356,33 @@ pub fn handle_autostart(action: AutostartAction, elevated: bool, port: u16) -> R
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn task_runs_the_protected_launcher_directly() {
+        let xml = task_xml(
+            r"PC\alice",
+            Path::new(r"C:\Program Files\vink\vinkw.exe"),
+            47291,
+        );
+        assert!(xml.contains(r"<Command>C:\Program Files\vink\vinkw.exe</Command>"));
+        assert!(xml.contains("<Arguments>agent --only-child-session --port 47291</Arguments>"));
+        assert!(!xml.contains("wscript"));
+        assert!(xml.contains("<UserId>PC\\alice</UserId>"));
+    }
+
+    #[test]
+    fn escapes_xml_special_characters() {
+        assert_eq!(xml_escape(r#"a&b<c>"d'"#), "a&amp;b&lt;c&gt;&quot;d&apos;");
+    }
+
+    #[test]
+    fn system_tools_resolve_inside_system32() {
+        let p = system_tool("schtasks.exe");
+        assert!(p.ends_with(r"System32\schtasks.exe"));
+    }
 }

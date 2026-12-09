@@ -119,6 +119,25 @@ function Get-AutostartTargets {
             }
         }
     }
+    # Elevated autostart runs a protected copy in Program Files and records
+    # which user installation registered it.
+    $marker = Join-Path (Get-ElevatedDir) 'installed-from.txt'
+    if (Test-Path -LiteralPath $marker) {
+        [pscustomobject]@{ Launcher = $marker; Exe = (Get-Content -LiteralPath $marker -Raw).Trim() }
+    }
+}
+
+function Get-ElevatedDir {
+    $root = if ($env:ProgramW6432) { $env:ProgramW6432 } else { $env:ProgramFiles }
+    return Join-Path $root 'vink'
+}
+
+function Get-ElevatedVersion {
+    $elevatedExe = Join-Path (Get-ElevatedDir) 'vink.exe'
+    if (Test-Path -LiteralPath $elevatedExe) {
+        return (& $elevatedExe --version)
+    }
+    return $null
 }
 
 function Move-Aside([string]$Path) {
@@ -237,6 +256,11 @@ function Install-Vink {
         Write-Host 'Your vink autostart still points to another vink.exe:' -ForegroundColor Yellow
         $stale | ForEach-Object { Write-Host "    $($_.Exe)" }
         Write-Host 'Register it again with the installed version (use an administrator PowerShell for --elevated):'
+        Write-Host '    vink autostart install --elevated'
+    } elseif ((Get-ElevatedVersion) -and (Get-ElevatedVersion) -ne $installed) {
+        Write-Host ''
+        Write-Host "The elevated agent in $(Get-ElevatedDir) still runs $(Get-ElevatedVersion)." -ForegroundColor Yellow
+        Write-Host 'Update it from an administrator PowerShell:'
         Write-Host '    vink autostart install --elevated'
     } elseif (-not (Get-AutostartTargets)) {
         Write-Host ''
