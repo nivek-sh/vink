@@ -17,6 +17,10 @@ use windows::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
 use windows::Win32::System::Memory::{
     MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAllocEx, VirtualFreeEx,
 };
+use windows::Win32::System::RemoteDesktop::{
+    ProcessIdToSessionId, WTS_CURRENT_SERVER_HANDLE, WTS_PROCESS_INFOW, WTSEnumerateProcessesW,
+    WTSFreeMemory,
+};
 use windows::Win32::System::Threading::{
     AttachThreadInput, CREATE_SUSPENDED, CreateProcessW, CreateRemoteThread, GetCurrentThreadId,
     GetExitCodeProcess, GetExitCodeThread, IsWow64Process, OpenProcess, PROCESS_CREATION_FLAGS,
@@ -195,10 +199,7 @@ pub fn find_window(
         .into_iter()
         .filter(|w| {
             let proc_ok = match &proc_lower {
-                Some(p) => {
-                    let wn = w.process_name.to_lowercase();
-                    wn == *p || wn.strip_suffix(".exe") == Some(p.as_str()) || wn.contains(p)
-                }
+                Some(p) => process_name_matches(&w.process_name, p),
                 None => true,
             };
             let title_ok = match &title_lower {
@@ -213,9 +214,40 @@ pub fn find_window(
     matches.into_iter().next()
 }
 
+/// Whether a window's process name is the one asked for: the exact name,
+/// case-insensitive, with or without `.exe` (`code` never matches `codec.exe`).
+pub(crate) fn process_name_matches(window_process: &str, wanted: &str) -> bool {
+    let have = window_process.to_lowercase();
+    let want = wanted.to_lowercase();
+    have == want || have.strip_suffix(".exe") == Some(want.as_str())
+}
+
+/// Brings a window to the foreground and checks that it got there: the
+/// foreground window must belong to the same process (dialogs count).
 pub fn focus_window(hwnd_val: isize) -> Result<()> {
+    let hwnd = HWND(hwnd_val as *mut _);
+    let mut target_pid = 0u32;
+    unsafe { GetWindowThreadProcessId(hwnd, Some(&mut target_pid)) };
+    if target_pid == 0 {
+        bail!("Window {hwnd_val} no longer exists");
+    }
+    for attempt in 0..3 {
+        try_focus_window(hwnd);
+        thread::sleep(Duration::from_millis(30 * (attempt + 1)));
+        let fg = unsafe { GetForegroundWindow() };
+        let mut fg_pid = 0u32;
+        if !fg.0.is_null() {
+            unsafe { GetWindowThreadProcessId(fg, Some(&mut fg_pid)) };
+        }
+        if fg == hwnd || fg_pid == target_pid {
+            return Ok(());
+        }
+    }
+    bail!("Could not bring window {hwnd_val} to the foreground; input was not sent")
+}
+
+fn try_focus_window(hwnd: HWND) {
     unsafe {
-        let hwnd = HWND(hwnd_val as *mut _);
         if IsIconic(hwnd).as_bool() {
             let _ = ShowWindow(hwnd, SW_RESTORE);
         }
@@ -245,7 +277,6 @@ pub fn focus_window(hwnd_val: isize) -> Result<()> {
             let _ = AttachThreadInput(cur_tid, fg_tid, false);
         }
     }
-    Ok(())
 }
 
 pub fn find_pids_by_name(name: &str) -> Vec<u32> {
@@ -278,6 +309,61 @@ pub fn find_pids_by_name(name: &str) -> Vec<u32> {
         let _ = CloseHandle(snap);
     }
     pids
+}
+
+/// `(pid, session)` for every process. WTS reports the session without
+/// opening the process, so it also covers processes this account cannot open.
+fn process_sessions() -> Vec<(u32, u32)> {
+    let mut out = Vec::new();
+    unsafe {
+        let mut info: *mut WTS_PROCESS_INFOW = std::ptr::null_mut();
+        let mut count = 0u32;
+        if WTSEnumerateProcessesW(Some(WTS_CURRENT_SERVER_HANDLE), 0, 1, &mut info, &mut count)
+            .is_ok()
+            && !info.is_null()
+        {
+            for p in std::slice::from_raw_parts(info, count as usize) {
+                out.push((p.ProcessId, p.SessionId));
+            }
+            WTSFreeMemory(info.cast());
+        }
+    }
+    out
+}
+
+/// Session of a process, or `None` when no such process exists.
+pub fn process_session_id(pid: u32) -> Option<u32> {
+    let mut session = 0u32;
+    if unsafe { ProcessIdToSessionId(pid, &mut session) }.is_ok() {
+        return Some(session);
+    }
+    process_sessions()
+        .into_iter()
+        .find(|&(p, _)| p == pid)
+        .map(|(_, s)| s)
+}
+
+/// PIDs named `name` in this process's own session. The agent runs in the
+/// Child Session, so this never matches apps on the user's main desktop.
+pub fn find_pids_in_current_session(name: &str) -> Vec<u32> {
+    let me = crate::setup::current_session_id();
+    let sessions = process_sessions();
+    find_pids_by_name(name)
+        .into_iter()
+        .filter(|pid| sessions.iter().any(|&(p, s)| p == *pid && s == me))
+        .collect()
+}
+
+/// Fails unless `pid` runs in this process's session.
+fn ensure_in_current_session(pid: u32) -> Result<()> {
+    let me = crate::setup::current_session_id();
+    match process_session_id(pid) {
+        Some(s) if s == me => Ok(()),
+        Some(s) => bail!(
+            "PID {pid} runs in session {s}, not in this session ({me}); vink only acts on processes in its own session"
+        ),
+        None => bail!("No process with PID {pid}"),
+    }
 }
 
 fn resolve_shim_dll_path() -> Option<PathBuf> {
@@ -602,7 +688,7 @@ pub fn launch_app(
             break;
         }
         if target_pid.is_none() {
-            target_pid = find_pids_by_name(target_proc).into_iter().next();
+            target_pid = find_pids_in_current_session(target_proc).into_iter().next();
         }
         thread::sleep(Duration::from_millis(250));
     }
@@ -619,10 +705,11 @@ pub fn launch_app(
 pub fn kill_process(pid: Option<u32>, process_name: Option<&str>) -> Result<Vec<u32>> {
     let mut targets = Vec::new();
     if let Some(p) = pid {
+        ensure_in_current_session(p)?;
         targets.push(p);
     }
     if let Some(name) = process_name {
-        targets.extend(find_pids_by_name(name));
+        targets.extend(find_pids_in_current_session(name));
     }
     targets.sort_unstable();
     targets.dedup();
@@ -686,6 +773,11 @@ pub fn query_process_status(
     }
 
     if let Some(p) = pid {
+        if process_session_id(p).is_some_and(|s| s != crate::setup::current_session_id()) {
+            bail!(
+                "PID {p} does not run in this session; vink only reports on processes in its own session"
+            );
+        }
         unsafe {
             if let Ok(handle) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, p) {
                 let mut code = 0u32;
@@ -708,7 +800,9 @@ pub fn query_process_status(
         });
     }
 
-    let pids = process_name.map(find_pids_by_name).unwrap_or_default();
+    let pids = process_name
+        .map(find_pids_in_current_session)
+        .unwrap_or_default();
     Ok(ProcessStatusResult {
         running: !pids.is_empty(),
         pids,
@@ -856,6 +950,41 @@ pub fn exec_command(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn process_names_match_exactly() {
+        assert!(process_name_matches("Code.exe", "code"));
+        assert!(process_name_matches("code.exe", "CODE.EXE"));
+        assert!(!process_name_matches("codec.exe", "code"));
+        assert!(!process_name_matches("vscode.exe", "code.exe"));
+        assert!(!process_name_matches("code.exe.bak", "code"));
+    }
+
+    #[test]
+    fn session_lookup_finds_own_process_and_skips_other_sessions() {
+        let me = std::process::id();
+        let exe = std::env::current_exe().unwrap();
+        let name = exe.file_name().unwrap().to_string_lossy().into_owned();
+        assert!(find_pids_in_current_session(&name).contains(&me));
+        assert_eq!(
+            process_session_id(me),
+            Some(crate::setup::current_session_id())
+        );
+        // csrss.exe runs once per session, including session 0, so some
+        // instances always belong to another session.
+        let mine = crate::setup::current_session_id();
+        let others: Vec<u32> = find_pids_by_name("csrss.exe")
+            .into_iter()
+            .filter(|&p| process_session_id(p).is_some_and(|s| s != mine))
+            .collect();
+        assert!(!others.is_empty(), "expected csrss.exe in session 0");
+        let local = find_pids_in_current_session("csrss.exe");
+        for pid in others {
+            assert!(!local.contains(&pid));
+            assert!(kill_process(Some(pid), None).is_err());
+            assert!(query_process_status(Some(pid), None).is_err());
+        }
+    }
 
     #[test]
     fn quotes_windows_arguments_correctly() {
