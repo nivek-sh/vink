@@ -229,10 +229,23 @@ struct TypeArgs {
     delay_ms: Option<u64>,
 }
 
+/// Which pixels x/y refer to.
+#[derive(Deserialize, Default, Clone, Copy, PartialEq, Debug)]
+#[serde(rename_all = "snake_case")]
+enum CoordSpace {
+    /// The target's window (client area with client_area), in real pixels.
+    #[default]
+    Window,
+    /// The last vink_screenshot of the same target, which may be downscaled.
+    Image,
+}
+
 #[derive(Deserialize)]
 struct MouseMoveArgs {
     x: i32,
     y: i32,
+    #[serde(default)]
+    coord_space: CoordSpace,
     #[serde(flatten)]
     target: Target,
     #[serde(flatten)]
@@ -243,6 +256,8 @@ struct MouseMoveArgs {
 struct ClickArgs {
     x: i32,
     y: i32,
+    #[serde(default)]
+    coord_space: CoordSpace,
     #[serde(default)]
     button: MouseButton,
     double: Option<bool>,
@@ -260,6 +275,8 @@ struct DragArgs {
     x2: i32,
     y2: i32,
     #[serde(default)]
+    coord_space: CoordSpace,
+    #[serde(default)]
     button: MouseButton,
     steps: Option<u32>,
     duration_ms: Option<u64>,
@@ -275,6 +292,8 @@ struct ScrollArgs {
     horizontal: Option<bool>,
     x: Option<i32>,
     y: Option<i32>,
+    #[serde(default)]
+    coord_space: CoordSpace,
     #[serde(flatten)]
     target: Target,
     #[serde(flatten)]
@@ -552,12 +571,34 @@ fn type_text(args: Value, ctx: &Ctx) -> Result<Value> {
     input(t, &a.observe, req)
 }
 
+/// Window coordinates for x/y given in `space`. Image coordinates are scaled
+/// with the last screenshot of the same target taken by this MCP server.
+fn to_window_xy(t: &ResolvedTarget, space: CoordSpace, x: i32, y: i32) -> Result<(i32, i32)> {
+    if space == CoordSpace::Window {
+        return Ok((x, y));
+    }
+    let key = crate::frames::target_key(
+        t.port,
+        t.hwnd,
+        t.process.as_deref(),
+        t.title.as_deref(),
+        t.client_area,
+    );
+    let Some(scale) = crate::frames::last_scale(&key) else {
+        bail!(
+            "coord_space \"image\" needs a vink_screenshot of the same target (same profile/process/hwnd and client_area) first, so vink knows how the image was scaled"
+        );
+    };
+    Ok(scale.to_window(x, y))
+}
+
 fn mouse_move(args: Value, ctx: &Ctx) -> Result<Value> {
     let a: MouseMoveArgs = parse(args)?;
     let t = a.target.resolve(ctx.default_port)?;
+    let (x, y) = to_window_xy(&t, a.coord_space, a.x, a.y)?;
     let req = AgentRequest::MouseMove {
-        x: a.x,
-        y: a.y,
+        x,
+        y,
         relative_to_process: t.process.clone(),
         relative_to_hwnd: t.hwnd,
         client_area: t.client_area,
@@ -568,9 +609,10 @@ fn mouse_move(args: Value, ctx: &Ctx) -> Result<Value> {
 fn click(args: Value, ctx: &Ctx) -> Result<Value> {
     let a: ClickArgs = parse(args)?;
     let t = a.target.resolve(ctx.default_port)?;
+    let (x, y) = to_window_xy(&t, a.coord_space, a.x, a.y)?;
     let req = AgentRequest::Click {
-        x: a.x,
-        y: a.y,
+        x,
+        y,
         button: a.button,
         double: a.double.unwrap_or(false),
         relative_to_process: t.process.clone(),
@@ -584,11 +626,13 @@ fn click(args: Value, ctx: &Ctx) -> Result<Value> {
 fn drag(args: Value, ctx: &Ctx) -> Result<Value> {
     let a: DragArgs = parse(args)?;
     let t = a.target.resolve(ctx.default_port)?;
+    let (x1, y1) = to_window_xy(&t, a.coord_space, a.x1, a.y1)?;
+    let (x2, y2) = to_window_xy(&t, a.coord_space, a.x2, a.y2)?;
     let req = AgentRequest::Drag {
-        x1: a.x1,
-        y1: a.y1,
-        x2: a.x2,
-        y2: a.y2,
+        x1,
+        y1,
+        x2,
+        y2,
         button: a.button,
         steps: a.steps.unwrap_or(15),
         duration_ms: a.duration_ms.unwrap_or(250),
@@ -602,11 +646,18 @@ fn drag(args: Value, ctx: &Ctx) -> Result<Value> {
 fn scroll(args: Value, ctx: &Ctx) -> Result<Value> {
     let a: ScrollArgs = parse(args)?;
     let t = a.target.resolve(ctx.default_port)?;
+    let (x, y) = match (a.x, a.y) {
+        (Some(x), Some(y)) => {
+            let (x, y) = to_window_xy(&t, a.coord_space, x, y)?;
+            (Some(x), Some(y))
+        }
+        other => other,
+    };
     let req = AgentRequest::Scroll {
         delta: a.delta,
         horizontal: a.horizontal.unwrap_or(false),
-        x: a.x,
-        y: a.y,
+        x,
+        y,
         relative_to_process: t.process.clone(),
         relative_to_hwnd: t.hwnd,
         client_area: t.client_area,
@@ -970,6 +1021,7 @@ pub static TOOLS: &[Tool] = &[
         {
             "x": { "type": "integer" },
             "y": { "type": "integer" },
+            "coord_space": { "type": "string", "enum": ["window", "image"], "description": "window (default): x/y are pixels of the target window (its client area with client_area), as vink_ui_tree and vink_ocr report them. image: x/y are pixels of the last vink_screenshot of the same target, which is downscaled to max_width; vink scales them to the window" },
             "profile": { "type": "string" },
             "process": { "type": "string" },
             "hwnd": { "type": "integer" },
@@ -989,6 +1041,7 @@ pub static TOOLS: &[Tool] = &[
             "y": { "type": "integer" },
             "button": { "type": "string", "enum": ["left", "right", "middle"] },
             "double": { "type": "boolean" },
+            "coord_space": { "type": "string", "enum": ["window", "image"], "description": "window (default): x/y are pixels of the target window (its client area with client_area), as vink_ui_tree and vink_ocr report them. image: x/y are pixels of the last vink_screenshot of the same target, which is downscaled to max_width; vink scales them to the window" },
             "profile": { "type": "string" },
             "process": { "type": "string" },
             "hwnd": { "type": "integer" },
@@ -1012,6 +1065,7 @@ pub static TOOLS: &[Tool] = &[
             "button": { "type": "string", "enum": ["left", "right", "middle"] },
             "steps": { "type": "integer" },
             "duration_ms": { "type": "integer" },
+            "coord_space": { "type": "string", "enum": ["window", "image"], "description": "window (default): x/y are pixels of the target window (its client area with client_area), as vink_ui_tree and vink_ocr report them. image: x/y are pixels of the last vink_screenshot of the same target, which is downscaled to max_width; vink scales them to the window" },
             "profile": { "type": "string" },
             "process": { "type": "string" },
             "hwnd": { "type": "integer" },
@@ -1031,6 +1085,7 @@ pub static TOOLS: &[Tool] = &[
             "horizontal": { "type": "boolean" },
             "x": { "type": "integer" },
             "y": { "type": "integer" },
+            "coord_space": { "type": "string", "enum": ["window", "image"], "description": "window (default): x/y are pixels of the target window (its client area with client_area), as vink_ui_tree and vink_ocr report them. image: x/y are pixels of the last vink_screenshot of the same target, which is downscaled to max_width; vink scales them to the window" },
             "profile": { "type": "string" },
             "process": { "type": "string" },
             "hwnd": { "type": "integer" },
@@ -1243,6 +1298,27 @@ mod tests {
             }
             assert!((tool.check)(json!({})).is_err(), "{}", tool.name);
         }
+    }
+
+    #[test]
+    fn image_coordinates_need_a_screenshot_of_the_same_target() {
+        let t = ResolvedTarget {
+            port: 65000,
+            process: Some("never-captured.exe".into()),
+            title: None,
+            hwnd: None,
+            client_area: true,
+            profile: None,
+        };
+        assert_eq!(to_window_xy(&t, CoordSpace::Window, 5, 6).unwrap(), (5, 6));
+        let err = to_window_xy(&t, CoordSpace::Image, 5, 6)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("vink_screenshot"), "{err}");
+        let a: ClickArgs = parse(json!({ "x": 1, "y": 2, "coord_space": "image" })).unwrap();
+        assert_eq!(a.coord_space, CoordSpace::Image);
+        let a: ClickArgs = parse(json!({ "x": 1, "y": 2 })).unwrap();
+        assert_eq!(a.coord_space, CoordSpace::Window);
     }
 
     #[test]

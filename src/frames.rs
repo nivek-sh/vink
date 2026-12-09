@@ -1,6 +1,8 @@
 //! Capturing a target's frame through the agent, for screenshots with diff,
 //! `observe` and OCR.
 
+use std::collections::HashMap;
+use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
@@ -39,12 +41,92 @@ impl Shot {
     }
 
     /// Frames of the same target are compared with each other.
+    /// The target, ignoring capture options (see [`target_key`]).
+    pub fn target_key(&self) -> String {
+        target_key(
+            self.port,
+            self.hwnd,
+            self.process.as_deref(),
+            self.title.as_deref(),
+            self.client_area,
+        )
+    }
+
     pub fn key(&self) -> String {
         format!(
             "{}|{:?}|{:?}|{:?}|{}|{:?}",
             self.port, self.hwnd, self.process, self.title, self.client_area, self.max_width
         )
     }
+}
+
+/// Size of the last frame captured of a target, and of the window area it
+/// showed before downscaling: what turns image coordinates into window ones.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FrameScale {
+    pub image_width: u32,
+    pub image_height: u32,
+    pub window_width: u32,
+    pub window_height: u32,
+}
+
+impl FrameScale {
+    pub fn from_meta(meta: &Value) -> Option<Self> {
+        let n = |k: &str| meta.get(k).and_then(Value::as_u64).map(|v| v as u32);
+        let s = Self {
+            image_width: n("width")?,
+            image_height: n("height")?,
+            window_width: n("orig_width")?,
+            window_height: n("orig_height")?,
+        };
+        (s.image_width > 0 && s.image_height > 0).then_some(s)
+    }
+
+    pub fn x(&self) -> f64 {
+        self.window_width as f64 / self.image_width as f64
+    }
+
+    pub fn y(&self) -> f64 {
+        self.window_height as f64 / self.image_height as f64
+    }
+
+    pub fn is_scaled(&self) -> bool {
+        (self.image_width, self.image_height) != (self.window_width, self.window_height)
+    }
+
+    /// Window pixel for an image pixel (pixel centers map to pixel centers).
+    pub fn to_window(self, x: i32, y: i32) -> (i32, i32) {
+        let map = |v: i32, s: f64| ((v as f64 + 0.5) * s - 0.5).round() as i32;
+        (map(x, self.x()), map(y, self.y()))
+    }
+}
+
+/// Identity of a capture or input target, without capture options.
+pub fn target_key(
+    port: u16,
+    hwnd: Option<isize>,
+    process: Option<&str>,
+    title: Option<&str>,
+    client_area: bool,
+) -> String {
+    format!(
+        "{port}|{hwnd:?}|{:?}|{:?}|{client_area}",
+        process.map(str::to_lowercase),
+        title
+    )
+}
+
+static LAST_SCALES: Mutex<Option<HashMap<String, FrameScale>>> = Mutex::new(None);
+
+fn remember_scale(key: String, scale: FrameScale) {
+    let mut guard = LAST_SCALES.lock().unwrap_or_else(|e| e.into_inner());
+    guard.get_or_insert_with(HashMap::new).insert(key, scale);
+}
+
+/// Scale of the last frame captured of this target in this process.
+pub fn last_scale(key: &str) -> Option<FrameScale> {
+    let guard = LAST_SCALES.lock().unwrap_or_else(|e| e.into_inner());
+    guard.as_ref()?.get(key).copied()
 }
 
 pub fn default_frame_path() -> String {
@@ -98,6 +180,9 @@ pub fn capture(shot: &Shot, out_path: Option<String>) -> Result<Frame> {
     )? {
         AgentResponse::Ok { mut data } => {
             save_inline_png(&mut data, &path)?;
+            if let Some(scale) = FrameScale::from_meta(&data) {
+                remember_scale(shot.target_key(), scale);
+            }
             data
         }
         AgentResponse::Error { message } => anyhow::bail!("Agent error: {message}"),
@@ -105,4 +190,49 @@ pub fn capture(shot: &Shot, out_path: Option<String>) -> Result<Frame> {
     let image = imagediff::load_png(std::path::Path::new(&path))
         .with_context(|| format!("Failed reading captured screenshot at {path}"))?;
     Ok(Frame { path, meta, image })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn image_coordinates_map_to_window_pixels() {
+        let meta = json!({ "width": 1024, "height": 480, "orig_width": 1268, "orig_height": 595 });
+        let s = FrameScale::from_meta(&meta).unwrap();
+        assert!(s.is_scaled());
+        // The image's corners and center land on the window's.
+        assert_eq!(s.to_window(0, 0), (0, 0));
+        assert_eq!(s.to_window(1023, 479), (1267, 594));
+        assert_eq!(s.to_window(512, 240), (634, 298));
+        // A control at 75% of the width (the E0 baseline case) is not off by 183 px.
+        let (x, _) = s.to_window(768, 10);
+        assert!((950..=952).contains(&x), "{x}");
+
+        let same = json!({ "width": 800, "height": 600, "orig_width": 800, "orig_height": 600 });
+        let s = FrameScale::from_meta(&same).unwrap();
+        assert!(!s.is_scaled());
+        assert_eq!(s.to_window(123, 456), (123, 456));
+        assert!(FrameScale::from_meta(&json!({ "width": 0, "height": 0 })).is_none());
+    }
+
+    #[test]
+    fn scales_are_remembered_per_target() {
+        let key = target_key(1, None, Some("Notepad.EXE"), None, true);
+        assert_eq!(key, target_key(1, None, Some("notepad.exe"), None, true));
+        assert_ne!(key, target_key(1, None, Some("notepad.exe"), None, false));
+        let s = FrameScale {
+            image_width: 10,
+            image_height: 10,
+            window_width: 20,
+            window_height: 20,
+        };
+        remember_scale(key.clone(), s);
+        assert_eq!(last_scale(&key), Some(s));
+        assert_eq!(
+            last_scale(&target_key(2, None, Some("notepad.exe"), None, true)),
+            None
+        );
+    }
 }

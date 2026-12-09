@@ -85,6 +85,22 @@ fn change_contents(before: Option<&Image>, after: &Image) -> Result<(Option<Valu
     ))
 }
 
+/// How the image maps to the window, so an agent can click what it sees.
+fn coordinates_hint(scale: &crate::frames::FrameScale) -> Value {
+    let round = |v: f64| (v * 10_000.0).round() / 10_000.0;
+    let mut v = json!({
+        "image_size": [scale.image_width, scale.image_height],
+        "window_size": [scale.window_width, scale.window_height],
+        "scale": [round(scale.x()), round(scale.y())],
+    });
+    if scale.is_scaled() {
+        v["hint"] = json!(
+            "This image is downscaled. To click a point you see in it, pass coord_space: \"image\" with the same target, or multiply x and y by scale to get window coordinates."
+        );
+    }
+    v
+}
+
 /// vink_screenshot: the full frame, or with `diff` only what changed since
 /// the last screenshot of the same target.
 pub fn screenshot(shot: &Shot, out_path: Option<String>, diff: bool) -> Result<Value> {
@@ -92,6 +108,9 @@ pub fn screenshot(shot: &Shot, out_path: Option<String>, diff: bool) -> Result<V
     let previous = remember(shot, &frame.image);
     let mut content = Vec::new();
     let mut info = json!({ "capture": frame.meta, "path": frame.path });
+    if let Some(scale) = crate::frames::FrameScale::from_meta(&info["capture"]) {
+        info["coordinates"] = coordinates_hint(&scale);
+    }
     if diff {
         let (image, change) = change_contents(previous.as_ref(), &frame.image)?;
         content.extend(image);
