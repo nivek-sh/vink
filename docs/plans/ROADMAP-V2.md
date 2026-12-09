@@ -114,11 +114,32 @@ Todo lo demás se apoya aquí. Hacerlo antes evita seguir construyendo sobre la 
   - Cada frame lleva **procedencia**: `frame_id`, origen, escala, HWND, timestamp QPC, generación de ventana.
   - Sustituir la heurística `non_black_ratio` (falla con escenas oscuras).
   - **Migrar** diff, observe y vídeo en bucle del plan v1 a este motor.
-  - **Avance (2026-12-09, `8c6dcc3`):** motor WGC persistente por ventana o monitor (`src/wgc.rs`), primero en `auto` con PrintWindow → GDI → DXGI de respaldo; PNG `Fast` en RGB y reescalado en punto fijo. Captura de ventana 18–21 ms p50 (antes 165–219). Pendiente: procedencia y `frame_id`, `DirtyRects`, JPEG/WebP, sustituir `non_black_ratio`, migrar diff y observe, y **probar WGC con el agente elevado** (con él DXGI sale negro; con el estándar, no).
-- [ ] **2.5 Contrato de coordenadas y precondiciones.**
+  - **Avance (2026-12-09, `8c6dcc3`):** motor WGC persistente por ventana o monitor (`src/wgc.rs`), primero en `auto` con PrintWindow → GDI → DXGI de respaldo; PNG `Fast` en RGB y reescalado en punto fijo. Captura de ventana 18–21 ms p50 (antes 165–219).
+  - **Hecho (2026-12-09):**
+    - Procedencia en cada captura (`frame`: id, HWND, PID, hora de inicio del proceso, sesión, origen, escala, QPC y contador de frames de WGC) y registro de los últimos 256 frames en el agente (`src/provenance.rs`).
+    - `since_frame`: si no hubo frame nuevo, responde `unchanged` sin capturar; los números de frame son únicos aunque se reabra la captura.
+    - `DirtyRegions` de WGC como `changed_region`.
+    - JPEG vía WIC (`src/wic.rs`). Windows no trae codificador WebP.
+    - `blank` sustituye a `non_black_ratio`, también en la elección del respaldo.
+    - `diff` y `observe` del servidor MCP migrados a `since_frame`: un `diff` sin cambios pasa de 24 a 3 ms.
+    - Decisiones: el reescalado sigue en CPU (2,4 ms, no compensa la GPU) y no se hace DXGI persistente (WGC lo sustituye y DXGI sale negro en la sesión). El "vídeo en bucle" del v1 no existe en el código, así que no había nada que migrar. Cifras en `docs/benchmarks/baseline.md`.
+    - **Pendiente: probar WGC con el agente elevado** (con él DXGI sale negro; con el estándar, no). Se hará al restaurar la instalación elevada al cerrar E2.
+- [x] **2.5 Contrato de coordenadas y precondiciones.**
   - Las acciones aceptan `frame_id`; el agente deshace recorte y escala.
   - Antes de inyectar input se comprueba: misma sesión, PID, HWND, geometría, primer plano y `WindowFromPoint`. Si algo cambió, se devuelve `stale_frame` y se pide nueva observación.
   - Opcional: marcas numeradas sobre la captura y `click { mark: 7 }`.
+  - **Hecho (2026-12-09):**
+    - `click`, `drag`, `scroll` y `mouse_move` aceptan `frame_id` con x/y en píxeles de esa imagen. El agente los lleva a pantalla con el origen y la escala del frame. `coord_space: "image"` del MCP usa el último `frame_id` del objetivo.
+    - Antes de enviar input, el agente comprueba:
+      - que la ventana sigue abierta;
+      - que son el mismo PID, la misma hora de inicio del proceso y la misma sesión;
+      - que la geometría es la misma;
+      - que la ventana está en primer plano, en las acciones que enfocan;
+      - y con `WindowFromPoint`, que nada tapa el punto.
+    - Si algo cambió, devuelve el error `stale_frame` (con `code` en el protocolo) diciendo qué cambió, y no envía nada.
+    - `key` y `type` aceptan `frame_id` para escribir solo en esa ventana. En el CLI es `--frame`.
+    - `vink record` guarda las acciones hechas sobre un frame con las coordenadas ya resueltas.
+    - Las marcas numeradas quedan para E3.7.
 
 **Hecho cuando:** captura p95 al menos 10× más rápida que la línea base; un `wait_window` largo no bloquea capturas ni `kill`; `stop` nunca toca procesos fuera del run.
 
