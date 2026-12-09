@@ -1,0 +1,32 @@
+# Security
+
+vink automates apps in a Windows Child Session. It is a **test tool, not a sandbox**: the Child Session runs as your Windows account and shares your files, network, and credentials. Treat anything you run with vink as code you trust.
+
+## Reporting a vulnerability
+
+Report vulnerabilities privately through [GitHub security advisories](https://github.com/nivek-sh/vink/security/advisories/new). Please do not open a public issue.
+
+## What vink protects
+
+| Asset | Protection |
+|---|---|
+| The agent's request channel | A named pipe, `\\.\pipe\vink\<your SID>\<port>`, whose DACL admits only your account and SYSTEM. Its mandatory label rejects low-integrity writers such as browser sandboxes. Clients connect at identification level and refuse a pipe served by another account. The agent creates the first pipe instance exclusively and always keeps one open, so another process cannot take over the name while the agent runs. |
+| Elevated autostart | The Scheduled Task runs `vinkw.exe` from `%ProgramFiles%\vink`, which only administrators can change. System tools are started from `System32` by full path. |
+| An elevated agent reachable by standard processes | `exec` is off unless an administrator registered it with `--allow-exec`. Launches are limited to executables an administrator allowed, and only while their SHA-256 matches. With `--admin-clients-only`, the pipe admits only elevated administrators instead. |
+| Your Windows password | Stored by Windows Credential Manager (DPAPI). vink wipes its in-memory copies after handing the password to the RDP control. Run `vink auth clear` to have Windows prompt at each session start instead (Windows Hello works if your account uses it). |
+| Updates | `vink update` and `install.ps1` verify the archive's SHA-256. When the build embeds a release key (`keys/minisign.pub`), `vink update` also requires a valid minisign signature of the checksums. Releases carry GitHub build provenance; verify a download with `gh attestation verify vink-<tag>-windows-x64.zip --repo nivek-sh/vink`. |
+
+## What vink does not protect against
+
+- **Processes running as you.** Any process in your account can open the agent pipe and launch apps, send input, read screenshots, or run `exec` (on a non-elevated agent). This matches what such a process could already do on your desktop.
+- **Elevated apps you allow.** An allowed app runs elevated. If it lives in a folder you can write to, a process running as you can plant DLLs or files the app loads. The SHA-256 pin covers only the executable itself.
+- **Input into elevated windows.** An elevated agent sends keyboard and mouse input for standard clients. If an elevated app can open a shell or a file dialog, that input can reach it.
+- **The shim.** `vink_shim.dll` is injected into launched apps (unless a profile sets `hide_rdp = false`) and hides that the session is remote. Anti-cheat systems and some antivirus products treat this as tampering. Do not use it with online games or software whose terms forbid it.
+- **Other accounts with administrator rights**, and anyone with physical access to an unlocked machine.
+
+## Hardening checklist
+
+1. Prefer the standard (non-elevated) autostart. Use `--elevated` only for apps that require it.
+2. With `--elevated`, allow specific apps (`--allow-profile` or `--allow-app`) instead of enabling `--allow-exec`, or use `--admin-clients-only` and run your MCP client elevated.
+3. Keep `hide_rdp = false` in profiles for apps that work without the shim.
+4. Run `vink doctor` after installing or updating to check autostart, the elevated copy, and credentials.
