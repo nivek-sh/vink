@@ -3,6 +3,7 @@
 mod admin;
 mod args;
 mod control;
+pub mod output;
 
 use std::time::Instant;
 
@@ -12,8 +13,7 @@ use clap::{CommandFactory, FromArgMatches};
 pub use args::{AuthAction, Cli, Commands, MetricsAction, ProfileCommand, RecordCommand};
 
 fn print_json(value: &impl serde::Serialize) -> Result<()> {
-    println!("{}", serde_json::to_string_pretty(value)?);
-    Ok(())
+    output::print(value)
 }
 
 /// Long-running or bookkeeping commands whose duration says nothing.
@@ -26,6 +26,7 @@ pub fn run() -> Result<()> {
         Ok(cli) => cli,
         Err(e) => e.format(&mut Cli::command()).exit(),
     };
+    output::init(cli.output);
     crate::update::cleanup_stale_update_files();
 
     let started = Instant::now();
@@ -246,14 +247,17 @@ fn dispatch(cli: Cli) -> Result<()> {
             prerelease,
             force,
             restart,
-        } => print_json(&crate::update::run_update(crate::update::UpdateOptions {
-            check_only: check,
-            version,
-            prerelease,
-            force,
-            restart,
-            port,
-        })?),
+        } => output::print_with(
+            &crate::update::run_update(crate::update::UpdateOptions {
+                check_only: check,
+                version,
+                prerelease,
+                force,
+                restart,
+                port,
+            })?,
+            crate::update::render_text,
+        ),
         C::Mcp => crate::mcp::run_mcp_stdio_server(port),
 
         // Session lifecycle and profiles.

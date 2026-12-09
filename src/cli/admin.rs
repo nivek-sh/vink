@@ -45,7 +45,7 @@ pub fn doctor(port: u16, json: bool, markdown_report: bool) -> Result<()> {
         print!("{}", doctor::render_report(&report));
         return Ok(());
     }
-    if json {
+    if json || super::output::format() == super::output::Format::Json {
         print_json(&report)?;
     } else {
         print!("{}", doctor::render_text(&report));

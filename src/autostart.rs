@@ -522,9 +522,7 @@ pub fn handle_autostart(action: AutostartAction, opts: AutostartOptions, port: u
         }
         AutostartAction::Status => {
             let task_installed = is_elevated_task_installed();
-            println!(
-                "{}",
-                serde_json::json!({
+            crate::cli::output::print(&serde_json::json!({
                     "elevated_task_installed": task_installed,
                     "elevated_task_name": ELEVATED_TASK_NAME,
                     "elevated_task_legacy": task_installed && elevated_task_is_legacy(),
@@ -536,8 +534,7 @@ pub fn handle_autostart(action: AutostartAction, opts: AutostartOptions, port: u
                     "elevated_reinstall_command": task_installed.then(|| current_elevated_settings().map(|s| s.command())).flatten(),
                     "startup_vbs_installed": vbs_path.exists(),
                     "startup_vbs_path": vbs_path.display().to_string(),
-                })
-            );
+            }))?;
         }
     }
     Ok(())

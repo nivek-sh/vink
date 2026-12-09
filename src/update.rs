@@ -653,11 +653,13 @@ pub fn run_update(opts: UpdateOptions) -> Result<serde_json::Value> {
         let still_running = other_running_instances(&exe);
         let mut notes: Vec<String> = elevated_hint.into_iter().collect();
         if !still_running.is_empty() {
-            notes.push(format!(
+            let note = format!(
                 "{} other vink process(es) (e.g. `vink mcp`) keep running the previous version until restarted: PIDs {:?}",
                 still_running.len(),
                 still_running
-            ));
+            );
+            step(&note);
+            notes.push(note);
         }
 
         Ok(serde_json::json!({
@@ -678,9 +680,62 @@ pub fn run_update(opts: UpdateOptions) -> Result<serde_json::Value> {
     result
 }
 
+/// Text for people. The progress lines on stderr already tell an update's
+/// story, so an update that ran prints nothing more; `--check` and the
+/// "nothing to do" answers get a sentence or two.
+pub fn render_text(value: &serde_json::Value) -> Option<String> {
+    let s = |key: &str| value.get(key).and_then(|v| v.as_str()).unwrap_or("?");
+    if value.get("updated").and_then(|v| v.as_bool()) == Some(true) {
+        return Some(String::new());
+    }
+    if let Some(available) = value.get("update_available").and_then(|v| v.as_bool()) {
+        let current = s("current_version");
+        let latest = s("latest_version");
+        return Some(if available {
+            format!(
+                "vink {current} is installed; {latest} is available ({}).\nRun `vink update` to install it.\n",
+                s("release_url")
+            )
+        } else {
+            format!(
+                "vink {current} is installed; it is the newest release{}.\n",
+                if s("channel") == "prerelease" {
+                    " (prereleases included)"
+                } else {
+                    ""
+                }
+            )
+        });
+    }
+    value
+        .get("message")
+        .and_then(|v| v.as_str())
+        .map(|m| format!("{m}\n"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn text_after_an_update_is_left_to_the_progress_lines() {
+        let done = serde_json::json!({ "updated": true, "notes": ["x"] });
+        assert_eq!(render_text(&done).as_deref(), Some(""));
+        let check = serde_json::json!({
+            "current_version": "0.1.0",
+            "latest_version": "0.2.0",
+            "update_available": true,
+            "channel": "stable",
+            "release_url": "u",
+        });
+        assert!(render_text(&check).unwrap().contains("Run `vink update`"));
+        let same =
+            serde_json::json!({ "updated": false, "message": "vink is already up to date." });
+        assert_eq!(
+            render_text(&same).as_deref(),
+            Some("vink is already up to date.\n")
+        );
+    }
 
     /// Downloads a published release with progress output. Needs the network,
     /// so it only runs with `cargo test -- --ignored download_shows_progress --nocapture`.
