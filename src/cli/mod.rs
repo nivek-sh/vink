@@ -40,6 +40,11 @@ pub fn run() -> Result<()> {
 
     // Commands that need administrator rights start an elevated copy of
     // themselves from a standard console and relay its output.
+    if let Commands::Allow { action } = &cli.command
+        && cli.elevated_relay.is_none()
+    {
+        crate::allow::precheck(action)?;
+    }
     if cli.elevated_relay.is_none()
         && !crate::setup::is_current_process_elevated()
         && let Some(what) = crate::elevate::admin_reason(&cli.command)

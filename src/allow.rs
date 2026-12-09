@@ -122,6 +122,47 @@ fn note() -> &'static str {
     }
 }
 
+/// The exe a `remove` target names: a profile's launch_exe, else the path
+/// as given (the app may be gone).
+fn exe_to_remove(target: &str) -> Result<PathBuf> {
+    match resolve(target) {
+        Ok(t) => Ok(t.exe),
+        Err(_) if target.to_ascii_lowercase().ends_with(".exe") => Ok(PathBuf::from(target)),
+        Err(e) => Err(e),
+    }
+}
+
+/// Checks what needs no administrator rights before asking for them, so a
+/// typo does not cost an approval prompt.
+pub fn precheck(action: &crate::cli::AllowCommand) -> Result<()> {
+    use crate::cli::AllowCommand;
+    match action {
+        AllowCommand::Add { targets } => {
+            for target in targets {
+                let t = resolve(target)?;
+                if !t.exe.is_file() {
+                    bail!("{} does not exist", t.exe.display());
+                }
+            }
+        }
+        AllowCommand::Remove { targets } => {
+            let mut listed = false;
+            for target in targets {
+                listed |= policy::is_listed(&exe_to_remove(target)?);
+            }
+            if !listed {
+                bail!(
+                    "{} {} not in the allow list. `vink allow list` shows it.",
+                    targets.join(", "),
+                    if targets.len() == 1 { "is" } else { "are" }
+                );
+            }
+        }
+        AllowCommand::List => {}
+    }
+    Ok(())
+}
+
 pub fn add(targets: &[String]) -> Result<serde_json::Value> {
     // Resolve everything first, so a typo changes nothing.
     let resolved = targets
@@ -164,13 +205,7 @@ pub fn remove(targets: &[String]) -> Result<serde_json::Value> {
     let mut removed = Vec::new();
     let mut not_listed = Vec::new();
     for target in targets {
-        // A profile names its launch_exe; anything else is a path, which may be gone.
-        let exe = match resolve(target) {
-            Ok(t) => t.exe,
-            Err(_) if target.to_ascii_lowercase().ends_with(".exe") => PathBuf::from(target),
-            Err(e) => return Err(e),
-        };
-        match policy::disallow_app(&exe)? {
+        match policy::disallow_app(&exe_to_remove(target)?)? {
             Some(app) => removed.push(display_path(&app.path)),
             None => not_listed.push(target.clone()),
         }

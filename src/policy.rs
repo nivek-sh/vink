@@ -210,19 +210,27 @@ pub fn allow_app(exe: &Path, spec: &LaunchSpec) -> Result<AllowedApp> {
 /// Removes `exe` from the allow list at `list_path`. `exe` may be gone
 /// already. Returns the removed entry, if it was listed.
 fn disallow_app_in(list_path: &Path, exe: &Path) -> Result<Option<AllowedApp>> {
-    let wanted = canonical(exe).unwrap_or_else(|_| exe.display().to_string());
-    let wanted = without_verbatim_prefix(&wanted).to_string();
     let mut list = load_allowlist_from(list_path);
-    let Some(i) = list
-        .apps
-        .iter()
-        .position(|a| without_verbatim_prefix(&a.path).eq_ignore_ascii_case(&wanted))
-    else {
+    let Some(i) = position_in(&list, exe) else {
         return Ok(None);
     };
     let removed = list.apps.remove(i);
     fs::write(list_path, serde_json::to_string_pretty(&list)?)?;
     Ok(Some(removed))
+}
+
+/// Where `exe` (which may be gone) is in `list`.
+fn position_in(list: &AllowedApps, exe: &Path) -> Option<usize> {
+    let wanted = canonical(exe).unwrap_or_else(|_| exe.display().to_string());
+    let wanted = without_verbatim_prefix(&wanted).to_string();
+    list.apps
+        .iter()
+        .position(|a| without_verbatim_prefix(&a.path).eq_ignore_ascii_case(&wanted))
+}
+
+/// Whether `exe` is in the allow list. Reading it needs no administrator rights.
+pub fn is_listed(exe: &Path) -> bool {
+    position_in(&load_allowlist(), exe).is_some()
 }
 
 /// Removes `exe` from the allow list.
