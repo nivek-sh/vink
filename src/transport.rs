@@ -14,15 +14,17 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use windows::Win32::Foundation::{
-    CloseHandle, ERROR_IO_PENDING, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED, HANDLE, HLOCAL,
-    LocalFree, WAIT_TIMEOUT,
+    CloseHandle, ERROR_IO_PENDING, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED, ERROR_SUCCESS, HANDLE,
+    HLOCAL, LocalFree, WAIT_TIMEOUT,
 };
 use windows::Win32::Security::Authorization::{
-    ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+    ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, GetSecurityInfo,
+    SDDL_REVISION_1, SE_KERNEL_OBJECT,
 };
 use windows::Win32::Security::{
-    EqualSid, GetTokenInformation, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES, TOKEN_QUERY,
-    TOKEN_USER, TokenUser,
+    EqualSid, GetTokenInformation, IsWellKnownSid, OWNER_SECURITY_INFORMATION,
+    PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES, TOKEN_QUERY, TOKEN_USER, TokenUser,
+    WinBuiltinAdministratorsSid, WinLocalSystemSid,
 };
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, FILE_GENERIC_READ,
@@ -419,19 +421,87 @@ fn same_path(a: &Path, b: &Path) -> bool {
         .eq_ignore_ascii_case(&b.as_os_str().to_string_lossy())
 }
 
+/// Who created the pipe, judged by its owner. A standard process can only
+/// own objects as its own user; only an elevated or system process can make
+/// Administrators or SYSTEM the owner.
+#[derive(Debug, PartialEq, Eq)]
+enum PipeOwner {
+    CurrentUser,
+    Privileged,
+    Other,
+}
+
+fn pipe_owner(pipe: HANDLE) -> Result<PipeOwner> {
+    let mut owner = PSID::default();
+    let mut sd = PSECURITY_DESCRIPTOR::default();
+    let err = unsafe {
+        GetSecurityInfo(
+            pipe,
+            SE_KERNEL_OBJECT,
+            OWNER_SECURITY_INFORMATION,
+            Some(&mut owner),
+            None,
+            None,
+            None,
+            Some(&mut sd),
+        )
+    };
+    if err != ERROR_SUCCESS {
+        bail!(
+            "Could not read the owner of the vink pipe (error {})",
+            err.0
+        );
+    }
+    let me = current_token_user();
+    let result = unsafe {
+        if me
+            .as_ref()
+            .is_ok_and(|me| EqualSid(owner, sid_ptr(me)).is_ok())
+        {
+            PipeOwner::CurrentUser
+        } else if IsWellKnownSid(owner, WinBuiltinAdministratorsSid).as_bool()
+            || IsWellKnownSid(owner, WinLocalSystemSid).as_bool()
+        {
+            PipeOwner::Privileged
+        } else {
+            PipeOwner::Other
+        }
+    };
+    unsafe {
+        let _ = LocalFree(Some(HLOCAL(sd.0)));
+    }
+    me?;
+    Ok(result)
+}
+
 /// Accepts the server when it runs as this account, or when it is the
 /// protected elevated copy (whose token a standard process may not open).
+///
+/// An elevated agent in the Child Session cannot even be opened from the
+/// desktop session: its process DACL only admits administrators, SYSTEM and
+/// its own logon session. Then the pipe's owner decides: a pipe owned by
+/// Administrators or SYSTEM was created by an elevated process, which a
+/// standard process cannot fake.
 fn verify_server(pipe: HANDLE) -> Result<()> {
     let mut pid = 0u32;
     unsafe {
         GetNamedPipeServerProcessId(pipe, &mut pid)
             .context("GetNamedPipeServerProcessId failed")?;
     }
-    let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }
-        .map(OwnedHandle)
-        .with_context(|| {
-            format!("Could not inspect the process serving the vink pipe (PID {pid})")
-        })?;
+    let process = match unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) } {
+        Ok(h) => OwnedHandle(h),
+        Err(open_err) => {
+            return match pipe_owner(pipe) {
+                Ok(PipeOwner::CurrentUser | PipeOwner::Privileged) => Ok(()),
+                Ok(PipeOwner::Other) => bail!(
+                    "The vink pipe is served by another account (PID {pid}); refusing to connect."
+                ),
+                Err(e) => Err(e).context(format!(
+                    "Could not inspect the process serving the vink pipe (PID {pid}): {open_err}"
+                )),
+            };
+        }
+    };
 
     let mut token = HANDLE::default();
     if unsafe { OpenProcessToken(process.0, TOKEN_QUERY, &mut token) }.is_ok() {
@@ -500,6 +570,27 @@ mod tests {
         client.write_line("hello", Duration::from_secs(5)).unwrap();
         let reply = client.read_line(Duration::from_secs(5)).unwrap();
         assert_eq!(reply.trim(), "echo:hello");
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn a_pipe_we_create_has_a_trusted_owner() {
+        let name = format!(r"\\.\pipe\vink-test-owner-{}", std::process::id());
+        let mut listener = PipeListener::bind(&name, PipeAccess::CurrentUser).unwrap();
+        let server = std::thread::spawn(move || {
+            // The client may hang up before the accept completes.
+            let _ = listener.accept();
+        });
+        let client = PipeClient::connect(&name, Duration::from_secs(5)).unwrap();
+        // This user when the tests run unelevated, Administrators when elevated (as in CI).
+        let owner = pipe_owner(client.handle.0).unwrap();
+        let expected = if crate::setup::is_current_process_elevated() {
+            PipeOwner::Privileged
+        } else {
+            PipeOwner::CurrentUser
+        };
+        assert_eq!(owner, expected);
+        drop(client);
         server.join().unwrap();
     }
 
