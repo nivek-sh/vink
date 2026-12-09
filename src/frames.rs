@@ -12,7 +12,7 @@ use serde_json::Value;
 use crate::agent::send_request;
 use crate::imagediff::{self, Image};
 use crate::ops::ResolvedTarget;
-use crate::protocol::{AgentRequest, AgentResponse, CaptureMethod};
+use crate::protocol::{AgentRequest, AgentResponse, CaptureMethod, ImageFormat};
 
 /// Everything needed to capture one target again.
 #[derive(Debug, Clone)]
@@ -61,8 +61,8 @@ impl Shot {
     }
 }
 
-/// Size of the last frame captured of a target, and of the window area it
-/// showed before downscaling: what turns image coordinates into window ones.
+/// Size of a captured frame and of the window area it showed before
+/// downscaling.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct FrameScale {
     pub image_width: u32,
@@ -94,12 +94,6 @@ impl FrameScale {
     pub fn is_scaled(&self) -> bool {
         (self.image_width, self.image_height) != (self.window_width, self.window_height)
     }
-
-    /// Window pixel for an image pixel (pixel centers map to pixel centers).
-    pub fn to_window(self, x: i32, y: i32) -> (i32, i32) {
-        let map = |v: i32, s: f64| ((v as f64 + 0.5) * s - 0.5).round() as i32;
-        (map(x, self.x()), map(y, self.y()))
-    }
 }
 
 /// Identity of a capture or input target, without capture options.
@@ -117,17 +111,34 @@ pub fn target_key(
     )
 }
 
-static LAST_SCALES: Mutex<Option<HashMap<String, FrameScale>>> = Mutex::new(None);
+/// Id of the last frame captured of each target in this process.
+static LAST_FRAMES: Mutex<Option<HashMap<String, String>>> = Mutex::new(None);
 
-fn remember_scale(key: String, scale: FrameScale) {
-    let mut guard = LAST_SCALES.lock().unwrap_or_else(|e| e.into_inner());
-    guard.get_or_insert_with(HashMap::new).insert(key, scale);
+fn remember_frame(key: String, frame_id: String) {
+    let mut guard = LAST_FRAMES.lock().unwrap_or_else(|e| e.into_inner());
+    guard.get_or_insert_with(HashMap::new).insert(key, frame_id);
 }
 
-/// Scale of the last frame captured of this target in this process.
-pub fn last_scale(key: &str) -> Option<FrameScale> {
-    let guard = LAST_SCALES.lock().unwrap_or_else(|e| e.into_inner());
-    guard.as_ref()?.get(key).copied()
+/// Id of the last frame captured of this target in this process: what
+/// `coord_space: "image"` coordinates refer to.
+pub fn last_frame_id(key: &str) -> Option<String> {
+    let guard = LAST_FRAMES.lock().unwrap_or_else(|e| e.into_inner());
+    guard.as_ref()?.get(key).cloned()
+}
+
+/// The `frame.id` of a screenshot response.
+pub fn frame_id(meta: &Value) -> Option<String> {
+    meta.get("frame")?.get("id")?.as_str().map(str::to_string)
+}
+
+/// JPEG for a .jpg/.jpeg path, PNG otherwise.
+pub fn format_for_path(path: &str) -> ImageFormat {
+    let lower = path.to_ascii_lowercase();
+    if lower.ends_with(".jpg") || lower.ends_with(".jpeg") {
+        ImageFormat::Jpeg
+    } else {
+        ImageFormat::Png
+    }
 }
 
 /// Frames older than this are deleted from the default frame folder.
@@ -147,7 +158,7 @@ fn prune_frames(dir: &Path, max_age: Duration, max_count: usize) -> usize {
         .filter(|e| {
             let name = e.file_name();
             let name = name.to_string_lossy();
-            name.starts_with("frame_") && name.ends_with(".png")
+            name.starts_with("frame_") && (name.ends_with(".png") || name.ends_with(".jpg"))
         })
         .filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path())))
         .collect();
@@ -173,7 +184,7 @@ fn prune_frames_now_and_then(dir: &Path) {
     prune_frames(dir, FRAME_MAX_AGE, FRAME_MAX_COUNT);
 }
 
-pub fn default_frame_path() -> String {
+pub fn default_frame_path(format: ImageFormat) -> String {
     let dir = std::env::temp_dir().join("vink").join("mcp_frames");
     let _ = std::fs::create_dir_all(&dir);
     prune_frames_now_and_then(&dir);
@@ -181,36 +192,54 @@ pub fn default_frame_path() -> String {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    dir.join(format!("frame_{ts}.png"))
+    let ext = match format {
+        ImageFormat::Png => "png",
+        ImageFormat::Jpeg => "jpg",
+    };
+    dir.join(format!("frame_{ts}.{ext}"))
         .to_string_lossy()
         .into_owned()
 }
 
-/// Writes the PNG of an inline screenshot response to `out_path` and drops
-/// the base64 from `data`. Agents older than inline screenshots wrote the
-/// file themselves and send no PNG, so then there is nothing to do.
-pub fn save_inline_png(data: &mut Value, out_path: &str) -> Result<()> {
+/// Writes the image of an inline screenshot response to `out_path`, drops
+/// the base64 from `data` and returns the image's bytes. A response
+/// without an image (`unchanged`) writes nothing.
+pub fn save_inline_image(data: &mut Value, out_path: &str) -> Result<Option<Vec<u8>>> {
     let Some(obj) = data.as_object_mut() else {
-        return Ok(());
+        return Ok(None);
     };
-    let Some(Value::String(b64)) = obj.remove("png_base64") else {
-        return Ok(());
+    let png = obj.remove("png_base64");
+    let jpeg = obj.remove("jpeg_base64");
+    let Some(Value::String(b64)) = png.or(jpeg) else {
+        return Ok(None);
     };
-    let png = crate::base64::decode(&b64).context("Agent sent an invalid PNG")?;
-    crate::capture::write_png_file(out_path, &png)?;
+    let bytes = crate::base64::decode(&b64).context("Agent sent an invalid image")?;
+    crate::capture::write_png_file(out_path, &bytes)?;
     obj.insert("path".into(), Value::String(out_path.to_string()));
-    Ok(())
+    Ok(Some(bytes))
 }
 
-pub struct Frame {
+/// A screenshot as the agent answered it.
+pub struct Captured {
+    /// Where the image was written (nothing is written when unchanged).
     pub path: String,
     pub meta: Value,
-    pub image: Image,
+    /// The encoded image; `None` when the target drew nothing new since
+    /// the requested frame.
+    pub bytes: Option<Vec<u8>>,
 }
 
-pub fn capture(shot: &Shot, out_path: Option<String>) -> Result<Frame> {
-    let path = out_path.unwrap_or_else(default_frame_path);
-    let meta = match send_request(
+/// Captures `shot` in `format`. With `since`, a target that drew nothing
+/// new since that frame comes back without an image.
+pub fn request(
+    shot: &Shot,
+    out_path: Option<String>,
+    format: ImageFormat,
+    quality: Option<u8>,
+    since: Option<&str>,
+) -> Result<Captured> {
+    let path = out_path.unwrap_or_else(|| default_frame_path(format));
+    let (meta, bytes) = match send_request(
         shot.port,
         &AgentRequest::Screenshot {
             out_path: path.clone(),
@@ -221,20 +250,55 @@ pub fn capture(shot: &Shot, out_path: Option<String>) -> Result<Frame> {
             client_area: shot.client_area,
             max_width: shot.max_width,
             method: shot.method,
+            format,
+            quality,
+            since_frame: since.map(str::to_string),
         },
     )? {
         AgentResponse::Ok { mut data } => {
-            save_inline_png(&mut data, &path)?;
-            if let Some(scale) = FrameScale::from_meta(&data) {
-                remember_scale(shot.target_key(), scale);
+            let bytes = save_inline_image(&mut data, &path)?;
+            if let Some(id) = frame_id(&data) {
+                remember_frame(shot.target_key(), id);
             }
-            data
+            (data, bytes)
         }
-        AgentResponse::Error { message } => anyhow::bail!("Agent error: {message}"),
+        AgentResponse::Error { message, .. } => anyhow::bail!("Agent error: {message}"),
     };
-    let image = imagediff::load_png(std::path::Path::new(&path))
-        .with_context(|| format!("Failed reading captured screenshot at {path}"))?;
-    Ok(Frame { path, meta, image })
+    Ok(Captured { path, meta, bytes })
+}
+
+pub struct Frame {
+    pub path: String,
+    pub image: Image,
+    pub frame_id: Option<String>,
+}
+
+impl Frame {
+    pub fn decode(captured: Captured) -> Result<Option<Self>> {
+        let Some(bytes) = captured.bytes else {
+            return Ok(None);
+        };
+        let image = imagediff::decode_png(&bytes)
+            .with_context(|| format!("Failed decoding the screenshot at {}", captured.path))?;
+        Ok(Some(Frame {
+            frame_id: frame_id(&captured.meta),
+            path: captured.path,
+
+            image,
+        }))
+    }
+}
+
+/// Captures `shot` as a PNG and decodes it.
+pub fn capture(shot: &Shot, out_path: Option<String>) -> Result<Frame> {
+    Frame::decode(request(shot, out_path, ImageFormat::Png, None, None)?)?
+        .context("The agent sent no image")
+}
+
+/// Like [`capture`], but `None` when the target drew nothing new since
+/// frame `since`.
+pub fn capture_since(shot: &Shot, since: Option<&str>) -> Result<Option<Frame>> {
+    Frame::decode(request(shot, None, ImageFormat::Png, None, since)?)
 }
 
 #[cfg(test)]
@@ -243,23 +307,22 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn image_coordinates_map_to_window_pixels() {
+    fn frame_scale_reads_the_capture_sizes() {
         let meta = json!({ "width": 1024, "height": 480, "orig_width": 1268, "orig_height": 595 });
         let s = FrameScale::from_meta(&meta).unwrap();
         assert!(s.is_scaled());
-        // The image's corners and center land on the window's.
-        assert_eq!(s.to_window(0, 0), (0, 0));
-        assert_eq!(s.to_window(1023, 479), (1267, 594));
-        assert_eq!(s.to_window(512, 240), (634, 298));
-        // A control at 75% of the width (the E0 baseline case) is not off by 183 px.
-        let (x, _) = s.to_window(768, 10);
-        assert!((950..=952).contains(&x), "{x}");
-
+        assert!((s.x() - 1268.0 / 1024.0).abs() < 1e-9);
         let same = json!({ "width": 800, "height": 600, "orig_width": 800, "orig_height": 600 });
-        let s = FrameScale::from_meta(&same).unwrap();
-        assert!(!s.is_scaled());
-        assert_eq!(s.to_window(123, 456), (123, 456));
+        assert!(!FrameScale::from_meta(&same).unwrap().is_scaled());
         assert!(FrameScale::from_meta(&json!({ "width": 0, "height": 0 })).is_none());
+    }
+
+    #[test]
+    fn formats_follow_the_extension() {
+        assert_eq!(format_for_path(r"C:ashot.JPG"), ImageFormat::Jpeg);
+        assert_eq!(format_for_path("x.jpeg"), ImageFormat::Jpeg);
+        assert_eq!(format_for_path("x.png"), ImageFormat::Png);
+        assert_eq!(format_for_path("x"), ImageFormat::Png);
     }
 
     #[test]
@@ -295,20 +358,14 @@ mod tests {
     }
 
     #[test]
-    fn scales_are_remembered_per_target() {
+    fn frames_are_remembered_per_target() {
         let key = target_key(1, None, Some("Notepad.EXE"), None, true);
         assert_eq!(key, target_key(1, None, Some("notepad.exe"), None, true));
         assert_ne!(key, target_key(1, None, Some("notepad.exe"), None, false));
-        let s = FrameScale {
-            image_width: 10,
-            image_height: 10,
-            window_width: 20,
-            window_height: 20,
-        };
-        remember_scale(key.clone(), s);
-        assert_eq!(last_scale(&key), Some(s));
+        remember_frame(key.clone(), "1-2".into());
+        assert_eq!(last_frame_id(&key).as_deref(), Some("1-2"));
         assert_eq!(
-            last_scale(&target_key(2, None, Some("notepad.exe"), None, true)),
+            last_frame_id(&target_key(2, None, Some("notepad.exe"), None, true)),
             None
         );
     }

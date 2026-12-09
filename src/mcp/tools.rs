@@ -20,7 +20,9 @@ use crate::ops::{
     shutdown_session, status_snapshot, stop_profile,
 };
 use crate::profile::{list_profiles, load_profile, run_deploy};
-use crate::protocol::{AgentRequest, AgentResponse, CaptureMethod, ExecShell, MouseButton};
+use crate::protocol::{
+    AgentRequest, AgentResponse, CaptureMethod, ExecShell, ImageFormat, MouseButton,
+};
 
 /// Per-call context shared by every handler.
 pub struct Ctx {
@@ -86,7 +88,7 @@ fn text_result(data: Value) -> Value {
 fn unwrap_agent(resp: AgentResponse) -> Result<Value> {
     match resp {
         AgentResponse::Ok { data } => Ok(data),
-        AgentResponse::Error { message } => bail!("Agent error: {message}"),
+        AgentResponse::Error { message, .. } => bail!("Agent error: {message}"),
     }
 }
 
@@ -198,6 +200,9 @@ struct ScreenshotArgs {
     #[serde(default)]
     method: CaptureMethod,
     diff: Option<bool>,
+    #[serde(default)]
+    format: ImageFormat,
+    quality: Option<u8>,
 }
 
 /// `observe` options shared by the input tools.
@@ -210,6 +215,7 @@ struct ObserveArgs {
 #[derive(Deserialize)]
 struct KeyArgs {
     keys: Vec<String>,
+    frame_id: Option<String>,
     #[serde(flatten)]
     target: Target,
     #[serde(flatten)]
@@ -221,6 +227,7 @@ struct KeyArgs {
 #[derive(Deserialize)]
 struct TypeArgs {
     text: String,
+    frame_id: Option<String>,
     #[serde(flatten)]
     target: Target,
     #[serde(flatten)]
@@ -246,6 +253,7 @@ struct MouseMoveArgs {
     y: i32,
     #[serde(default)]
     coord_space: CoordSpace,
+    frame_id: Option<String>,
     #[serde(flatten)]
     target: Target,
     #[serde(flatten)]
@@ -258,6 +266,7 @@ struct ClickArgs {
     y: i32,
     #[serde(default)]
     coord_space: CoordSpace,
+    frame_id: Option<String>,
     #[serde(default)]
     button: MouseButton,
     double: Option<bool>,
@@ -276,6 +285,7 @@ struct DragArgs {
     y2: i32,
     #[serde(default)]
     coord_space: CoordSpace,
+    frame_id: Option<String>,
     #[serde(default)]
     button: MouseButton,
     steps: Option<u32>,
@@ -294,6 +304,7 @@ struct ScrollArgs {
     y: Option<i32>,
     #[serde(default)]
     coord_space: CoordSpace,
+    frame_id: Option<String>,
     #[serde(flatten)]
     target: Target,
     #[serde(flatten)]
@@ -529,7 +540,13 @@ fn screenshot(args: Value, ctx: &Ctx) -> Result<Value> {
     let a: ScreenshotArgs = parse(args)?;
     let t = a.target.resolve(ctx.default_port)?;
     let shot = Shot::new(&t, a.max_width, a.method);
-    observe::screenshot(&shot, a.out_path, a.diff.unwrap_or(false))
+    observe::screenshot(
+        &shot,
+        a.out_path,
+        a.diff.unwrap_or(false),
+        a.format,
+        a.quality,
+    )
 }
 
 /// Sends an input request; with `observe`, also returns what it changed.
@@ -555,6 +572,7 @@ fn key(args: Value, ctx: &Ctx) -> Result<Value> {
         hold_ms: a.hold_ms.unwrap_or(80),
         delay_ms: a.delay_ms.unwrap_or(80),
         focus_process: t.process.clone(),
+        frame_id: a.frame_id,
     };
     input(t, &a.observe, req)
 }
@@ -567,15 +585,21 @@ fn type_text(args: Value, ctx: &Ctx) -> Result<Value> {
         hold_ms: a.hold_ms.unwrap_or(20),
         delay_ms: a.delay_ms.unwrap_or(25),
         focus_process: t.process.clone(),
+        frame_id: a.frame_id,
     };
     input(t, &a.observe, req)
 }
 
-/// Window coordinates for x/y given in `space`. Image coordinates are scaled
-/// with the last screenshot of the same target taken by this MCP server.
-fn to_window_xy(t: &ResolvedTarget, space: CoordSpace, x: i32, y: i32) -> Result<(i32, i32)> {
-    if space == CoordSpace::Window {
-        return Ok((x, y));
+/// The frame x/y are pixels of: `frame_id` itself, or with
+/// `coord_space: "image"` the last vink_screenshot of the same target taken by
+/// this MCP server. `None` means window pixels.
+fn frame_for(
+    t: &ResolvedTarget,
+    space: CoordSpace,
+    frame_id: Option<String>,
+) -> Result<Option<String>> {
+    if frame_id.is_some() || space == CoordSpace::Window {
+        return Ok(frame_id);
     }
     let key = crate::frames::target_key(
         t.port,
@@ -584,24 +608,22 @@ fn to_window_xy(t: &ResolvedTarget, space: CoordSpace, x: i32, y: i32) -> Result
         t.title.as_deref(),
         t.client_area,
     );
-    let Some(scale) = crate::frames::last_scale(&key) else {
-        bail!(
-            "coord_space \"image\" needs a vink_screenshot of the same target (same profile/process/hwnd and client_area) first, so vink knows how the image was scaled"
-        );
-    };
-    Ok(scale.to_window(x, y))
+    crate::frames::last_frame_id(&key).map(Some).context(
+        "coord_space \"image\" needs a vink_screenshot of the same target (same profile/process/hwnd and client_area) first, or a frame_id",
+    )
 }
 
 fn mouse_move(args: Value, ctx: &Ctx) -> Result<Value> {
     let a: MouseMoveArgs = parse(args)?;
     let t = a.target.resolve(ctx.default_port)?;
-    let (x, y) = to_window_xy(&t, a.coord_space, a.x, a.y)?;
+    let frame_id = frame_for(&t, a.coord_space, a.frame_id)?;
     let req = AgentRequest::MouseMove {
-        x,
-        y,
+        x: a.x,
+        y: a.y,
         relative_to_process: t.process.clone(),
         relative_to_hwnd: t.hwnd,
         client_area: t.client_area,
+        frame_id,
     };
     input(t, &a.observe, req)
 }
@@ -609,16 +631,17 @@ fn mouse_move(args: Value, ctx: &Ctx) -> Result<Value> {
 fn click(args: Value, ctx: &Ctx) -> Result<Value> {
     let a: ClickArgs = parse(args)?;
     let t = a.target.resolve(ctx.default_port)?;
-    let (x, y) = to_window_xy(&t, a.coord_space, a.x, a.y)?;
+    let frame_id = frame_for(&t, a.coord_space, a.frame_id)?;
     let req = AgentRequest::Click {
-        x,
-        y,
+        x: a.x,
+        y: a.y,
         button: a.button,
         double: a.double.unwrap_or(false),
         relative_to_process: t.process.clone(),
         relative_to_hwnd: t.hwnd,
         client_area: t.client_area,
         hold_ms: a.hold_ms.unwrap_or(60),
+        frame_id,
     };
     input(t, &a.observe, req)
 }
@@ -626,19 +649,19 @@ fn click(args: Value, ctx: &Ctx) -> Result<Value> {
 fn drag(args: Value, ctx: &Ctx) -> Result<Value> {
     let a: DragArgs = parse(args)?;
     let t = a.target.resolve(ctx.default_port)?;
-    let (x1, y1) = to_window_xy(&t, a.coord_space, a.x1, a.y1)?;
-    let (x2, y2) = to_window_xy(&t, a.coord_space, a.x2, a.y2)?;
+    let frame_id = frame_for(&t, a.coord_space, a.frame_id)?;
     let req = AgentRequest::Drag {
-        x1,
-        y1,
-        x2,
-        y2,
+        x1: a.x1,
+        y1: a.y1,
+        x2: a.x2,
+        y2: a.y2,
         button: a.button,
         steps: a.steps.unwrap_or(15),
         duration_ms: a.duration_ms.unwrap_or(250),
         relative_to_process: t.process.clone(),
         relative_to_hwnd: t.hwnd,
         client_area: t.client_area,
+        frame_id,
     };
     input(t, &a.observe, req)
 }
@@ -646,21 +669,20 @@ fn drag(args: Value, ctx: &Ctx) -> Result<Value> {
 fn scroll(args: Value, ctx: &Ctx) -> Result<Value> {
     let a: ScrollArgs = parse(args)?;
     let t = a.target.resolve(ctx.default_port)?;
-    let (x, y) = match (a.x, a.y) {
-        (Some(x), Some(y)) => {
-            let (x, y) = to_window_xy(&t, a.coord_space, x, y)?;
-            (Some(x), Some(y))
-        }
-        other => other,
+    // A frame only matters for the point the wheel turns at.
+    let frame_id = match (a.x, a.y) {
+        (Some(_), Some(_)) => frame_for(&t, a.coord_space, a.frame_id)?,
+        _ => None,
     };
     let req = AgentRequest::Scroll {
         delta: a.delta,
         horizontal: a.horizontal.unwrap_or(false),
-        x,
-        y,
+        x: a.x,
+        y: a.y,
         relative_to_process: t.process.clone(),
         relative_to_hwnd: t.hwnd,
         client_area: t.client_area,
+        frame_id,
     };
     input(t, &a.observe, req)
 }
@@ -966,7 +988,7 @@ pub static TOOLS: &[Tool] = &[
         "vink_screenshot",
         ScreenshotArgs,
         screenshot,
-        "Capture a PNG screenshot of the Child Session desktop or a specific window/profile and return the image inline plus metadata.",
+        "Capture a screenshot of the Child Session desktop or a specific window/profile and return the image inline plus metadata. Pass the metadata's capture.frame.id to input tools as frame_id to click what you see in this image.",
         [],
         {
             "profile": { "type": "string", "description": "Optional profile name (applies target_process, client_area, max_width)" },
@@ -975,7 +997,9 @@ pub static TOOLS: &[Tool] = &[
             "hwnd": { "type": "integer" },
             "client_area": { "type": "boolean", "description": "Crop to window client area (excludes Windows titlebar)" },
             "max_width": { "type": "integer", "description": "Downscale width in pixels (default 1024 if omitted and not set by profile)" },
-            "out_path": { "type": "string", "description": "Optional file path to save the PNG" },
+            "out_path": { "type": "string", "description": "Optional file path to save the image" },
+            "format": { "type": "string", "enum": ["png", "jpeg"], "description": "png (default) or jpeg (smaller and faster for large or photographic frames). diff always compares PNG frames" },
+            "quality": { "type": "integer", "description": "JPEG quality 1-100 (default 85)" },
             "method": { "type": "string", "enum": ["auto", "dxgi", "print_window", "gdi", "wgc"] },
             "diff": { "type": "boolean", "description": "Return only the region that changed since the previous screenshot of the same target (no image when nothing changed). The first call returns the full frame" }
         }
@@ -990,6 +1014,7 @@ pub static TOOLS: &[Tool] = &[
             "keys": { "type": "array", "items": { "type": "string" }, "description": "Sequence of key names/combos (Return, Escape, Up, Down, Left, Right, Space, F1-F12, A-Z, 0-9, Alt+Return, 0x1C)" },
             "profile": { "type": "string" },
             "process": { "type": "string", "description": "Optional process to focus before sending keys" },
+            "frame_id": { "type": "string", "description": "capture.frame.id of a vink_screenshot: its window is focused and gets the input. If that window changed or another window is in front, vink sends nothing and returns a stale_frame error" },
             "hold_ms": { "type": "integer", "description": "Key hold duration in ms (default 80; games need ~60-100ms)" },
             "delay_ms": { "type": "integer", "description": "Delay between keys in ms (default 80)" },
             "observe": { "type": "boolean", "description": "Capture the target before and after the action and return only the region that changed (no image when nothing changed), plus new lines in the profile log files" },
@@ -1006,6 +1031,7 @@ pub static TOOLS: &[Tool] = &[
             "text": { "type": "string" },
             "profile": { "type": "string" },
             "process": { "type": "string" },
+            "frame_id": { "type": "string", "description": "capture.frame.id of a vink_screenshot: its window is focused and gets the input. If that window changed or another window is in front, vink sends nothing and returns a stale_frame error" },
             "hold_ms": { "type": "integer" },
             "delay_ms": { "type": "integer" },
             "observe": { "type": "boolean", "description": "Capture the target before and after the action and return only the region that changed (no image when nothing changed), plus new lines in the profile log files" },
@@ -1021,7 +1047,8 @@ pub static TOOLS: &[Tool] = &[
         {
             "x": { "type": "integer" },
             "y": { "type": "integer" },
-            "coord_space": { "type": "string", "enum": ["window", "image"], "description": "window (default): x/y are pixels of the target window (its client area with client_area), as vink_ui_tree and vink_ocr report them. image: x/y are pixels of the last vink_screenshot of the same target, which is downscaled to max_width; vink scales them to the window" },
+            "coord_space": { "type": "string", "enum": ["window", "image"], "description": "window (default): x/y are pixels of the target window (its client area with client_area), as vink_ui_tree and vink_ocr report them. image: x/y are pixels of the last vink_screenshot of the same target (like passing its frame_id)" },
+            "frame_id": { "type": "string", "description": "capture.frame.id of a vink_screenshot: x/y are pixels of that image. Before sending input vink checks that the window is still the captured one, in the same place and size, focused and not covered at the point; if not, it sends nothing and returns a stale_frame error, so take a new screenshot" },
             "profile": { "type": "string" },
             "process": { "type": "string" },
             "hwnd": { "type": "integer" },
@@ -1041,7 +1068,8 @@ pub static TOOLS: &[Tool] = &[
             "y": { "type": "integer" },
             "button": { "type": "string", "enum": ["left", "right", "middle"] },
             "double": { "type": "boolean" },
-            "coord_space": { "type": "string", "enum": ["window", "image"], "description": "window (default): x/y are pixels of the target window (its client area with client_area), as vink_ui_tree and vink_ocr report them. image: x/y are pixels of the last vink_screenshot of the same target, which is downscaled to max_width; vink scales them to the window" },
+            "coord_space": { "type": "string", "enum": ["window", "image"], "description": "window (default): x/y are pixels of the target window (its client area with client_area), as vink_ui_tree and vink_ocr report them. image: x/y are pixels of the last vink_screenshot of the same target (like passing its frame_id)" },
+            "frame_id": { "type": "string", "description": "capture.frame.id of a vink_screenshot: x/y are pixels of that image. Before sending input vink checks that the window is still the captured one, in the same place and size, focused and not covered at the point; if not, it sends nothing and returns a stale_frame error, so take a new screenshot" },
             "profile": { "type": "string" },
             "process": { "type": "string" },
             "hwnd": { "type": "integer" },
@@ -1065,7 +1093,8 @@ pub static TOOLS: &[Tool] = &[
             "button": { "type": "string", "enum": ["left", "right", "middle"] },
             "steps": { "type": "integer" },
             "duration_ms": { "type": "integer" },
-            "coord_space": { "type": "string", "enum": ["window", "image"], "description": "window (default): x/y are pixels of the target window (its client area with client_area), as vink_ui_tree and vink_ocr report them. image: x/y are pixels of the last vink_screenshot of the same target, which is downscaled to max_width; vink scales them to the window" },
+            "coord_space": { "type": "string", "enum": ["window", "image"], "description": "window (default): x/y are pixels of the target window (its client area with client_area), as vink_ui_tree and vink_ocr report them. image: x/y are pixels of the last vink_screenshot of the same target (like passing its frame_id)" },
+            "frame_id": { "type": "string", "description": "capture.frame.id of a vink_screenshot: x/y are pixels of that image. Before sending input vink checks that the window is still the captured one, in the same place and size, focused and not covered at the point; if not, it sends nothing and returns a stale_frame error, so take a new screenshot" },
             "profile": { "type": "string" },
             "process": { "type": "string" },
             "hwnd": { "type": "integer" },
@@ -1085,7 +1114,8 @@ pub static TOOLS: &[Tool] = &[
             "horizontal": { "type": "boolean" },
             "x": { "type": "integer" },
             "y": { "type": "integer" },
-            "coord_space": { "type": "string", "enum": ["window", "image"], "description": "window (default): x/y are pixels of the target window (its client area with client_area), as vink_ui_tree and vink_ocr report them. image: x/y are pixels of the last vink_screenshot of the same target, which is downscaled to max_width; vink scales them to the window" },
+            "coord_space": { "type": "string", "enum": ["window", "image"], "description": "window (default): x/y are pixels of the target window (its client area with client_area), as vink_ui_tree and vink_ocr report them. image: x/y are pixels of the last vink_screenshot of the same target (like passing its frame_id)" },
+            "frame_id": { "type": "string", "description": "capture.frame.id of a vink_screenshot: x/y are pixels of that image. Before sending input vink checks that the window is still the captured one, in the same place and size, focused and not covered at the point; if not, it sends nothing and returns a stale_frame error, so take a new screenshot" },
             "profile": { "type": "string" },
             "process": { "type": "string" },
             "hwnd": { "type": "integer" },
@@ -1310,8 +1340,12 @@ mod tests {
             client_area: true,
             profile: None,
         };
-        assert_eq!(to_window_xy(&t, CoordSpace::Window, 5, 6).unwrap(), (5, 6));
-        let err = to_window_xy(&t, CoordSpace::Image, 5, 6)
+        assert_eq!(frame_for(&t, CoordSpace::Window, None).unwrap(), None);
+        assert_eq!(
+            frame_for(&t, CoordSpace::Window, Some("1-2".into())).unwrap(),
+            Some("1-2".into())
+        );
+        let err = frame_for(&t, CoordSpace::Image, None)
             .unwrap_err()
             .to_string();
         assert!(err.contains("vink_screenshot"), "{err}");

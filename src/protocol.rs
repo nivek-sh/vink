@@ -103,6 +103,16 @@ pub enum AgentRequest {
         max_width: Option<u32>,
         #[serde(default)]
         method: CaptureMethod,
+        #[serde(default)]
+        format: ImageFormat,
+        /// JPEG quality, 1-100 (default 85).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        quality: Option<u8>,
+        /// A frame of the same target taken earlier: when the target has
+        /// not presented anything new since, the agent answers `unchanged`
+        /// without an image.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        since_frame: Option<String>,
     },
     Key {
         keys: Vec<String>,
@@ -112,6 +122,10 @@ pub enum AgentRequest {
         delay_ms: u64,
         #[serde(default)]
         focus_process: Option<String>,
+        /// A frame this agent captured: the target window must still be the
+        /// one in it (else `stale_frame`), and it is focused before typing.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        frame_id: Option<String>,
     },
     TypeText {
         text: String,
@@ -121,6 +135,9 @@ pub enum AgentRequest {
         delay_ms: u64,
         #[serde(default)]
         focus_process: Option<String>,
+        /// See `Key::frame_id`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        frame_id: Option<String>,
     },
     MouseMove {
         x: i32,
@@ -131,6 +148,10 @@ pub enum AgentRequest {
         relative_to_hwnd: Option<isize>,
         #[serde(default)]
         client_area: bool,
+        /// A frame this agent captured: x/y are pixels of that image, and
+        /// the window must still look as it did (else `stale_frame`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        frame_id: Option<String>,
     },
     Click {
         x: i32,
@@ -147,6 +168,9 @@ pub enum AgentRequest {
         client_area: bool,
         #[serde(default = "default_hold_ms")]
         hold_ms: u64,
+        /// See `MouseMove::frame_id`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        frame_id: Option<String>,
     },
     Drag {
         x1: i32,
@@ -165,6 +189,9 @@ pub enum AgentRequest {
         relative_to_hwnd: Option<isize>,
         #[serde(default)]
         client_area: bool,
+        /// See `MouseMove::frame_id`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        frame_id: Option<String>,
     },
     Scroll {
         delta: i32,
@@ -180,6 +207,9 @@ pub enum AgentRequest {
         relative_to_hwnd: Option<isize>,
         #[serde(default)]
         client_area: bool,
+        /// See `MouseMove::frame_id`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        frame_id: Option<String>,
     },
     Kill {
         #[serde(default)]
@@ -277,7 +307,7 @@ pub enum ExecShell {
     Cmd,
 }
 
-#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, clap::ValueEnum)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
 #[serde(rename_all = "snake_case")]
 pub enum CaptureMethod {
     #[default]
@@ -287,6 +317,25 @@ pub enum CaptureMethod {
     Gdi,
     /// Windows.Graphics.Capture (DWM composition; sees flip-model windows).
     Wgc,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
+#[serde(rename_all = "snake_case")]
+pub enum ImageFormat {
+    /// Lossless; what diffs compare.
+    #[default]
+    Png,
+    /// Smaller and faster to encode for large or photographic frames.
+    Jpeg,
+}
+
+impl ImageFormat {
+    pub fn mime(self) -> &'static str {
+        match self {
+            Self::Png => "image/png",
+            Self::Jpeg => "image/jpeg",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, clap::ValueEnum)]
@@ -344,10 +393,58 @@ pub struct CaptureResult {
     pub orig_width: u32,
     pub orig_height: u32,
     pub method_used: String,
+    /// Share of pixels that are not black. Kept for scripts that read it;
+    /// `blank` is the better signal (a dark scene is not a failed capture).
     pub non_black_ratio: f32,
+    /// Every pixel is the same near-black color: the capture shows nothing,
+    /// which is what failed captures look like.
+    #[serde(default)]
+    pub blank: bool,
     /// The PNG, when the request asked for `inline`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub png_base64: Option<String>,
+    /// The JPEG, when the request asked for `inline` and `format: jpeg`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub jpeg_base64: Option<String>,
+    /// Where the frame came from; pass `frame.id` to actions as `frame_id`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frame: Option<FrameInfo>,
+    /// The target presented nothing new since `since_frame`: no image is
+    /// sent, and `frame` is that earlier frame.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unchanged: bool,
+    /// With `since_frame`, the part of the image the target redrew since
+    /// then, as the compositor reports it (image pixels). Absent when
+    /// unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub changed_region: Option<crate::imagediff::Rect>,
+}
+
+/// Provenance of a captured frame.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FrameInfo {
+    /// `<agent pid>-<n>`; actions given this id are checked against it.
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hwnd: Option<isize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pid: Option<u32>,
+    /// Start time of the window's process (FILETIME): with `pid`, it tells
+    /// a restarted process from the captured one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generation: Option<u64>,
+    pub session_id: u32,
+    pub client_area: bool,
+    /// Screen pixel at the image's top-left corner.
+    pub origin: [i32; 2],
+    /// Screen pixels per image pixel.
+    pub scale: [f64; 2],
+    /// `QueryPerformanceCounter` when the frame was read.
+    pub qpc: i64,
+    /// Frames the target presented since vink began capturing it
+    /// (Windows.Graphics.Capture only): equal values mean equal content.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content_seq: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -393,6 +490,9 @@ pub enum AgentResponse {
     },
     Error {
         message: String,
+        /// Machine-readable reason, such as `stale_frame`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        code: Option<String>,
     },
 }
 
@@ -402,6 +502,7 @@ impl AgentResponse {
             Ok(v) => Self::Ok { data: v },
             Err(e) => Self::Error {
                 message: format!("Failed to serialize response: {e}"),
+                code: None,
             },
         }
     }
@@ -409,6 +510,14 @@ impl AgentResponse {
     pub fn err(msg: impl Into<String>) -> Self {
         Self::Error {
             message: msg.into(),
+            code: None,
+        }
+    }
+
+    pub fn err_code(code: &str, msg: impl Into<String>) -> Self {
+        Self::Error {
+            message: msg.into(),
+            code: Some(code.to_string()),
         }
     }
 }
@@ -463,18 +572,23 @@ mod tests {
                 client_area: true,
                 max_width: Some(640),
                 method: CaptureMethod::PrintWindow,
+                format: ImageFormat::Jpeg,
+                quality: Some(70),
+                since_frame: Some("1-2".into()),
             },
             AgentRequest::Key {
                 keys: vec!["Alt+Return".into(), "0x1C".into()],
                 hold_ms: 1,
                 delay_ms: 2,
                 focus_process: Some("a.exe".into()),
+                frame_id: None,
             },
             AgentRequest::TypeText {
                 text: "héllo ✓".into(),
                 hold_ms: 1,
                 delay_ms: 2,
                 focus_process: None,
+                frame_id: Some("1-3".into()),
             },
             AgentRequest::MouseMove {
                 x: -5,
@@ -482,6 +596,7 @@ mod tests {
                 relative_to_process: Some("a.exe".into()),
                 relative_to_hwnd: Some(3),
                 client_area: true,
+                frame_id: None,
             },
             AgentRequest::Click {
                 x: 1,
@@ -492,6 +607,7 @@ mod tests {
                 relative_to_hwnd: Some(3),
                 client_area: false,
                 hold_ms: 9,
+                frame_id: Some("1-4".into()),
             },
             AgentRequest::Drag {
                 x1: 1,
@@ -504,6 +620,7 @@ mod tests {
                 relative_to_process: Some("a.exe".into()),
                 relative_to_hwnd: None,
                 client_area: true,
+                frame_id: None,
             },
             AgentRequest::Scroll {
                 delta: -120,
@@ -513,6 +630,7 @@ mod tests {
                 relative_to_process: None,
                 relative_to_hwnd: None,
                 client_area: false,
+                frame_id: Some("1-5".into()),
             },
             AgentRequest::Kill {
                 pid: Some(1),

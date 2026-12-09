@@ -4,7 +4,7 @@ use clap::{Parser, Subcommand};
 
 use crate::autostart::AutostartAction;
 use crate::host::PreviewAction;
-use crate::protocol::{CaptureMethod, DEFAULT_PORT, ExecShell, MouseButton};
+use crate::protocol::{CaptureMethod, DEFAULT_PORT, ExecShell, ImageFormat, MouseButton};
 
 #[derive(Parser)]
 #[command(
@@ -484,9 +484,9 @@ pub enum Commands {
         title: Option<String>,
     },
 
-    /// Capture a PNG screenshot from inside the Child Session (DXGI / PrintWindow / GDI)
+    /// Capture a screenshot from inside the Child Session (Windows.Graphics.Capture, with PrintWindow / GDI / DXGI fallbacks)
     Screenshot {
-        /// Output PNG path
+        /// Output path; a .jpg or .jpeg extension selects JPEG
         #[arg(short, long, default_value = "frame.png")]
         out: String,
         /// Optional profile name/path (uses target_process, client_area, and max_width defaults)
@@ -506,6 +506,16 @@ pub enum Commands {
         max_width: Option<u32>,
         #[arg(long, value_enum, default_value_t = CaptureMethod::Auto)]
         method: CaptureMethod,
+        /// Image format (default: from the --out extension, else png)
+        #[arg(long, value_enum)]
+        format: Option<ImageFormat>,
+        /// JPEG quality, 1-100
+        #[arg(long, value_parser = clap::value_parser!(u8).range(1..=100))]
+        quality: Option<u8>,
+        /// An earlier frame id of the same target: if nothing was drawn since,
+        /// report `unchanged` and write no file
+        #[arg(long, value_name = "ID")]
+        since_frame: Option<String>,
     },
 
     /// Send hardware scancode key presses to the Child Session (game-compatible)
@@ -524,6 +534,10 @@ pub enum Commands {
         /// Optional process name to focus before sending keys
         #[arg(long)]
         process: Option<String>,
+        /// A frame id from `vink screenshot`: its window gets the input, which is
+        /// refused (stale_frame) if that window changed or something is in front
+        #[arg(long = "frame", value_name = "ID")]
+        frame: Option<String>,
     },
 
     /// Type Unicode text into the Child Session (for search boxes, forms, terminals)
@@ -539,6 +553,10 @@ pub enum Commands {
         /// Optional process name to focus before typing
         #[arg(long)]
         process: Option<String>,
+        /// A frame id from `vink screenshot`: its window gets the input, which is
+        /// refused (stale_frame) if that window changed or something is in front
+        #[arg(long = "frame", value_name = "ID")]
+        frame: Option<String>,
     },
 
     /// Move the mouse cursor inside the Child Session without clicking (useful for UI hovers)
@@ -554,6 +572,10 @@ pub enum Commands {
         /// Interpret x,y relative to the window's client area (matches `screenshot --client-area`)
         #[arg(long)]
         client_area: bool,
+        /// A frame id from `vink screenshot`: x/y are pixels of that image, and
+        /// the input is refused (stale_frame) if the window changed since
+        #[arg(long = "frame", value_name = "ID")]
+        frame: Option<String>,
     },
 
     /// Send a mouse click inside the Child Session
@@ -576,6 +598,10 @@ pub enum Commands {
         client_area: bool,
         #[arg(long, default_value_t = 60)]
         hold_ms: u64,
+        /// A frame id from `vink screenshot`: x/y are pixels of that image, and
+        /// the input is refused (stale_frame) if the window changed since
+        #[arg(long = "frame", value_name = "ID")]
+        frame: Option<String>,
     },
 
     /// Drag the mouse from (x1, y1) to (x2, y2) smoothly inside the Child Session
@@ -598,6 +624,10 @@ pub enum Commands {
         hwnd: Option<isize>,
         #[arg(long)]
         client_area: bool,
+        /// A frame id from `vink screenshot`: x/y are pixels of that image, and
+        /// the input is refused (stale_frame) if the window changed since
+        #[arg(long = "frame", value_name = "ID")]
+        frame: Option<String>,
     },
 
     /// Scroll the mouse wheel inside the Child Session (positive = up/right, negative = down/left)
@@ -621,6 +651,10 @@ pub enum Commands {
         hwnd: Option<isize>,
         #[arg(long)]
         client_area: bool,
+        /// A frame id from `vink screenshot`: x/y are pixels of that image, and
+        /// the input is refused (stale_frame) if the window changed since
+        #[arg(long = "frame", value_name = "ID")]
+        frame: Option<String>,
     },
 
     /// Terminate a process inside the Child Session

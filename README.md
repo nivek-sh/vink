@@ -168,9 +168,11 @@ Register `vink mcp` as a local server over `stdio`. Adjust the configuration for
 
 A client started before you installed vink does not see the new `PATH` until you restart it. You can also set `command` to the full path, such as `C:\\Users\\<you>\\AppData\\Local\\Programs\\vink\\vink.exe`.
 
-The client can start apps, capture screenshots, send keyboard and mouse input, run commands, and read logs. `vink_screenshot` returns the PNG directly to the MCP client.
+The client can start apps, capture screenshots, send keyboard and mouse input, run commands, and read logs. `vink_screenshot` returns the image directly to the MCP client, as PNG or, with `format: "jpeg"`, as a smaller JPEG.
 
-To save image tokens, call `vink_screenshot` with `diff: true`: after the first frame it returns only the region that changed since the previous screenshot of the same target, and no image when nothing changed. The input tools (`vink_click`, `vink_key`, `vink_type`, `vink_scroll`, `vink_drag`, `vink_mouse_move`) take `observe: true`, which captures the target before and after the action and returns what changed plus new lines in the profile's log files. `vink_diff` compares two saved screenshots.
+Every screenshot has a frame id (`capture.frame.id`). Pass it as `frame_id` to `vink_click`, `vink_drag`, `vink_scroll` or `vink_mouse_move` and give x/y in that image's pixels, even when it was downscaled; `coord_space: "image"` does the same with the last screenshot of the target. Before sending input, vink checks that the window is still the one in the frame: same process, same place and size, in front, and not covered at that point. If anything changed it sends nothing and returns a `stale_frame` error, so the agent looks again instead of clicking blind. `vink_key` and `vink_type` take `frame_id` too, to type only into that window. On the CLI the option is `--frame <id>`.
+
+To save image tokens, call `vink_screenshot` with `diff: true`: after the first frame it returns only the region that changed since the previous screenshot of the same target, and no image when nothing changed (when the window drew nothing new, vink answers without capturing at all). The input tools (`vink_click`, `vink_key`, `vink_type`, `vink_scroll`, `vink_drag`, `vink_mouse_move`) take `observe: true`, which captures the target before and after the action and returns what changed plus new lines in the profile's log files. `vink_diff` compares two saved screenshots.
 
 `vink_ocr` (or `vink ocr`) reads the text in a window with the OCR engine built into Windows, so it also works in games that expose no accessibility tree. With `find` it returns the matches and their center points; pass them to `vink_click` with the same target and `client_area` to click that text.
 
@@ -199,7 +201,7 @@ The runner must run in your signed-in Windows session (start it with `run.cmd`, 
 
 ## Record and replay
 
-`vink record start session.jsonl` records every request that changes the session (launches, input, UI Automation actions, commands), whether it comes from the CLI or an MCP client, with its timing. `vink record stop` ends the recording, and `vink replay session.jsonl` sends the same requests again (`--speed 2` plays twice as fast, `--speed 0` without pauses). Status queries and screenshots are not recorded.
+`vink record start session.jsonl` records every request that changes the session (launches, input, UI Automation actions, commands), whether it comes from the CLI or an MCP client, with its timing. `vink record stop` ends the recording, and `vink replay session.jsonl` sends the same requests again (`--speed 2` plays twice as fast, `--speed 0` without pauses). Status queries and screenshots are not recorded. Actions given a `frame_id` are recorded with the window coordinates vink resolved, since the frame does not exist at replay time.
 
 ## Python and TypeScript SDKs
 

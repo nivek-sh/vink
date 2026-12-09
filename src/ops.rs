@@ -256,7 +256,7 @@ pub fn run_profile(default_port: u16, spec: &str, opts: &RunOptions) -> Result<s
         },
     )? {
         AgentResponse::Ok { data } => data,
-        AgentResponse::Error { message } => bail!("Agent error: {message}"),
+        AgentResponse::Error { message, .. } => bail!("Agent error: {message}"),
     };
 
     Ok(serde_json::json!({
@@ -362,7 +362,7 @@ pub fn ensure_session_up(
 fn probe_agent(port: u16) -> Result<Option<serde_json::Value>> {
     match send_request_with_timeout(port, &AgentRequest::Status, Duration::from_millis(400)) {
         Ok(AgentResponse::Ok { data }) => Ok(Some(data)),
-        Ok(AgentResponse::Error { message }) if message.contains("Protocol mismatch") => bail!(
+        Ok(AgentResponse::Error { message, .. }) if message.contains("Protocol mismatch") => bail!(
             "{message}\nRun `vink up --repair` to restart the session with this version (apps running in it are closed)."
         ),
         _ => Ok(None),
