@@ -17,20 +17,7 @@ pub fn setup(frame_interval_ms: Option<u32>) -> Result<()> {
     Ok(())
 }
 
-pub fn init(
-    port: u16,
-    elevated: bool,
-    allow_profiles: Vec<String>,
-    allow_apps: Vec<String>,
-    no_auth: bool,
-    as_admin: bool,
-) -> Result<()> {
-    let opts = init::InitOptions {
-        elevated,
-        allow_profiles,
-        allow_apps,
-        no_auth,
-    };
+pub fn init(port: u16, opts: init::InitOptions, as_admin: bool) -> Result<()> {
     if as_admin {
         init::run_admin_phase(port, &opts)
     } else {

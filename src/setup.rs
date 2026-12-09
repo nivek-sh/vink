@@ -351,9 +351,25 @@ pub fn query_system_status() -> SystemStatus {
         active_child_session_id: child_session_id(),
         rdp_hw_graphics_policy: read_hklm_dword(TS_POLICY_SUBKEY, w!("bEnumerateHWBeforeSW")),
         rdp_wddm_driver_policy: read_hklm_dword(TS_POLICY_SUBKEY, w!("fEnableWddmDriver")),
-        dwm_frame_interval_ms: read_hklm_dword(WINSTATIONS_SUBKEY, w!("DWMFRAMEINTERVAL")),
+        dwm_frame_interval_ms: dwm_frame_interval_ms(),
         gpu_adapters: enumerate_gpu_adapters(),
     }
+}
+
+/// DWMFRAMEINTERVAL for remote sessions, if set. Unset, Windows caps them
+/// at about 30 FPS.
+pub fn dwm_frame_interval_ms() -> Option<u32> {
+    read_hklm_dword(WINSTATIONS_SUBKEY, w!("DWMFRAMEINTERVAL"))
+}
+
+/// Frame interval `vink init` sets: 15 ms (about 60 FPS) unless one is
+/// already set, or the one asked for. 0 keeps Windows' default.
+pub const INIT_FRAME_INTERVAL_MS: u32 = 15;
+
+pub fn init_frame_interval(requested: Option<u32>, current: Option<u32>) -> Option<u32> {
+    requested
+        .or_else(|| current.is_none().then_some(INIT_FRAME_INTERVAL_MS))
+        .filter(|&ms| ms > 0)
 }
 
 pub fn run_setup(frame_interval_ms: Option<u32>) -> Result<SystemStatus> {
