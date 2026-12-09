@@ -9,10 +9,18 @@ pub const DEFAULT_PORT: u16 = 47291;
 pub const PROTOCOL_VERSION: u32 = 2;
 
 /// A request as it travels on the wire: `{"v": 2, "op": "...", ...}`.
+///
+/// `id` asks the agent for a receipt: the same id again returns the first
+/// result instead of acting twice (see `dispatch.rs`). `deadline_ms` bounds
+/// how long the request may wait for its lane before it expires unrun.
 #[derive(Debug, Deserialize)]
 pub struct RequestEnvelope {
     #[serde(default)]
     pub v: u32,
+    #[serde(default)]
+    pub id: Option<String>,
+    #[serde(default)]
+    pub deadline_ms: Option<u64>,
     #[serde(flatten)]
     pub req: AgentRequest,
 }
@@ -20,8 +28,22 @@ pub struct RequestEnvelope {
 #[derive(Debug, Serialize)]
 pub struct RequestEnvelopeRef<'a> {
     pub v: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub id: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub deadline_ms: Option<u64>,
     #[serde(flatten)]
     pub req: &'a AgentRequest,
+}
+
+/// A response as it travels on the wire: the response, plus the receipt
+/// when the request had an id.
+#[derive(Debug, Serialize)]
+pub struct ResponseEnvelope<'a> {
+    #[serde(flatten)]
+    pub resp: &'a AgentResponse,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub receipt: Option<&'a crate::dispatch::Receipt>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -286,6 +308,10 @@ pub enum AgentRequest {
         #[serde(default)]
         value: Option<String>,
     },
+    /// What happened to the request with this id; does not wait for it.
+    Receipt {
+        request_id: String,
+    },
     Shutdown,
 }
 
@@ -424,6 +450,9 @@ pub struct AgentStatus {
     pub exec_enabled: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub launch_restricted: Option<bool>,
+    /// Busy and waiting requests in the input and exec lanes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lanes: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -561,6 +590,15 @@ impl AgentResponse {
         Self::Error {
             message: msg.into(),
             code: None,
+        }
+    }
+
+    /// The machine-readable reason of an error.
+    #[cfg(test)]
+    pub fn code(&self) -> Option<&str> {
+        match self {
+            Self::Error { code, .. } => code.as_deref(),
+            Self::Ok { .. } => None,
         }
     }
 
@@ -721,6 +759,9 @@ mod tests {
                 action: crate::uia::UiAction::SetValue,
                 value: Some("hi".into()),
             },
+            AgentRequest::Receipt {
+                request_id: "c1-2".into(),
+            },
             AgentRequest::Shutdown,
         ]
     }
@@ -728,15 +769,61 @@ mod tests {
     fn wire(req: &AgentRequest) -> Value {
         serde_json::to_value(RequestEnvelopeRef {
             v: PROTOCOL_VERSION,
+            id: None,
+            deadline_ms: None,
             req,
         })
         .unwrap()
     }
 
     #[test]
+    fn ids_and_deadlines_ride_along_with_any_request() {
+        let req = AgentRequest::Ping;
+        let sent = serde_json::to_value(RequestEnvelopeRef {
+            v: PROTOCOL_VERSION,
+            id: Some("c1-1"),
+            deadline_ms: Some(500),
+            req: &req,
+        })
+        .unwrap();
+        assert_eq!(
+            sent,
+            json!({"v": PROTOCOL_VERSION, "id": "c1-1", "deadline_ms": 500, "op": "ping"})
+        );
+        let env: RequestEnvelope = serde_json::from_value(sent).unwrap();
+        assert_eq!(env.id.as_deref(), Some("c1-1"));
+        assert_eq!(env.deadline_ms, Some(500));
+        assert!(wire(&req).get("id").is_none());
+    }
+
+    #[test]
+    fn responses_carry_the_receipt_next_to_the_status() {
+        let resp = AgentResponse::ok(json!({"x": 1}));
+        let receipt = crate::dispatch::Receipt {
+            id: "c1-1".into(),
+            op: "click".into(),
+            lane: crate::dispatch::Lane::Input,
+            state: crate::dispatch::State::Done,
+            queued_ms: 0,
+            run_ms: Some(3),
+            replayed: false,
+        };
+        let line = serde_json::to_value(ResponseEnvelope {
+            resp: &resp,
+            receipt: Some(&receipt),
+        })
+        .unwrap();
+        assert_eq!(line["status"], "ok");
+        assert_eq!(line["receipt"]["state"], "done");
+        // Clients that do not know receipts still read the response.
+        let back: AgentResponse = serde_json::from_value(line).unwrap();
+        assert!(matches!(back, AgentResponse::Ok { .. }));
+    }
+
+    #[test]
     fn every_request_round_trips_through_the_envelope() {
         let reqs = all_requests();
-        assert_eq!(reqs.len(), 22, "add new request kinds to all_requests()");
+        assert_eq!(reqs.len(), 23, "add new request kinds to all_requests()");
         for req in reqs {
             let sent = wire(&req);
             assert_eq!(sent["v"], PROTOCOL_VERSION);
@@ -777,6 +864,7 @@ mod tests {
                 "run_output",
                 "ui_tree",
                 "ui_act",
+                "receipt",
                 "shutdown"
             ]
         );

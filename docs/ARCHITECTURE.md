@@ -43,7 +43,26 @@ flowchart LR
 
 ## Protocol
 
-Requests and responses are single JSON lines, defined in `src/protocol.rs`. `v` is `PROTOCOL_VERSION`; the agent rejects other versions with a message that tells you to restart the session. Responses are `{"status": "ok", "data": ...}` or `{"status": "error", "message": "..."}`.
+Requests and responses are single JSON lines, defined in `src/protocol.rs`. `v` is `PROTOCOL_VERSION`; the agent rejects other versions with a message that tells you to restart the session. Responses are `{"status": "ok", "data": ...}` or `{"status": "error", "message": "...", "code": "..."}`.
+
+### Lanes, deadlines and receipts
+
+The agent serves each connection on its own thread and runs each request in a lane (`src/dispatch.rs`):
+
+| Lane | Requests | Runs |
+|---|---|---|
+| input | `key`, `type_text`, `mouse_move`, `click`, `drag`, `scroll`, `focus`, `ui_act` | One at a time, so two clients never interleave their input |
+| exec | `exec` | Up to four at a time |
+| free | everything else: captures, queries, `wait_window`, `launch`, `kill`, `stop` | Right away |
+
+A screenshot or a `wait_window` therefore never waits for input, and `kill` never waits for a long command.
+
+Two optional envelope fields change how a request runs:
+
+- `"deadline_ms": N` bounds how long it may wait for its lane. A request that cannot start in time returns `code: "expired"`, and nothing was done. The CLI and MCP server send 15 s for input and exec requests.
+- `"id": "..."` asks for a receipt. The response then carries `"receipt": {"id", "op", "lane", "state", "queued_ms", "run_ms"}`, with `state` one of `queued`, `started`, `done`, `expired` or `indeterminate` (the agent failed while running it, so it may have partly happened). Sending the same id again returns the first result with `"replayed": true` instead of acting twice, and waits for it while it still runs. `{"op": "receipt", "request_id": "..."}` reads a receipt without waiting. Reusing an id for a different request returns `code: "id_reused"`.
+
+The CLI and MCP server give every action an id. When a response is lost, they read the receipt instead of sending the request again. The agent keeps the last 512 receipts in memory, so they do not survive an agent restart. `status` reports how busy the input and exec lanes are.
 
 ## Security boundaries
 
@@ -51,6 +70,6 @@ See [SECURITY.md](../SECURITY.md). In short: the pipe admits only your account, 
 
 ## Testing
 
-- `cargo test --workspace` runs the unit tests: the wire protocol, MCP tool schemas against their argument types, profiles, deploy steps, the named-pipe transport and the agent's exec/launch policy. None of them need a Child Session.
+- `cargo test --workspace` runs the unit tests: the wire protocol, lanes and receipts, MCP tool schemas against their argument types, profiles, deploy steps, the named-pipe transport and the agent's exec/launch policy. None of them need a Child Session.
 - `tests/e2e.rs` drives Notepad in a real Child Session. It runs only with `VINK_E2E=1` (add `VINK_E2E_SHUTDOWN=1` to log the session off afterwards).
 - CI also measures coverage with `cargo llvm-cov` and keeps the lcov report as a build artifact.
