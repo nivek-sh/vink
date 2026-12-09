@@ -936,7 +936,7 @@ fn run_host_inner(opts: &HostOptions) -> Result<()> {
                 ) {
                     reported_agent = true;
                     eprintln!(
-                        "[vink-host] vink-agent ONLINE inside Child Session on 127.0.0.1:{monitor_port}!"
+                        "[vink-host] vink-agent ONLINE inside Child Session (instance {monitor_port})!"
                     );
                     eprintln!(
                         "[vink-host] Agent status: {}",
