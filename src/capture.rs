@@ -31,11 +31,11 @@ use crate::protocol::{CaptureMethod, CaptureResult};
 const PW_CLIENTONLY_FLAG: u32 = 0x0000_0001;
 const PW_RENDERFULLCONTENT_FLAG: u32 = 0x0000_0002;
 
-struct RawImage {
-    width: u32,
-    height: u32,
-    rgba: Vec<u8>,
-    method: &'static str,
+pub(crate) struct RawImage {
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
+    pub method: &'static str,
 }
 
 fn compute_non_black_ratio(rgba: &[u8]) -> f32 {
@@ -56,34 +56,37 @@ fn resize_rgba_bilinear(src: &[u8], src_w: u32, src_h: u32, dst_w: u32, dst_h: u
     if src_w == dst_w && src_h == dst_h {
         return src.to_vec();
     }
-    let mut dst = vec![0u8; (dst_w as usize) * (dst_h as usize) * 4];
-    let x_ratio = (src_w as f32) / (dst_w as f32);
-    let y_ratio = (src_h as f32) / (dst_h as f32);
+    // Source position and weight (0..=256) of each destination column or
+    // row, in 8-bit fixed point.
+    fn taps(src: u32, dst: u32) -> Vec<(usize, usize, u32)> {
+        let ratio = src as f32 / dst as f32;
+        (0..dst)
+            .map(|d| {
+                let s = ((d as f32 + 0.5) * ratio - 0.5).clamp(0.0, (src - 1) as f32);
+                let i0 = s.floor() as u32;
+                let i1 = (i0 + 1).min(src - 1);
+                let w = ((s - i0 as f32) * 256.0).round() as u32;
+                (i0 as usize, i1 as usize, w)
+            })
+            .collect()
+    }
 
-    for dy in 0..dst_h {
-        let sy = ((dy as f32 + 0.5) * y_ratio - 0.5).clamp(0.0, (src_h - 1) as f32);
-        let y0 = sy.floor() as u32;
-        let y1 = (y0 + 1).min(src_h - 1);
-        let wy = sy - y0 as f32;
-
-        for dx in 0..dst_w {
-            let sx = ((dx as f32 + 0.5) * x_ratio - 0.5).clamp(0.0, (src_w - 1) as f32);
-            let x0 = sx.floor() as u32;
-            let x1 = (x0 + 1).min(src_w - 1);
-            let wx = sx - x0 as f32;
-
-            let i00 = ((y0 * src_w + x0) * 4) as usize;
-            let i10 = ((y0 * src_w + x1) * 4) as usize;
-            let i01 = ((y1 * src_w + x0) * 4) as usize;
-            let i11 = ((y1 * src_w + x1) * 4) as usize;
-            let di = ((dy * dst_w + dx) * 4) as usize;
-
+    let (src_w_us, dst_w_us) = (src_w as usize, dst_w as usize);
+    let columns: Vec<(usize, usize, u32)> = taps(src_w, dst_w)
+        .into_iter()
+        .map(|(x0, x1, w)| (x0 * 4, x1 * 4, w))
+        .collect();
+    let mut dst = vec![0u8; dst_w_us * dst_h as usize * 4];
+    for (out, (y0, y1, wy)) in dst.chunks_exact_mut(dst_w_us * 4).zip(taps(src_h, dst_h)) {
+        let row0 = &src[y0 * src_w_us * 4..][..src_w_us * 4];
+        let row1 = &src[y1 * src_w_us * 4..][..src_w_us * 4];
+        for (px, &(a, b, wx)) in out.as_chunks_mut::<4>().0.iter_mut().zip(&columns) {
             for c in 0..3 {
-                let top = src[i00 + c] as f32 * (1.0 - wx) + src[i10 + c] as f32 * wx;
-                let bot = src[i01 + c] as f32 * (1.0 - wx) + src[i11 + c] as f32 * wx;
-                dst[di + c] = (top * (1.0 - wy) + bot * wy).round().clamp(0.0, 255.0) as u8;
+                let top = row0[a + c] as u32 * (256 - wx) + row0[b + c] as u32 * wx;
+                let bot = row1[a + c] as u32 * (256 - wx) + row1[b + c] as u32 * wx;
+                px[c] = ((top * (256 - wy) + bot * wy + 32_768) >> 16) as u8;
             }
-            dst[di + 3] = 255;
+            px[3] = 255;
         }
     }
     dst
@@ -112,14 +115,25 @@ fn crop_rgba(
     Ok(out)
 }
 
+/// Encodes an opaque RGBA image as an RGB PNG. `Fast` compression is ~6x
+/// faster than the default on photographic content (4.6 vs 29 ms for a
+/// 1280x720 desktop) with a similar size; flat UI grows a little, which does
+/// not change what an image costs a vision model.
 fn encode_png(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>> {
+    let rgb: Vec<u8> = rgba
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .flat_map(|p| [p[0], p[1], p[2]])
+        .collect();
     let mut out = Vec::new();
     {
         let mut encoder = png::Encoder::new(&mut out, width, height);
-        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_color(png::ColorType::Rgb);
         encoder.set_depth(png::BitDepth::Eight);
+        encoder.set_compression(png::Compression::Fast);
         let mut writer = encoder.write_header().context("Writing PNG header")?;
-        writer.write_image_data(rgba).context("Writing PNG data")?;
+        writer.write_image_data(&rgb).context("Writing PNG data")?;
     }
     Ok(out)
 }
@@ -136,7 +150,7 @@ pub fn write_png_file(out_path: &str, png: &[u8]) -> Result<()> {
     std::fs::write(path, png).with_context(|| format!("Writing PNG file {}", path.display()))
 }
 
-fn crop_bgra_to_rgba(
+pub(crate) fn crop_bgra_to_rgba(
     src: &[u8],
     src_pitch: usize,
     src_w: u32,
@@ -513,6 +527,38 @@ unsafe fn read_dib_rgba(
 
 /// Captures and encodes a PNG. With `out_path` the PNG is written there;
 /// without it, it is returned in `png_base64`.
+/// Used when Windows.Graphics.Capture cannot capture the target: PrintWindow,
+/// then a GDI screen copy, then DXGI duplication (black inside a Child
+/// Session), keeping the first that is not black.
+fn capture_fallback(
+    hwnd: Option<isize>,
+    client_area: bool,
+    crop_rect: Option<RECT>,
+) -> Result<RawImage> {
+    let not_black = |img: &RawImage| compute_non_black_ratio(&img.rgba) > 0.005;
+    let mut best: Option<RawImage> = None;
+    if let Some(h) = hwnd
+        && let Ok(img) = capture_print_window(h, client_area)
+    {
+        if not_black(&img) {
+            return Ok(img);
+        }
+        best = Some(img);
+    }
+    if let Ok(img) = capture_gdi_screen(crop_rect) {
+        if not_black(&img) {
+            return Ok(img);
+        }
+        best.get_or_insert(img);
+    }
+    if let Ok(img) = capture_dxgi(crop_rect)
+        && (best.is_none() || not_black(&img))
+    {
+        return Ok(img);
+    }
+    best.context("All capture methods (Windows.Graphics.Capture, PrintWindow, GDI, DXGI) failed")
+}
+
 pub fn capture_to_png(
     out_path: Option<&str>,
     hwnd: Option<isize>,
@@ -538,40 +584,13 @@ pub fn capture_to_png(
             capture_print_window(h, client_area)?
         }
         CaptureMethod::Gdi => capture_gdi_screen(crop_rect)?,
-        CaptureMethod::Auto => {
-            let mut best: Option<RawImage> = None;
-
-            if let Ok(dxgi_img) = capture_dxgi(crop_rect) {
-                best = Some(dxgi_img);
-            }
-
-            let need_fallback = match &best {
-                None => true,
-                Some(img) => compute_non_black_ratio(&img.rgba) <= 0.005,
-            };
-
-            if need_fallback
-                && let Some(h) = hwnd
-                && let Ok(pw_img) = capture_print_window(h, client_area)
-                && (compute_non_black_ratio(&pw_img.rgba) > 0.005 || best.is_none())
-            {
-                best = Some(pw_img);
-            }
-
-            let still_need_fallback = match &best {
-                None => true,
-                Some(img) => compute_non_black_ratio(&img.rgba) <= 0.005,
-            };
-
-            if still_need_fallback
-                && let Ok(gdi_img) = capture_gdi_screen(crop_rect)
-                && (best.is_none() || compute_non_black_ratio(&gdi_img.rgba) > 0.005)
-            {
-                best = Some(gdi_img);
-            }
-
-            best.context("All capture methods (DXGI, PrintWindow, GDI) failed")?
-        }
+        CaptureMethod::Wgc => crate::wgc::capture(hwnd, client_area)?.0,
+        // WGC sees what DWM composes, so a dark frame is a dark scene, not a
+        // failed capture; the black-pixel check only guides the fallbacks.
+        CaptureMethod::Auto => match crate::wgc::capture(hwnd, client_area) {
+            Ok((img, _)) => img,
+            Err(_) => capture_fallback(hwnd, client_area, crop_rect)?,
+        },
     };
 
     let orig_width = img.width;
@@ -634,5 +653,36 @@ mod tests {
         ];
         let br = crop_rgba(&src, 2, 2, 1, 1, 1, 1).unwrap();
         assert_eq!(br, vec![255, 255, 255, 255]);
+    }
+}
+
+#[cfg(test)]
+mod resize_tests {
+    use super::*;
+
+    #[test]
+    fn fixed_point_resize_blends_neighbours() {
+        // 2x1 black and white, scaled to 4x1: ends stay put, middle blends.
+        let src = [0, 0, 0, 255, 255, 255, 255, 255];
+        let dst = resize_rgba_bilinear(&src, 2, 1, 4, 1);
+        let reds: Vec<u8> = dst.chunks(4).map(|p| p[0]).collect();
+        assert_eq!(reds[0], 0);
+        assert_eq!(reds[3], 255);
+        assert!(
+            reds[1] > 0 && reds[1] < reds[2] && reds[2] < 255,
+            "{reds:?}"
+        );
+        assert!(dst.chunks(4).all(|p| p[3] == 255));
+    }
+
+    #[test]
+    #[ignore]
+    fn resize_speed() {
+        let src = vec![128u8; 1280 * 701 * 4];
+        let t = std::time::Instant::now();
+        for _ in 0..20 {
+            std::hint::black_box(resize_rgba_bilinear(&src, 1280, 701, 1024, 560));
+        }
+        println!("resize 1280x701 -> 1024x560: {:?}", t.elapsed() / 20);
     }
 }

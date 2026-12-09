@@ -27,6 +27,7 @@ mod supervise;
 mod transport;
 mod uia;
 mod update;
+mod wgc;
 
 fn main() -> anyhow::Result<()> {
     cli::run()
