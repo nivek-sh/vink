@@ -280,6 +280,10 @@ pub struct AgentStatus {
     pub vink_version: String,
     #[serde(default)]
     pub protocol_version: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exec_enabled: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub launch_restricted: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

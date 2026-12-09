@@ -110,6 +110,10 @@ pub fn elevated_task_is_legacy() -> bool {
     query_elevated_task_xml().is_some_and(|xml| xml.to_ascii_lowercase().contains("wscript.exe"))
 }
 
+fn elevated_task_has_arg(arg: &str) -> bool {
+    query_elevated_task_xml().is_some_and(|xml| xml.contains(arg))
+}
+
 fn is_reparse_point(path: &Path) -> bool {
     use std::os::windows::fs::MetadataExt;
     const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
@@ -158,7 +162,19 @@ pub fn elevated_source_exe() -> Option<PathBuf> {
         .map(|s| PathBuf::from(s.trim()))
 }
 
-fn task_xml(user_id: &str, command: &Path, port: u16) -> String {
+/// Arguments the elevated task passes to the agent.
+fn elevated_agent_args(port: u16, opts: &AutostartOptions) -> String {
+    let mut args = format!("agent --only-child-session --port {port}");
+    if opts.allow_exec {
+        args.push_str(" --allow-exec");
+    }
+    if opts.admin_clients_only {
+        args.push_str(" --admin-clients-only");
+    }
+    args
+}
+
+fn task_xml(user_id: &str, command: &Path, arguments: &str) -> String {
     format!(
         "<?xml version=\"1.0\" encoding=\"UTF-16\"?>\r\n\
 <Task version=\"1.2\" xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\">\r\n\
@@ -194,16 +210,27 @@ fn task_xml(user_id: &str, command: &Path, port: u16) -> String {
   <Actions Context=\"Author\">\r\n\
     <Exec>\r\n\
       <Command>{command}</Command>\r\n\
-      <Arguments>agent --only-child-session --port {port}</Arguments>\r\n\
+      <Arguments>{arguments}</Arguments>\r\n\
     </Exec>\r\n\
   </Actions>\r\n\
 </Task>\r\n",
         user = xml_escape(user_id),
         command = xml_escape(&command.display().to_string()),
+        arguments = xml_escape(arguments),
     )
 }
 
-fn install_elevated_task(port: u16) -> Result<()> {
+/// Executables named by `--allow-app` and `--allow-profile`.
+fn apps_to_allow(opts: &AutostartOptions) -> Result<Vec<PathBuf>> {
+    let mut apps: Vec<PathBuf> = opts.allow_apps.iter().map(PathBuf::from).collect();
+    for name in &opts.allow_profiles {
+        let (_, prof) = crate::profile::load_profile(name)?;
+        apps.push(PathBuf::from(prof.app.launch_exe));
+    }
+    Ok(apps)
+}
+
+fn install_elevated_task(port: u16, opts: &AutostartOptions) -> Result<()> {
     if !is_current_process_elevated() {
         bail!(
             "Elevated autostart must be installed from an administrator PowerShell: `vink autostart install --elevated`."
@@ -214,13 +241,22 @@ fn install_elevated_task(port: u16) -> Result<()> {
         .parent()
         .context("vink.exe has no parent folder")?
         .to_path_buf();
+    // Resolve and hash the apps first, so a typo fails before anything changes.
+    let apps = apps_to_allow(opts)?;
     let dest_dir = elevated_install_dir();
     copy_to_elevated_dir(&src_dir, &dest_dir)?;
+    for app in &apps {
+        let entry = crate::policy::allow_app(app)?;
+        println!(
+            "Allowed the elevated agent to launch {} (SHA-256 {})",
+            entry.path, entry.sha256
+        );
+    }
 
     let xml = task_xml(
         &current_windows_user_id(),
         &dest_dir.join("vinkw.exe"),
-        port,
+        &elevated_agent_args(port, opts),
     );
     // Keep the task definition in the protected folder so no standard process
     // can change it between writing and registering.
@@ -284,12 +320,30 @@ pub fn refresh_elevated_copy() -> Option<String> {
     ))
 }
 
-pub fn handle_autostart(action: AutostartAction, elevated: bool, port: u16) -> Result<()> {
+#[derive(Debug, Clone, Default)]
+pub struct AutostartOptions {
+    pub elevated: bool,
+    pub allow_apps: Vec<String>,
+    pub allow_profiles: Vec<String>,
+    pub allow_exec: bool,
+    pub admin_clients_only: bool,
+}
+
+pub fn handle_autostart(action: AutostartAction, opts: AutostartOptions, port: u16) -> Result<()> {
     let vbs_path = startup_vbs_path()?;
+    let elevated_only = !opts.allow_apps.is_empty()
+        || !opts.allow_profiles.is_empty()
+        || opts.allow_exec
+        || opts.admin_clients_only;
+    if elevated_only && !(opts.elevated && matches!(action, AutostartAction::Install)) {
+        bail!(
+            "--allow-app, --allow-profile, --allow-exec and --admin-clients-only only apply to `vink autostart install --elevated`."
+        );
+    }
     match action {
         AutostartAction::Install => {
-            if elevated {
-                install_elevated_task(port)?;
+            if opts.elevated {
+                install_elevated_task(port, &opts)?;
                 println!(
                     "Installed ELEVATED Child Session autostart task ('{ELEVATED_TASK_NAME}') for user '{}'.\nIt runs vink from {}, which only administrators can change.\n(Exits immediately in your main console session; starts vink-agent elevated without UAC whenever a Child Session opens.)",
                     current_windows_user_id(),
@@ -349,6 +403,9 @@ pub fn handle_autostart(action: AutostartAction, elevated: bool, port: u16) -> R
                     "elevated_task_legacy": task_installed && elevated_task_is_legacy(),
                     "elevated_exe": elevated_exe_path().is_file().then(|| elevated_exe_path().display().to_string()),
                     "elevated_source_exe": elevated_source_exe().map(|p| p.display().to_string()),
+                    "elevated_allow_exec": task_installed && elevated_task_has_arg("--allow-exec"),
+                    "elevated_admin_clients_only": task_installed && elevated_task_has_arg("--admin-clients-only"),
+                    "elevated_allowed_apps": crate::policy::load_allowlist().apps,
                     "startup_vbs_installed": vbs_path.exists(),
                     "startup_vbs_path": vbs_path.display().to_string(),
                 })
@@ -367,7 +424,7 @@ mod tests {
         let xml = task_xml(
             r"PC\alice",
             Path::new(r"C:\Program Files\vink\vinkw.exe"),
-            47291,
+            &elevated_agent_args(47291, &AutostartOptions::default()),
         );
         assert!(xml.contains(r"<Command>C:\Program Files\vink\vinkw.exe</Command>"));
         assert!(xml.contains("<Arguments>agent --only-child-session --port 47291</Arguments>"));
@@ -384,5 +441,34 @@ mod tests {
     fn system_tools_resolve_inside_system32() {
         let p = system_tool("schtasks.exe");
         assert!(p.ends_with(r"System32\schtasks.exe"));
+    }
+}
+
+#[cfg(test)]
+mod option_tests {
+    use super::*;
+
+    #[test]
+    fn elevated_task_forwards_policy_flags() {
+        let opts = AutostartOptions {
+            elevated: true,
+            allow_exec: true,
+            admin_clients_only: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            elevated_agent_args(5, &opts),
+            "agent --only-child-session --port 5 --allow-exec --admin-clients-only"
+        );
+    }
+
+    #[test]
+    fn policy_flags_require_elevated_install() {
+        let opts = AutostartOptions {
+            allow_exec: true,
+            ..Default::default()
+        };
+        let err = handle_autostart(AutostartAction::Status, opts, 1).unwrap_err();
+        assert!(err.to_string().contains("only apply to"));
     }
 }
