@@ -110,6 +110,17 @@ fn ensure_safe_for_input(allow_console_input: bool) -> Result<()> {
     Ok(())
 }
 
+/// Focuses the main window of `process` before keyboard input. Fails, so no
+/// keys are sent, when that window does not exist or cannot be focused.
+fn focus_process_window(process: &str) -> Result<()> {
+    let Some(win) = find_window(None, Some(process), None) else {
+        bail!("No window of process {process} found; keys were not sent");
+    };
+    focus_window(win.hwnd)?;
+    std::thread::sleep(Duration::from_millis(30));
+    Ok(())
+}
+
 fn resolve_relative_rect(
     hwnd: Option<isize>,
     process_name: Option<&str>,
@@ -375,10 +386,9 @@ fn handle_request(req: AgentRequest, config: &AgentConfig) -> AgentResponse {
                 return AgentResponse::err(format!("{e:#}"));
             }
             if let Some(proc_name) = focus_process.as_deref()
-                && let Some(win) = find_window(None, Some(proc_name), None)
+                && let Err(e) = focus_process_window(proc_name)
             {
-                let _ = focus_window(win.hwnd);
-                std::thread::sleep(Duration::from_millis(60));
+                return AgentResponse::err(format!("{e:#}"));
             }
             match send_key_sequence(&keys, hold_ms, delay_ms) {
                 Ok(()) => AgentResponse::ok(serde_json::json!({ "sent": keys })),
@@ -395,10 +405,9 @@ fn handle_request(req: AgentRequest, config: &AgentConfig) -> AgentResponse {
                 return AgentResponse::err(format!("{e:#}"));
             }
             if let Some(proc_name) = focus_process.as_deref()
-                && let Some(win) = find_window(None, Some(proc_name), None)
+                && let Err(e) = focus_process_window(proc_name)
             {
-                let _ = focus_window(win.hwnd);
-                std::thread::sleep(Duration::from_millis(60));
+                return AgentResponse::err(format!("{e:#}"));
             }
             match send_unicode_text(&text, hold_ms, delay_ms) {
                 Ok(chars) => AgentResponse::ok(serde_json::json!({ "typed_chars": chars })),
