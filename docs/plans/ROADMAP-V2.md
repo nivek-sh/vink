@@ -112,10 +112,23 @@ Todo lo demás se apoya aquí. Hacerlo antes evita seguir construyendo sobre la 
     - Notepad con cambios sin guardar se termina tras el plazo.
     - Lanzar vía `explorer.exe` da `target_ownership: inferred` con aviso, y `kill --run` lo termina.
     - Un dx11-spin arrancado fuera de vink sobrevivió a `stop --run`, `stop --profile` (dos veces) y `kill --run` de los demás.
-- [ ] **2.2 Concurrencia y recibos.**
+- [x] **2.2 Concurrencia y recibos.**
   - Sustituir el mutex único `busy` (`src/agent.rs:144`) por: lock de input, captura sin lock sobre el último frame, pool de `exec`, `kill` prioritario.
   - Cada operación lleva un ID y un plazo comprobado al salir de la cola. Estados: `queued → started → done | expired | indeterminate`.
   - Reintentar con el mismo ID consulta el recibo en vez de repetir la acción.
+  - **Hecho** (`src/dispatch.rs`):
+    - Tres carriles. **input**: uno a la vez. **exec**: pool de 4. **free**: capturas, consultas, `wait_window`, `launch`, `kill` y `stop`, que no esperan a nadie.
+    - `id` y `deadline_ms` son campos opcionales del sobre, compatibles con el protocolo v2.
+    - El fallo con pánico se captura como `indeterminate`; la release usa unwind.
+    - Nueva op `receipt` y error `id_reused`. `status` muestra la ocupación de cada carril.
+    - La CLI y MCP dan id a cada acción y un plazo de 15 s a input y exec. Si se pierde la respuesta, leen el recibo en vez de reenviar.
+  - **Verificado en la Child Session:**
+    - Con un `wait_window` de 4 s en curso, `mouse_move` tardó 3 ms y la captura 238 ms. Antes ambos esperaban al mutex.
+    - Cinco `exec` de 3 s: cuatro en paralelo y el quinto en cola 3,3 s.
+    - Con el pool lleno, `status` respondió en 2 ms y `kill` en 28 ms.
+    - El mismo id enviado tres veces (una de ellas mientras el primero corría) ejecutó el comando una sola vez. El reintento esperó al primero y devolvió `replayed`.
+    - Un `mouse_move` con `deadline_ms: 500` detrás de un `type_text` largo quedó `expired` a los 512 ms sin ejecutarse.
+    - Sin probar en vivo: la recuperación por recibo de una respuesta perdida en el cliente. Requiere que venza el timeout de lectura (60 s o más).
 - [ ] **2.3 Protocolo v3.**
   - Conexión persistente con framing por longitud (hoy: una petición por conexión, `src/agent.rs:219`).
   - Cargas binarias en banda (frames) para no depender de disco compartido.
