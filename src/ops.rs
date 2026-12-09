@@ -20,6 +20,197 @@ pub fn load_optional_profile(spec: Option<&str>) -> Result<Option<Profile>> {
     }
 }
 
+/// Status of the host (setup, GPU policy, preview window) plus the live agent.
+pub fn status_snapshot(port: u16) -> serde_json::Value {
+    let agent =
+        match send_request_with_timeout(port, &AgentRequest::Status, Duration::from_millis(500)) {
+            Ok(AgentResponse::Ok { data }) => Some(data),
+            _ => None,
+        };
+    serde_json::json!({
+        "host": crate::setup::query_system_status(),
+        "host_window": crate::host::control_preview(crate::host::PreviewAction::Status).ok(),
+        "agent": agent,
+    })
+}
+
+/// Which window an input or capture command targets. A profile supplies the
+/// agent instance, the default process and the default client-area setting;
+/// explicit values win.
+#[derive(Debug, Default, Clone, serde::Deserialize)]
+pub struct WindowTarget {
+    pub profile: Option<String>,
+    pub process: Option<String>,
+    pub title: Option<String>,
+    pub hwnd: Option<isize>,
+    pub client_area: Option<bool>,
+}
+
+pub struct ResolvedTarget {
+    pub port: u16,
+    pub process: Option<String>,
+    pub title: Option<String>,
+    pub hwnd: Option<isize>,
+    pub client_area: bool,
+    pub profile: Option<Profile>,
+}
+
+impl WindowTarget {
+    pub fn resolve(self, default_port: u16) -> Result<ResolvedTarget> {
+        let profile = load_optional_profile(self.profile.as_deref())?;
+        let port = profile
+            .as_ref()
+            .map(|p| p.effective_port(default_port))
+            .unwrap_or(default_port);
+        let process = self
+            .process
+            .or_else(|| profile.as_ref().and_then(|p| p.app.target_process.clone()));
+        let client_area = self.client_area.unwrap_or_else(|| {
+            profile
+                .as_ref()
+                .map(|p| p.capture.client_area)
+                .unwrap_or(false)
+        });
+        Ok(ResolvedTarget {
+            port,
+            process,
+            title: self.title,
+            hwnd: self.hwnd,
+            client_area,
+            profile,
+        })
+    }
+}
+
+/// `vink up` / `vink_up` options; unset values come from the profile.
+#[derive(Debug, Default)]
+pub struct UpOptions {
+    pub profile: Option<String>,
+    pub width: Option<i32>,
+    pub height: Option<i32>,
+    pub visible: bool,
+    pub audio: bool,
+    pub clipboard: bool,
+    pub wait_ms: u64,
+}
+
+pub fn up(default_port: u16, opts: &UpOptions) -> Result<serde_json::Value> {
+    let prof = load_optional_profile(opts.profile.as_deref())?;
+    let port = prof
+        .as_ref()
+        .map(|p| p.effective_port(default_port))
+        .unwrap_or(default_port);
+    let width = opts
+        .width
+        .or_else(|| prof.as_ref().map(|p| p.session.width))
+        .unwrap_or(1280);
+    let height = opts
+        .height
+        .or_else(|| prof.as_ref().map(|p| p.session.height))
+        .unwrap_or(720);
+    let background = !opts.visible && prof.as_ref().map(|p| p.session.background).unwrap_or(true);
+    let audio = opts.audio || prof.as_ref().map(|p| p.session.audio).unwrap_or(false);
+    let clipboard = opts.clipboard || prof.as_ref().map(|p| p.session.clipboard).unwrap_or(false);
+    ensure_session_up(
+        port,
+        width,
+        height,
+        background,
+        audio,
+        clipboard,
+        opts.wait_ms,
+    )
+}
+
+/// `vink run` / `vink_run` options.
+#[derive(Debug)]
+pub struct RunOptions {
+    pub up: bool,
+    pub deploy: bool,
+    pub force_deploy: bool,
+    pub restart: bool,
+    pub no_hide_rdp: bool,
+}
+
+/// Launch a profile's app: optionally bring the session up, stop running
+/// instances and run the deploy steps first.
+pub fn run_profile(default_port: u16, spec: &str, opts: &RunOptions) -> Result<serde_json::Value> {
+    let (prof_path, prof) = load_profile(spec)?;
+    let port = prof.effective_port(default_port);
+
+    let up_result = if opts.up {
+        Some(ensure_session_up(
+            port,
+            prof.session.width,
+            prof.session.height,
+            prof.session.background,
+            prof.session.audio,
+            prof.session.clipboard,
+            25_000,
+        )?)
+    } else {
+        None
+    };
+
+    let stopped = if opts.restart {
+        let s = stop_profile_processes(port, &prof);
+        std::thread::sleep(Duration::from_millis(500));
+        Some(s)
+    } else {
+        None
+    };
+
+    let deploy_report = if opts.deploy || opts.force_deploy {
+        Some(crate::profile::run_deploy(&prof, opts.force_deploy, false)?)
+    } else {
+        None
+    };
+
+    let launch = match send_request(
+        port,
+        &AgentRequest::Launch {
+            exe: prof.app.launch_exe.clone(),
+            args: prof.app.args.clone(),
+            working_dir: prof.app.working_dir.clone(),
+            wait_process: prof.app.target_process.clone(),
+            timeout_ms: prof.app.wait_timeout_ms,
+            run_as_invoker: prof.app.run_as_invoker,
+            hide_rdp: !opts.no_hide_rdp && prof.app.hide_rdp,
+        },
+    )? {
+        AgentResponse::Ok { data } => data,
+        AgentResponse::Error { message } => bail!("Agent error: {message}"),
+    };
+
+    Ok(serde_json::json!({
+        "profile": prof.app.name,
+        "profile_path": prof_path.display().to_string(),
+        "up": up_result,
+        "stopped": stopped,
+        "deploy": deploy_report,
+        "launch": launch,
+    }))
+}
+
+/// Stop every process a profile lists.
+pub fn stop_profile(default_port: u16, spec: &str) -> Result<serde_json::Value> {
+    let (_, prof) = load_profile(spec)?;
+    let port = prof.effective_port(default_port);
+    Ok(serde_json::json!({
+        "profile": prof.app.name,
+        "results": stop_profile_processes(port, &prof),
+    }))
+}
+
+/// Trailing lines of a profile's log files.
+pub fn profile_logs(spec: &str, tail: usize, filter: Option<&str>) -> Result<serde_json::Value> {
+    let (_, prof) = load_profile(spec)?;
+    Ok(serde_json::json!({
+        "profile": prof.app.name,
+        "files": crate::profile::read_profile_logs(&prof, tail, filter),
+    }))
+}
+
 pub fn ensure_session_up(
     port: u16,
     width: i32,

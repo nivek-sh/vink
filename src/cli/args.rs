@@ -1,0 +1,522 @@
+//! Command-line definitions.
+
+use clap::{Parser, Subcommand};
+
+use crate::autostart::AutostartAction;
+use crate::host::PreviewAction;
+use crate::protocol::{CaptureMethod, DEFAULT_PORT, ExecShell, MouseButton};
+
+#[derive(Parser)]
+#[command(
+    name = "vink",
+    version,
+    about = "Run GPU-accelerated Windows apps & games in an isolated Child Session for AI agents"
+)]
+pub struct Cli {
+    /// Agent instance number (default 47291); selects which agent named pipe to use
+    #[arg(long, global = true, default_value_t = DEFAULT_PORT)]
+    pub port: u16,
+
+    #[command(subcommand)]
+    pub command: Commands,
+}
+
+#[derive(Subcommand)]
+pub enum Commands {
+    /// One-time Administrator setup: enables WTSEnableChildSessions and hardware GPU for RDP
+    Setup {
+        /// Optional DWMFRAMEINTERVAL in ms (e.g. 15 for ~60 FPS; omit to keep Windows default ~30 FPS)
+        #[arg(long)]
+        frame_interval_ms: Option<u32>,
+    },
+
+    /// First-time setup in one step: enable Child Sessions (one UAC prompt), register autostart, save credentials, run doctor
+    Init {
+        /// Register the elevated agent (for apps that need administrator rights)
+        #[arg(long)]
+        elevated: bool,
+        /// With --elevated: allow this profile's launch_exe (repeatable)
+        #[arg(long, value_name = "PROFILE")]
+        allow_profile: Vec<String>,
+        /// With --elevated: allow this executable (repeatable)
+        #[arg(long, value_name = "EXE")]
+        allow_app: Vec<String>,
+        /// Do not ask for credentials
+        #[arg(long)]
+        no_auth: bool,
+        /// Internal: run the administrator half inside the elevated process
+        #[arg(long, hide = true)]
+        as_admin: bool,
+    },
+
+    /// Check Windows, setup, autostart, credentials, profiles and the agent, and say how to fix problems
+    Doctor {
+        /// Print the report as JSON
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Show Windows Child Session status, RDP GPU policies, DXGI adapters, host preview, and live agent status
+    Status,
+
+    /// List available application profiles (`profiles/*.toml`)
+    Profiles,
+    /// Create or manage profiles
+    Profile {
+        #[command(subcommand)]
+        action: ProfileCommand,
+    },
+
+    /// Ensure the Child Session host (in system tray) and vink-agent are up and ready (single-command startup)
+    Up {
+        /// Optional profile name or path to load resolution/audio/clipboard/port defaults from
+        #[arg(short = 'P', long)]
+        profile: Option<String>,
+        #[arg(long)]
+        width: Option<i32>,
+        #[arg(long)]
+        height: Option<i32>,
+        /// Show the preview window immediately instead of starting hidden in the system tray
+        #[arg(long)]
+        visible: bool,
+        /// Redirect audio from the Child Session to host speakers
+        #[arg(long)]
+        audio: bool,
+        /// Share clipboard between host and Child Session
+        #[arg(long)]
+        clipboard: bool,
+        /// Max milliseconds to wait for vink-agent to come online
+        #[arg(long, default_value_t = 25000)]
+        wait_ms: u64,
+    },
+
+    /// Launch an application defined by a profile (optionally bringing up the session, deploying, or restarting first)
+    Run {
+        /// Profile name (e.g. fl27) or path to a .toml profile
+        #[arg(short = 'P', long)]
+        profile: String,
+        /// Automatically start the Child Session host (`vink up`) if vink-agent is not running yet
+        #[arg(long)]
+        up: bool,
+        /// Run the profile's `[[deploy]]` steps (copies and host commands) before launching
+        #[arg(long)]
+        deploy: bool,
+        /// Like --deploy, but copy files even if unchanged
+        #[arg(long)]
+        force_deploy: bool,
+        /// Stop existing profile processes before launching
+        #[arg(long)]
+        restart: bool,
+        /// Override profile hide_rdp setting and disable vink_shim.dll
+        #[arg(long)]
+        no_hide_rdp: bool,
+    },
+
+    /// Stop all processes defined by a profile inside the Child Session without closing the session
+    Stop {
+        /// Profile name (e.g. fl27) or path to a .toml profile
+        #[arg(short = 'P', long)]
+        profile: String,
+    },
+
+    /// Run a profile's `[[deploy]]` steps in order: copy changed files (`from`/`to`) and run host commands (`run`)
+    Deploy {
+        /// Profile name (e.g. fl27) or path to a .toml profile
+        #[arg(short = 'P', long)]
+        profile: String,
+        /// Overwrite destination files even if size and modified time match
+        #[arg(long)]
+        force: bool,
+        /// Show what would be copied or run without changing anything
+        #[arg(long)]
+        dry_run: bool,
+    },
+
+    /// Tail log files configured in a profile's `[logs]` section
+    Logs {
+        /// Profile name (e.g. fl27) or path to a .toml profile
+        #[arg(short = 'P', long)]
+        profile: String,
+        /// Number of trailing lines to read per log file
+        #[arg(long, default_value_t = 80)]
+        tail: usize,
+        /// Filter to log files whose path contains this substring
+        #[arg(long)]
+        file: Option<String>,
+    },
+
+    /// Open and keep alive the Windows Child Session using MsTscAx (foreground host process)
+    Host {
+        #[arg(long, default_value_t = 1280)]
+        width: i32,
+        #[arg(long, default_value_t = 720)]
+        height: i32,
+        /// Start hidden in the system tray (ghost click-through mode, no focus steal)
+        #[arg(long)]
+        background: bool,
+        /// Redirect audio from the Child Session to host speakers (muted by default)
+        #[arg(long)]
+        audio: bool,
+        /// Share clipboard between host and Child Session (disabled by default for isolation)
+        #[arg(long)]
+        clipboard: bool,
+        /// Do NOT set StartProgram to auto-launch vink agent (boots full desktop instead)
+        #[arg(long)]
+        no_start_agent: bool,
+        /// Custom StartProgram command to launch inside the Child Session
+        #[arg(long)]
+        shell: Option<String>,
+    },
+
+    /// Show, hide, toggle, or inspect the running `vink host` preview window
+    Preview {
+        #[arg(value_enum)]
+        action: PreviewAction,
+    },
+
+    /// Gracefully close the running `vink host` window and disconnect the Child Session
+    HostStop,
+
+    /// Run the automation daemon INSIDE the Child Session
+    Agent {
+        /// Allow input injection even if running in the active console session (debugging only)
+        #[arg(long)]
+        allow_console_input: bool,
+        /// Exit silently if running in the main console session (used for automatic Child Session startup)
+        #[arg(long)]
+        only_child_session: bool,
+        /// Disable remote shell command execution (`vink exec`) on this agent
+        #[arg(long)]
+        disable_exec: bool,
+        /// Allow `exec` on an elevated agent that accepts standard clients (off by default)
+        #[arg(long)]
+        allow_exec: bool,
+        /// Only accept requests from elevated administrators (the pipe rejects standard processes)
+        #[arg(long)]
+        admin_clients_only: bool,
+    },
+
+    /// Install or remove automatic vink-agent startup for Child Sessions (no-op in main console session)
+    Autostart {
+        #[arg(value_enum)]
+        action: AutostartAction,
+        /// Register an elevated Windows Scheduled Task (run once as Admin) so vink-agent can launch UAC/Admin apps without UAC prompts
+        #[arg(long)]
+        elevated: bool,
+        /// With --elevated: allow the elevated agent to launch this executable (pins its SHA-256; repeatable)
+        #[arg(long, value_name = "EXE")]
+        allow_app: Vec<String>,
+        /// With --elevated: allow the `launch_exe` of this profile (repeatable)
+        #[arg(long, value_name = "PROFILE")]
+        allow_profile: Vec<String>,
+        /// With --elevated: let standard clients run `exec` commands as administrator
+        #[arg(long)]
+        allow_exec: bool,
+        /// With --elevated: only accept requests from elevated administrator clients
+        #[arg(long)]
+        admin_clients_only: bool,
+    },
+
+    /// Save, inspect, or remove unattended Child Session credentials in Windows Credential Manager
+    Auth {
+        #[arg(value_enum)]
+        action: AuthAction,
+        /// Username to store (defaults to COMPUTERNAME\USERNAME; e.g. MicrosoftAccount\email@domain.com)
+        #[arg(long)]
+        user: Option<String>,
+    },
+
+    /// Check if vink-agent is reachable inside the Child Session
+    Ping,
+
+    /// List windows inside the Child Session
+    Windows {
+        #[arg(long)]
+        all: bool,
+    },
+
+    /// Launch an executable inside the Child Session (e.g., FL 2027 start.exe)
+    Launch {
+        /// Path to the executable to launch
+        exe: String,
+        /// Arguments passed to the executable
+        #[arg(long)]
+        args: Vec<String>,
+        /// Working directory (defaults to the executable's directory)
+        #[arg(long)]
+        cwd: Option<String>,
+        /// Wait for a specific process window (e.g. FL_2027.exe) after launching a launcher
+        #[arg(long)]
+        wait_process: Option<String>,
+        /// Max milliseconds to wait for --wait-process
+        #[arg(long, default_value_t = 30000)]
+        timeout_ms: u64,
+        /// Set __COMPAT_LAYER=RunAsInvoker to bypass unnecessary UAC manifests
+        #[arg(long)]
+        run_as_invoker: bool,
+        /// Disable the default SM_REMOTESESSION shim (vink_shim.dll) if an app has compatibility issues
+        #[arg(long)]
+        no_hide_rdp: bool,
+    },
+
+    /// Execute a shell command inside the Child Session (hidden, no console window) and return stdout/stderr/exit_code
+    Exec {
+        /// Command string to run inside the shell
+        command: String,
+        /// Shell to use: auto (prefers pwsh v7+, falls back to powershell v5), pwsh, powershell, or cmd
+        #[arg(long, value_enum, default_value_t = ExecShell::Auto)]
+        shell: ExecShell,
+        /// Optional working directory
+        #[arg(long)]
+        cwd: Option<String>,
+        /// Command timeout in milliseconds
+        #[arg(long, default_value_t = 30000)]
+        timeout_ms: u64,
+    },
+
+    /// Wait for a window to appear (or disappear with --gone) inside the Child Session
+    WaitWindow {
+        #[arg(short = 'P', long)]
+        profile: Option<String>,
+        #[arg(long)]
+        process: Option<String>,
+        #[arg(long)]
+        title: Option<String>,
+        /// Wait until no matching window exists instead of waiting for it to appear
+        #[arg(long)]
+        gone: bool,
+        #[arg(long, default_value_t = 15000)]
+        timeout_ms: u64,
+    },
+
+    /// Check if a process is still running (or get its exit code if it exited/crashed)
+    ProcessStatus {
+        #[arg(short = 'P', long)]
+        profile: Option<String>,
+        #[arg(long)]
+        pid: Option<u32>,
+        #[arg(long)]
+        process: Option<String>,
+    },
+
+    /// Focus a window inside the Child Session
+    Focus {
+        #[arg(short = 'P', long)]
+        profile: Option<String>,
+        #[arg(long)]
+        hwnd: Option<isize>,
+        #[arg(long)]
+        process: Option<String>,
+        #[arg(long)]
+        title: Option<String>,
+    },
+
+    /// Capture a PNG screenshot from inside the Child Session (DXGI / PrintWindow / GDI)
+    Screenshot {
+        /// Output PNG path
+        #[arg(short, long, default_value = "frame.png")]
+        out: String,
+        /// Optional profile name/path (uses target_process, client_area, and max_width defaults)
+        #[arg(short = 'P', long)]
+        profile: Option<String>,
+        #[arg(long)]
+        hwnd: Option<isize>,
+        #[arg(long)]
+        process: Option<String>,
+        #[arg(long)]
+        title: Option<String>,
+        /// Capture only the window's client area (excludes Windows titlebar/borders)
+        #[arg(long)]
+        client_area: bool,
+        /// Downscale image proportionally to at most this width in pixels (saves tokens for AI vision)
+        #[arg(long)]
+        max_width: Option<u32>,
+        #[arg(long, value_enum, default_value_t = CaptureMethod::Auto)]
+        method: CaptureMethod,
+    },
+
+    /// Send hardware scancode key presses to the Child Session (game-compatible)
+    Key {
+        /// Keys or combos to press in sequence (e.g. Return Down Down Return Alt+Return)
+        #[arg(required = true)]
+        keys: Vec<String>,
+        #[arg(short = 'P', long)]
+        profile: Option<String>,
+        /// How long to hold each key down in ms (games need ~60-100ms)
+        #[arg(long, default_value_t = 80)]
+        hold_ms: u64,
+        /// Delay between consecutive keys in ms
+        #[arg(long, default_value_t = 80)]
+        delay_ms: u64,
+        /// Optional process name to focus before sending keys
+        #[arg(long)]
+        process: Option<String>,
+    },
+
+    /// Type Unicode text into the Child Session (for search boxes, forms, terminals)
+    Type {
+        /// Text string to type
+        text: String,
+        #[arg(short = 'P', long)]
+        profile: Option<String>,
+        #[arg(long, default_value_t = 20)]
+        hold_ms: u64,
+        #[arg(long, default_value_t = 25)]
+        delay_ms: u64,
+        /// Optional process name to focus before typing
+        #[arg(long)]
+        process: Option<String>,
+    },
+
+    /// Move the mouse cursor inside the Child Session without clicking (useful for UI hovers)
+    MouseMove {
+        x: i32,
+        y: i32,
+        #[arg(short = 'P', long)]
+        profile: Option<String>,
+        #[arg(long)]
+        process: Option<String>,
+        #[arg(long)]
+        hwnd: Option<isize>,
+        /// Interpret x,y relative to the window's client area (matches `screenshot --client-area`)
+        #[arg(long)]
+        client_area: bool,
+    },
+
+    /// Send a mouse click inside the Child Session
+    Click {
+        x: i32,
+        y: i32,
+        #[arg(short = 'P', long)]
+        profile: Option<String>,
+        #[arg(long, value_enum, default_value_t = MouseButton::Left)]
+        button: MouseButton,
+        #[arg(long)]
+        double: bool,
+        /// Interpret x,y relative to a window
+        #[arg(long)]
+        process: Option<String>,
+        #[arg(long)]
+        hwnd: Option<isize>,
+        /// Interpret x,y relative to the window's client area (matches `screenshot --client-area`)
+        #[arg(long)]
+        client_area: bool,
+        #[arg(long, default_value_t = 60)]
+        hold_ms: u64,
+    },
+
+    /// Drag the mouse from (x1, y1) to (x2, y2) smoothly inside the Child Session
+    Drag {
+        x1: i32,
+        y1: i32,
+        x2: i32,
+        y2: i32,
+        #[arg(short = 'P', long)]
+        profile: Option<String>,
+        #[arg(long, value_enum, default_value_t = MouseButton::Left)]
+        button: MouseButton,
+        #[arg(long, default_value_t = 15)]
+        steps: u32,
+        #[arg(long, default_value_t = 250)]
+        duration_ms: u64,
+        #[arg(long)]
+        process: Option<String>,
+        #[arg(long)]
+        hwnd: Option<isize>,
+        #[arg(long)]
+        client_area: bool,
+    },
+
+    /// Scroll the mouse wheel inside the Child Session (positive = up/right, negative = down/left)
+    Scroll {
+        /// Number of wheel detents (e.g. -3 to scroll down, 3 to scroll up)
+        #[arg(allow_hyphen_values = true)]
+        delta: i32,
+        #[arg(short = 'P', long)]
+        profile: Option<String>,
+        #[arg(long)]
+        horizontal: bool,
+        /// Optional x coordinate to move cursor to before scrolling
+        #[arg(long)]
+        x: Option<i32>,
+        /// Optional y coordinate to move cursor to before scrolling
+        #[arg(long)]
+        y: Option<i32>,
+        #[arg(long)]
+        process: Option<String>,
+        #[arg(long)]
+        hwnd: Option<isize>,
+        #[arg(long)]
+        client_area: bool,
+    },
+
+    /// Terminate a process inside the Child Session
+    Kill {
+        #[arg(long)]
+        pid: Option<u32>,
+        #[arg(long)]
+        process: Option<String>,
+    },
+
+    /// Gracefully stop vink-agent, close vink host, and log off the Child Session (frees RAM/VRAM/locks)
+    Shutdown {
+        /// Only stop vink-agent without closing `vink host` or logging off the Child Session
+        #[arg(long)]
+        keep_session: bool,
+    },
+
+    /// Start the Model Context Protocol (MCP) server over stdio for AI agents (T3 Code, Claude, Codex, etc.)
+    Mcp,
+
+    /// Update vink to the latest GitHub release (follows prereleases while running an alpha/beta)
+    Update {
+        /// Only report whether a newer release exists
+        #[arg(long)]
+        check: bool,
+        /// Install a specific release tag (e.g. v0.1.0-alpha.2), including older ones
+        #[arg(long)]
+        version: Option<String>,
+        /// Include prereleases even when running a stable version
+        #[arg(long)]
+        prerelease: bool,
+        /// Reinstall even if the selected release is already installed
+        #[arg(long)]
+        force: bool,
+        /// Stop a running vink session before updating and start it again afterwards
+        #[arg(long)]
+        restart: bool,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum ProfileCommand {
+    /// Write a profile for an executable to your user profile folder (APPDATA/vink/profiles)
+    New {
+        /// Profile name (letters, digits, - and _)
+        name: String,
+        /// Executable the profile launches
+        #[arg(long)]
+        exe: std::path::PathBuf,
+        #[arg(long)]
+        description: Option<String>,
+        /// Launch the app once in the running session to find the process that owns its main window
+        #[arg(long)]
+        detect: bool,
+        /// Seconds to watch for windows with --detect
+        #[arg(long, default_value_t = 20)]
+        detect_timeout: u64,
+        /// Overwrite an existing profile
+        #[arg(long)]
+        force: bool,
+        /// Write the profile to this path instead
+        #[arg(long)]
+        out: Option<std::path::PathBuf>,
+    },
+}
+
+#[derive(Clone, Copy, clap::ValueEnum)]
+pub enum AuthAction {
+    Save,
+    Clear,
+    Status,
+}
