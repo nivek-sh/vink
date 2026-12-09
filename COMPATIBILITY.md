@@ -8,7 +8,7 @@ To add your result, run `vink doctor --report`, then open a [compatibility repor
 
 | Windows | Build | GPU | vink | Result |
 |---|---|---|---|---|
-| Windows 11 Pro x64 | 26300 | NVIDIA GeForce RTX 4060 Ti | 0.1.0-alpha.3 | Works (maintainer's machine) |
+| Windows 11 Pro x64 | 26300 | NVIDIA GeForce RTX 4060 Ti | 0.1.0-alpha.3, 0.1.0-alpha.4 | Works (maintainer's machine) |
 
 Requirements, from `vink doctor`:
 
@@ -20,7 +20,7 @@ Requirements, from `vink doctor`:
 
 | App | Profile | Shim (`hide_rdp`) | Result | Notes |
 |---|---|---|---|---|
-| Notepad (Windows 11) | `notepad` | off | Works | Used by the end-to-end test (`tests/e2e.rs`). |
+| Notepad (Windows 11) | `notepad` | off | Works | Used by the end-to-end test and the example scenario. Reopens the tabs of its last session, so press `Ctrl+N` before typing. |
 | SP Football Life 2027 (with Sider) | `fl27` | on | Works | Starts through its launcher; needs the elevated agent on some installs (`vink init --elevated --allow-profile fl27`). |
 
 ## Known not to work
