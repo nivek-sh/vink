@@ -206,6 +206,12 @@ pub fn is_elevated_task_installed() -> bool {
     query_elevated_task_xml().is_some()
 }
 
+/// True when the elevated task or its Program Files folder exists, so
+/// removing autostart needs administrator rights.
+pub fn elevated_parts_installed() -> bool {
+    is_elevated_task_installed() || elevated_install_dir().join("vink.exe").exists()
+}
+
 /// True when the registered elevated task still runs a launcher from a
 /// user-writable folder (the layout used before 0.1.0-alpha.4).
 pub fn elevated_task_is_legacy() -> bool {
@@ -344,7 +350,7 @@ fn apps_to_allow(opts: &AutostartOptions) -> Result<Vec<(PathBuf, crate::policy:
 fn install_elevated_task(port: u16, opts: &AutostartOptions) -> Result<()> {
     if !is_current_process_elevated() {
         bail!(
-            "Elevated autostart must be installed from an administrator PowerShell: `vink autostart install --elevated`."
+            "Installing the elevated agent needs administrator rights. Run `vink autostart install --elevated` and approve the Windows prompt."
         );
     }
     let exe = std::env::current_exe().context("Could not locate vink.exe")?;
@@ -431,7 +437,7 @@ pub struct ElevatedSettings {
 }
 
 impl ElevatedSettings {
-    /// The command to run from an administrator PowerShell.
+    /// The command to run; it asks Windows for administrator approval.
     pub fn command(&self) -> String {
         let mut cmd = String::from("vink autostart install --elevated");
         if self.port != crate::protocol::DEFAULT_PORT {
@@ -519,12 +525,12 @@ pub fn elevated_update_hint() -> String {
     let dir = elevated_install_dir();
     let Some(settings) = current_elevated_settings() else {
         return format!(
-            "The elevated agent in {} still runs the previous version. Run `vink autostart install --elevated` from an administrator PowerShell to update it.",
+            "The elevated agent in {} still runs the previous version. Run `vink autostart install --elevated` to update it (Windows asks for administrator approval).",
             dir.display()
         );
     };
     let mut hint = format!(
-        "The elevated agent in {} still runs the previous version. To update it and keep its settings, run this from an administrator PowerShell:\n    {}\nThen restart the session with `vink shutdown` and `vink up`.",
+        "The elevated agent in {} still runs the previous version. To update it and keep its settings, run (Windows asks for administrator approval):\n    {}\nThen restart the session with `vink shutdown` and `vink up`.",
         dir.display(),
         settings.command()
     );
@@ -608,7 +614,7 @@ pub fn handle_autostart(action: AutostartAction, opts: AutostartOptions, port: u
                     .output()?;
                 if !out.status.success() {
                     bail!(
-                        "Could not remove the elevated Scheduled Task. Run `vink autostart remove` from an administrator PowerShell."
+                        "Could not remove the elevated Scheduled Task. Run `vink autostart remove` again and approve the Windows prompt."
                     );
                 }
                 println!("Removed elevated Scheduled Task: {ELEVATED_TASK_NAME}");
@@ -619,7 +625,7 @@ pub fn handle_autostart(action: AutostartAction, opts: AutostartOptions, port: u
                 match fs::remove_dir_all(&dest_dir) {
                     Ok(()) => println!("Removed {}", dest_dir.display()),
                     Err(e) => eprintln!(
-                        "Could not delete {} ({e}). Delete it from an administrator PowerShell after the agent stops.",
+                        "Could not delete {} ({e}). Stop the agent with `vink shutdown` and run `vink autostart remove` again.",
                         dest_dir.display()
                     ),
                 }

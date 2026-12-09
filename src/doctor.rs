@@ -50,7 +50,7 @@ pub struct Fix {
 pub enum FixStep {
     /// A command for a normal PowerShell.
     Run(String),
-    /// A command for an administrator PowerShell.
+    /// A command that needs administrator rights; vink asks Windows for approval.
     RunAsAdmin(String),
     /// Something to do by hand.
     Manual(String),
@@ -107,12 +107,9 @@ impl Fix {
             match step {
                 FixStep::Run(cmd) | FixStep::RunAsAdmin(cmd) => {
                     if !same_group {
-                        lines.push(match (step, prev) {
-                            (FixStep::RunAsAdmin(_), _) => {
-                                format!("{lead}, run in an administrator PowerShell:")
-                            }
-                            (_, Some(FixStep::RunAsAdmin(_))) => {
-                                format!("{lead}, in a normal PowerShell:")
+                        lines.push(match step {
+                            FixStep::RunAsAdmin(_) => {
+                                format!("{lead}, run (Windows asks for administrator approval):")
                             }
                             _ => format!("{lead}, run:"),
                         });
@@ -775,9 +772,9 @@ mod tests {
         assert_eq!(
             fix.render(),
             [
-                "To fix, run in an administrator PowerShell:",
+                "To fix, run (Windows asks for administrator approval):",
                 "    vink autostart install --elevated --allow-profile fl27",
-                "Then, in a normal PowerShell:",
+                "Then, run:",
                 "    vink shutdown",
                 "    vink up",
                 "This closes the apps.",
@@ -786,7 +783,7 @@ mod tests {
         assert_eq!(
             Fix::admin("vink setup").then("Restart Windows.").render(),
             [
-                "To fix, run in an administrator PowerShell:",
+                "To fix, run (Windows asks for administrator approval):",
                 "    vink setup",
                 "Then: Restart Windows.",
             ]

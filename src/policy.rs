@@ -152,7 +152,7 @@ fn check_launch_in(
         .find(|a| a.path.eq_ignore_ascii_case(&path))
     else {
         bail!(
-            "This elevated vink-agent only launches apps an administrator allowed, and {path} is not one of them. From an administrator PowerShell, run `vink autostart install --elevated --allow-app \"{}\"` (or `--allow-profile <name>`).",
+            "This elevated vink-agent only launches apps an administrator allowed, and {path} is not one of them. Run `vink autostart install --elevated --allow-app \"{}\"` (or `--allow-profile <name>`); Windows asks for administrator approval.",
             exe.display()
         );
     };
@@ -160,7 +160,7 @@ fn check_launch_in(
     let allowed_args = entry.args.as_deref().unwrap_or(&[]);
     if args != allowed_args {
         bail!(
-            "{path} may only be launched with the arguments an administrator allowed ({allowed_args:?}), not {args:?}. To allow other arguments, put them in a profile and run `vink autostart install --elevated --allow-profile <name>` from an administrator PowerShell."
+            "{path} may only be launched with the arguments an administrator allowed ({allowed_args:?}), not {args:?}. To allow other arguments, put them in a profile and run `vink autostart install --elevated --allow-profile <name>`; Windows asks for administrator approval."
         );
     }
 
@@ -187,7 +187,7 @@ fn check_launch_in(
     let actual = sha256_of(&mut file)?;
     if !actual.eq_ignore_ascii_case(&entry.sha256) {
         bail!(
-            "{path} changed since an administrator allowed it (SHA-256 {actual}, expected {}). If you updated the app, allow it again with `vink autostart install --elevated --allow-app \"{}\"` from an administrator PowerShell.",
+            "{path} changed since an administrator allowed it (SHA-256 {actual}, expected {}). If you updated the app, allow it again with `vink autostart install --elevated --allow-app \"{}\"`; Windows asks for administrator approval.",
             entry.sha256,
             exe.display()
         );

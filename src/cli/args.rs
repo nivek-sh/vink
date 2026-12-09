@@ -28,6 +28,19 @@ pub struct Cli {
     )]
     pub output: super::output::OutputArg,
 
+    /// Internal: the elevated copy of a command sends its output to these pipes
+    #[arg(
+        long = "elevated-relay",
+        global = true,
+        hide = true,
+        value_name = "PIPE"
+    )]
+    pub elevated_relay: Option<String>,
+
+    /// Internal: the folder the elevated command was run from
+    #[arg(long = "elevated-cwd", global = true, hide = true, value_name = "DIR")]
+    pub elevated_cwd: Option<std::path::PathBuf>,
+
     #[command(subcommand)]
     pub command: Commands,
 }

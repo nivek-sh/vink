@@ -311,7 +311,7 @@ fn handle_request(req: AgentRequest, config: &AgentConfig) -> AgentResponse {
         } => {
             if !allow_exec {
                 return AgentResponse::err(if config.restrict_launch {
-                    "`exec` is disabled on this elevated vink-agent because standard processes can reach it. Register it with `vink autostart install --elevated --allow-exec` (or `--admin-clients-only`) from an administrator PowerShell to enable it."
+                    "`exec` is disabled on this elevated vink-agent because standard processes can reach it. Register it with `vink autostart install --elevated --allow-exec` (or `--admin-clients-only`) to enable it; Windows asks for administrator approval."
                 } else {
                     "Remote `exec` is disabled on this vink-agent (--disable-exec)."
                 });
