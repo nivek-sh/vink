@@ -5,6 +5,7 @@ mod capture;
 mod cli;
 mod doctor;
 mod host;
+mod imagediff;
 mod init;
 mod input;
 mod mcp;

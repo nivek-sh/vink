@@ -288,6 +288,17 @@ struct ShutdownArgs {
     keep_session: Option<bool>,
 }
 
+#[derive(Deserialize)]
+struct DiffArgs {
+    expected: String,
+    actual: String,
+    threshold: Option<u8>,
+    #[serde(default)]
+    masks: Vec<String>,
+    max_ratio: Option<f64>,
+    out_path: Option<String>,
+}
+
 // ---------------------------------------------------------------------------
 // Handlers
 // ---------------------------------------------------------------------------
@@ -626,6 +637,35 @@ fn shutdown(args: Value, ctx: &Ctx) -> Result<Value> {
     )))
 }
 
+fn diff(args: Value, _ctx: &Ctx) -> Result<Value> {
+    let a: DiffArgs = parse(args)?;
+    let masks = a
+        .masks
+        .iter()
+        .map(|m| {
+            m.parse::<crate::imagediff::Rect>()
+                .map_err(anyhow::Error::msg)
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let opts = crate::imagediff::DiffOptions {
+        threshold: a.threshold.unwrap_or(8),
+        masks,
+    };
+    let result = crate::imagediff::compare_files(
+        std::path::Path::new(&a.expected),
+        std::path::Path::new(&a.actual),
+        &opts,
+        a.out_path.as_deref().map(std::path::Path::new),
+    )?;
+    let max_ratio = a.max_ratio.unwrap_or(0.0);
+    Ok(text_result(json!({
+        "matches": result.changed_ratio <= max_ratio,
+        "max_ratio": max_ratio,
+        "diff": result,
+        "highlight": a.out_path,
+    })))
+}
+
 // ---------------------------------------------------------------------------
 // Registry
 // ---------------------------------------------------------------------------
@@ -949,6 +989,21 @@ pub static TOOLS: &[Tool] = &[
         }
     ),
     tool!(
+        "vink_diff",
+        DiffArgs,
+        diff,
+        "Compare two PNG screenshots pixel by pixel. Returns the share of changed pixels, the rectangle that contains them and whether it is within max_ratio. Use it to check that an action changed the screen, or that a screen still matches a baseline.",
+        ["expected", "actual"],
+        {
+            "expected": { "type": "string", "description": "Path of the baseline PNG" },
+            "actual": { "type": "string", "description": "Path of the PNG to check" },
+            "threshold": { "type": "integer", "description": "Largest per-channel difference (0-255) still counted as equal (default 8)" },
+            "masks": { "type": "array", "items": { "type": "string" }, "description": "Regions to ignore, each 'x,y,width,height'" },
+            "max_ratio": { "type": "number", "description": "Largest share of changed pixels (0.0-1.0) that still counts as a match (default 0)" },
+            "out_path": { "type": "string", "description": "Optional path for an image with the changed pixels in red" }
+        }
+    ),
+    tool!(
         "vink_shutdown",
         ShutdownArgs,
         shutdown,
@@ -974,6 +1029,7 @@ mod tests {
             "integer" => json!(1),
             "boolean" => json!(true),
             "array" => json!(["x"]),
+            "number" => json!(0.5),
             other => panic!("unexpected schema type {other}"),
         }
     }

@@ -226,6 +226,26 @@ pub enum Commands {
         admin_clients_only: bool,
     },
 
+    /// Compare two PNG screenshots pixel by pixel; exits with code 1 when more than --max-ratio of the pixels changed
+    Diff {
+        /// Expected (baseline) image
+        expected: std::path::PathBuf,
+        /// Actual image
+        actual: std::path::PathBuf,
+        /// Largest per-channel difference (0-255) still counted as equal
+        #[arg(long, default_value_t = 8)]
+        threshold: u8,
+        /// Region to ignore, as x,y,width,height (repeatable)
+        #[arg(long, value_name = "X,Y,W,H")]
+        mask: Vec<crate::imagediff::Rect>,
+        /// Largest share of changed pixels (0.0-1.0) that still counts as a match
+        #[arg(long, default_value_t = 0.0)]
+        max_ratio: f64,
+        /// Write an image with the changed pixels in red
+        #[arg(long)]
+        out: Option<std::path::PathBuf>,
+    },
+
     /// Opt-in local usage metrics: command names, results and durations, kept in %LOCALAPPDATA%\vink and never sent anywhere
     Metrics {
         #[arg(value_enum, default_value_t = MetricsAction::Show)]
