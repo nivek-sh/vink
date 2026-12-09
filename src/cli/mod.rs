@@ -52,12 +52,50 @@ fn metrics(action: MetricsAction) -> Result<()> {
     print_json(&metrics::show())
 }
 
+fn diff(
+    expected: &std::path::Path,
+    actual: &std::path::Path,
+    threshold: u8,
+    masks: Vec<crate::imagediff::Rect>,
+    max_ratio: f64,
+    out: Option<&std::path::Path>,
+) -> Result<()> {
+    let opts = crate::imagediff::DiffOptions { threshold, masks };
+    let result = crate::imagediff::compare_files(expected, actual, &opts, out)?;
+    let matches = result.changed_ratio <= max_ratio;
+    print_json(&serde_json::json!({
+        "matches": matches,
+        "max_ratio": max_ratio,
+        "diff": result,
+        "highlight": out.map(|p| p.display().to_string()),
+    }))?;
+    if !matches {
+        std::process::exit(1);
+    }
+    Ok(())
+}
+
 fn dispatch(cli: Cli) -> Result<()> {
     let port = cli.port;
 
     use Commands as C;
     match cli.command {
         C::Metrics { action } => metrics(action),
+        C::Diff {
+            expected,
+            actual,
+            threshold,
+            mask,
+            max_ratio,
+            out,
+        } => diff(
+            &expected,
+            &actual,
+            threshold,
+            mask,
+            max_ratio,
+            out.as_deref(),
+        ),
         // Setup, diagnostics and configuration.
         C::Setup { frame_interval_ms } => admin::setup(frame_interval_ms),
         C::Init {
