@@ -204,6 +204,51 @@ pub fn highlight(a: &Image, b: &Image, opts: &DiffOptions) -> Image {
     }
 }
 
+/// Copies a region out of an image.
+pub fn crop(img: &Image, r: Rect) -> Result<Image> {
+    if r.x + r.width > img.width || r.y + r.height > img.height {
+        bail!(
+            "Crop {r:?} is outside the {}x{} image",
+            img.width,
+            img.height
+        );
+    }
+    let mut rgba = Vec::with_capacity((r.width * r.height * 4) as usize);
+    for y in r.y..r.y + r.height {
+        let start = ((y * img.width + r.x) * 4) as usize;
+        rgba.extend_from_slice(&img.rgba[start..start + (r.width * 4) as usize]);
+    }
+    Ok(Image {
+        width: r.width,
+        height: r.height,
+        rgba,
+    })
+}
+
+/// Grows a rectangle by `pad` pixels on each side, clamped to the image.
+pub fn pad(r: Rect, pad: u32, width: u32, height: u32) -> Rect {
+    let x = r.x.saturating_sub(pad);
+    let y = r.y.saturating_sub(pad);
+    Rect {
+        x,
+        y,
+        width: (r.x + r.width + pad).min(width) - x,
+        height: (r.y + r.height + pad).min(height) - y,
+    }
+}
+
+/// PNG bytes of an image.
+pub fn encode_png(img: &Image) -> Result<Vec<u8>> {
+    let mut out = Vec::new();
+    {
+        let mut encoder = png::Encoder::new(&mut out, img.width, img.height);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        let mut writer = encoder.write_header()?;
+        writer.write_image_data(&img.rgba)?;
+    }
+    Ok(out)
+}
 /// Compares two PNG files and optionally writes a highlighted diff image.
 pub fn compare_files(
     a: &Path,
