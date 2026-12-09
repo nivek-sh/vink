@@ -35,6 +35,7 @@ target_process = "MyGame.exe"   # process that owns the window to wait for
 wait_timeout_ms = 30000         # how long `vink run` waits for that window
 hide_rdp = false                # inject vink_shim.dll for apps that refuse remote sessions
 run_as_invoker = false          # skip an unneeded UAC prompt (sets __COMPAT_LAYER=RunAsInvoker)
+elevated = false                # the app really needs administrator rights: use the elevated agent (see below)
 stop_processes = ["MyGame.exe", "launcher.exe"]   # what `vink stop` ends
 
 [session]
@@ -62,6 +63,8 @@ files = []                      # files `vink logs` and `observe` read
 # from = "C:\\path\\to\\build\\mod.dll"
 # to = "C:\\Games\\MyGame\\mods\\mod.dll"
 ```
+
+An app whose manifest asks for administrator rights fails to start on the standard agent. Try `run_as_invoker = true` first: many launchers ask without needing it. If the app really needs the rights, set `elevated = true`, install the elevated agent with `vink autostart install --elevated`, and allow the profile with `vink allow add <name>`. `vink run` and `vink doctor` then tell you when something is missing, or when the app changed and must be allowed again.
 
 `hide_rdp = true` hooks Windows APIs inside the app. Leave it off unless the app refuses to start in a Child Session, and never use it with online games that have anti-cheat. See [SECURITY.md](../SECURITY.md).
 

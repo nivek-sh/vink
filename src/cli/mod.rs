@@ -10,7 +10,9 @@ use std::time::Instant;
 use anyhow::{Context, Result};
 use clap::{CommandFactory, FromArgMatches};
 
-pub use args::{AuthAction, Cli, Commands, MetricsAction, ProfileCommand, RecordCommand};
+pub use args::{
+    AllowCommand, AuthAction, Cli, Commands, MetricsAction, ProfileCommand, RecordCommand,
+};
 
 fn print_json(value: &impl serde::Serialize) -> Result<()> {
     output::print(value)
@@ -215,8 +217,6 @@ fn dispatch(cli: Cli) -> Result<()> {
         C::Setup { frame_interval_ms } => admin::setup(frame_interval_ms),
         C::Init {
             elevated,
-            allow_profile,
-            allow_app,
             no_auth,
             frame_interval_ms,
             as_admin,
@@ -224,8 +224,6 @@ fn dispatch(cli: Cli) -> Result<()> {
             port,
             crate::init::InitOptions {
                 elevated,
-                allow_profiles: allow_profile,
-                allow_apps: allow_app,
                 no_auth,
                 frame_interval_ms,
             },
@@ -236,21 +234,22 @@ fn dispatch(cli: Cli) -> Result<()> {
         C::Autostart {
             action,
             elevated,
-            allow_app,
-            allow_profile,
             allow_exec,
             admin_clients_only,
         } => crate::autostart::handle_autostart(
             action,
             crate::autostart::AutostartOptions {
                 elevated,
-                allow_apps: allow_app,
-                allow_profiles: allow_profile,
                 allow_exec,
                 admin_clients_only,
             },
             port,
         ),
+        C::Allow { action } => match action {
+            AllowCommand::Add { targets } => print_json(&crate::allow::add(&targets)?),
+            AllowCommand::List => print_json(&crate::allow::list()),
+            AllowCommand::Remove { targets } => print_json(&crate::allow::remove(&targets)?),
+        },
         C::Auth { action, user } => admin::auth(action, user),
         C::Agent {
             supervise: true, ..

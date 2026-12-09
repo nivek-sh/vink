@@ -413,6 +413,16 @@ fn check_autostart() -> Vec<Check> {
             _ => true,
         };
         if from_this_install && elevated_version.as_deref() != Some(mine.as_str()) {
+            let settings = crate::autostart::current_elevated_settings();
+            let mut fix = Fix::admin(
+                settings
+                    .as_ref()
+                    .map(|s| s.command())
+                    .unwrap_or_else(|| "vink autostart install --elevated".into()),
+            );
+            if let Some(cmd) = settings.as_ref().and_then(|s| s.reallow_command()) {
+                fix = fix.then_run(cmd);
+            }
             checks.push(
                 Check::new(
                     "elevated_copy",
@@ -422,15 +432,7 @@ fn check_autostart() -> Vec<Check> {
                         elevated_version.unwrap_or_else(|| "an unknown version".into())
                     ),
                 )
-                .fix(
-                    Fix::admin(
-                        crate::autostart::current_elevated_settings()
-                            .map(|s| s.command())
-                            .unwrap_or_else(|| "vink autostart install --elevated".into()),
-                    )
-                    .then_run("vink shutdown")
-                    .then_run("vink up"),
-                ),
+                .fix(fix.then_run("vink shutdown").then_run("vink up")),
             );
         } else {
             checks.push(Check::new(
@@ -470,6 +472,78 @@ fn check_install_files() -> Check {
             "Reinstall vink with install.ps1 or rebuild the workspace.",
         ))
     }
+}
+
+/// Profiles with `elevated = true`: the elevated agent is installed and
+/// allows them as they are now. `None` when no profile needs it.
+fn check_elevated_profiles() -> Option<Check> {
+    let profiles: Vec<Profile> = crate::profile::list_profiles()
+        .into_iter()
+        .filter_map(|p| crate::profile::load_profile(&p.path).ok())
+        .map(|(_, prof)| prof)
+        .filter(|p| p.app.elevated)
+        .collect();
+    if profiles.is_empty() {
+        return None;
+    }
+    let names = |ps: &[&Profile]| {
+        ps.iter()
+            .map(|p| p.app.name.as_str())
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    let all: Vec<&Profile> = profiles.iter().collect();
+    let Some(settings) = crate::autostart::current_elevated_settings() else {
+        return Some(
+            Check::new(
+                "elevated_profiles",
+                CheckStatus::Warn,
+                format!(
+                    "Profiles {} need the elevated agent, which is not installed",
+                    names(&all)
+                ),
+            )
+            .fix(
+                Fix::admin("vink autostart install --elevated")
+                    .then_run(format!("vink allow add {}", names(&all)))
+                    .then_run("vink shutdown")
+                    .then_run("vink up"),
+            ),
+        );
+    };
+    // With --admin-clients-only the allow list does not apply.
+    let refused: Vec<&Profile> = if settings.admin_clients_only {
+        Vec::new()
+    } else {
+        all.iter()
+            .copied()
+            .filter(|p| {
+                crate::policy::check_launch_allowed(
+                    Path::new(&p.app.launch_exe),
+                    &p.app.args,
+                    p.app.working_dir.as_deref(),
+                )
+                .is_err()
+            })
+            .collect()
+    };
+    Some(if refused.is_empty() {
+        Check::new(
+            "elevated_profiles",
+            CheckStatus::Pass,
+            format!("The elevated agent allows {}", names(&all)),
+        )
+    } else {
+        Check::new(
+            "elevated_profiles",
+            CheckStatus::Warn,
+            format!(
+                "The elevated agent refuses {}: not allowed, or changed since they were allowed",
+                names(&refused)
+            ),
+        )
+        .fix(Fix::admin(format!("vink allow add {}", names(&refused))))
+    })
 }
 
 fn check_profiles() -> Check {
@@ -590,6 +664,7 @@ pub fn run_doctor(port: u16) -> Report {
     checks.extend(check_autostart());
     checks.push(check_install_files());
     checks.push(check_profiles());
+    checks.extend(check_elevated_profiles());
     checks.push(check_agent(port));
     Report {
         vink_version: env!("CARGO_PKG_VERSION"),
@@ -765,7 +840,7 @@ mod tests {
 
     #[test]
     fn fix_commands_sit_on_their_own_lines() {
-        let fix = Fix::admin("vink autostart install --elevated --allow-profile fl27")
+        let fix = Fix::admin("vink allow add fl27")
             .then_run("vink shutdown")
             .then_run("vink up")
             .note("This closes the apps.");
@@ -773,7 +848,7 @@ mod tests {
             fix.render(),
             [
                 "To fix, run (Windows asks for administrator approval):",
-                "    vink autostart install --elevated --allow-profile fl27",
+                "    vink allow add fl27",
                 "Then, run:",
                 "    vink shutdown",
                 "    vink up",

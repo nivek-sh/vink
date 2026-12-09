@@ -56,6 +56,9 @@ pub fn admin_reason(cmd: &Commands) -> Option<&'static str> {
             action: AutostartAction::Remove,
             ..
         } if crate::autostart::elevated_parts_installed() => Some("Removing the elevated agent"),
+        Commands::Allow {
+            action: crate::cli::AllowCommand::Add { .. } | crate::cli::AllowCommand::Remove { .. },
+        } => Some("Changing the elevated agent's allow list"),
         _ => None,
     }
 }

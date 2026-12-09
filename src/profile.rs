@@ -39,6 +39,10 @@ pub struct AppSection {
     pub hide_rdp: bool,
     #[serde(default)]
     pub run_as_invoker: bool,
+    /// The app needs administrator rights, so only the elevated agent can
+    /// launch it. `vink run` and `vink doctor` check that it is set up.
+    #[serde(default)]
+    pub elevated: bool,
     #[serde(default)]
     pub stop_processes: Vec<String>,
 }
@@ -667,6 +671,7 @@ files = ["C:\\Games\\sider.log"]
                 wait_timeout_ms: 5000,
                 hide_rdp: true,
                 run_as_invoker: false,
+                elevated: false,
                 stop_processes: vec![],
             },
             session: SessionSection::default(),
@@ -794,6 +799,7 @@ files = ["C:\\Games\\sider.log"]
                 wait_timeout_ms: 5000,
                 hide_rdp: true,
                 run_as_invoker: false,
+                elevated: false,
                 stop_processes: vec![],
             },
             session: SessionSection::default(),

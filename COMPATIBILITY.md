@@ -21,7 +21,7 @@ Requirements, from `vink doctor`:
 | App | Profile | Shim (`hide_rdp`) | Result | Notes |
 |---|---|---|---|---|
 | Notepad (Windows 11) | `notepad` | off | Works | Used by the end-to-end test and the example scenario. Reopens the tabs of its last session, so press `Ctrl+N` before typing. |
-| SP Football Life 2027 (with Sider) | `fl27` | on | Works | Starts through its launcher; needs the elevated agent on some installs (`vink init --elevated --allow-profile fl27`). |
+| SP Football Life 2027 (with Sider) | `fl27` | on | Works | Starts through its launcher; needs the elevated agent on some installs (`vink init --elevated`, then `vink allow add fl27`). |
 
 ## Known not to work
 

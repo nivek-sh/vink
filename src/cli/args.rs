@@ -49,15 +49,9 @@ pub struct Cli {
 pub enum Commands {
     /// First-time setup in one step: enable Child Sessions (one UAC prompt), register autostart, save credentials, run doctor
     Init {
-        /// Register the elevated agent (for apps that need administrator rights)
+        /// Register the elevated agent (for apps that need administrator rights); then choose its apps with `vink allow add`
         #[arg(long)]
         elevated: bool,
-        /// With --elevated: allow this profile's launch_exe (repeatable)
-        #[arg(long, value_name = "PROFILE")]
-        allow_profile: Vec<String>,
-        /// With --elevated: allow this executable (repeatable)
-        #[arg(long, value_name = "EXE")]
-        allow_app: Vec<String>,
         /// Do not ask for credentials
         #[arg(long)]
         no_auth: bool,
@@ -93,18 +87,18 @@ pub enum Commands {
         /// Register an elevated Windows Scheduled Task (run once as Admin) so vink-agent can launch UAC/Admin apps without UAC prompts
         #[arg(long)]
         elevated: bool,
-        /// With --elevated: allow the elevated agent to launch this executable (pins its SHA-256; repeatable)
-        #[arg(long, value_name = "EXE")]
-        allow_app: Vec<String>,
-        /// With --elevated: allow the `launch_exe` of this profile (repeatable)
-        #[arg(long, value_name = "PROFILE")]
-        allow_profile: Vec<String>,
         /// With --elevated: let standard clients run `exec` commands as administrator
         #[arg(long)]
         allow_exec: bool,
         /// With --elevated: only accept requests from elevated administrator clients
         #[arg(long)]
         admin_clients_only: bool,
+    },
+
+    /// Choose the apps the elevated agent may launch: profiles or executables, pinned by SHA-256
+    Allow {
+        #[command(subcommand)]
+        action: AllowCommand,
     },
 
     /// Save, inspect, or remove unattended Child Session credentials in Windows Credential Manager
@@ -744,6 +738,24 @@ pub enum ProfileCommand {
         /// Write the profile to this path instead
         #[arg(long)]
         out: Option<std::path::PathBuf>,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum AllowCommand {
+    /// Allow profiles (their launch_exe, args and working_dir) or executables (no arguments). Run it again after the app updates
+    Add {
+        /// Profile names, .toml paths or .exe paths
+        #[arg(required = true, value_name = "PROFILE_OR_EXE")]
+        targets: Vec<String>,
+    },
+    /// Show the allowed apps and which ones changed since they were allowed
+    List,
+    /// Stop allowing profiles or executables
+    Remove {
+        /// Profile names, .toml paths or .exe paths
+        #[arg(required = true, value_name = "PROFILE_OR_EXE")]
+        targets: Vec<String>,
     },
 }
 
