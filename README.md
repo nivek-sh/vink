@@ -106,7 +106,14 @@ vink logs --profile fl27 --tail 40
 vink stop --profile fl27
 ```
 
-For another app, copy `notepad.toml` in the same folder and edit it. vink looks for profiles in this order, and the first match wins:
+For another app, create a profile with `vink profile new`:
+
+```powershell
+vink profile new mygame --exe "C:\Games\MyGame\launcher.exe"            # target_process = launcher.exe
+vink profile new mygame --exe "C:\Games\MyGame\launcher.exe" --detect   # launches it once to find the game window's process
+```
+
+`--detect` needs a running session (`vink up`). It starts the app, watches for the largest new window, records the process that owns it as `target_process`, and stops the app again. You can also copy `notepad.toml` and edit it. vink looks for profiles in this order, and the first match wins:
 
 1. A `profiles` folder in the working directory.
 2. `%APPDATA%\vink\profiles\`, where your own profiles live.
