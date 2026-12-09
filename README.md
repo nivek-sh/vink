@@ -193,6 +193,8 @@ For CI, the repository is also a GitHub Action. Child Sessions need Windows 11 P
     version: v0.1.0-alpha.4
 ```
 
+The runner must run in your signed-in Windows session (start it with `run.cmd`, for example from a logon task), not as a Windows service: a service runs in session 0, which cannot open a Child Session. GitHub does not charge for self-hosted runners. On a public repository, anyone who opens a pull request could run code on that machine, so only trigger the job on pushes to your branches or by hand (`workflow_dispatch`), never on `pull_request` from forks.
+
 ## Record and replay
 
 `vink record start session.jsonl` records every request that changes the session (launches, input, UI Automation actions, commands), whether it comes from the CLI or an MCP client, with its timing. `vink record stop` ends the recording, and `vink replay session.jsonl` sends the same requests again (`--speed 2` plays twice as fast, `--speed 0` without pauses). Status queries and screenshots are not recorded.

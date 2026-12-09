@@ -8,6 +8,8 @@ branding:
 # Child Sessions need Windows 11 Pro, Enterprise or Education with
 # `vink setup` done once, so this action runs on self-hosted runners. GitHub's
 # hosted Windows Server runners cannot host Child Sessions.
+# The runner must run in the signed-in user session (run.cmd), not as a
+# service: services run in session 0, which cannot open a Child Session.
 
 inputs:
   scenarios:
