@@ -1,0 +1,90 @@
+{
+  "date": "2026-12-09T16:25:37.077Z",
+  "runs": 20,
+  "mcp_start_ms": 11,
+  "agent": {
+    "version": "0.1.0-alpha.9",
+    "elevated": true,
+    "launch_restricted": true,
+    "gpu": "NVIDIA GeForce RTX 4060 Ti (7949 MB VRAM, display+render)"
+  },
+  "notepad": {
+    "input_to_changed_frame_ms": {
+      "n": 20,
+      "p50": 263.1,
+      "p95": 288.4,
+      "min": 240.5,
+      "max": 300.4,
+      "mean": 264.2
+    },
+    "input_to_changed_frame_timeouts": 0,
+    "type_with_observe_ms": {
+      "n": 10,
+      "p50": 833.1,
+      "p95": 869.3,
+      "min": 806.7,
+      "max": 869.3,
+      "mean": 833.2
+    },
+    "capture": {
+      "label": "window, default max_width",
+      "args": {
+        "process": "notepad.exe",
+        "client_area": true
+      },
+      "latency_ms": {
+        "n": 20,
+        "p50": 164.1,
+        "p95": 181.8,
+        "min": 148.2,
+        "max": 192.7,
+        "mean": 165.2
+      },
+      "image": {
+        "width": 1024,
+        "height": 480,
+        "mean_png_bytes": 28947,
+        "tokens_per_image": 655
+      },
+      "method_used": "dxgi",
+      "native_width": 1268,
+      "mean_non_black_ratio": 1
+    },
+    "coordinates": {
+      "native_width": 1268,
+      "image_width": 1024,
+      "scale": 1.238,
+      "miss_px_at_x": 183,
+      "note": "miss_px_at_x is the horizontal error of a click at 75% of the image width when image coordinates are sent as window coordinates (input.rs adds raw x/y to the window rect).",
+      "named_controls": 32,
+      "controls_missed": 24,
+      "click_miss_rate": 0.75,
+      "missed": [
+        "text:Untitled",
+        "tab_item:xxxxxxxxxxxxxxxxxxxxyyyyyyyyyy. Modified.",
+        "text:xxxxxxxxxxxxxxxxxxxxyyyyyyyyyy",
+        "button:Add New Tab",
+        "menu_item:View",
+        "button:Headings",
+        "button:Lists",
+        "button:Bold (Ctrl+B)",
+        "button:Italic (Ctrl+I)",
+        "button:Strikethrough (Ctrl+Shift+X)",
+        "button:Link (Ctrl+K)",
+        "button:Table",
+        "button:Clear formatting (Ctrl+Space)",
+        "button:What's new",
+        "button:Settings",
+        "text:Line 1,\nColumn 31",
+        "text:30 characters",
+        "text:Plain text",
+        "text:Zoom",
+        "text: Windows (CRLF)",
+        "text: UTF-8",
+        "button:Minimise",
+        "button:Maximise",
+        "button:Close"
+      ]
+    }
+  }
+}

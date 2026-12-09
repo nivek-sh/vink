@@ -35,11 +35,11 @@ Cada etapa termina en una versión publicable. E3, E4 y E5 pueden avanzar en par
 El plan v1 cambió mucho código (diff, observe, OCR, UIA, record, `cli/`, `mcp/tools.rs`). Antes de tocar nada:
 
 - [x] **0.1** Revisar cada hallazgo de E1 contra el código fusionado y marcar los que ya estén resueltos (p. ej. `hide_rdp` ya parece `false` por defecto en MCP).
-- [~] **0.2** (definidos en [baseline.md](../benchmarks/baseline.md); faltan el sample DX11 y permitir notepad en el agente elevado) Definir tres **escenarios de referencia** que se usarán para medir todo el plan:
+- [x] **0.2** (definidos en [baseline.md](../benchmarks/baseline.md); el sample es [`examples/dx11-spin`](../../examples/dx11-spin)) Definir tres **escenarios de referencia** que se usarán para medir todo el plan:
   - `notepad`: escribir, guardar, verificar texto.
   - Una app DX11 de ejemplo (sample propio o de Microsoft) con animación continua.
   - `fl27`: navegar menús e iniciar un partido (juego de mando).
-- [~] **0.3** (medidos `desktop` y `fl27` con `bench/baseline.ts`; faltan `notepad`, `dx11` y 1080p) Medir y guardar la **línea base** en `docs/benchmarks/baseline.md`:
+- [~] **0.3** (medidos `desktop` 720p/1080p, `notepad` y `fl27` con `bench/baseline.ts`; falta `dx11`) Medir y guardar la **línea base** en `docs/benchmarks/baseline.md`:
   - latencia de captura p50/p95 (1080p y 720p);
   - tiempo clic → frame observado;
   - llamadas MCP y tokens de imagen por escenario;
@@ -79,6 +79,7 @@ Todos encontrados leyendo el código. **E0.1 (2026-12-09, alpha.9 `fd18c1b`):** 
 **Producto**
 - [x] **1.14** ✅ Licencia decidida en `main`: AGPL-3.0-or-later para vink y MIT para los SDK (`572024d`, `d0dfff9`).
 - [ ] **1.15** Documentar limitaciones nuevas: juegos lanzados por Steam/Epic se abren en la sesión del launcher; apps de Store/Game Pass no se lanzan por ruta; cuentas con PIN/Entra sin contraseña probablemente fallen.
+- [ ] **1.16** `vink up --width/--height` ignora la resolución sin avisar cuando queda una Child Session desconectada (se reconecta a la anterior; hallazgo de E0.3). Avisar o cerrar la sesión antes de aplicar la nueva resolución.
 
 **Hecho cuando:** cada punto tiene test de regresión (unitario o e2e opt-in) y la tasa de clics fallidos del escenario `notepad` es 0.
 

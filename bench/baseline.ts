@@ -5,7 +5,8 @@
 // elevated agent only allows other apps) are reported as skipped with the
 // reason, so the same script can be rerun later and compared.
 //
-//   node bench/baseline.ts [--exe <vink.exe>] [--runs 30] [--scenarios desktop,notepad,fl27]
+//   node bench/baseline.ts [--exe <vink.exe>] [--runs 30] [--scenarios desktop,notepad,dx11,fl27]
+//                          [--dx11-exe <dx11-spin.exe>] [--fl27-exe <FL 2027 start.exe>]
 //
 // Requires Node 22.6+ (runs TypeScript directly) and a running session (`vink up`).
 
@@ -44,7 +45,7 @@ function arg(name: string, fallback: string): string {
 
 const exe = arg("exe", "vink");
 const runs = Number(arg("runs", "30"));
-const scenarios = arg("scenarios", "desktop,notepad,fl27").split(",");
+const scenarios = arg("scenarios", "desktop,notepad,dx11,fl27").split(",");
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
@@ -157,6 +158,20 @@ async function notepad(vink: Vink) {
   const nativeShot = await vink.call("vink_screenshot", { ...target, max_width: 10000 });
   const nativeW = nativeShot.images[0] ? pngSize(nativeShot.images[0]).width : 0;
 
+  // Click-miss rate: for every named UIA control, an agent that reads its
+  // position off the downscaled image and clicks there (client coordinates,
+  // no rescale) lands at center / scale. Count how many land outside the control.
+  const tree = (await vink.call("vink_ui_tree", { process: "notepad.exe" })).data as any;
+  const scale = nativeW && full.image.width ? nativeW / full.image.width : 1;
+  const controls = (tree?.nodes ?? []).filter(
+    (n: any) => n.depth > 0 && n.name && n.width > 0 && n.height > 0 && n.enabled,
+  );
+  const misses = controls.filter((n: any) => {
+    const x = n.center_x / scale;
+    const y = n.center_y / scale;
+    return x < n.x || x >= n.x + n.width || y < n.y || y >= n.y + n.height;
+  });
+
   await vink.call("vink_key", { ...target, keys: ["Ctrl+A", "Delete"] });
   await vink.call("vink_kill", { process: "notepad.exe" });
 
@@ -170,7 +185,97 @@ async function notepad(vink: Vink) {
       image_width: full.image.width,
       ...coordinateError(nativeW, full.image.width || nativeW, Math.round((full.image.width || 0) * 0.75)),
       note: "miss_px_at_x is the horizontal error of a click at 75% of the image width when image coordinates are sent as window coordinates (input.rs adds raw x/y to the window rect).",
+      named_controls: controls.length,
+      controls_missed: misses.length,
+      click_miss_rate: controls.length ? Math.round((misses.length / controls.length) * 1000) / 1000 : null,
+      missed: misses.map((n: any) => `${n.type}:${n.name}`),
     },
+  };
+}
+
+// examples/dx11-spin: build with
+//   cargo build --release --manifest-path examples/dx11-spin/Cargo.toml --target-dir target
+const dx11Exe = arg("dx11-exe", new URL("../target/release/dx11-spin.exe", import.meta.url).pathname.slice(1).replaceAll("/", "\\"));
+
+type SpinTitle = { frame: number; fps: number; click: [number, number] | null; inputs: number };
+
+function parseSpinTitle(title: string): SpinTitle | null {
+  const m = /frame (\d+) \| (\d+) fps \| player -?\d+,-?\d+ \| click (none|-?\d+,-?\d+) \| input (\d+)/.exec(title);
+  if (!m) return null;
+  const click = m[3] === "none" ? null : (m[3].split(",").map(Number) as [number, number]);
+  return { frame: Number(m[1]), fps: Number(m[2]), click, inputs: Number(m[4]) };
+}
+
+async function spinTitle(vink: Vink): Promise<SpinTitle | null> {
+  const list = (await vink.call("vink_windows", {})).data as any[];
+  const w = list?.find((x) => x.process_name?.toLowerCase() === "dx11-spin.exe" && x.title?.startsWith("vink dx11-spin"));
+  return w ? parseSpinTitle(w.title) : null;
+}
+
+/** Polls the title until `done` holds; returns ms since `t0`, or null after 2 s. */
+async function untilTitle(vink: Vink, t0: number, done: (t: SpinTitle) => boolean): Promise<number | null> {
+  while (performance.now() - t0 < 2000) {
+    const t = await spinTitle(vink);
+    if (t && done(t)) return performance.now() - t0;
+  }
+  return null;
+}
+
+async function dx11(vink: Vink) {
+  const target = { process: "dx11-spin.exe", client_area: true };
+  await vink.call("vink_kill", { process: "dx11-spin.exe" }).catch(() => undefined);
+  const { ms: launch } = await timed(() =>
+    vink.call("vink_launch", { exe: dx11Exe, wait_process: "dx11-spin.exe", timeout_ms: 15000 }),
+  );
+  await vink.call("vink_wait_window", { ...target, timeout_ms: 15000 });
+  await sleep(2000);
+  const status = (await vink.call("vink_status")).data as any;
+  const native = await captureSeries(vink, "window, native width", { ...target, max_width: status?.agent?.screen_width ?? 1920 });
+  const scaled = await captureSeries(vink, "window, default max_width", target);
+  const dxgi = await captureSeries(vink, "window, dxgi", { ...target, method: "dxgi", max_width: status?.agent?.screen_width ?? 1920 });
+  const diff = await diffSeries(vink, "window, diff (animating)", target);
+
+  // Key → the app received it (title refreshed on the next frame).
+  const keyMs: number[] = [];
+  let keyTimeouts = 0;
+  for (let i = 0; i < Math.min(runs, 20); i++) {
+    const before = (await spinTitle(vink))?.inputs ?? 0;
+    const t0 = performance.now();
+    await vink.call("vink_key", { ...target, keys: [i % 2 ? "Left" : "Right"] });
+    const ms = await untilTitle(vink, t0, (t) => t.inputs > before);
+    if (ms === null) keyTimeouts++;
+    else keyMs.push(ms);
+  }
+
+  // Click precision in client coordinates: where the app says the click landed.
+  const points: [number, number][] = [
+    [100, 100], [640, 360], [1000, 200], [300, 600], [1200, 650], [50, 400], [900, 500], [700, 100],
+  ];
+  const errors: { sent: [number, number]; got: [number, number] | null; dx: number | null; dy: number | null }[] = [];
+  const clickMs: number[] = [];
+  for (const [x, y] of points) {
+    const before = (await spinTitle(vink))?.inputs ?? 0;
+    const t0 = performance.now();
+    await vink.call("vink_click", { ...target, x, y });
+    const ms = await untilTitle(vink, t0, (t) => t.inputs > before);
+    const t = await spinTitle(vink);
+    if (ms !== null) clickMs.push(ms);
+    const got = t?.click ?? null;
+    errors.push({ sent: [x, y], got, dx: got ? got[0] - x : null, dy: got ? got[1] - y : null });
+  }
+  const fps = (await spinTitle(vink))?.fps ?? null;
+  await vink.call("vink_kill", { process: "dx11-spin.exe" }).catch(() => undefined);
+  return {
+    launch_call_ms: Math.round(launch),
+    fps_reported_by_app: fps,
+    capture: [native, scaled, dxgi],
+    diff,
+    key_to_app_ms: stats(keyMs),
+    key_timeouts: keyTimeouts,
+    click_to_app_ms: stats(clickMs),
+    click_exact: errors.filter((e) => e.dx === 0 && e.dy === 0).length,
+    click_points: errors.length,
+    click_errors: errors,
   };
 }
 
@@ -218,7 +323,7 @@ async function main() {
       launch_restricted: status?.agent?.launch_restricted,
       gpu: status?.agent?.gpu_adapters?.[0],
     };
-    const all: Record<string, (v: Vink) => Promise<unknown>> = { desktop, notepad, fl27 };
+    const all: Record<string, (v: Vink) => Promise<unknown>> = { desktop, notepad, dx11, fl27 };
     for (const name of scenarios) {
       const run = all[name];
       if (!run) continue;
