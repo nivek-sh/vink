@@ -1,0 +1,121 @@
+{
+  "date": "2026-12-09T16:17:46.744Z",
+  "runs": 30,
+  "mcp_start_ms": 11,
+  "agent": {
+    "version": "0.1.0-alpha.9",
+    "elevated": true,
+    "launch_restricted": true,
+    "gpu": "NVIDIA GeForce RTX 4060 Ti (7949 MB VRAM, display+render)"
+  },
+  "desktop": {
+    "screen": "1280x720",
+    "series": [
+      {
+        "label": "auto, default max_width",
+        "args": {},
+        "latency_ms": {
+          "n": 30,
+          "p50": 222.8,
+          "p95": 255.4,
+          "min": 210.6,
+          "max": 267.8,
+          "mean": 232.1
+        },
+        "image": {
+          "width": 1024,
+          "height": 576,
+          "mean_png_bytes": 501508,
+          "tokens_per_image": 786
+        },
+        "method_used": "gdi_bitblt",
+        "native_width": 1280,
+        "mean_non_black_ratio": 0.8
+      },
+      {
+        "label": "auto, native width",
+        "args": {
+          "max_width": 1280
+        },
+        "latency_ms": {
+          "n": 30,
+          "p50": 247.8,
+          "p95": 280.8,
+          "min": 211,
+          "max": 283.2,
+          "mean": 243.6
+        },
+        "image": {
+          "width": 1280,
+          "height": 720,
+          "mean_png_bytes": 731580.4,
+          "tokens_per_image": 1229
+        },
+        "method_used": "gdi_bitblt",
+        "native_width": 1280,
+        "mean_non_black_ratio": 0.8
+      },
+      {
+        "label": "dxgi, native width",
+        "args": {
+          "method": "dxgi",
+          "max_width": 1280
+        },
+        "latency_ms": {
+          "n": 30,
+          "p50": 143.2,
+          "p95": 170.9,
+          "min": 127.7,
+          "max": 233.6,
+          "mean": 148.5
+        },
+        "image": {
+          "width": 1280,
+          "height": 720,
+          "mean_png_bytes": 29518.8,
+          "tokens_per_image": 1229
+        },
+        "method_used": "dxgi",
+        "native_width": 1280,
+        "mean_non_black_ratio": 0
+      },
+      {
+        "label": "gdi, native width",
+        "args": {
+          "method": "gdi",
+          "max_width": 1280
+        },
+        "latency_ms": {
+          "n": 30,
+          "p50": 93.5,
+          "p95": 100.4,
+          "min": 85,
+          "max": 100.8,
+          "mean": 93.8
+        },
+        "image": {
+          "width": 1280,
+          "height": 720,
+          "mean_png_bytes": 731602,
+          "tokens_per_image": 1229
+        },
+        "method_used": "gdi_bitblt",
+        "native_width": 1280,
+        "mean_non_black_ratio": 0.8
+      }
+    ],
+    "diff_static": {
+      "label": "diff, nothing changing",
+      "latency_ms": {
+        "n": 30,
+        "p50": 213.6,
+        "p95": 222.6,
+        "min": 184,
+        "max": 222.9,
+        "mean": 205.1
+      },
+      "calls_returning_image": 0,
+      "runs": 30
+    }
+  }
+}

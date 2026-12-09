@@ -34,12 +34,12 @@ Cada etapa termina en una versión publicable. E3, E4 y E5 pueden avanzar en par
 
 El plan v1 cambió mucho código (diff, observe, OCR, UIA, record, `cli/`, `mcp/tools.rs`). Antes de tocar nada:
 
-- [ ] **0.1** Revisar cada hallazgo de E1 contra el código fusionado y marcar los que ya estén resueltos (p. ej. `hide_rdp` ya parece `false` por defecto en MCP).
-- [ ] **0.2** Definir tres **escenarios de referencia** que se usarán para medir todo el plan:
+- [x] **0.1** Revisar cada hallazgo de E1 contra el código fusionado y marcar los que ya estén resueltos (p. ej. `hide_rdp` ya parece `false` por defecto en MCP).
+- [~] **0.2** (definidos en [baseline.md](../benchmarks/baseline.md); faltan el sample DX11 y permitir notepad en el agente elevado) Definir tres **escenarios de referencia** que se usarán para medir todo el plan:
   - `notepad`: escribir, guardar, verificar texto.
   - Una app DX11 de ejemplo (sample propio o de Microsoft) con animación continua.
   - `fl27`: navegar menús e iniciar un partido (juego de mando).
-- [ ] **0.3** Medir y guardar la **línea base** en `docs/benchmarks/baseline.md`:
+- [~] **0.3** (medidos `desktop` y `fl27` con `bench/baseline.ts`; faltan `notepad`, `dx11` y 1080p) Medir y guardar la **línea base** en `docs/benchmarks/baseline.md`:
   - latencia de captura p50/p95 (1080p y 720p);
   - tiempo clic → frame observado;
   - llamadas MCP y tokens de imagen por escenario;
@@ -51,12 +51,12 @@ El plan v1 cambió mucho código (diff, observe, OCR, UIA, record, `cli/`, `mcp/
 
 ## E1 — Confianza: fallos que rompen la promesa (S, ~1 semana)
 
-Todos encontrados leyendo el código; los marcados ✅ se verificaron.
+Todos encontrados leyendo el código. **E0.1 (2026-12-09, alpha.9 `fd18c1b`):** se revisaron uno por uno y siguen abiertos todos salvo 1.14; las referencias de línea están actualizadas a ese commit.
 
 **Aislamiento**
 - [ ] **1.1** ✅ `find_pids_by_name` (`src/process.rs:251`) busca en todas las sesiones. Filtrar por `ProcessIdToSessionId == sesión actual` en `kill_process`, `launch_app`, `query_process_status` y `scaffold --detect`. `vink stop --profile notepad` hoy cierra el Bloc de notas del escritorio principal.
 - [ ] **1.2** `find_window` usa `contains` en el nombre de proceso (`"code"` casa con `"codec.exe"`): comparar nombre exacto. Comprobar el resultado de `SetForegroundWindow` y no enviar teclado si la ventana pedida no existe.
-- [ ] **1.3** `shutdown` cierra sesiones por `USERNAME` sin dominio (`src/setup.rs:65`): comparar por SID.
+- [ ] **1.3** `shutdown` cierra sesiones por `USERNAME` sin dominio (`src/setup.rs:67`, `cur_user = USERNAME`): comparar por SID.
 
 **Seguridad**
 - [ ] **1.4** ✅ `resolve_shim_dll_path` (`src/process.rs:283`) reutiliza `%TEMP%\vink\vink_shim_{size}_{mtime}.dll` si existe, sin verificarlo. Nombre predecible + carpeta escribible = DLL arbitraria inyectada por el agente elevado. Verificar hash siempre y, en modo elevado, cargar solo desde la carpeta protegida.
@@ -70,7 +70,7 @@ Todos encontrados leyendo el código; los marcados ✅ se verificaron.
 - [ ] **1.10** MCP `initialize` devuelve la versión que pida el cliente: negociar solo versiones soportadas. Revisar el changelog de la especificación MCP 2026-07-28 (Fable indica que cambia `initialize`).
 
 **Agentes**
-- [ ] **1.11** ✅ Captura reducida a 1024 px por defecto (`src/mcp/tools.rs:458`) pero clic en píxeles reales (`src/input.rs:285`). Arreglo inmediato: devolver `scale_x/scale_y/origin` en cada captura y aceptar `coord_space: "image" | "window"` en clic/arrastre. (El contrato completo con `frame_id` llega en E2.5.)
+- [ ] **1.11** ✅ Captura reducida a 1024 px por defecto (`src/frames.rs:36`) pero clic en píxeles reales (`src/input.rs:285`). Arreglo inmediato: devolver `scale_x/scale_y/origin` en cada captura y aceptar `coord_space: "image" | "window"` en clic/arrastre. (El contrato completo con `frame_id` llega en E2.5.)
 
 **Recursos**
 - [ ] **1.12** Los PNG de `%TEMP%\vink\mcp_frames` nunca se borran: limpieza por antigüedad/tamaño (desaparecerá con E2.4).
