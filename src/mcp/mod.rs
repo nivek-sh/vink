@@ -8,7 +8,21 @@ use std::io::{self, BufRead, Write};
 use anyhow::{Context, Result};
 use serde_json::{Value, json};
 
-const SUPPORTED_PROTOCOL_VERSION: &str = "2024-11-05";
+/// MCP revisions this server implements with the `initialize` handshake,
+/// newest first. vink only serves tools (text and image content) and ping
+/// over stdio, which these revisions define the same way.
+const SUPPORTED_PROTOCOL_VERSIONS: &[&str] =
+    &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
+
+/// The version to answer `initialize` with: the client's when supported,
+/// otherwise the newest this server supports, so the client can decide
+/// whether to continue (MCP lifecycle, version negotiation).
+fn negotiate_protocol_version(requested: Option<&str>) -> &'static str {
+    requested
+        .and_then(|r| SUPPORTED_PROTOCOL_VERSIONS.iter().find(|&&v| v == r))
+        .copied()
+        .unwrap_or(SUPPORTED_PROTOCOL_VERSIONS[0])
+}
 
 use crate::base64::encode as base64_encode;
 
@@ -26,15 +40,13 @@ pub fn handle_jsonrpc_message(msg: &Value, default_port: u16) -> Option<Value> {
 
     let response = match method {
         "initialize" => {
-            let client_ver = params
-                .get("protocolVersion")
-                .and_then(|v| v.as_str())
-                .unwrap_or(SUPPORTED_PROTOCOL_VERSION);
+            let version =
+                negotiate_protocol_version(params.get("protocolVersion").and_then(|v| v.as_str()));
             json!({
                 "jsonrpc": "2.0",
                 "id": req_id,
                 "result": {
-                    "protocolVersion": client_ver,
+                    "protocolVersion": version,
                     "capabilities": {
                         "tools": { "listChanged": false }
                     },
@@ -130,6 +142,20 @@ pub fn run_mcp_stdio_server(default_port: u16) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn initialize_negotiates_only_supported_versions() {
+        let init = |v: Value| {
+            let req = json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": { "protocolVersion": v } });
+            handle_jsonrpc_message(&req, 47291).unwrap()["result"]["protocolVersion"].clone()
+        };
+        assert_eq!(init(json!("2024-11-05")), "2024-11-05");
+        assert_eq!(init(json!("2025-06-18")), "2025-06-18");
+        // Unknown, future or missing versions get the newest supported one.
+        assert_eq!(init(json!("2099-01-01")), SUPPORTED_PROTOCOL_VERSIONS[0]);
+        assert_eq!(init(json!("garbage")), SUPPORTED_PROTOCOL_VERSIONS[0]);
+        assert_eq!(init(Value::Null), SUPPORTED_PROTOCOL_VERSIONS[0]);
+    }
 
     #[test]
     fn mcp_initialize_and_tools_list_work() {
