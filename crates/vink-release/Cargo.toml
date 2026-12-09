@@ -1,0 +1,10 @@
+[package]
+name = "vink-release"
+version.workspace = true
+edition = "2024"
+publish = false
+description = "Release tooling for vink: create the signing key and sign release checksums"
+
+[dependencies]
+anyhow = "1.0"
+minisign = "0.10"

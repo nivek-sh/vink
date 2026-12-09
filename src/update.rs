@@ -23,6 +23,22 @@ use crate::protocol::{AgentRequest, AgentResponse};
 
 pub const REPO: &str = "nivek-sh/vink";
 const CHECKSUMS_ASSET: &str = "SHA256SUMS.txt";
+const CHECKSUMS_SIGNATURE_ASSET: &str = "SHA256SUMS.txt.minisig";
+/// minisign public key of official releases (`keys/minisign.pub`, embedded by build.rs).
+const RELEASE_PUBLIC_KEY: Option<&str> = option_env!("VINK_RELEASE_PUBLIC_KEY");
+
+/// Verifies the minisign signature of the release checksums file.
+fn verify_checksums_signature(sums: &[u8], signature: &str, public_key_b64: &str) -> Result<()> {
+    let pk = minisign_verify::PublicKey::from_base64(public_key_b64)
+        .map_err(|e| anyhow::anyhow!("Invalid embedded release key: {e}"))?;
+    let sig = minisign_verify::Signature::decode(signature)
+        .map_err(|e| anyhow::anyhow!("Invalid {CHECKSUMS_SIGNATURE_ASSET}: {e}"))?;
+    pk.verify(sums, &sig, false).map_err(|e| {
+        anyhow::anyhow!(
+            "{CHECKSUMS_SIGNATURE_ASSET} does not match {CHECKSUMS_ASSET} ({e}); refusing to install."
+        )
+    })
+}
 const OLD_SUFFIX: &str = ".vink-old";
 /// Release archives are a few MB; refuse anything wildly larger.
 const MAX_ARCHIVE_BYTES: u64 = 256 * 1024 * 1024;
@@ -445,6 +461,21 @@ pub fn run_update(opts: UpdateOptions) -> Result<serde_json::Value> {
         download_to(&agent, &archive_asset.browser_download_url, &archive_path)?;
 
         let sums = fs::read_to_string(&sums_path)?;
+        let signature_verified = match RELEASE_PUBLIC_KEY {
+            Some(key) => {
+                let sig_asset = find_asset(release, CHECKSUMS_SIGNATURE_ASSET).with_context(|| {
+                    format!(
+                        "Release {} has no {CHECKSUMS_SIGNATURE_ASSET}; refusing to install an unsigned release. Releases published before signing started can still be installed with install.ps1 -Version.",
+                        release.tag_name
+                    )
+                })?;
+                let sig_path = work_dir.join(CHECKSUMS_SIGNATURE_ASSET);
+                download_to(&agent, &sig_asset.browser_download_url, &sig_path)?;
+                verify_checksums_signature(sums.as_bytes(), &fs::read_to_string(&sig_path)?, key)?;
+                true
+            }
+            None => false,
+        };
         let expected = expected_hash(&sums, &archive_name)
             .with_context(|| format!("{CHECKSUMS_ASSET} has no entry for {archive_name}"))?;
         let actual = sha256_hex(&archive_path)?;
@@ -499,6 +530,7 @@ pub fn run_update(opts: UpdateOptions) -> Result<serde_json::Value> {
             "session_restarted": restarted,
             "notes": notes,
             "release_url": release.html_url,
+            "signature_verified": signature_verified,
         }))
     })();
     let _ = fs::remove_dir_all(&work_dir);
@@ -593,5 +625,24 @@ mod tests {
         assert_eq!(safe_relative_path("../evil.exe"), None);
         assert_eq!(safe_relative_path("C:\\Windows\\evil.exe"), None);
         assert_eq!(safe_relative_path("/abs/evil.exe"), None);
+    }
+}
+
+#[cfg(test)]
+mod signature_tests {
+    use super::*;
+
+    #[test]
+    fn verifies_signed_checksums_and_rejects_tampering() {
+        let kp = minisign::KeyPair::generate_unencrypted_keypair().unwrap();
+        let sums = b"abc  vink-v1-windows-x64.zip\n";
+        let sig = minisign::sign(None, &kp.sk, &sums[..], None, None)
+            .unwrap()
+            .into_string();
+        let key = kp.pk.to_base64();
+
+        verify_checksums_signature(sums, &sig, &key).unwrap();
+        let err = verify_checksums_signature(b"evil  vink.zip\n", &sig, &key).unwrap_err();
+        assert!(err.to_string().contains("does not match"), "{err:#}");
     }
 }

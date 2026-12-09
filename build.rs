@@ -33,6 +33,18 @@ fn main() {
     println!("cargo:rerun-if-changed=assets/vink.rc");
     println!("cargo:rerun-if-changed=assets/vink.ico");
 
+    // Embed the release signing key, when the repository has one, so
+    // `vink update` can verify signed checksums.
+    println!("cargo:rerun-if-changed=keys");
+    if let Ok(pk) = fs::read_to_string("keys/minisign.pub")
+        && let Some(key) = pk
+            .lines()
+            .map(str::trim)
+            .find(|l| !l.is_empty() && !l.starts_with("untrusted comment:"))
+    {
+        println!("cargo:rustc-env=VINK_RELEASE_PUBLIC_KEY={key}");
+    }
+
     // clap's derived parser for the large `Commands` enum needs more than the
     // default 1 MB main-thread stack in unoptimized builds.
     if env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
