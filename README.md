@@ -221,6 +221,7 @@ vink records nothing by default. `vink metrics enable` starts writing one line p
 - [Security](SECURITY.md): what vink protects, what it does not, and how to report a vulnerability.
 - [Profile gallery](profiles/README.md): the bundled profiles, the profile format, and how to add yours.
 - [Contributing](CONTRIBUTING.md): how to report bugs, share profiles and send changes.
+- [Roadmap](docs/ROADMAP.md): what is done, what comes next, and what depends on demand.
 
 ## Build from source
 
