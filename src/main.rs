@@ -10,6 +10,7 @@ mod process;
 mod profile;
 mod protocol;
 mod setup;
+mod transport;
 mod update;
 
 use std::time::Duration;
@@ -17,7 +18,7 @@ use std::time::Duration;
 use anyhow::{Result, bail};
 use clap::{Parser, Subcommand};
 
-use crate::agent::{run_agent_server, send_request};
+use crate::agent::{AgentConfig, run_agent_server, send_request};
 use crate::autostart::{AutostartAction, handle_autostart};
 use crate::host::{
     HostOptions, PreviewAction, control_preview, run_child_session_host, stop_running_host,
@@ -39,7 +40,7 @@ use crate::setup::{query_system_status, run_setup};
     about = "Run GPU-accelerated Windows apps & games in an isolated Child Session for AI agents"
 )]
 struct Cli {
-    /// TCP port used by vink-agent on 127.0.0.1
+    /// Agent instance number (default 47291); selects which agent named pipe to use
     #[arg(long, global = true, default_value_t = DEFAULT_PORT)]
     port: u16,
 
@@ -183,6 +184,9 @@ enum Commands {
         /// Disable remote shell command execution (`vink exec`) on this agent
         #[arg(long)]
         disable_exec: bool,
+        /// Only accept requests from elevated administrators (the pipe rejects standard processes)
+        #[arg(long)]
+        admin_clients_only: bool,
     },
 
     /// Install or remove automatic vink-agent startup for Child Sessions (no-op in main console session)
@@ -726,12 +730,14 @@ fn main() -> Result<()> {
             allow_console_input,
             only_child_session,
             disable_exec,
-        } => run_agent_server(
-            cli.port,
+            admin_clients_only,
+        } => run_agent_server(AgentConfig {
+            port: cli.port,
             allow_console_input,
             only_child_session,
-            !disable_exec,
-        ),
+            allow_exec: !disable_exec,
+            admin_clients_only,
+        }),
         Commands::Autostart { action, elevated } => handle_autostart(action, elevated, cli.port),
         Commands::Auth { action, user } => handle_auth(action, user),
         Commands::Ping => print_agent_response(send_request(cli.port, &AgentRequest::Ping)?),

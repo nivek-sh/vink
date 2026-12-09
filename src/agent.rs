@@ -1,7 +1,4 @@
-use std::io::{BufRead, BufReader, Write};
-use std::net::{TcpListener, TcpStream};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
@@ -23,11 +20,24 @@ use crate::process::{
     exec_command, find_window, focus_window, kill_process, launch_app, list_windows,
     query_process_status, wait_for_window, window_client_screen_rect,
 };
-use crate::protocol::{AgentRequest, AgentResponse, AgentStatus};
+use crate::protocol::{
+    AgentRequest, AgentResponse, AgentStatus, PROTOCOL_VERSION, RequestEnvelope, RequestEnvelopeRef,
+};
 use crate::setup::{
     active_console_session_id, child_session_id, current_session_id, enumerate_gpu_adapters,
     is_current_process_elevated,
 };
+use crate::transport::{PipeAccess, PipeClient, PipeConnection, PipeListener, pipe_name};
+
+/// Settings an agent applies to every request.
+#[derive(Debug, Clone)]
+pub struct AgentConfig {
+    pub port: u16,
+    pub allow_console_input: bool,
+    pub only_child_session: bool,
+    pub allow_exec: bool,
+    pub admin_clients_only: bool,
+}
 
 fn build_agent_status() -> AgentStatus {
     let session_id = current_session_id();
@@ -47,6 +57,8 @@ fn build_agent_status() -> AgentStatus {
         gpu_adapters: enumerate_gpu_adapters(),
         screen_width,
         screen_height,
+        vink_version: env!("CARGO_PKG_VERSION").to_string(),
+        protocol_version: PROTOCOL_VERSION,
     }
 }
 
@@ -89,15 +101,16 @@ fn resolve_relative_rect(
     Ok(Some(rect))
 }
 
-pub fn run_agent_server(
-    port: u16,
-    allow_console_input: bool,
-    only_child_session: bool,
-    allow_exec: bool,
-) -> Result<()> {
+struct AgentState {
+    config: AgentConfig,
+    /// Serializes requests that drive the session (input, launch, capture).
+    busy: Mutex<()>,
+}
+
+pub fn run_agent_server(config: AgentConfig) -> Result<()> {
     let sid = current_session_id();
     let console_sid = active_console_session_id();
-    if only_child_session && sid == console_sid {
+    if config.only_child_session && sid == console_sid {
         return Ok(());
     }
 
@@ -105,13 +118,17 @@ pub fn run_agent_server(
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     }
 
-    let addr = format!("127.0.0.1:{port}");
-    let listener =
-        TcpListener::bind(&addr).with_context(|| format!("Failed to bind vink agent on {addr}"))?;
+    let name = pipe_name(config.port)?;
+    let access = if config.admin_clients_only {
+        PipeAccess::AdminsOnly
+    } else {
+        PipeAccess::CurrentUser
+    };
+    let mut listener = PipeListener::bind(&name, access)?;
 
     let status = build_agent_status();
     eprintln!(
-        "[vink-agent] Listening on {addr} | PID={} | Session={} | ConsoleSession={} | Isolated={} | Elevated={} | Screen={}x{}",
+        "[vink-agent] Listening on {name} | PID={} | Session={} | ConsoleSession={} | Isolated={} | Elevated={} | Screen={}x{}",
         status.pid,
         status.session_id,
         status.console_session_id,
@@ -124,65 +141,75 @@ pub fn run_agent_server(
         eprintln!("[vink-agent] DXGI Adapter: {adapter}");
     }
 
-    let running = Arc::new(AtomicBool::new(true));
-    for stream in listener.incoming() {
-        if !running.load(Ordering::SeqCst) {
-            break;
-        }
-        match stream {
-            Ok(mut stream) => {
-                let _ = stream.set_read_timeout(Some(Duration::from_secs(60)));
-                let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
-                if let Err(e) =
-                    handle_connection(&mut stream, allow_console_input, allow_exec, &running)
-                {
-                    eprintln!("[vink-agent] Connection error: {e:#}");
-                }
-                if !running.load(Ordering::SeqCst) {
-                    break;
-                }
+    let state = Arc::new(AgentState {
+        config,
+        busy: Mutex::new(()),
+    });
+    loop {
+        match listener.accept() {
+            Ok(conn) => {
+                let state = Arc::clone(&state);
+                // One thread per client, so a client that never sends a request
+                // cannot block the others.
+                std::thread::spawn(move || {
+                    if let Err(e) = handle_connection(conn, &state) {
+                        eprintln!("[vink-agent] Connection error: {e:#}");
+                    }
+                });
             }
             Err(e) => {
-                eprintln!("[vink-agent] Accept error: {e}");
+                eprintln!("[vink-agent] Accept error: {e:#}");
+                std::thread::sleep(Duration::from_millis(100));
             }
         }
     }
-
-    eprintln!("[vink-agent] Shutting down.");
-    Ok(())
 }
 
-fn handle_connection(
-    stream: &mut TcpStream,
-    allow_console_input: bool,
-    allow_exec: bool,
-    running: &Arc<AtomicBool>,
-) -> Result<()> {
-    let mut reader = BufReader::new(stream.try_clone()?);
-    let mut line = String::new();
-    let n = reader.read_line(&mut line)?;
-    if n == 0 {
+/// Parses one request line and checks that the client speaks this protocol.
+pub fn decode_request(line: &str) -> Result<AgentRequest, AgentResponse> {
+    let env = serde_json::from_str::<RequestEnvelope>(line.trim())
+        .map_err(|e| AgentResponse::err(format!("Invalid JSON request: {e}")))?;
+    if env.v != PROTOCOL_VERSION {
+        return Err(AgentResponse::err(format!(
+            "Protocol mismatch: this vink-agent ({}) speaks protocol {PROTOCOL_VERSION}, the client sent {}. Restart the session with `vink shutdown` and `vink up` so both run the same vink version.",
+            env!("CARGO_PKG_VERSION"),
+            env.v
+        )));
+    }
+    Ok(env.req)
+}
+
+fn handle_connection(mut conn: PipeConnection, state: &AgentState) -> Result<()> {
+    let line = conn.read_line()?;
+    if line.is_empty() {
         return Ok(());
     }
 
-    let response = match serde_json::from_str::<AgentRequest>(line.trim()) {
-        Ok(req) => handle_request(req, allow_console_input, allow_exec, running),
-        Err(e) => AgentResponse::err(format!("Invalid JSON request: {e}")),
+    let mut shutdown = false;
+    let response = match decode_request(&line) {
+        Ok(req) => {
+            shutdown = matches!(req, AgentRequest::Shutdown);
+            if matches!(req, AgentRequest::Ping | AgentRequest::Status) {
+                handle_request(req, &state.config)
+            } else {
+                let _guard = state.busy.lock().unwrap_or_else(|p| p.into_inner());
+                handle_request(req, &state.config)
+            }
+        }
+        Err(resp) => resp,
     };
 
-    let mut json = serde_json::to_string(&response)?;
-    json.push('\n');
-    stream.write_all(json.as_bytes())?;
-    stream.flush()?;
+    conn.write_line(&serde_json::to_string(&response)?)?;
+    if shutdown {
+        eprintln!("[vink-agent] Shutting down.");
+        std::process::exit(0);
+    }
     Ok(())
 }
 
-fn handle_request(
-    req: AgentRequest,
-    allow_console_input: bool,
-    allow_exec: bool,
-    running: &Arc<AtomicBool>,
-) -> AgentResponse {
+fn handle_request(req: AgentRequest, config: &AgentConfig) -> AgentResponse {
+    let allow_console_input = config.allow_console_input;
+    let allow_exec = config.allow_exec;
     match req {
         AgentRequest::Ping => AgentResponse::ok(serde_json::json!({ "pong": true })),
         AgentRequest::Status => AgentResponse::ok(build_agent_status()),
@@ -461,10 +488,7 @@ fn handle_request(
                 Err(e) => AgentResponse::err(format!("{e:#}")),
             }
         }
-        AgentRequest::Shutdown => {
-            running.store(false, Ordering::SeqCst);
-            AgentResponse::ok(serde_json::json!({ "shutting_down": true }))
-        }
+        AgentRequest::Shutdown => AgentResponse::ok(serde_json::json!({ "shutting_down": true })),
     }
 }
 
@@ -477,14 +501,10 @@ pub fn send_request_with_timeout(
     req: &AgentRequest,
     connect_timeout: Duration,
 ) -> Result<AgentResponse> {
-    let addr = format!("127.0.0.1:{port}");
-    let mut stream = TcpStream::connect_timeout(&addr.parse()?, connect_timeout).with_context(
-        || {
-            format!(
-                "Could not connect to vink agent on {addr}. Is the Child Session host running (`vink host`)?"
-            )
-        },
-    )?;
+    let name = pipe_name(port)?;
+    let mut client = PipeClient::connect(&name, connect_timeout).with_context(|| {
+        format!("Could not connect to vink agent on {name}. Is the session running (`vink up`)?")
+    })?;
     let read_timeout = match req {
         AgentRequest::Exec { timeout_ms, .. }
         | AgentRequest::Launch { timeout_ms, .. }
@@ -493,21 +513,44 @@ pub fn send_request_with_timeout(
         }
         _ => Duration::from_secs(60),
     };
-    let _ = stream.set_read_timeout(Some(read_timeout));
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
-
-    let mut payload = serde_json::to_string(req)?;
-    payload.push('\n');
-    stream.write_all(payload.as_bytes())?;
-    stream.flush()?;
-
-    let mut reader = BufReader::new(stream);
-    let mut line = String::new();
-    reader
-        .read_line(&mut line)
+    let payload = serde_json::to_string(&RequestEnvelopeRef {
+        v: PROTOCOL_VERSION,
+        req,
+    })?;
+    client.write_line(&payload, Duration::from_secs(10))?;
+    let line = client
+        .read_line(read_timeout)
         .context("Failed reading response from vink agent")?;
 
     let resp: AgentResponse = serde_json::from_str(line.trim())
         .with_context(|| format!("Invalid JSON response from agent: {line}"))?;
     Ok(resp)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decodes_versioned_requests() {
+        let req = decode_request(r#"{"v":2,"op":"ping"}"#).unwrap();
+        assert!(matches!(req, AgentRequest::Ping));
+    }
+
+    #[test]
+    fn rejects_unversioned_or_mismatched_requests() {
+        for line in [r#"{"op":"ping"}"#, r#"{"v":99,"op":"ping"}"#] {
+            match decode_request(line) {
+                Err(AgentResponse::Error { message }) => {
+                    assert!(message.contains("Protocol mismatch"), "{message}")
+                }
+                other => panic!("expected a protocol error, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn rejects_http_requests() {
+        assert!(decode_request("POST / HTTP/1.1").is_err());
+    }
 }

@@ -90,7 +90,7 @@ pub fn ensure_session_up(
     }
 
     bail!(
-        "Timed out after {wait_ms}ms waiting for vink-agent on 127.0.0.1:{port}. Check `vink auth status` and `vink autostart status`, or inspect the session with `vink preview show`."
+        "Timed out after {wait_ms}ms waiting for vink-agent (instance {port}). Check `vink auth status` and `vink autostart status`, or inspect the session with `vink preview show`."
     );
 }
 

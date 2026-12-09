@@ -1,6 +1,28 @@
 use serde::{Deserialize, Serialize};
 
+/// Default agent instance number. It selects the agent's named pipe; the name
+/// `port` is kept from the TCP transport used before protocol 2.
 pub const DEFAULT_PORT: u16 = 47291;
+
+/// Version of the request/response format. Bump it on any incompatible change.
+/// Protocol 1 was the unversioned TCP format of vink 0.1.0-alpha.3 and earlier.
+pub const PROTOCOL_VERSION: u32 = 2;
+
+/// A request as it travels on the wire: `{"v": 2, "op": "...", ...}`.
+#[derive(Debug, Deserialize)]
+pub struct RequestEnvelope {
+    #[serde(default)]
+    pub v: u32,
+    #[serde(flatten)]
+    pub req: AgentRequest,
+}
+
+#[derive(Debug, Serialize)]
+pub struct RequestEnvelopeRef<'a> {
+    pub v: u32,
+    #[serde(flatten)]
+    pub req: &'a AgentRequest,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
@@ -254,6 +276,10 @@ pub struct AgentStatus {
     pub gpu_adapters: Vec<String>,
     pub screen_width: i32,
     pub screen_height: i32,
+    #[serde(default)]
+    pub vink_version: String,
+    #[serde(default)]
+    pub protocol_version: u32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
