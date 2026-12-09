@@ -151,6 +151,25 @@ If a command exits with a non-zero code or times out, vink stops the deploy, doe
 
 `vink exec` runs shell commands inside the session and returns stdout, stderr, and the exit code. It uses PowerShell 7 when available and falls back to Windows PowerShell 5.1. Use `--shell cmd` to select Command Prompt.
 
+### Runs
+
+Every `launch` and `run` returns a `run_id`. The agent puts the process in a Windows Job Object, so the run knows every process the app starts, their exit codes, and when they exit. Commands that take `--run` act on that run and on nothing else:
+
+```powershell
+vink launch "C:\Tools\build.exe" --capture-output --label build   # returns run_id, e.g. r1234-1
+vink runs                                   # every run: state, exit code, process tree
+vink process-status --run r1234-1
+vink logs --run r1234-1 --tail 50           # stdout and stderr, kept with --capture-output
+vink stop --run r1234-1                     # WM_CLOSE first, then terminate after --grace-ms (default 3000)
+vink kill --run r1234-1                     # terminate right away
+```
+
+`vink stop --profile` stops the runs that profile launched. A process started some other way keeps running, even when it has the same name. When the agent knows no run for the profile (for example, after a `vink shutdown`), it falls back to stopping the profile's `stop_processes` by name and says so.
+
+Launchers that hand off to another process, such as a game launcher that starts the game and exits, put the game outside the job. vink then links the `--wait-process` process to the run when it started in the same session after the launch. The result shows `"target_ownership": "inferred"` and a warning, because vink cannot prove the launch started it. `stop` and `kill` still stop it.
+
+`--capture-output` gives the process no console window, and its stdin reads as empty. The agent keeps the last 256 KB of each stream. The agent remembers the last 64 runs until it restarts. MCP clients pass `run_id` to `vink_stop`, `vink_kill`, `vink_logs` and `vink_process_status` (with no arguments, it lists the runs).
+
 ## Connect an MCP client
 
 Register `vink mcp` as a local server over `stdio`. Adjust the configuration for your client.

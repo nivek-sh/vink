@@ -126,11 +126,6 @@ struct RunArgs {
 }
 
 #[derive(Deserialize)]
-struct ProfileArgs {
-    profile: String,
-}
-
-#[derive(Deserialize)]
 struct DeployArgs {
     profile: String,
     force: Option<bool>,
@@ -139,9 +134,17 @@ struct DeployArgs {
 
 #[derive(Deserialize)]
 struct LogsArgs {
-    profile: String,
+    profile: Option<String>,
+    run_id: Option<String>,
     tail: Option<usize>,
     file: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct StopArgs {
+    profile: Option<String>,
+    run_id: Option<String>,
+    grace_ms: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -154,6 +157,8 @@ struct LaunchArgs {
     timeout_ms: Option<u64>,
     run_as_invoker: Option<bool>,
     hide_rdp: Option<bool>,
+    capture_output: Option<bool>,
+    label: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -189,6 +194,8 @@ struct ProcessStatusArgs {
     #[serde(flatten)]
     target: Target,
     pid: Option<u32>,
+    run_id: Option<String>,
+    label: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -315,6 +322,7 @@ struct ScrollArgs {
 struct KillArgs {
     pid: Option<u32>,
     process: Option<String>,
+    run_id: Option<String>,
 }
 
 #[derive(Deserialize, Default, Clone, Copy)]
@@ -438,8 +446,24 @@ fn run(args: Value, ctx: &Ctx) -> Result<Value> {
 }
 
 fn stop(args: Value, ctx: &Ctx) -> Result<Value> {
-    let a: ProfileArgs = parse(args)?;
-    Ok(text_result(stop_profile(ctx.default_port, &a.profile)?))
+    let a: StopArgs = parse(args)?;
+    let grace_ms = a.grace_ms.unwrap_or(3000);
+    match (a.run_id, a.profile) {
+        (Some(run_id), _) => agent(
+            ctx.default_port,
+            AgentRequest::Stop {
+                run_id: Some(run_id),
+                label: None,
+                grace_ms,
+            },
+        ),
+        (None, Some(profile)) => Ok(text_result(stop_profile(
+            ctx.default_port,
+            &profile,
+            std::time::Duration::from_millis(grace_ms),
+        )?)),
+        (None, None) => anyhow::bail!("vink_stop needs a profile or a run_id"),
+    }
 }
 
 fn deploy(args: Value, _ctx: &Ctx) -> Result<Value> {
@@ -449,13 +473,24 @@ fn deploy(args: Value, _ctx: &Ctx) -> Result<Value> {
     Ok(text_result(serde_json::to_value(report)?))
 }
 
-fn logs(args: Value, _ctx: &Ctx) -> Result<Value> {
+fn logs(args: Value, ctx: &Ctx) -> Result<Value> {
     let a: LogsArgs = parse(args)?;
-    Ok(text_result(profile_logs(
-        &a.profile,
-        a.tail.unwrap_or(80),
-        a.file.as_deref(),
-    )?))
+    let tail = a.tail.unwrap_or(80);
+    match (a.run_id, a.profile) {
+        (Some(run_id), _) => agent(
+            ctx.default_port,
+            AgentRequest::RunOutput {
+                run_id,
+                tail_lines: tail,
+            },
+        ),
+        (None, Some(profile)) => Ok(text_result(profile_logs(
+            &profile,
+            tail,
+            a.file.as_deref(),
+        )?)),
+        (None, None) => anyhow::bail!("vink_logs needs a profile or a run_id"),
+    }
 }
 
 fn launch(args: Value, ctx: &Ctx) -> Result<Value> {
@@ -470,6 +505,8 @@ fn launch(args: Value, ctx: &Ctx) -> Result<Value> {
             timeout_ms: a.timeout_ms.unwrap_or(30_000),
             run_as_invoker: a.run_as_invoker.unwrap_or(false),
             hide_rdp: a.hide_rdp.unwrap_or(false),
+            capture_output: a.capture_output.unwrap_or(false),
+            label: a.label,
         },
     )
 }
@@ -526,6 +563,20 @@ fn wait_window(args: Value, ctx: &Ctx) -> Result<Value> {
 
 fn process_status(args: Value, ctx: &Ctx) -> Result<Value> {
     let a: ProcessStatusArgs = parse(args)?;
+    let no_target = a.pid.is_none()
+        && a.target.profile.is_none()
+        && a.target.process.is_none()
+        && a.target.title.is_none()
+        && a.target.hwnd.is_none();
+    if a.run_id.is_some() || no_target {
+        return agent(
+            ctx.default_port,
+            AgentRequest::Runs {
+                run_id: a.run_id,
+                label: a.label,
+            },
+        );
+    }
     let t = a.target.resolve(ctx.default_port)?;
     agent(
         t.port,
@@ -694,6 +745,7 @@ fn kill(args: Value, ctx: &Ctx) -> Result<Value> {
         AgentRequest::Kill {
             pid: a.pid,
             process_name: a.process,
+            run_id: a.run_id,
         },
     )
 }
@@ -874,12 +926,14 @@ pub static TOOLS: &[Tool] = &[
     ),
     tool!(
         "vink_stop",
-        ProfileArgs,
+        StopArgs,
         stop,
-        "Stop all processes defined in a profile (e.g. FL_2027.exe and sider.exe) inside the Child Session without closing the Child Session.",
-        ["profile"],
+        "Stop a run (run_id from vink_launch or vink_run) or the runs a profile launched, without closing the Child Session. Windows get WM_CLOSE first; what is still running after grace_ms is terminated. Only processes that belong to the run are touched. If the agent knows no run for the profile, its processes are stopped by name.",
+        [],
         {
-            "profile": { "type": "string", "description": "Profile name (e.g. 'fl27') or path to .toml" }
+            "profile": { "type": "string", "description": "Profile name (e.g. 'fl27') or path to .toml" },
+            "run_id": { "type": "string", "description": "Run id returned by vink_launch or vink_run" },
+            "grace_ms": { "type": "integer", "description": "Ms to wait after WM_CLOSE before terminating (default 3000)" }
         }
     ),
     tool!(
@@ -898,10 +952,11 @@ pub static TOOLS: &[Tool] = &[
         "vink_logs",
         LogsArgs,
         logs,
-        "Read the trailing lines of log files configured in a profile's [logs] section (e.g. sider.log).",
-        ["profile"],
+        "Read the trailing lines of log files configured in a profile's [logs] section (e.g. sider.log), or the stdout/stderr of a run launched with capture_output.",
+        [],
         {
             "profile": { "type": "string", "description": "Profile name (e.g. 'fl27') or path to .toml" },
+            "run_id": { "type": "string", "description": "Run launched with capture_output: read its stdout and stderr" },
             "tail": { "type": "integer", "description": "Number of trailing lines per file (default 80)" },
             "file": { "type": "string", "description": "Optional substring filter for log file paths" }
         }
@@ -910,7 +965,7 @@ pub static TOOLS: &[Tool] = &[
         "vink_launch",
         LaunchArgs,
         launch,
-        "Launch any executable directly inside the isolated Child Session.",
+        "Launch any executable directly inside the isolated Child Session. Returns a run_id; use it with vink_stop, vink_kill, vink_process_status and vink_logs to act on this launch and its child processes only.",
         ["exe"],
         {
             "exe": { "type": "string", "description": "Absolute path to the executable" },
@@ -919,7 +974,9 @@ pub static TOOLS: &[Tool] = &[
             "wait_process": { "type": "string", "description": "Optional process name to wait for (e.g. FL_2027.exe)" },
             "timeout_ms": { "type": "integer", "description": "Wait timeout in ms (default 30000)" },
             "run_as_invoker": { "type": "boolean" },
-            "hide_rdp": { "type": "boolean", "description": "Inject vink_shim.dll to hide SM_REMOTESESSION (default false). Only for apps that refuse to run in a remote session; avoid with anti-cheat games." }
+            "hide_rdp": { "type": "boolean", "description": "Inject vink_shim.dll to hide SM_REMOTESESSION (default false). Only for apps that refuse to run in a remote session; avoid with anti-cheat games." },
+            "capture_output": { "type": "boolean", "description": "Keep stdout and stderr (read them with vink_logs run_id). The process gets no console window" },
+            "label": { "type": "string", "description": "Label for the run, to find it later with vink_process_status label" }
         }
     ),
     tool!(
@@ -976,12 +1033,14 @@ pub static TOOLS: &[Tool] = &[
         "vink_process_status",
         ProcessStatusArgs,
         process_status,
-        "Check if a process is still running inside the Child Session or retrieve its exit_code if it exited/crashed.",
+        "Check if a process is still running inside the Child Session or retrieve its exit_code if it exited/crashed. With run_id, report that run: state, real exit code and process tree. With no arguments (or only label), list the runs.",
         [],
         {
             "profile": { "type": "string" },
             "pid": { "type": "integer" },
-            "process": { "type": "string" }
+            "process": { "type": "string" },
+            "run_id": { "type": "string" },
+            "label": { "type": "string", "description": "List only runs with this label" }
         }
     ),
     tool!(
@@ -1128,11 +1187,12 @@ pub static TOOLS: &[Tool] = &[
         "vink_kill",
         KillArgs,
         kill,
-        "Terminate a process inside the Child Session by pid or process name.",
+        "Terminate a process inside the Child Session by pid or process name, or every process of a run by run_id (nothing outside the run).",
         [],
         {
             "pid": { "type": "integer" },
-            "process": { "type": "string" }
+            "process": { "type": "string" },
+            "run_id": { "type": "string" }
         }
     ),
     tool!(

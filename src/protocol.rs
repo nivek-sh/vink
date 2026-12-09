@@ -47,6 +47,13 @@ pub enum AgentRequest {
         run_as_invoker: bool,
         #[serde(default)]
         hide_rdp: bool,
+        /// Keep the app's stdout and stderr (last 256 KB each) for
+        /// `run_output`; console apps then get no console window.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        capture_output: bool,
+        /// A name for the run, such as the profile's, to find or stop it by.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        label: Option<String>,
     },
     Exec {
         command: String,
@@ -216,6 +223,32 @@ pub enum AgentRequest {
         pid: Option<u32>,
         #[serde(default)]
         process_name: Option<String>,
+        /// Terminate every process of this run (and nothing else).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        run_id: Option<String>,
+    },
+    /// Stop a run, or every running run with a label: ask its windows to
+    /// close, wait `grace_ms`, then terminate what is left of it.
+    Stop {
+        #[serde(default)]
+        run_id: Option<String>,
+        #[serde(default)]
+        label: Option<String>,
+        #[serde(default = "default_grace_ms")]
+        grace_ms: u64,
+    },
+    /// What the agent knows about one run, or all of them (with a label).
+    Runs {
+        #[serde(default)]
+        run_id: Option<String>,
+        #[serde(default)]
+        label: Option<String>,
+    },
+    /// The captured stdout and stderr of a run launched with `capture_output`.
+    RunOutput {
+        run_id: String,
+        #[serde(default = "default_tail_lines")]
+        tail_lines: usize,
     },
     /// List a window's UI Automation controls, or those matching a name/type.
     UiTree {
@@ -294,6 +327,14 @@ fn default_timeout_ms() -> u64 {
 
 fn default_exec_timeout_ms() -> u64 {
     30_000
+}
+
+fn default_grace_ms() -> u64 {
+    3_000
+}
+
+fn default_tail_lines() -> usize {
+    200
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
@@ -455,6 +496,15 @@ pub struct LaunchResult {
     pub shim_injected: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub shim_note: Option<String>,
+    /// The run that holds the launched process and its descendants.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<String>,
+    /// How `target_pid` belongs to the run (`inferred` when a launcher
+    /// handed it off outside the run's job).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_ownership: Option<crate::runs::Ownership>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -541,6 +591,8 @@ mod tests {
                 timeout_ms: 1_000,
                 run_as_invoker: true,
                 hide_rdp: false,
+                capture_output: true,
+                label: Some("np".into()),
             },
             AgentRequest::Exec {
                 command: "echo hi".into(),
@@ -635,6 +687,20 @@ mod tests {
             AgentRequest::Kill {
                 pid: Some(1),
                 process_name: Some("a.exe".into()),
+                run_id: Some("r1-2".into()),
+            },
+            AgentRequest::Stop {
+                run_id: Some("r1-2".into()),
+                label: Some("fl27".into()),
+                grace_ms: 10,
+            },
+            AgentRequest::Runs {
+                run_id: None,
+                label: Some("fl27".into()),
+            },
+            AgentRequest::RunOutput {
+                run_id: "r1-2".into(),
+                tail_lines: 5,
             },
             AgentRequest::UiTree {
                 hwnd: Some(5),
@@ -670,7 +736,7 @@ mod tests {
     #[test]
     fn every_request_round_trips_through_the_envelope() {
         let reqs = all_requests();
-        assert_eq!(reqs.len(), 19, "add new request kinds to all_requests()");
+        assert_eq!(reqs.len(), 22, "add new request kinds to all_requests()");
         for req in reqs {
             let sent = wire(&req);
             assert_eq!(sent["v"], PROTOCOL_VERSION);
@@ -706,6 +772,9 @@ mod tests {
                 "drag",
                 "scroll",
                 "kill",
+                "stop",
+                "runs",
+                "run_output",
                 "ui_tree",
                 "ui_act",
                 "shutdown"

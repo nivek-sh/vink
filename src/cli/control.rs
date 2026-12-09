@@ -7,7 +7,7 @@ use crate::agent::send_request;
 use crate::ops::WindowTarget;
 use crate::protocol::{AgentRequest, AgentResponse};
 
-fn send(port: u16, req: AgentRequest) -> Result<()> {
+pub(crate) fn send(port: u16, req: AgentRequest) -> Result<()> {
     match send_request(port, &req)? {
         AgentResponse::Ok { data } => super::print_json(&data),
         AgentResponse::Error { message, .. } => bail!("Agent error: {message}"),
@@ -57,6 +57,8 @@ pub fn run(port: u16, command: Commands) -> Result<()> {
             run_as_invoker,
             hide_rdp,
             no_hide_rdp,
+            capture_output,
+            label,
         } => send(
             port,
             AgentRequest::Launch {
@@ -67,8 +69,11 @@ pub fn run(port: u16, command: Commands) -> Result<()> {
                 timeout_ms,
                 run_as_invoker,
                 hide_rdp: hide_rdp && !no_hide_rdp,
+                capture_output,
+                label,
             },
         ),
+        C::Runs { run, label } => send(port, AgentRequest::Runs { run_id: run, label }),
         C::Exec {
             command,
             shell,
@@ -83,11 +88,12 @@ pub fn run(port: u16, command: Commands) -> Result<()> {
                 timeout_ms,
             },
         ),
-        C::Kill { pid, process } => send(
+        C::Kill { pid, process, run } => send(
             port,
             AgentRequest::Kill {
                 pid,
                 process_name: process,
+                run_id: run,
             },
         ),
         C::WaitWindow {
@@ -108,10 +114,18 @@ pub fn run(port: u16, command: Commands) -> Result<()> {
                 },
             )
         }
+        C::ProcessStatus { run: Some(run), .. } => send(
+            port,
+            AgentRequest::Runs {
+                run_id: Some(run),
+                label: None,
+            },
+        ),
         C::ProcessStatus {
             profile,
             pid,
             process,
+            run: None,
         } => {
             let t = target(profile, process, None, None, false).resolve(port)?;
             send(

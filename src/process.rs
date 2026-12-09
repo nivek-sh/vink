@@ -7,8 +7,12 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
-use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, POINT, RECT, STILL_ACTIVE};
+use windows::Win32::Foundation::{
+    CloseHandle, HANDLE, HANDLE_FLAG_INHERIT, HANDLE_FLAGS, HWND, LPARAM, POINT, RECT,
+    STILL_ACTIVE, SetHandleInformation,
+};
 use windows::Win32::Graphics::Gdi::ClientToScreen;
+use windows::Win32::Security::SECURITY_ATTRIBUTES;
 use windows::Win32::System::Diagnostics::Debug::WriteProcessMemory;
 use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
@@ -17,15 +21,20 @@ use windows::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
 use windows::Win32::System::Memory::{
     MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAllocEx, VirtualFreeEx,
 };
+use windows::Win32::System::Pipes::CreatePipe;
 use windows::Win32::System::RemoteDesktop::{
     ProcessIdToSessionId, WTS_CURRENT_SERVER_HANDLE, WTS_PROCESS_INFOW, WTSEnumerateProcessesW,
     WTSFreeMemory,
 };
 use windows::Win32::System::Threading::{
-    AttachThreadInput, CREATE_SUSPENDED, CreateProcessW, CreateRemoteThread, GetCurrentThreadId,
-    GetExitCodeProcess, GetExitCodeThread, IsWow64Process, OpenProcess, PROCESS_CREATION_FLAGS,
-    PROCESS_INFORMATION, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
-    QueryFullProcessImageNameW, ResumeThread, STARTUPINFOW, TerminateProcess, WaitForSingleObject,
+    AttachThreadInput, CREATE_SUSPENDED, CreateProcessW, CreateRemoteThread,
+    DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT, GetCurrentThreadId,
+    GetExitCodeProcess, GetExitCodeThread, InitializeProcThreadAttributeList, IsWow64Process,
+    LPPROC_THREAD_ATTRIBUTE_LIST, OpenProcess, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+    PROCESS_CREATION_FLAGS, PROCESS_INFORMATION, PROCESS_NAME_WIN32,
+    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE, QueryFullProcessImageNameW, ResumeThread,
+    STARTF_USESTDHANDLES, STARTUPINFOEXW, STARTUPINFOW, TerminateProcess,
+    UpdateProcThreadAttribute, WaitForSingleObject,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     BringWindowToTop, EnumWindows, GetClientRect, GetForegroundWindow, GetWindowRect,
@@ -179,6 +188,22 @@ pub fn list_windows(only_visible: bool) -> Vec<WindowInfo> {
         let _ = EnumWindows(Some(enum_proc), LPARAM((&mut ctx as *mut Ctx) as isize));
     }
     ctx.windows
+}
+
+/// Visible windows of `process_name` big enough to be an app's main window,
+/// largest first.
+fn matching_windows(process_name: &str) -> Vec<WindowInfo> {
+    let mut windows: Vec<WindowInfo> = list_windows(false)
+        .into_iter()
+        .filter(|w| {
+            process_name_matches(&w.process_name, process_name)
+                && w.visible
+                && w.width > 100
+                && w.height > 100
+        })
+        .collect();
+    windows.sort_by_key(|w| -(w.width * w.height));
+    windows
 }
 
 pub fn find_window(
@@ -561,34 +586,67 @@ fn environment_block(
     block
 }
 
-fn spawn_with_optional_shim(
+/// A launched process and the run that holds it.
+struct Spawned {
+    pid: u32,
+    run_id: String,
+    shim_injected: bool,
+    shim_note: Option<String>,
+}
+
+/// An inheritable pipe whose read end stays with the agent.
+fn output_pipe() -> Result<(HANDLE, HANDLE)> {
+    let sa = SECURITY_ATTRIBUTES {
+        nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: std::ptr::null_mut(),
+        bInheritHandle: true.into(),
+    };
+    let (mut read, mut write) = (HANDLE::default(), HANDLE::default());
+    unsafe {
+        CreatePipe(&mut read, &mut write, Some(&sa), 0).context("CreatePipe failed")?;
+        SetHandleInformation(read, HANDLE_FLAG_INHERIT.0, HANDLE_FLAGS(0))
+            .context("SetHandleInformation failed")?;
+    }
+    Ok((read, write))
+}
+
+/// An inheritable read handle on NUL: a captured process gets EOF on stdin
+/// instead of waiting for input nobody sends.
+fn null_input() -> Result<HANDLE> {
+    let sa = SECURITY_ATTRIBUTES {
+        nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: std::ptr::null_mut(),
+        bInheritHandle: true.into(),
+    };
+    unsafe {
+        windows::Win32::Storage::FileSystem::CreateFileW(
+            windows::core::w!("NUL"),
+            windows::Win32::Storage::FileSystem::FILE_GENERIC_READ.0,
+            windows::Win32::Storage::FileSystem::FILE_SHARE_READ
+                | windows::Win32::Storage::FileSystem::FILE_SHARE_WRITE,
+            Some(&sa),
+            windows::Win32::Storage::FileSystem::OPEN_EXISTING,
+            windows::Win32::Storage::FileSystem::FILE_FLAGS_AND_ATTRIBUTES(0),
+            None,
+        )
+    }
+    .context("Opening NUL for stdin failed")
+}
+
+/// Starts `exe_path` suspended, puts it in a new run (Job Object), injects
+/// the shim when asked, and lets it run. With `capture_output`, stdout and
+/// stderr go to the run's buffers; only those two pipe ends are inherited.
+#[allow(clippy::too_many_arguments)]
+fn spawn_run(
     exe_path: &Path,
     args: &[String],
     cwd: Option<&Path>,
     run_as_invoker: bool,
     hide_rdp: bool,
-) -> Result<(u32, bool, Option<String>)> {
-    if !hide_rdp {
-        let mut cmd = Command::new(exe_path);
-        cmd.args(args);
-        if run_as_invoker {
-            cmd.env("__COMPAT_LAYER", "RunAsInvoker");
-        }
-        if let Some(dir) = cwd {
-            cmd.current_dir(dir);
-        }
-        let child = cmd
-            .spawn()
-            .with_context(|| format!("Failed to spawn process: {}", exe_path.display()))?;
-        return Ok((
-            child.id(),
-            false,
-            Some("hide-rdp shim not requested".into()),
-        ));
-    }
-
-    let shim_path = resolve_shim_dll_path();
-
+    capture_output: bool,
+    label: Option<String>,
+) -> Result<Spawned> {
+    let started_ft = crate::runs::launch_time();
     let mut cmdline = quote_win_arg(&exe_path.to_string_lossy());
     for a in args {
         cmdline.push(' ');
@@ -617,76 +675,181 @@ fn spawn_with_optional_shim(
         flags |= CREATE_UNICODE_ENVIRONMENT_FLAG;
     }
 
-    let si = STARTUPINFOW {
-        cb: std::mem::size_of::<STARTUPINFOW>() as u32,
+    let pipes = if capture_output {
+        let out = output_pipe()?;
+        let close = |handles: &[HANDLE]| unsafe {
+            for h in handles {
+                let _ = CloseHandle(*h);
+            }
+        };
+        let err = output_pipe().inspect_err(|_| close(&[out.0, out.1]))?;
+        let input = null_input().inspect_err(|_| close(&[out.0, out.1, err.0, err.1]))?;
+        Some((out, err, input))
+    } else {
+        None
+    };
+    let close_pipes = |reads_too: bool| {
+        if let Some(((r1, w1), (r2, w2), input)) = pipes {
+            unsafe {
+                let _ = CloseHandle(w1);
+                let _ = CloseHandle(w2);
+                let _ = CloseHandle(input);
+                if reads_too {
+                    let _ = CloseHandle(r1);
+                    let _ = CloseHandle(r2);
+                }
+            }
+        }
+    };
+
+    let mut si = STARTUPINFOEXW {
+        StartupInfo: STARTUPINFOW {
+            cb: std::mem::size_of::<STARTUPINFOEXW>() as u32,
+            ..Default::default()
+        },
         ..Default::default()
     };
-    let mut pi = PROCESS_INFORMATION::default();
+    let mut attr_buf: Vec<u8> = Vec::new();
+    // The attribute list points at this array, so it lives until CreateProcessW.
+    let inherit: [HANDLE; 3] = match pipes {
+        Some(((_, out_w), (_, err_w), input)) => [input, out_w, err_w],
+        None => [HANDLE::default(); 3],
+    };
+    if let Some(((_, out_w), (_, err_w), input)) = pipes {
+        si.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+        si.StartupInfo.hStdInput = input;
+        si.StartupInfo.hStdOutput = out_w;
+        si.StartupInfo.hStdError = err_w;
+        let mut size = 0usize;
+        unsafe {
+            let _ = InitializeProcThreadAttributeList(None, 1, None, &mut size);
+        }
+        attr_buf = vec![0u8; size];
+        let list = LPPROC_THREAD_ATTRIBUTE_LIST(attr_buf.as_mut_ptr().cast());
+        let ready = unsafe {
+            InitializeProcThreadAttributeList(Some(list), 1, None, &mut size).and_then(|_| {
+                UpdateProcThreadAttribute(
+                    list,
+                    0,
+                    PROC_THREAD_ATTRIBUTE_HANDLE_LIST as usize,
+                    Some(inherit.as_ptr().cast()),
+                    std::mem::size_of_val(&inherit),
+                    None,
+                    None,
+                )
+            })
+        };
+        if let Err(e) = ready {
+            close_pipes(true);
+            return Err(e).context("Preparing the output pipes failed");
+        }
+        si.lpAttributeList = list;
+        // Console apps get no console window: their output is captured.
+        flags |= EXTENDED_STARTUPINFO_PRESENT.0 | CREATE_NO_WINDOW_FLAG;
+    } else {
+        si.StartupInfo.cb = std::mem::size_of::<STARTUPINFOW>() as u32;
+    }
 
+    let mut pi = PROCESS_INFORMATION::default();
     let create_res = unsafe {
         CreateProcessW(
             PCWSTR(app_wide.as_ptr()),
             Some(PWSTR(cmd_wide.as_mut_ptr())),
             None,
             None,
-            false,
+            pipes.is_some(),
             PROCESS_CREATION_FLAGS(flags),
             env_block.as_ref().map(|b| b.as_ptr() as *const c_void),
             cwd_wide
                 .as_ref()
                 .map(|w| PCWSTR(w.as_ptr()))
                 .unwrap_or(PCWSTR::null()),
-            &si,
+            &si.StartupInfo,
             &mut pi,
         )
     };
-
-    create_res.with_context(|| format!("Failed to spawn process: {}", exe_path.display()))?;
+    if !si.lpAttributeList.0.is_null() {
+        unsafe { DeleteProcThreadAttributeList(si.lpAttributeList) };
+    }
+    drop(attr_buf);
+    if let Err(e) = create_res {
+        close_pipes(true);
+        return Err(e).with_context(|| format!("Failed to spawn process: {}", exe_path.display()));
+    }
+    // The child has its own copies of the write ends.
+    close_pipes(false);
 
     let pid = pi.dwProcessId;
-    let mut shim_injected = false;
-    let mut shim_note = None;
-
-    let mut is_wow64 = BOOL(0);
-    let target_is_32bit =
-        unsafe { IsWow64Process(pi.hProcess, &mut is_wow64).is_ok() } && is_wow64.as_bool();
-
-    if target_is_32bit {
-        shim_note = Some(
-            "Target executable is 32-bit (WoW64); x64 vink_shim.dll skipped. If it spawns a 64-bit game exe, try launching the 64-bit game exe directly.".into(),
-        );
-    } else if let Some(dll) = shim_path {
-        match unsafe { inject_dll_into_process(pi.hProcess, &dll) } {
-            Ok(()) => {
-                shim_injected = true;
-            }
-            Err(e) => {
-                shim_note = Some(format!("Failed to inject vink_shim.dll: {e:#}"));
-            }
-        }
+    let (mut shim_injected, mut shim_note) = (false, None);
+    if !hide_rdp {
+        shim_note = Some("hide-rdp shim not requested".into());
     } else {
-        shim_note =
-            Some("vink_shim.dll not found next to vink.exe; launched without hide-rdp shim".into());
+        let mut is_wow64 = BOOL(0);
+        let target_is_32bit =
+            unsafe { IsWow64Process(pi.hProcess, &mut is_wow64).is_ok() } && is_wow64.as_bool();
+        if target_is_32bit {
+            shim_note = Some(
+                "Target executable is 32-bit (WoW64); x64 vink_shim.dll skipped. If it spawns a 64-bit game exe, try launching the 64-bit game exe directly.".into(),
+            );
+        } else if let Some(dll) = resolve_shim_dll_path() {
+            match unsafe { inject_dll_into_process(pi.hProcess, &dll) } {
+                Ok(()) => shim_injected = true,
+                Err(e) => shim_note = Some(format!("Failed to inject vink_shim.dll: {e:#}")),
+            }
+        } else {
+            shim_note = Some(
+                "vink_shim.dll not found next to vink.exe; launched without hide-rdp shim".into(),
+            );
+        }
     }
 
+    // In the job before it runs, so every child it starts joins too.
+    let run_id = crate::runs::register(crate::runs::NewProcess {
+        process: pi.hProcess,
+        pid,
+        exe: &exe_path.to_string_lossy(),
+        args,
+        label,
+        output: pipes.map(|((out_r, _), (err_r, _), _)| (out_r, err_r)),
+        started_ft,
+    });
     unsafe {
         let _ = ResumeThread(pi.hThread);
         let _ = CloseHandle(pi.hThread);
-        let _ = CloseHandle(pi.hProcess);
     }
-
-    Ok((pid, shim_injected, shim_note))
+    Ok(Spawned {
+        pid,
+        run_id,
+        shim_injected,
+        shim_note,
+    })
 }
 
-pub fn launch_app(
-    exe: &str,
-    args: &[String],
-    working_dir: Option<&str>,
-    wait_process: Option<&str>,
-    timeout_ms: u64,
-    run_as_invoker: bool,
-    hide_rdp: bool,
-) -> Result<LaunchResult> {
+/// What to launch and how.
+pub struct LaunchSpec<'a> {
+    pub exe: &'a str,
+    pub args: &'a [String],
+    pub working_dir: Option<&'a str>,
+    pub wait_process: Option<&'a str>,
+    pub timeout_ms: u64,
+    pub run_as_invoker: bool,
+    pub hide_rdp: bool,
+    pub capture_output: bool,
+    pub label: Option<String>,
+}
+
+pub fn launch_app(spec: LaunchSpec) -> Result<LaunchResult> {
+    let LaunchSpec {
+        exe,
+        args,
+        working_dir,
+        wait_process,
+        timeout_ms,
+        run_as_invoker,
+        hide_rdp,
+        capture_output,
+        label,
+    } = spec;
     let exe_path = Path::new(exe);
     if !exe_path.exists() {
         bail!("Executable not found: {exe}");
@@ -701,51 +864,82 @@ pub fn launch_app(
             .map(Path::to_path_buf)
     };
 
-    let (launched_pid, shim_injected, shim_note) = spawn_with_optional_shim(
+    // What already ran before the launch, so the wait prefers what it started.
+    let before = wait_process.map(|name| {
+        let windows: Vec<isize> = matching_windows(name).iter().map(|w| w.hwnd).collect();
+        (find_pids_in_current_session(name), windows)
+    });
+
+    let spawned = spawn_run(
         exe_path,
         args,
         cwd_owned.as_deref(),
         run_as_invoker,
         hide_rdp,
+        capture_output,
+        label,
     )?;
-
-    let Some(target_proc) = wait_process else {
-        return Ok(LaunchResult {
-            launched_pid,
-            target_pid: None,
-            target_hwnd: None,
-            shim_injected,
-            shim_note,
-        });
+    let mut result = LaunchResult {
+        launched_pid: spawned.pid,
+        target_pid: None,
+        target_hwnd: None,
+        shim_injected: spawned.shim_injected,
+        shim_note: spawned.shim_note,
+        run_id: Some(spawned.run_id.clone()),
+        target_ownership: None,
+        warnings: Vec::new(),
     };
 
+    let Some(target_proc) = wait_process else {
+        return Ok(result);
+    };
+
+    let (pids_before, windows_before) = before.unwrap_or_default();
     let deadline = Instant::now() + Duration::from_millis(timeout_ms.max(1_000));
     let mut target_pid = None;
     let mut target_hwnd = None;
+    // A window that was already open, used only if nothing new shows up.
+    let mut old_window = None;
 
     while Instant::now() < deadline {
-        if let Some(win) = find_window(None, Some(target_proc), None)
-            && win.visible
-            && win.width > 100
-            && win.height > 100
-        {
+        let windows = matching_windows(target_proc);
+        let new_window = windows
+            .iter()
+            .find(|w| !pids_before.contains(&w.pid) || !windows_before.contains(&w.hwnd));
+        if let Some(win) = new_window {
             target_pid = Some(win.pid);
             target_hwnd = Some(win.hwnd);
             break;
         }
+        if old_window.is_none() {
+            old_window = windows.first().map(|w| (w.pid, w.hwnd));
+        }
         if target_pid.is_none() {
-            target_pid = find_pids_in_current_session(target_proc).into_iter().next();
+            target_pid = find_pids_in_current_session(target_proc)
+                .into_iter()
+                .find(|p| !pids_before.contains(p));
         }
         thread::sleep(Duration::from_millis(250));
     }
+    if target_hwnd.is_none()
+        && let Some((pid, hwnd)) = old_window
+    {
+        target_pid = Some(pid);
+        target_hwnd = Some(hwnd);
+    }
+    if target_pid.is_none() {
+        target_pid = pids_before.first().copied();
+    }
 
-    Ok(LaunchResult {
-        launched_pid,
-        target_pid,
-        target_hwnd,
-        shim_injected,
-        shim_note,
-    })
+    result.target_pid = target_pid;
+    result.target_hwnd = target_hwnd;
+    if let Some(pid) = target_pid {
+        result.target_ownership = crate::runs::adopt(&spawned.run_id, pid);
+        if let Ok(info) = crate::runs::info(&spawned.run_id) {
+            result.warnings = info.warnings;
+        }
+    }
+    Ok(result)
 }
 
 pub fn kill_process(pid: Option<u32>, process_name: Option<&str>) -> Result<Vec<u32>> {
@@ -819,6 +1013,14 @@ pub fn query_process_status(
     }
 
     if let Some(p) = pid {
+        // A run keeps its processes' handles, so their exit codes survive.
+        if let Some(exit_code) = crate::runs::exit_code_of(p) {
+            return Ok(ProcessStatusResult {
+                running: exit_code.is_none(),
+                pids: if exit_code.is_none() { vec![p] } else { vec![] },
+                exit_code,
+            });
+        }
         if process_session_id(p).is_some_and(|s| s != crate::setup::current_session_id()) {
             bail!(
                 "PID {p} does not run in this session; vink only reports on processes in its own session"

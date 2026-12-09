@@ -335,7 +335,26 @@ fn dispatch(cli: Cli) -> Result<()> {
                 no_hide_rdp,
             },
         )?),
-        C::Stop { profile } => print_json(&crate::ops::stop_profile(port, &profile)?),
+        C::Stop {
+            profile,
+            run,
+            grace_ms,
+        } => match (run, profile) {
+            (Some(run_id), _) => control::send(
+                port,
+                crate::protocol::AgentRequest::Stop {
+                    run_id: Some(run_id),
+                    label: None,
+                    grace_ms,
+                },
+            ),
+            (None, Some(profile)) => print_json(&crate::ops::stop_profile(
+                port,
+                &profile,
+                std::time::Duration::from_millis(grace_ms),
+            )?),
+            (None, None) => unreachable!("clap requires --profile or --run"),
+        },
         C::Deploy {
             profile,
             force,
@@ -346,9 +365,22 @@ fn dispatch(cli: Cli) -> Result<()> {
         }
         C::Logs {
             profile,
+            run,
             tail,
             file,
-        } => print_json(&crate::ops::profile_logs(&profile, tail, file.as_deref())?),
+        } => match (run, profile) {
+            (Some(run_id), _) => control::send(
+                port,
+                crate::protocol::AgentRequest::RunOutput {
+                    run_id,
+                    tail_lines: tail,
+                },
+            ),
+            (None, Some(profile)) => {
+                print_json(&crate::ops::profile_logs(&profile, tail, file.as_deref())?)
+            }
+            (None, None) => unreachable!("clap requires --profile or --run"),
+        },
         C::Host {
             width,
             height,
