@@ -167,7 +167,31 @@ pub fn up(default_port: u16, opts: &UpOptions) -> Result<serde_json::Value> {
     if let Some(closed) = repaired {
         res["repaired"] = closed;
     }
+    // Only warn about a size someone asked for, not the 1280x720 fallback.
+    let size_requested = opts.width.is_some() || opts.height.is_some() || prof.is_some();
+    if size_requested && let Some(warning) = size_mismatch_warning(&res, width, height) {
+        res["warning"] = warning.into();
+    }
     Ok(res)
+}
+
+/// A session that is already running keeps its resolution. Says so when it
+/// differs from the one asked for.
+fn size_mismatch_warning(up: &serde_json::Value, width: i32, height: i32) -> Option<String> {
+    if up["already_running"] != true {
+        return None;
+    }
+    let agent = &up["agent"];
+    let (w, h) = (
+        agent["screen_width"].as_i64()?,
+        agent["screen_height"].as_i64()?,
+    );
+    if (w, h) == (i64::from(width), i64::from(height)) {
+        return None;
+    }
+    Some(format!(
+        "The session is already running at {w}x{h}, so {width}x{height} was not applied. Run `vink shutdown` and then `vink up` again to change it (apps running in the session are closed)."
+    ))
 }
 
 /// `vink run` / `vink_run` options.
@@ -187,7 +211,7 @@ pub fn run_profile(default_port: u16, spec: &str, opts: &RunOptions) -> Result<s
     let port = prof.effective_port(default_port);
 
     let up_result = if opts.up {
-        Some(ensure_session_up(
+        let mut res = ensure_session_up(
             port,
             prof.session.width,
             prof.session.height,
@@ -195,7 +219,12 @@ pub fn run_profile(default_port: u16, spec: &str, opts: &RunOptions) -> Result<s
             prof.session.audio,
             prof.session.clipboard,
             25_000,
-        )?)
+        )?;
+        if let Some(warning) = size_mismatch_warning(&res, prof.session.width, prof.session.height)
+        {
+            res["warning"] = warning.into();
+        }
+        Some(res)
     } else {
         None
     };
@@ -447,4 +476,23 @@ pub fn shutdown_session(port: u16, keep_session: bool) -> serde_json::Value {
         "logged_off_sessions": logged_off,
         "logoff_errors": logoff_errors,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn running_session_with_another_size_is_reported() {
+        let up = |running: bool| {
+            serde_json::json!({
+                "already_running": running,
+                "agent": { "screen_width": 1280, "screen_height": 720 },
+            })
+        };
+        let warning = size_mismatch_warning(&up(true), 1920, 1080).unwrap();
+        assert!(warning.contains("1280x720") && warning.contains("vink shutdown"));
+        assert_eq!(size_mismatch_warning(&up(true), 1280, 720), None);
+        assert_eq!(size_mismatch_warning(&up(false), 1920, 1080), None);
+    }
 }
