@@ -2,7 +2,7 @@
 members = [".", "crates/vink-shim", "crates/vink-release"]
 
 [workspace.package]
-version = "0.1.0-alpha.4"
+version = "0.1.0-alpha.5"
 license = "AGPL-3.0-or-later"
 repository = "https://github.com/nivek-sh/vink"
 
