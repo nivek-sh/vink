@@ -28,9 +28,9 @@ flowchart LR
 
 | Component | Runs in | Source | Job |
 |---|---|---|---|
-| `vink host` | Desktop session | `src/host.rs` | Hosts the Remote Desktop ActiveX control (`MsTscAx`) in a hidden window and connects it to the Child Session with `ConnectToChildSession`. Shows the tray icon and the optional preview window. Starts the agent as the session's start program. |
+| `vink host` | Desktop session | `src/host/` (`rdp.rs`: the RDP client; `window.rs`: preview window and tray) | Hosts the Remote Desktop ActiveX control (`MsTscAx`) in a hidden window and connects it to the Child Session with `ConnectToChildSession`. Shows the tray icon and the optional preview window. Starts the agent as the session's start program. |
 | `vink agent` | Child Session | `src/agent.rs`, `src/transport.rs` | Serves requests on a named pipe: launch apps, inject keyboard and mouse input, capture screenshots, list windows, run commands. Input only works inside the Child Session, so your own desktop never receives it. |
-| CLI and `vink mcp` | Desktop session | `src/main.rs`, `src/mcp.rs`, `src/ops.rs` | Turn commands and MCP tool calls into agent requests. Profiles (`src/profile.rs`) supply defaults; `[[deploy]]` steps run here, before the app starts. |
+| CLI and `vink mcp` | Desktop session | `src/cli/`, `src/mcp/` (tool registry in `tools.rs`), `src/ops.rs` | Turn commands and MCP tool calls into agent requests; logic both share (profile resolution, `up`, `run`, window targeting) lives in `ops.rs`. Profiles (`src/profile.rs`) supply defaults; `[[deploy]]` steps run here, before the app starts. |
 | `vink_shim.dll` | Inside the app | `crates/vink-shim` | Optional. Hooks `GetSystemMetrics` and `WTSQuerySessionInformation` so apps that refuse remote sessions run. Off for new profiles (`hide_rdp = false`). |
 | `vinkw.exe` | Anywhere | `src/bin/vinkw.rs` | Windowless launcher for scheduled tasks; starts the `vink.exe` next to it without a console. |
 
@@ -48,3 +48,9 @@ Requests and responses are single JSON lines, defined in `src/protocol.rs`. `v` 
 ## Security boundaries
 
 See [SECURITY.md](../SECURITY.md). In short: the pipe admits only your account, an elevated agent limits what standard clients can do, and the elevated task runs from `%ProgramFiles%\vink`.
+
+## Testing
+
+- `cargo test --workspace` runs the unit tests: the wire protocol, MCP tool schemas against their argument types, profiles, deploy steps, the named-pipe transport and the agent's exec/launch policy. None of them need a Child Session.
+- `tests/e2e.rs` drives Notepad in a real Child Session. It runs only with `VINK_E2E=1` (add `VINK_E2E_SHUTDOWN=1` to log the session off afterwards).
+- CI also measures coverage with `cargo llvm-cov` and keeps the lcov report as a build artifact.
