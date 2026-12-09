@@ -289,7 +289,12 @@ fn check_autostart() -> Vec<Check> {
                         elevated_version.unwrap_or_else(|| "an unknown version".into())
                     ),
                 )
-                .fix("vink autostart install --elevated   # from an administrator PowerShell"),
+                .fix(format!(
+                    "{}   # from an administrator PowerShell, then `vink shutdown` and `vink up`",
+                    crate::autostart::current_elevated_settings()
+                        .map(|s| s.command())
+                        .unwrap_or_else(|| "vink autostart install --elevated".into())
+                )),
             );
         } else {
             checks.push(Check::new(

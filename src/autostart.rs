@@ -299,6 +299,136 @@ fn remove_legacy_launcher() {
     }
 }
 
+/// An app the elevated agent may launch, as the reinstall command names it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AllowedEntry {
+    /// The executable, without the `\\?\` prefix.
+    pub path: String,
+    /// A profile that launches it, if there is one.
+    pub profile: Option<String>,
+    /// The executable changed (or is gone) since an administrator allowed it.
+    pub changed: bool,
+}
+
+/// What `vink autostart install --elevated` needs to register the elevated
+/// agent again without losing anything: the instance, the flags in the task,
+/// and the apps it may launch.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ElevatedSettings {
+    pub port: u16,
+    pub allow_exec: bool,
+    pub admin_clients_only: bool,
+    pub apps: Vec<AllowedEntry>,
+}
+
+impl ElevatedSettings {
+    /// The command to run from an administrator PowerShell.
+    pub fn command(&self) -> String {
+        let mut cmd = String::from("vink autostart install --elevated");
+        if self.port != crate::protocol::DEFAULT_PORT {
+            cmd.push_str(&format!(" --port {}", self.port));
+        }
+        for app in &self.apps {
+            match &app.profile {
+                Some(name) => cmd.push_str(&format!(" --allow-profile {name}")),
+                None => cmd.push_str(&format!(" --allow-app \"{}\"", app.path)),
+            }
+        }
+        if self.allow_exec {
+            cmd.push_str(" --allow-exec");
+        }
+        if self.admin_clients_only {
+            cmd.push_str(" --admin-clients-only");
+        }
+        cmd
+    }
+
+    /// Apps that changed since they were allowed, for a warning.
+    pub fn changed_apps(&self) -> Vec<String> {
+        self.apps
+            .iter()
+            .filter(|a| a.changed)
+            .map(|a| match &a.profile {
+                Some(name) => format!("{name} ({})", a.path),
+                None => a.path.clone(),
+            })
+            .collect()
+    }
+}
+
+fn task_port(xml: &str) -> Option<u16> {
+    let rest = &xml[xml.find("--port ")? + "--port ".len()..];
+    let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+    digits.parse().ok()
+}
+
+fn display_path(path: &str) -> String {
+    path.strip_prefix(r"\\?\").unwrap_or(path).to_string()
+}
+
+/// Reads the current elevated setup from the Scheduled Task and the allow
+/// list, naming each allowed app by the profile that launches it.
+pub fn current_elevated_settings() -> Option<ElevatedSettings> {
+    let xml = query_elevated_task_xml()?;
+    let profiles: Vec<(String, String)> = crate::profile::list_profiles()
+        .into_iter()
+        .filter_map(|p| {
+            let exe = fs::canonicalize(&p.launch_exe).ok()?;
+            Some((p.name, exe.display().to_string()))
+        })
+        .collect();
+    let apps = crate::policy::load_allowlist()
+        .apps
+        .into_iter()
+        .map(|app| {
+            let profile = profiles
+                .iter()
+                .find(|(_, exe)| exe.eq_ignore_ascii_case(&app.path))
+                .map(|(name, _)| name.clone());
+            let changed = crate::update::sha256_hex(Path::new(&app.path))
+                .map(|h| !h.eq_ignore_ascii_case(&app.sha256))
+                .unwrap_or(true);
+            AllowedEntry {
+                path: display_path(&app.path),
+                profile,
+                changed,
+            }
+        })
+        .collect();
+    Some(ElevatedSettings {
+        port: task_port(&xml).unwrap_or(crate::protocol::DEFAULT_PORT),
+        allow_exec: xml.contains("--allow-exec"),
+        admin_clients_only: xml.contains("--admin-clients-only"),
+        apps,
+    })
+}
+
+/// Tells the user how to bring the elevated agent up to date: the exact
+/// command, how to restart the session afterwards, and which allowed apps
+/// changed since they were allowed.
+pub fn elevated_update_hint() -> String {
+    let dir = elevated_install_dir();
+    let Some(settings) = current_elevated_settings() else {
+        return format!(
+            "The elevated agent in {} still runs the previous version. Run `vink autostart install --elevated` from an administrator PowerShell to update it.",
+            dir.display()
+        );
+    };
+    let mut hint = format!(
+        "The elevated agent in {} still runs the previous version. To update it and keep its settings, run this from an administrator PowerShell:\n    {}\nThen restart the session with `vink shutdown` and `vink up`.",
+        dir.display(),
+        settings.command()
+    );
+    let changed = settings.changed_apps();
+    if !changed.is_empty() {
+        hint.push_str(&format!(
+            "\nChanged since an administrator allowed them: {}. The command allows their current version.",
+            changed.join(", ")
+        ));
+    }
+    hint
+}
+
 /// Refreshes the protected copy after an update, when this process may write it.
 /// Returns a hint for the user when the copy is outdated and cannot be refreshed.
 pub fn refresh_elevated_copy() -> Option<String> {
@@ -314,10 +444,7 @@ pub fn refresh_elevated_copy() -> Option<String> {
     if is_current_process_elevated() && copy_to_elevated_dir(&src_dir, &dest_dir).is_ok() {
         return None;
     }
-    Some(format!(
-        "The elevated agent in {} still runs the previous version. Run `vink autostart install --elevated` from an administrator PowerShell to update it.",
-        dest_dir.display()
-    ))
+    Some(elevated_update_hint())
 }
 
 #[derive(Debug, Clone, Default)]
@@ -406,6 +533,7 @@ pub fn handle_autostart(action: AutostartAction, opts: AutostartOptions, port: u
                     "elevated_allow_exec": task_installed && elevated_task_has_arg("--allow-exec"),
                     "elevated_admin_clients_only": task_installed && elevated_task_has_arg("--admin-clients-only"),
                     "elevated_allowed_apps": crate::policy::load_allowlist().apps,
+                    "elevated_reinstall_command": task_installed.then(|| current_elevated_settings().map(|s| s.command())).flatten(),
                     "startup_vbs_installed": vbs_path.exists(),
                     "startup_vbs_path": vbs_path.display().to_string(),
                 })
@@ -432,6 +560,55 @@ mod tests {
         ));
         assert!(!xml.contains("wscript"));
         assert!(xml.contains("<UserId>PC\\alice</UserId>"));
+    }
+
+    #[test]
+    fn reinstall_command_keeps_every_setting() {
+        let settings = ElevatedSettings {
+            port: 47292,
+            allow_exec: true,
+            admin_clients_only: false,
+            apps: vec![
+                AllowedEntry {
+                    path: r"C:\Games\FL\FL 2027 start.exe".into(),
+                    profile: Some("fl27".into()),
+                    changed: false,
+                },
+                AllowedEntry {
+                    path: r"C:\Tools\tool.exe".into(),
+                    profile: None,
+                    changed: true,
+                },
+            ],
+        };
+        assert_eq!(
+            settings.command(),
+            r#"vink autostart install --elevated --port 47292 --allow-profile fl27 --allow-app "C:\Tools\tool.exe" --allow-exec"#
+        );
+        assert_eq!(
+            settings.changed_apps(),
+            vec![r"C:\Tools\tool.exe".to_string()]
+        );
+    }
+
+    #[test]
+    fn reinstall_command_is_short_for_the_defaults() {
+        let settings = ElevatedSettings {
+            port: crate::protocol::DEFAULT_PORT,
+            ..Default::default()
+        };
+        assert_eq!(settings.command(), "vink autostart install --elevated");
+    }
+
+    #[test]
+    fn reads_the_port_and_strips_the_long_path_prefix() {
+        let xml = task_xml(
+            r"PC\alice",
+            Path::new(r"C:\Program Files\vink\vinkw.exe"),
+            &elevated_agent_args(47300, &AutostartOptions::default()),
+        );
+        assert_eq!(task_port(&xml), Some(47300));
+        assert_eq!(display_path(r"\\?\C:\Games\a.exe"), r"C:\Games\a.exe");
     }
 
     #[test]
