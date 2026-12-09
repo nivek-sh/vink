@@ -107,7 +107,7 @@ pub enum Commands {
         /// Stop existing profile processes before launching
         #[arg(long)]
         restart: bool,
-        /// Override profile hide_rdp setting and disable vink_shim.dll
+        /// Do not inject vink_shim.dll even if the profile sets hide_rdp = true
         #[arg(long)]
         no_hide_rdp: bool,
     },
@@ -254,8 +254,11 @@ pub enum Commands {
         /// Set __COMPAT_LAYER=RunAsInvoker to bypass unnecessary UAC manifests
         #[arg(long)]
         run_as_invoker: bool,
-        /// Disable the default SM_REMOTESESSION shim (vink_shim.dll) if an app has compatibility issues
+        /// Inject vink_shim.dll so the app does not detect the remote session (SM_REMOTESESSION). Use only for apps that refuse to run otherwise
         #[arg(long)]
+        hide_rdp: bool,
+        /// No longer needed: the shim is off unless you pass --hide-rdp
+        #[arg(long, hide = true, conflicts_with = "hide_rdp")]
         no_hide_rdp: bool,
     },
 

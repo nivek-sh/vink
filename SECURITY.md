@@ -21,7 +21,7 @@ Report vulnerabilities privately through [GitHub security advisories](https://gi
 - **Processes running as you.** Any process in your account can open the agent pipe and launch apps, send input, read screenshots, or run `exec` (on a non-elevated agent). This matches what such a process could already do on your desktop.
 - **Elevated apps you allow.** An allowed app runs elevated. If it lives in a folder you can write to, a process running as you can plant DLLs or files the app loads. The SHA-256 pin covers only the executable itself.
 - **Input into elevated windows.** An elevated agent sends keyboard and mouse input for standard clients. If an elevated app can open a shell or a file dialog, that input can reach it.
-- **The shim.** `vink_shim.dll` is injected into launched apps (unless a profile sets `hide_rdp = false`) and hides that the session is remote. Anti-cheat systems and some antivirus products treat this as tampering. Do not use it with online games or software whose terms forbid it.
+- **The shim.** `vink_shim.dll` is injected only when you ask for it (`hide_rdp = true` in a profile, `vink launch --hide-rdp`, or `hide_rdp` in the `vink_launch` MCP tool). It hides that the session is remote. Anti-cheat systems and some antivirus products treat this as tampering. Do not use it with online games or software whose terms forbid it.
 - **Other accounts with administrator rights**, and anyone with physical access to an unlocked machine.
 
 ## Hardening checklist
