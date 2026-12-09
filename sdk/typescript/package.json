@@ -2,11 +2,11 @@
   "name": "@vink/sdk",
   "version": "0.1.0",
   "description": "Drive Windows apps in an isolated Child Session through vink",
-  "license": "UNLICENSED",
+  "license": "MIT",
   "type": "module",
   "main": "dist/index.js",
   "types": "dist/index.d.ts",
-  "files": ["dist"],
+  "files": ["dist", "LICENSE"],
   "engines": { "node": ">=18" },
   "os": ["win32"],
   "scripts": {

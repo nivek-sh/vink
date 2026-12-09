@@ -14,7 +14,7 @@
 param(
     [Parameter(Mandatory)][string]$Tag,
     [string]$Repo = 'nivek-sh/vink',
-    [string]$License = 'Proprietary'
+    [string]$License = 'AGPL-3.0-or-later'
 )
 
 $ErrorActionPreference = 'Stop'
