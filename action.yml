@@ -1,0 +1,59 @@
+name: vink test
+description: Run vink scenario files against a Windows Child Session and publish JUnit results.
+author: nivek-sh
+branding:
+  icon: monitor
+  color: blue
+
+# Child Sessions need Windows 11 Pro, Enterprise or Education with
+# `vink setup` done once, so this action runs on self-hosted runners. GitHub's
+# hosted Windows Server runners cannot host Child Sessions.
+
+inputs:
+  scenarios:
+    description: Scenario files or folders, separated by spaces.
+    required: true
+  junit:
+    description: Path of the JUnit XML report.
+    default: vink-junit.xml
+  artifacts:
+    description: Folder for failure frames, screenshots and diff images.
+    default: vink-artifacts
+  update-baselines:
+    description: Write new baselines instead of comparing.
+    default: "false"
+  version:
+    description: vink release to install (for example v0.1.0-alpha.4). Empty uses the vink already on PATH.
+    default: ""
+
+outputs:
+  junit:
+    description: Path of the JUnit XML report.
+    value: ${{ inputs.junit }}
+
+runs:
+  using: composite
+  steps:
+    - name: Install vink
+      if: inputs.version != ''
+      shell: pwsh
+      env:
+        VINK_VERSION: ${{ inputs.version }}
+      run: |
+        $script = Invoke-RestMethod "https://raw.githubusercontent.com/nivek-sh/vink/$env:VINK_VERSION/install.ps1"
+        & ([scriptblock]::Create($script)) -Version $env:VINK_VERSION
+        "$env:LOCALAPPDATA\Programs\vink" | Out-File -Append -Encoding utf8 $env:GITHUB_PATH
+
+    - name: Run scenarios
+      shell: pwsh
+      env:
+        VINK_SCENARIOS: ${{ inputs.scenarios }}
+        VINK_JUNIT: ${{ inputs.junit }}
+        VINK_ARTIFACTS: ${{ inputs.artifacts }}
+        VINK_UPDATE: ${{ inputs.update-baselines }}
+      run: |
+        $vinkArgs = @('test') + ($env:VINK_SCENARIOS -split '\s+' | Where-Object { $_ }) +
+          @('--junit', $env:VINK_JUNIT, '--artifacts', $env:VINK_ARTIFACTS)
+        if ($env:VINK_UPDATE -eq 'true') { $vinkArgs += '--update-baselines' }
+        vink @vinkArgs
+        exit $LASTEXITCODE

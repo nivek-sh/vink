@@ -1,0 +1,47 @@
+# Smoke test with the bundled notepad profile:
+#   vink test examples/scenarios --junit vink-junit.xml
+name = "Notepad smoke test"
+
+[target]
+profile = "notepad"
+client_area = true
+
+[options]
+# Keep the last 10 frames (one every 500 ms) and save them if a step fails.
+frames_on_failure = 10
+frame_interval_ms = 500
+
+[[steps]]
+do = "run"
+restart = true
+
+[[steps]]
+do = "wait_window"
+timeout_ms = 15000
+
+[[steps]]
+label = "type a line"
+do = "type"
+text = "hello from vink"
+
+[[steps]]
+label = "OCR sees the text"
+do = "expect_text"
+text = "hello from vink"
+timeout_ms = 5000
+
+[[steps]]
+do = "expect_process"
+running = true
+
+# Visual check: the first run (or --update-baselines) writes the baseline.
+# Masks hide regions that change between runs, as x,y,width,height.
+# [[steps]]
+# do = "expect_screenshot"
+# baseline = "baselines/notepad.png"
+# max_ratio = 0.005
+# masks = ["0,0,200,30"]
+
+[[steps]]
+do = "kill"
+process = "notepad.exe"

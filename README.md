@@ -173,6 +173,25 @@ To save image tokens, call `vink_screenshot` with `diff: true`: after the first 
 
 For standard Windows apps, `vink_ui_tree` lists the window's controls through UI Automation (name, type, click point) and `vink_ui_act` invokes a button, toggles a check box, selects an item, focuses a control or sets a text box by name, without coordinates. The CLI equivalents are `vink ui-tree` and `vink ui-act`. Apps that draw their own UI, such as games and many launchers, expose no controls; use OCR for those.
 
+## Automated tests
+
+`vink test` runs scenario files: a TOML file with a target and a list of steps. Steps can run a profile, launch an app, wait for a window, send keys, type, click, act on a control by name (`ui`), run a command, check that OCR finds a text (`expect_text`), compare the window with a baseline image (`expect_screenshot`, with masks and a tolerance), or replay a recording. See [examples/scenarios/notepad.toml](examples/scenarios/notepad.toml).
+
+```powershell
+vink test examples/scenarios --junit vink-junit.xml
+```
+
+`vink test` exits with 1 when a scenario fails, writes JUnit XML with `--junit`, and saves the last frames before the failure plus a final screenshot under `--artifacts` (default `vink-artifacts`). The first run of an `expect_screenshot` step, or a run with `--update-baselines`, writes the baseline.
+
+For CI, the repository is also a GitHub Action. Child Sessions need Windows 11 Pro, Enterprise or Education, so use a self-hosted runner where `vink doctor` passes:
+
+```yaml
+- uses: nivek-sh/vink@v0.1.0-alpha.4
+  with:
+    scenarios: tests/vink
+    version: v0.1.0-alpha.4
+```
+
 ## Record and replay
 
 `vink record start session.jsonl` records every request that changes the session (launches, input, UI Automation actions, commands), whether it comes from the CLI or an MCP client, with its timing. `vink record stop` ends the recording, and `vink replay session.jsonl` sends the same requests again (`--speed 2` plays twice as fast, `--speed 0` without pauses). Status queries and screenshots are not recorded.
