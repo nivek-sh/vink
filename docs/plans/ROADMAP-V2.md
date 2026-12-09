@@ -114,6 +114,7 @@ Todo lo demás se apoya aquí. Hacerlo antes evita seguir construyendo sobre la 
   - Cada frame lleva **procedencia**: `frame_id`, origen, escala, HWND, timestamp QPC, generación de ventana.
   - Sustituir la heurística `non_black_ratio` (falla con escenas oscuras).
   - **Migrar** diff, observe y vídeo en bucle del plan v1 a este motor.
+  - **Avance (2026-12-09, `8c6dcc3`):** motor WGC persistente por ventana o monitor (`src/wgc.rs`), primero en `auto` con PrintWindow → GDI → DXGI de respaldo; PNG `Fast` en RGB y reescalado en punto fijo. Captura de ventana 18–21 ms p50 (antes 165–219). Pendiente: procedencia y `frame_id`, `DirtyRects`, JPEG/WebP, sustituir `non_black_ratio`, migrar diff y observe, y **probar WGC con el agente elevado** (con él DXGI sale negro; con el estándar, no).
 - [ ] **2.5 Contrato de coordenadas y precondiciones.**
   - Las acciones aceptan `frame_id`; el agente deshace recorte y escala.
   - Antes de inyectar input se comprueba: misma sesión, PID, HWND, geometría, primer plano y `WindowFromPoint`. Si algo cambió, se devuelve `stale_frame` y se pide nueva observación.

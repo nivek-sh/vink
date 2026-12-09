@@ -119,3 +119,31 @@ Comprobado en vivo contra el agente elevado nuevo:
 - Un Bloc de notas abierto en el escritorio principal no aparece en `process_status`, `kill` lo rechaza y `vink stop --profile notepad` solo cierra el de la Child Session.
 - `vink key` a un proceso sin ventana devuelve error y no envía teclas.
 - `--run-as-invoker` lanza con el bloque de entorno propio.
+
+## E2.4, primer paso: Windows.Graphics.Capture (2026-12-09)
+
+El motor WGC persistente (`src/wgc.rs`) mantiene una sesión de captura viva por ventana o monitor. Copia en la GPU cada frame nuevo y entrega el último cuando se le pide; `auto` lo usa primero.
+
+Dos cambios más en la misma ronda:
+- **PNG:** compresión `Fast` en RGB. Codificar el escritorio pasa de 29 a 4,6 ms.
+- **Reescalado:** bilinear en punto fijo. Reducir de 1280 a 1024 px pasa de 12 a 2,4 ms.
+
+Medido con el agente **estándar** de desarrollo. Datos en [`raw/2026-12-09-e2-wgc.json`](raw/2026-12-09-e2-wgc.json).
+
+| Medida (p50 / p95 ms) | E0 | E2.4 |
+|---|---|---|
+| Escritorio, `auto`, 1024 px | 250 / 282 | **51 / 60** (`wgc`) |
+| Escritorio, `diff` sin cambios | 217 / 222 | **24 / 28** |
+| Notepad, ventana, 1024 px | 165 / 188 | **20 / 25** (`wgc`) |
+| Notepad, tecla → frame cambiado | 268 / 284 | **106 / 124** |
+| dx11, ventana nativa | 219 / 252 | **18 / 25** (`wgc`) |
+| dx11, ventana, 1024 px | 218 / 252 | **21 / 27** |
+| dx11, `diff` animando | 218 / 246 | **17 / 20** |
+
+En p95, la captura de ventanas es 8–10× más rápida. El escritorio se queda en 51 ms porque ahí lo que pesa es el PNG de una foto: ~490 KB a 1024 px, que viajan en base64. Los clics no cambian: 0 % de fallos con `coord_space: "image"` y 8 de 8 exactos.
+
+Hallazgos:
+- **DXGI sale negro solo con el agente elevado.** Con el agente estándar da imagen: 0,8 de píxeles no negros en el escritorio y 1,0 en dx11. Con el elevado daba 0, tanto a 30 como a 60 FPS. Falta comprobar que WGC funciona con el agente elevado.
+- WGC no dibuja el borde amarillo de captura (`IsBorderRequired = false`), y su recorte del área cliente coincide con el de PrintWindow.
+- La primera captura de cada ventana cuesta ~200–290 ms: dispositivo, sesión y primer frame. Las siguientes, 10–20 ms. Las sesiones sin uso se cierran a los 60 s.
+- `vink_type` con `observe` sigue en ~540 ms por la espera fija. Eso es trabajo de E3.1 (`wait_visual`).
