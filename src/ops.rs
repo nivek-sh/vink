@@ -1,8 +1,14 @@
 use std::os::windows::process::CommandExt;
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
+use windows::Win32::Foundation::{
+    GetHandleInformation, HANDLE, HANDLE_FLAG_INHERIT, HANDLE_FLAGS, SetHandleInformation,
+};
+use windows::Win32::System::Console::{
+    GetStdHandle, STD_ERROR_HANDLE, STD_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
+};
 
 use crate::agent::{send_request, send_request_with_timeout};
 use crate::host::{find_running_host_hwnd, stop_running_host};
@@ -12,6 +18,37 @@ use crate::setup::{find_user_child_sessions, logoff_child_session_safe};
 
 const DETACHED_PROCESS_FLAG: u32 = 0x0000_0008;
 const CREATE_NEW_PROCESS_GROUP_FLAG: u32 = 0x0000_0200;
+
+/// Spawns a process that outlives this one without handing it our standard
+/// handles. Rust creates every child with handle inheritance on, so a detached
+/// host would otherwise keep the caller's stdout pipe open, and anything
+/// reading vink's output (`vink up | tee`, CI, the SDKs) would wait until the
+/// host exits. The flags are restored afterwards.
+fn spawn_detached(cmd: &mut Command) -> std::io::Result<Child> {
+    let std_ids: [STD_HANDLE; 3] = [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE];
+    let mut restore: Vec<HANDLE> = Vec::new();
+    for id in std_ids {
+        let Ok(handle) = (unsafe { GetStdHandle(id) }) else {
+            continue;
+        };
+        if handle.is_invalid() || restore.contains(&handle) {
+            continue;
+        }
+        let mut flags = 0u32;
+        if unsafe { GetHandleInformation(handle, &mut flags) }.is_ok()
+            && flags & HANDLE_FLAG_INHERIT.0 != 0
+            && unsafe { SetHandleInformation(handle, HANDLE_FLAG_INHERIT.0, HANDLE_FLAGS(0)) }
+                .is_ok()
+        {
+            restore.push(handle);
+        }
+    }
+    let child = cmd.spawn();
+    for handle in restore {
+        let _ = unsafe { SetHandleInformation(handle, HANDLE_FLAG_INHERIT.0, HANDLE_FLAG_INHERIT) };
+    }
+    child
+}
 
 pub fn load_optional_profile(spec: Option<&str>) -> Result<Option<Profile>> {
     match spec {
@@ -267,9 +304,8 @@ pub fn ensure_session_up(
             .stderr(Stdio::null())
             .creation_flags(DETACHED_PROCESS_FLAG | CREATE_NEW_PROCESS_GROUP_FLAG);
 
-        let child = cmd
-            .spawn()
-            .context("Failed to spawn detached `vink host` process")?;
+        let child =
+            spawn_detached(&mut cmd).context("Failed to spawn detached `vink host` process")?;
         host_pid = Some(child.id());
         host_spawned = true;
     }
