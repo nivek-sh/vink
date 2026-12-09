@@ -7,6 +7,7 @@ from vink_sdk import Vink
 
 with Vink() as vink:                      # `vink` on PATH, or Vink(exe=r"C:\...\vink.exe")
     vink.run("notepad", restart=True)
+    vink.key(["Ctrl+N"], process="notepad.exe")   # a new tab: Notepad reopens your last session
     vink.type("hello from vink", process="notepad.exe")
     found = vink.ocr(process="notepad.exe", client_area=True, find="hello").data
     shot = vink.screenshot(process="notepad.exe", diff=True)

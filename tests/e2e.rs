@@ -74,6 +74,9 @@ fn notepad_round_trip() {
         "--timeout-ms",
         "20000",
     ]);
+    // Windows 11 Notepad reopens the tabs of its last session. Type into a
+    // new tab so the test never touches the user's documents.
+    vink(&["key", "Ctrl+N", "--process", "notepad.exe"]);
     vink(&["type", "vink e2e", "--process", "notepad.exe"]);
 
     let frame = std::env::temp_dir().join("vink-e2e-frame.png");
@@ -92,6 +95,8 @@ fn notepad_round_trip() {
     let status = vink(&["process-status", "--process", "notepad.exe"]);
     assert_eq!(status["running"], true, "{status}");
 
+    // Empty the new tab so Notepad does not restore it next time.
+    vink(&["key", "Ctrl+A", "Delete", "--process", "notepad.exe"]);
     vink(&["kill", "--process", "notepad.exe"]);
     vink(&[
         "wait-window",
