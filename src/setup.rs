@@ -215,7 +215,7 @@ pub fn enumerate_gpu_adapters() -> Vec<String> {
     adapters
 }
 
-fn read_hklm_dword(subkey: PCWSTR, value_name: PCWSTR) -> Option<u32> {
+pub(crate) fn read_hklm_dword(subkey: PCWSTR, value_name: PCWSTR) -> Option<u32> {
     unsafe {
         let mut hkey = HKEY::default();
         if RegOpenKeyExW(HKEY_LOCAL_MACHINE, subkey, Some(0), KEY_READ, &mut hkey) != ERROR_SUCCESS
@@ -311,4 +311,74 @@ pub fn run_setup(frame_interval_ms: Option<u32>) -> Result<SystemStatus> {
     }
 
     Ok(query_system_status())
+}
+
+/// Reads a REG_SZ value from HKLM.
+pub(crate) fn read_hklm_string(subkey: PCWSTR, value_name: PCWSTR) -> Option<String> {
+    use windows::Win32::System::Registry::{RRF_RT_REG_SZ, RegGetValueW};
+    let mut buf = vec![0u16; 512];
+    let mut size = (buf.len() * 2) as u32;
+    let res = unsafe {
+        RegGetValueW(
+            HKEY_LOCAL_MACHINE,
+            subkey,
+            value_name,
+            RRF_RT_REG_SZ,
+            None,
+            Some(buf.as_mut_ptr().cast()),
+            Some(&mut size),
+        )
+    };
+    if res != ERROR_SUCCESS {
+        return None;
+    }
+    let len = (size as usize / 2).saturating_sub(1).min(buf.len());
+    Some(String::from_utf16_lossy(&buf[..len]))
+}
+
+/// True when the HKLM key exists.
+pub(crate) fn hklm_key_exists(subkey: PCWSTR) -> bool {
+    unsafe {
+        let mut hkey = HKEY::default();
+        if RegOpenKeyExW(HKEY_LOCAL_MACHINE, subkey, Some(0), KEY_READ, &mut hkey) == ERROR_SUCCESS
+        {
+            let _ = RegCloseKey(hkey);
+            true
+        } else {
+            false
+        }
+    }
+}
+
+/// True when Windows reports a restart is pending (servicing, Windows Update,
+/// or queued file renames).
+pub fn reboot_pending() -> bool {
+    hklm_key_exists(w!(
+        r"SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\RebootPending"
+    )) || hklm_key_exists(w!(
+        r"SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate\Auto Update\RebootRequired"
+    ))
+}
+
+pub fn rdp_gpu_policies() -> (Option<u32>, Option<u32>) {
+    (
+        read_hklm_dword(TS_POLICY_SUBKEY, w!("bEnumerateHWBeforeSW")),
+        read_hklm_dword(TS_POLICY_SUBKEY, w!("fEnableWddmDriver")),
+    )
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct WindowsVersion {
+    pub product_name: Option<String>,
+    pub edition_id: Option<String>,
+    pub build: Option<u32>,
+}
+
+pub fn windows_version() -> WindowsVersion {
+    let key = w!(r"SOFTWARE\Microsoft\Windows NT\CurrentVersion");
+    WindowsVersion {
+        product_name: read_hklm_string(key, w!("ProductName")),
+        edition_id: read_hklm_string(key, w!("EditionID")),
+        build: read_hklm_string(key, w!("CurrentBuildNumber")).and_then(|b| b.trim().parse().ok()),
+    }
 }
