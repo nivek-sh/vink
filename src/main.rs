@@ -19,6 +19,7 @@ mod profile;
 mod protocol;
 mod recorder;
 mod scaffold;
+mod scenario;
 mod setup;
 mod supervise;
 mod transport;

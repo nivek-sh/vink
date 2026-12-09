@@ -81,6 +81,43 @@ fn dispatch(cli: Cli) -> Result<()> {
     use Commands as C;
     match cli.command {
         C::Metrics { action } => metrics(action),
+        C::Test {
+            paths,
+            junit,
+            artifacts,
+            update_baselines,
+        } => {
+            let opts = crate::scenario::TestOptions {
+                port,
+                update_baselines,
+                artifacts,
+            };
+            let mut reports = Vec::new();
+            for file in crate::scenario::collect(&paths)? {
+                let report = crate::scenario::run_file(&file, &opts)?;
+                eprintln!(
+                    "[{}] {} ({} ms)",
+                    if report.passed { "PASS" } else { "FAIL" },
+                    report.name,
+                    report.duration_ms
+                );
+                reports.push(report);
+            }
+            if let Some(path) = junit {
+                std::fs::write(&path, crate::scenario::junit(&reports))?;
+            }
+            let failed = reports.iter().filter(|r| !r.passed).count();
+            print_json(&serde_json::json!({
+                "passed": failed == 0,
+                "scenarios": reports.len(),
+                "failed": failed,
+                "reports": reports,
+            }))?;
+            if failed > 0 {
+                std::process::exit(1);
+            }
+            Ok(())
+        }
         C::Record { action } => print_json(&match action {
             RecordCommand::Start { file, force } => crate::recorder::start(&file, force)?,
             RecordCommand::Stop => crate::recorder::stop()?,

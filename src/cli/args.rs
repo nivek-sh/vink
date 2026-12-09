@@ -318,6 +318,22 @@ pub enum Commands {
         to_port: Option<u16>,
     },
 
+    /// Run scenario files (TOML) against the Child Session; exits with 1 if any fails
+    Test {
+        /// Scenario files or folders of *.toml scenarios
+        #[arg(required = true)]
+        paths: Vec<std::path::PathBuf>,
+        /// Write a JUnit XML report here
+        #[arg(long)]
+        junit: Option<std::path::PathBuf>,
+        /// Folder for failure frames, screenshots and diff images
+        #[arg(long, default_value = "vink-artifacts")]
+        artifacts: std::path::PathBuf,
+        /// Replace baselines with the current screen instead of comparing
+        #[arg(long)]
+        update_baselines: bool,
+    },
+
     /// Compare two PNG screenshots pixel by pixel; exits with code 1 when more than --max-ratio of the pixels changed
     Diff {
         /// Expected (baseline) image
