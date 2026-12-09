@@ -228,6 +228,7 @@ pub fn run_profile(default_port: u16, spec: &str, opts: &RunOptions) -> Result<s
     } else {
         None
     };
+    check_elevation(port, &prof)?;
 
     let stopped = if opts.restart {
         let s = stop_profile_runs(port, &prof, Duration::ZERO);
@@ -269,6 +270,38 @@ pub fn run_profile(default_port: u16, spec: &str, opts: &RunOptions) -> Result<s
         "deploy": deploy_report,
         "launch": launch,
     }))
+}
+
+/// Fails before anything changes, with the fix, when the agent cannot launch
+/// this profile: it needs the elevated agent, or the elevated agent does not
+/// allow it as it is now.
+fn check_elevation(port: u16, prof: &Profile) -> Result<()> {
+    let Ok(AgentResponse::Ok { data: status }) = send_request(port, &AgentRequest::Status) else {
+        // The launch reports a missing agent.
+        return Ok(());
+    };
+    let name = &prof.app.name;
+    if prof.app.elevated && status["elevated"].as_bool() == Some(false) {
+        bail!(
+            "Profile {name} needs the elevated agent (elevated = true), but the agent in the session runs without administrator rights. Install the elevated agent with `vink autostart install --elevated` and allow the profile with `vink allow add {name}` (both ask for administrator approval), then restart the session with `vink shutdown` and `vink up`."
+        );
+    }
+    if status["launch_restricted"].as_bool() == Some(true)
+        && let Err(e) = crate::policy::check_launch_allowed(
+            std::path::Path::new(&prof.app.launch_exe),
+            &prof.app.args,
+            prof.app.working_dir.as_deref(),
+        )
+    {
+        let reason = e
+            .downcast_ref::<crate::policy::Denied>()
+            .map(|d| d.reason())
+            .unwrap_or_else(|| format!("{e:#}"));
+        bail!(
+            "{reason} Allow profile {name} as it is now with `vink allow add {name}` (Windows asks for administrator approval)."
+        );
+    }
+    Ok(())
 }
 
 /// Stop every process a profile lists.

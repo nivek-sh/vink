@@ -1,4 +1,5 @@
 mod agent;
+mod allow;
 mod auth;
 mod autostart;
 mod base64;

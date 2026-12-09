@@ -34,18 +34,22 @@ Microsoft documents the APIs and graphics support vink uses. [Windows Child Sess
 
 3. Restart Windows if this was the first setup, so Child Sessions use your GPU. Run `vink doctor` at any time to check the installation; it prints the command that fixes each problem.
 
-4. For apps that require administrator privileges, including some FL27 installations, use `vink init --elevated --allow-profile fl27`, or register the agent again with `vink autostart install --elevated` (Windows asks for administrator approval). This copies vink to `%ProgramFiles%\vink`, which only administrators can change, and registers a Scheduled Task that starts the agent from there. Run the same command again after `vink update` so the elevated copy matches your version.
+4. Some apps ask for administrator rights. Many launchers ask without needing them: try `run_as_invoker = true` in the profile (or `vink launch --run-as-invoker`) first, which starts them without elevation.
 
-   Because standard processes can reach an elevated agent, it only launches apps an administrator allowed, and refuses `exec`:
+   An app that really needs administrator rights needs the elevated agent, and everything that agent launches runs elevated, including the processes the app starts. Install it with `vink init --elevated`, or with `vink autostart install --elevated` when vink is already set up (Windows asks for administrator approval). This copies vink to `%ProgramFiles%\vink`, which only administrators can change, and registers a Scheduled Task that starts the agent from there. Run the same command again after `vink update` so the elevated copy matches your version.
+
+   Any process running as you can reach the elevated agent, so it only launches the apps you allow, and refuses `exec`. The allow list sits in `%ProgramFiles%\vink`, so changing it asks for administrator approval; the agent reads it at every launch, so no restart is needed:
 
    ```powershell
-   vink autostart install --elevated --allow-profile fl27                  # allow a profile's launch_exe
-   vink autostart install --elevated --allow-app "C:\Games\FL27\start.exe" # or an executable
-   vink autostart install --elevated --allow-exec                          # also allow `exec` (runs as administrator)
-   vink autostart install --elevated --admin-clients-only                  # no limits, but only elevated clients may connect
+   vink allow add fl27                           # a profile: its launch_exe, args and working_dir
+   vink allow add "C:\Tools\tool.exe"            # an executable, without arguments
+   vink allow list                               # what is allowed, and what changed since
+   vink allow remove fl27
    ```
 
-   vink records each allowed app's SHA-256 and refuses to launch it after it changes; allow it again after you update the app. `vink autostart status` lists the allowed apps.
+   vink records each allowed app's SHA-256 and refuses to launch it after it changes; run `vink allow add` again after you update the app. Mark such profiles with `elevated = true`: `vink run` then says what is missing before it launches, and `vink doctor` checks them.
+
+   Two options change what the elevated agent accepts: `vink autostart install --elevated --allow-exec` also allows `exec` (commands run as administrator), and `--admin-clients-only` lifts the limits but only lets elevated clients connect.
 
 The agent listens on a named pipe, `\\.\pipe\vink\<your SID>\<port>`, that only your Windows account can open; other accounts and low-integrity processes such as browser sandboxes are rejected, and clients refuse a pipe served by another account. Any process running as you can still send requests, and commands run through `exec` inherit the agent's privileges. Use elevated autostart only on a trusted machine when a test app requires it.
 

@@ -16,8 +16,6 @@ use crate::setup::{
 pub struct InitOptions {
     /// Register the elevated agent instead of the standard one.
     pub elevated: bool,
-    pub allow_profiles: Vec<String>,
-    pub allow_apps: Vec<String>,
     /// Skip saving credentials.
     pub no_auth: bool,
     /// DWMFRAMEINTERVAL to set; see `setup::init_frame_interval`.
@@ -34,14 +32,6 @@ fn admin_args(port: u16, opts: &InitOptions) -> Vec<String> {
     ];
     if opts.elevated {
         args.push("--elevated".into());
-    }
-    for p in &opts.allow_profiles {
-        args.push("--allow-profile".into());
-        args.push(p.clone());
-    }
-    for a in &opts.allow_apps {
-        args.push("--allow-app".into());
-        args.push(a.clone());
     }
     if let Some(ms) = opts.frame_interval_ms {
         args.push("--frame-interval-ms".into());
@@ -68,8 +58,6 @@ pub fn run_admin_phase(port: u16, opts: &InitOptions) -> Result<()> {
             AutostartAction::Install,
             AutostartOptions {
                 elevated: true,
-                allow_apps: opts.allow_apps.clone(),
-                allow_profiles: opts.allow_profiles.clone(),
                 ..Default::default()
             },
             port,
@@ -120,8 +108,6 @@ mod tests {
     fn elevated_child_gets_the_same_choices() {
         let opts = InitOptions {
             elevated: true,
-            allow_profiles: vec!["fl27".into()],
-            allow_apps: vec![r"C:\Games\My Game\start.exe".into()],
             no_auth: false,
             frame_interval_ms: Some(8),
         };
@@ -133,10 +119,6 @@ mod tests {
                 "init",
                 "--as-admin",
                 "--elevated",
-                "--allow-profile",
-                "fl27",
-                "--allow-app",
-                r"C:\Games\My Game\start.exe",
                 "--frame-interval-ms",
                 "8"
             ]

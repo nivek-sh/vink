@@ -328,25 +328,6 @@ fn task_xml(user_id: &str, command: &Path, arguments: &str) -> String {
     )
 }
 
-/// Executables named by `--allow-app` (no arguments) and `--allow-profile`
-/// (the profile's arguments and working folder).
-fn apps_to_allow(opts: &AutostartOptions) -> Result<Vec<(PathBuf, crate::policy::LaunchSpec)>> {
-    let mut apps: Vec<_> = opts
-        .allow_apps
-        .iter()
-        .map(|a| (PathBuf::from(a), crate::policy::LaunchSpec::default()))
-        .collect();
-    for name in &opts.allow_profiles {
-        let (_, prof) = crate::profile::load_profile(name)?;
-        let spec = crate::policy::LaunchSpec {
-            args: prof.app.args.clone(),
-            working_dir: prof.app.working_dir.clone(),
-        };
-        apps.push((PathBuf::from(prof.app.launch_exe), spec));
-    }
-    Ok(apps)
-}
-
 fn install_elevated_task(port: u16, opts: &AutostartOptions) -> Result<()> {
     if !is_current_process_elevated() {
         bail!(
@@ -358,17 +339,9 @@ fn install_elevated_task(port: u16, opts: &AutostartOptions) -> Result<()> {
         .parent()
         .context("vink.exe has no parent folder")?
         .to_path_buf();
-    // Resolve and hash the apps first, so a typo fails before anything changes.
-    let apps = apps_to_allow(opts)?;
     let dest_dir = elevated_install_dir();
+    // The allow list in this folder is kept: `vink allow` manages it.
     copy_to_elevated_dir(&src_dir, &dest_dir)?;
-    for (app, spec) in &apps {
-        let entry = crate::policy::allow_app(app, spec)?;
-        println!(
-            "Allowed the elevated agent to launch {} (SHA-256 {})",
-            entry.path, entry.sha256
-        );
-    }
 
     let xml = task_xml(
         &current_windows_user_id(),
@@ -414,26 +387,15 @@ fn remove_legacy_launcher() {
     }
 }
 
-/// An app the elevated agent may launch, as the reinstall command names it.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct AllowedEntry {
-    /// The executable, without the `\\?\` prefix.
-    pub path: String,
-    /// A profile that launches it, if there is one.
-    pub profile: Option<String>,
-    /// The executable changed (or is gone) since an administrator allowed it.
-    pub changed: bool,
-}
-
 /// What `vink autostart install --elevated` needs to register the elevated
-/// agent again without losing anything: the instance, the flags in the task,
-/// and the apps it may launch.
+/// agent again without losing anything: the instance and the flags in the
+/// task. The allow list stays where it is; `apps` says which apps changed.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ElevatedSettings {
     pub port: u16,
     pub allow_exec: bool,
     pub admin_clients_only: bool,
-    pub apps: Vec<AllowedEntry>,
+    pub apps: Vec<crate::allow::Entry>,
 }
 
 impl ElevatedSettings {
@@ -442,12 +404,6 @@ impl ElevatedSettings {
         let mut cmd = String::from("vink autostart install --elevated");
         if self.port != crate::protocol::DEFAULT_PORT {
             cmd.push_str(&format!(" --port {}", self.port));
-        }
-        for app in &self.apps {
-            match &app.profile {
-                Some(name) => cmd.push_str(&format!(" --allow-profile {name}")),
-                None => cmd.push_str(&format!(" --allow-app \"{}\"", app.path)),
-            }
         }
         if self.allow_exec {
             cmd.push_str(" --allow-exec");
@@ -458,16 +414,9 @@ impl ElevatedSettings {
         cmd
     }
 
-    /// Apps that changed since they were allowed, for a warning.
-    pub fn changed_apps(&self) -> Vec<String> {
-        self.apps
-            .iter()
-            .filter(|a| a.changed)
-            .map(|a| match &a.profile {
-                Some(name) => format!("{name} ({})", a.path),
-                None => a.path.clone(),
-            })
-            .collect()
+    /// `vink allow add ...` for the apps that changed since they were allowed.
+    pub fn reallow_command(&self) -> Option<String> {
+        crate::allow::reallow_command(&self.apps)
     }
 }
 
@@ -477,39 +426,11 @@ fn task_port(xml: &str) -> Option<u16> {
     digits.parse().ok()
 }
 
-fn display_path(path: &str) -> String {
-    path.strip_prefix(r"\\?\").unwrap_or(path).to_string()
-}
-
 /// Reads the current elevated setup from the Scheduled Task and the allow
 /// list, naming each allowed app by the profile that launches it.
 pub fn current_elevated_settings() -> Option<ElevatedSettings> {
     let xml = query_elevated_task_xml()?;
-    let profiles: Vec<(String, String)> = crate::profile::list_profiles()
-        .into_iter()
-        .filter_map(|p| {
-            let exe = fs::canonicalize(&p.launch_exe).ok()?;
-            Some((p.name, exe.display().to_string()))
-        })
-        .collect();
-    let apps = crate::policy::load_allowlist()
-        .apps
-        .into_iter()
-        .map(|app| {
-            let profile = profiles
-                .iter()
-                .find(|(_, exe)| exe.eq_ignore_ascii_case(&app.path))
-                .map(|(name, _)| name.clone());
-            let changed = crate::update::sha256_hex(Path::new(&app.path))
-                .map(|h| !h.eq_ignore_ascii_case(&app.sha256))
-                .unwrap_or(true);
-            AllowedEntry {
-                path: display_path(&app.path),
-                profile,
-                changed,
-            }
-        })
-        .collect();
+    let apps = crate::allow::entries();
     Some(ElevatedSettings {
         port: task_port(&xml).unwrap_or(crate::protocol::DEFAULT_PORT),
         allow_exec: xml.contains("--allow-exec"),
@@ -534,11 +455,9 @@ pub fn elevated_update_hint() -> String {
         dir.display(),
         settings.command()
     );
-    let changed = settings.changed_apps();
-    if !changed.is_empty() {
+    if let Some(cmd) = settings.reallow_command() {
         hint.push_str(&format!(
-            "\nChanged since an administrator allowed them: {}. The command allows their current version.",
-            changed.join(", ")
+            "\nSome allowed apps changed since an administrator allowed them. Allow their current version with:\n    {cmd}"
         ));
     }
     hint
@@ -565,20 +484,15 @@ pub fn refresh_elevated_copy() -> Option<String> {
 #[derive(Debug, Clone, Default)]
 pub struct AutostartOptions {
     pub elevated: bool,
-    pub allow_apps: Vec<String>,
-    pub allow_profiles: Vec<String>,
     pub allow_exec: bool,
     pub admin_clients_only: bool,
 }
 
 pub fn handle_autostart(action: AutostartAction, opts: AutostartOptions, port: u16) -> Result<()> {
-    let elevated_only = !opts.allow_apps.is_empty()
-        || !opts.allow_profiles.is_empty()
-        || opts.allow_exec
-        || opts.admin_clients_only;
+    let elevated_only = opts.allow_exec || opts.admin_clients_only;
     if elevated_only && !(opts.elevated && matches!(action, AutostartAction::Install)) {
         bail!(
-            "--allow-app, --allow-profile, --allow-exec and --admin-clients-only only apply to `vink autostart install --elevated`."
+            "--allow-exec and --admin-clients-only only apply to `vink autostart install --elevated`."
         );
     }
     match action {
@@ -590,6 +504,11 @@ pub fn handle_autostart(action: AutostartAction, opts: AutostartOptions, port: u
                     current_windows_user_id(),
                     elevated_install_dir().display()
                 );
+                if !opts.admin_clients_only && crate::policy::load_allowlist().apps.is_empty() {
+                    println!(
+                        "Next, choose the apps it may launch: `vink allow add <profile or exe>` (Windows asks for administrator approval)."
+                    );
+                }
             } else {
                 let cmd = install_standard_autostart(port)?;
                 remove_legacy_launcher();
@@ -709,30 +628,30 @@ mod tests {
 
     #[test]
     fn reinstall_command_keeps_every_setting() {
+        let app = |profile: Option<&str>, path: &str, changed| crate::allow::Entry {
+            path: path.into(),
+            profile: profile.map(Into::into),
+            args: Vec::new(),
+            working_dir: None,
+            sha256: String::new(),
+            changed,
+        };
         let settings = ElevatedSettings {
             port: 47292,
             allow_exec: true,
             admin_clients_only: false,
             apps: vec![
-                AllowedEntry {
-                    path: r"C:\Games\FL\FL 2027 start.exe".into(),
-                    profile: Some("fl27".into()),
-                    changed: false,
-                },
-                AllowedEntry {
-                    path: r"C:\Tools\tool.exe".into(),
-                    profile: None,
-                    changed: true,
-                },
+                app(Some("fl27"), r"C:\Games\FL\FL 2027 start.exe", false),
+                app(None, r"C:\Tools\tool.exe", true),
             ],
         };
         assert_eq!(
             settings.command(),
-            r#"vink autostart install --elevated --port 47292 --allow-profile fl27 --allow-app "C:\Tools\tool.exe" --allow-exec"#
+            "vink autostart install --elevated --port 47292 --allow-exec"
         );
         assert_eq!(
-            settings.changed_apps(),
-            vec![r"C:\Tools\tool.exe".to_string()]
+            settings.reallow_command().unwrap(),
+            r#"vink allow add "C:\Tools\tool.exe""#
         );
     }
 
@@ -753,7 +672,6 @@ mod tests {
             &elevated_agent_args(47300, &AutostartOptions::default()),
         );
         assert_eq!(task_port(&xml), Some(47300));
-        assert_eq!(display_path(r"\\?\C:\Games\a.exe"), r"C:\Games\a.exe");
     }
 
     #[test]
@@ -778,7 +696,6 @@ mod option_tests {
             elevated: true,
             allow_exec: true,
             admin_clients_only: true,
-            ..Default::default()
         };
         assert_eq!(
             elevated_agent_args(5, &opts),

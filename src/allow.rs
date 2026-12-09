@@ -1,0 +1,224 @@
+//! `vink allow`: the apps the elevated agent may launch for standard clients.
+//!
+//! The list itself lives in the protected elevated folder (see `policy.rs`),
+//! so adding or removing an app needs administrator approval. The elevated
+//! agent reads it at every launch: changes apply without a restart.
+
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result, bail};
+use serde::Serialize;
+
+use crate::policy::{self, LaunchSpec};
+
+/// What `vink allow add` or `remove` names: a profile or an executable.
+struct Target {
+    exe: PathBuf,
+    spec: LaunchSpec,
+    profile: Option<String>,
+}
+
+fn resolve(target: &str) -> Result<Target> {
+    let path = Path::new(target);
+    if path
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("exe"))
+    {
+        return Ok(Target {
+            exe: path.to_path_buf(),
+            spec: LaunchSpec::default(),
+            profile: None,
+        });
+    }
+    let (_, prof) = crate::profile::load_profile(target)
+        .with_context(|| format!("{target} is neither an .exe nor a profile"))?;
+    Ok(Target {
+        exe: PathBuf::from(&prof.app.launch_exe),
+        spec: LaunchSpec {
+            args: prof.app.args.clone(),
+            working_dir: prof.app.working_dir.clone(),
+        },
+        profile: Some(prof.app.name),
+    })
+}
+
+/// An allowed app as `vink allow list` shows it.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct Entry {
+    pub path: String,
+    /// A profile that launches it, if there is one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub profile: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub args: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub working_dir: Option<String>,
+    pub sha256: String,
+    /// The executable changed (or is gone) since it was allowed.
+    pub changed: bool,
+}
+
+impl Entry {
+    /// How `vink allow add` names it.
+    pub fn target(&self) -> String {
+        match &self.profile {
+            Some(name) => name.clone(),
+            None => format!("\"{}\"", self.path),
+        }
+    }
+}
+
+fn display_path(path: &str) -> String {
+    path.strip_prefix(r"\\?\").unwrap_or(path).to_string()
+}
+
+/// The allow list, each app named by the profile that launches it.
+pub fn entries() -> Vec<Entry> {
+    let profiles: Vec<(String, String)> = crate::profile::list_profiles()
+        .into_iter()
+        .filter_map(|p| {
+            let exe = std::fs::canonicalize(&p.launch_exe).ok()?;
+            Some((p.name, exe.display().to_string()))
+        })
+        .collect();
+    policy::load_allowlist()
+        .apps
+        .into_iter()
+        .map(|app| {
+            let profile = profiles
+                .iter()
+                .find(|(_, exe)| exe.eq_ignore_ascii_case(&app.path))
+                .map(|(name, _)| name.clone());
+            let changed = crate::update::sha256_hex(Path::new(&app.path))
+                .map(|h| !h.eq_ignore_ascii_case(&app.sha256))
+                .unwrap_or(true);
+            Entry {
+                path: display_path(&app.path),
+                profile,
+                args: app.args.unwrap_or_default(),
+                working_dir: app.working_dir.map(|d| display_path(&d)),
+                sha256: app.sha256,
+                changed,
+            }
+        })
+        .collect()
+}
+
+/// `vink allow add <names>` for the apps that changed since they were allowed.
+pub fn reallow_command(entries: &[Entry]) -> Option<String> {
+    let changed: Vec<String> = entries
+        .iter()
+        .filter(|e| e.changed)
+        .map(Entry::target)
+        .collect();
+    (!changed.is_empty()).then(|| format!("vink allow add {}", changed.join(" ")))
+}
+
+fn note() -> &'static str {
+    if crate::autostart::elevated_parts_installed() {
+        "The elevated agent reads this list at every launch; no restart is needed."
+    } else {
+        "The elevated agent is not installed, so this list has no effect yet. Install it with `vink autostart install --elevated`."
+    }
+}
+
+pub fn add(targets: &[String]) -> Result<serde_json::Value> {
+    // Resolve everything first, so a typo changes nothing.
+    let resolved = targets
+        .iter()
+        .map(|t| resolve(t))
+        .collect::<Result<Vec<_>>>()?;
+    let mut allowed = Vec::new();
+    for t in resolved {
+        let entry = policy::allow_app(&t.exe, &t.spec)?;
+        allowed.push(serde_json::json!({
+            "profile": t.profile,
+            "path": display_path(&entry.path),
+            "args": entry.args.unwrap_or_default(),
+            "working_dir": entry.working_dir.map(|d| display_path(&d)),
+            "sha256": entry.sha256,
+        }));
+    }
+    Ok(serde_json::json!({ "allowed": allowed, "note": note() }))
+}
+
+pub fn list() -> serde_json::Value {
+    let entries = entries();
+    let mut out = serde_json::json!({
+        "list": policy::allowlist_path().display().to_string(),
+        "apps": entries,
+    });
+    if let Some(cmd) = reallow_command(&entries) {
+        out["fix"] = format!(
+            "Some apps changed since they were allowed, so the elevated agent refuses them. Allow their current version with `{cmd}` (Windows asks for administrator approval)."
+        )
+        .into();
+    }
+    if entries.is_empty() {
+        out["note"] = "Nothing is allowed. Add apps with `vink allow add <profile or exe>`.".into();
+    }
+    out
+}
+
+pub fn remove(targets: &[String]) -> Result<serde_json::Value> {
+    let mut removed = Vec::new();
+    let mut not_listed = Vec::new();
+    for target in targets {
+        // A profile names its launch_exe; anything else is a path, which may be gone.
+        let exe = match resolve(target) {
+            Ok(t) => t.exe,
+            Err(_) if target.to_ascii_lowercase().ends_with(".exe") => PathBuf::from(target),
+            Err(e) => return Err(e),
+        };
+        match policy::disallow_app(&exe)? {
+            Some(app) => removed.push(display_path(&app.path)),
+            None => not_listed.push(target.clone()),
+        }
+    }
+    if removed.is_empty() {
+        bail!(
+            "{} {} not in the allow list. `vink allow list` shows it.",
+            not_listed.join(", "),
+            if not_listed.len() == 1 { "is" } else { "are" }
+        );
+    }
+    Ok(serde_json::json!({ "removed": removed, "not_listed": not_listed }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entry(profile: Option<&str>, path: &str, changed: bool) -> Entry {
+        Entry {
+            path: path.into(),
+            profile: profile.map(Into::into),
+            args: Vec::new(),
+            working_dir: None,
+            sha256: String::new(),
+            changed,
+        }
+    }
+
+    #[test]
+    fn reallow_names_changed_apps_by_profile_or_path() {
+        let entries = [
+            entry(Some("fl27"), r"C:\Games\FL\start.exe", true),
+            entry(None, r"C:\Tools\tool.exe", true),
+            entry(Some("notepad"), r"C:\Windows\notepad.exe", false),
+        ];
+        assert_eq!(
+            reallow_command(&entries).unwrap(),
+            r#"vink allow add fl27 "C:\Tools\tool.exe""#
+        );
+        assert_eq!(reallow_command(&entries[2..]), None);
+    }
+
+    #[test]
+    fn executables_are_targets_without_a_profile() {
+        let t = resolve(r"C:\Games\Does Not Exist\game.exe").unwrap();
+        assert!(t.profile.is_none());
+        assert!(t.spec.args.is_empty());
+        assert!(resolve("no-such-profile-xyz").is_err());
+    }
+}

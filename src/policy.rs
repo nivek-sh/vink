@@ -7,21 +7,22 @@
 //! - refuses `exec` unless an administrator registered it with `--allow-exec`;
 //! - launches only executables an administrator allowed, only while their
 //!   SHA-256 still matches the one recorded when they were allowed, only with
-//!   the arguments recorded then (none for `--allow-app`, the profile's for
-//!   `--allow-profile`), and only from the executable's folder or the
+//!   the arguments recorded then (none for an executable, the profile's for
+//!   a profile), and only from the executable's folder or the
 //!   profile's working folder;
 //! - keeps the executable open, so nobody can change or replace it, from the
 //!   hash check until the process is created;
 //! - returns screenshots inline instead of writing files (see `agent.rs`).
 //!
-//! The allow list lives in the protected elevated folder (`%ProgramFiles%\vink`).
+//! The allow list lives in the protected elevated folder (`%ProgramFiles%\vink`);
+//! `vink allow` (`allow.rs`) changes it.
 
 use std::fs::{self, File};
 use std::io::Read;
 use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -54,6 +55,73 @@ pub struct LaunchSpec {
     pub args: Vec<String>,
     pub working_dir: Option<String>,
 }
+
+/// Why the elevated agent refused a launch. `Display` adds how to fix it
+/// for a direct launch; `vink run` uses `reason` and names the profile.
+#[derive(Debug)]
+pub enum Denied {
+    NotListed {
+        exe: String,
+    },
+    Arguments {
+        exe: String,
+        allowed: Vec<String>,
+        given: Vec<String>,
+    },
+    Folder {
+        exe: String,
+        dir: String,
+    },
+    Changed {
+        exe: String,
+        actual: String,
+        expected: String,
+    },
+}
+
+impl Denied {
+    pub fn reason(&self) -> String {
+        match self {
+            Denied::NotListed { exe } => format!(
+                "This elevated vink-agent only launches apps an administrator allowed, and {exe} is not one of them."
+            ),
+            Denied::Arguments {
+                exe,
+                allowed,
+                given,
+            } => format!(
+                "{exe} may only be launched with the arguments an administrator allowed ({allowed:?}), not {given:?}."
+            ),
+            Denied::Folder { exe, dir } => format!(
+                "{exe} may only start in its own folder or the working folder an administrator allowed, not {dir}."
+            ),
+            Denied::Changed {
+                exe,
+                actual,
+                expected,
+            } => format!(
+                "{exe} changed since an administrator allowed it (SHA-256 {actual}, expected {expected})."
+            ),
+        }
+    }
+
+    fn fix(&self) -> String {
+        match self {
+            Denied::NotListed { exe } | Denied::Changed { exe, .. } => format!(
+                "Allow it with `vink allow add \"{exe}\"`, or `vink allow add <profile>` for the profile that launches it (Windows asks for administrator approval)."
+            ),
+            Denied::Arguments { .. } | Denied::Folder { .. } => "Put the arguments and working_dir in a profile and allow it with `vink allow add <profile>` (Windows asks for administrator approval).".into(),
+        }
+    }
+}
+
+impl std::fmt::Display for Denied {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} {}", self.reason(), self.fix())
+    }
+}
+
+impl std::error::Error for Denied {}
 
 /// An allowed executable held open (no writers, no renames or deletes) from
 /// the hash check until it is launched. Launch `path`, not the client's string.
@@ -139,6 +207,29 @@ pub fn allow_app(exe: &Path, spec: &LaunchSpec) -> Result<AllowedApp> {
     allow_app_in(&allowlist_path(), exe, spec)
 }
 
+/// Removes `exe` from the allow list at `list_path`. `exe` may be gone
+/// already. Returns the removed entry, if it was listed.
+fn disallow_app_in(list_path: &Path, exe: &Path) -> Result<Option<AllowedApp>> {
+    let wanted = canonical(exe).unwrap_or_else(|_| exe.display().to_string());
+    let wanted = without_verbatim_prefix(&wanted).to_string();
+    let mut list = load_allowlist_from(list_path);
+    let Some(i) = list
+        .apps
+        .iter()
+        .position(|a| without_verbatim_prefix(&a.path).eq_ignore_ascii_case(&wanted))
+    else {
+        return Ok(None);
+    };
+    let removed = list.apps.remove(i);
+    fs::write(list_path, serde_json::to_string_pretty(&list)?)?;
+    Ok(Some(removed))
+}
+
+/// Removes `exe` from the allow list.
+pub fn disallow_app(exe: &Path) -> Result<Option<AllowedApp>> {
+    disallow_app_in(&allowlist_path(), exe)
+}
+
 fn check_launch_in(
     list: &AllowedApps,
     exe: &Path,
@@ -146,22 +237,23 @@ fn check_launch_in(
     working_dir: Option<&str>,
 ) -> Result<LaunchGuard> {
     let path = canonical(exe)?;
+    let shown = without_verbatim_prefix(&path).to_string();
     let Some(entry) = list
         .apps
         .iter()
         .find(|a| a.path.eq_ignore_ascii_case(&path))
     else {
-        bail!(
-            "This elevated vink-agent only launches apps an administrator allowed, and {path} is not one of them. Run `vink autostart install --elevated --allow-app \"{}\"` (or `--allow-profile <name>`); Windows asks for administrator approval.",
-            exe.display()
-        );
+        return Err(Denied::NotListed { exe: shown }.into());
     };
 
     let allowed_args = entry.args.as_deref().unwrap_or(&[]);
     if args != allowed_args {
-        bail!(
-            "{path} may only be launched with the arguments an administrator allowed ({allowed_args:?}), not {args:?}. To allow other arguments, put them in a profile and run `vink autostart install --elevated --allow-profile <name>`; Windows asks for administrator approval."
-        );
+        return Err(Denied::Arguments {
+            exe: shown,
+            allowed: allowed_args.to_vec(),
+            given: args.to_vec(),
+        }
+        .into());
     }
 
     if let Some(dir) = working_dir {
@@ -176,9 +268,11 @@ fn check_launch_in(
                 .as_deref()
                 .is_some_and(|w| dir.eq_ignore_ascii_case(w));
         if !ok {
-            bail!(
-                "{path} may only start in its own folder or the working folder an administrator allowed, not {dir}. Allow a profile with that working_dir with `vink autostart install --elevated --allow-profile <name>`."
-            );
+            return Err(Denied::Folder {
+                exe: shown,
+                dir: without_verbatim_prefix(&dir).to_string(),
+            }
+            .into());
         }
     }
 
@@ -186,11 +280,12 @@ fn check_launch_in(
     let mut file = open_locked(&path)?;
     let actual = sha256_of(&mut file)?;
     if !actual.eq_ignore_ascii_case(&entry.sha256) {
-        bail!(
-            "{path} changed since an administrator allowed it (SHA-256 {actual}, expected {}). If you updated the app, allow it again with `vink autostart install --elevated --allow-app \"{}\"`; Windows asks for administrator approval.",
-            entry.sha256,
-            exe.display()
-        );
+        return Err(Denied::Changed {
+            exe: shown,
+            actual,
+            expected: entry.sha256.clone(),
+        }
+        .into());
     }
     Ok(LaunchGuard {
         path: without_verbatim_prefix(&path).to_string(),
@@ -280,7 +375,7 @@ mod tests {
         fs::write(&app, b"x").unwrap();
         let list_path = dir.join(ALLOWLIST_FILE);
 
-        // --allow-app: no arguments.
+        // An executable: no arguments.
         allow_app_in(&list_path, &app, &none()).unwrap();
         let list = load_allowlist_from(&list_path);
         let err = check_launch_in(&list, &app, &["/c".into(), "calc".into()], None)
@@ -288,7 +383,7 @@ mod tests {
             .to_string();
         assert!(err.contains("arguments"), "{err}");
 
-        // --allow-profile: exactly the profile's arguments.
+        // A profile: exactly the profile's arguments.
         let spec = LaunchSpec {
             args: vec!["-windowed".into()],
             working_dir: None,
@@ -360,6 +455,54 @@ mod tests {
             without_verbatim_prefix(r"\\?\UNC\srv\share\a.exe"),
             r"\\?\UNC\srv\share\a.exe"
         );
+    }
+
+    #[test]
+    fn removed_apps_are_no_longer_allowed() {
+        let dir = temp_dir("disallow");
+        let list_path = dir.join("allowed-apps.json");
+        let app = dir.join("game.exe");
+        let other = dir.join("tool.exe");
+        fs::write(&app, b"game").unwrap();
+        fs::write(&other, b"tool").unwrap();
+        allow_app_in(&list_path, &app, &none()).unwrap();
+        allow_app_in(&list_path, &other, &none()).unwrap();
+
+        assert!(disallow_app_in(&list_path, &app).unwrap().is_some());
+        assert!(disallow_app_in(&list_path, &app).unwrap().is_none());
+        let list = load_allowlist_from(&list_path);
+        assert!(check_launch_in(&list, &app, &[], None).is_err());
+        assert!(check_launch_in(&list, &other, &[], None).is_ok());
+
+        // An app that is gone can still be removed by its path.
+        let other_path = list.apps[0].path.clone();
+        drop(list);
+        fs::remove_file(&other).unwrap();
+        assert!(
+            disallow_app_in(&list_path, Path::new(without_verbatim_prefix(&other_path)))
+                .unwrap()
+                .is_some()
+        );
+        assert!(load_allowlist_from(&list_path).apps.is_empty());
+    }
+
+    #[test]
+    fn refusals_say_how_to_allow_the_app() {
+        let missing = Denied::NotListed {
+            exe: r"C:Gamesa.exe".into(),
+        };
+        assert!(
+            missing
+                .to_string()
+                .contains(r#"vink allow add "C:Gamesa.exe""#)
+        );
+        let args = Denied::Arguments {
+            exe: "a.exe".into(),
+            allowed: vec![],
+            given: vec!["-x".into()],
+        };
+        assert!(args.to_string().contains("vink allow add <profile>"));
+        assert!(!args.reason().contains("vink allow"));
     }
 
     #[test]

@@ -8,8 +8,8 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use windows::Win32::Foundation::{
-    CloseHandle, HANDLE, HANDLE_FLAG_INHERIT, HANDLE_FLAGS, HWND, LPARAM, POINT, RECT,
-    STILL_ACTIVE, SetHandleInformation,
+    CloseHandle, ERROR_ELEVATION_REQUIRED, HANDLE, HANDLE_FLAG_INHERIT, HANDLE_FLAGS, HWND, LPARAM,
+    POINT, RECT, STILL_ACTIVE, SetHandleInformation,
 };
 use windows::Win32::Graphics::Gdi::ClientToScreen;
 use windows::Win32::Security::SECURITY_ATTRIBUTES;
@@ -774,6 +774,12 @@ fn spawn_run(
     drop(attr_buf);
     if let Err(e) = create_res {
         close_pipes(true);
+        if e.code() == ERROR_ELEVATION_REQUIRED.to_hresult() {
+            bail!(
+                "{} asks to run as administrator, and this agent runs without administrator rights. If the app does not really need them, set run_as_invoker = true in its profile (or pass --run-as-invoker). Otherwise use the elevated agent: run `vink autostart install --elevated` and `vink allow add <profile or exe>`, set elevated = true in the profile, then restart the session with `vink shutdown` and `vink up`.",
+                exe_path.display()
+            );
+        }
         return Err(e).with_context(|| format!("Failed to spawn process: {}", exe_path.display()));
     }
     // The child has its own copies of the write ends.
