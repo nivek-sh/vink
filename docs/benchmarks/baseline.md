@@ -10,8 +10,8 @@ Punto de partida para medir cada etapa del [roadmap v2](../plans/ROADMAP-V2.md).
 | vink | 0.1.0-alpha.9 (`fd18c1b`), protocolo de agente v2 |
 | Windows | 11 Pro 10.0.26300 |
 | GPU | NVIDIA GeForce RTX 4060 Ti (8 GB) |
-| Sesión | 1280×720, agente **elevado** con lanzamiento restringido (`launch_restricted: true`, `exec` desactivado) |
-| Camino medido | MCP (`vink mcp` por stdio, SDK de TypeScript), igual que un agente. 30 repeticiones por serie tras una de calentamiento. |
+| Sesión | 1280×720 salvo donde se indica 1080p. Agente **elevado** con lanzamiento restringido (`launch_restricted: true`, `exec` desactivado). |
+| Camino medido | MCP (`vink mcp` por stdio, SDK de TypeScript), igual que un agente. 30 repeticiones por serie tras una de calentamiento (20 en `notepad`). |
 
 Tokens de imagen estimados como `ancho × alto / 750`.
 
@@ -19,28 +19,42 @@ Tokens de imagen estimados como `ancho × alto / 750`.
 
 | Escenario | Qué mide | Estado |
 |---|---|---|
-| `desktop` | Captura del escritorio de la Child Session sin app (control). | ✅ medido |
-| `notepad` | Escribir → primer frame con cambio; `type` con `observe`; error de coordenadas con la captura reducida. | ⏳ bloqueado: el agente elevado no permite `notepad.exe` |
-| `dx11` | App DX11 propia con animación continua (FPS fijo, sin red ni anti-cheat): captura bajo GPU, `diff` con movimiento. | ⏳ falta el sample (propuesta: `examples/dx11-spin`, ~200 líneas con el crate `windows`) |
+| `desktop` | Captura del escritorio de la Child Session sin app (control), a 720p y 1080p. | ✅ medido |
+| `notepad` | Escribir → primer frame con cambio; `type` con `observe`; tasa de clics fallidos con la captura reducida. | ✅ medido |
+| `dx11` | [`examples/dx11-spin`](../../examples/dx11-spin): D3D11 con animación continua; todo lo que pinta depende del número de frame o de la entrada, y el título informa del último clic, las entradas recibidas y los FPS. Mide captura bajo GPU, `diff` con movimiento, tecla → app y precisión de clic. | ⏳ falta permitirlo en el agente elevado |
 | `fl27` | Juego real con shim: tiempo de lanzamiento, captura del juego, `diff`. Navegar menús e iniciar partido queda para E4 (mando). | ✅ medido hasta la pantalla de carga |
-
-1080p queda pendiente: requiere abrir la sesión a 1920×1080 (`vink up` con perfil de esa resolución).
 
 ## Resultados
 
-### `desktop` (1280×720)
+### `desktop`
 
-| Serie | p50 ms | p95 ms | Imagen | Tokens | PNG | Método real | Píxeles no negros |
-|---|---:|---:|---|---:|---:|---|---:|
-| `auto`, `max_width` por defecto | 223 | 255 | 1024×576 | 786 | 490 KB | `gdi_bitblt` | 80 % |
-| `auto`, ancho nativo | 248 | 281 | 1280×720 | 1229 | 714 KB | `gdi_bitblt` | 80 % |
-| `dxgi` forzado | 143 | 171 | 1280×720 | 1229 | 29 KB | `dxgi` | **0 %** |
-| `gdi` forzado | 94 | 100 | 1280×720 | 1229 | 714 KB | `gdi_bitblt` | 80 % |
-| `diff` sin cambios | 214 | 223 | — | 0 | — | — | 0/30 con imagen |
+| Resolución | Serie | p50 ms | p95 ms | Imagen | Tokens | PNG | Método real | No negro |
+|---|---|---:|---:|---|---:|---:|---|---:|
+| 720p | `auto`, `max_width` por defecto | 223 | 255 | 1024×576 | 786 | 490 KB | `gdi_bitblt` | 80 % |
+| 720p | `auto`, ancho nativo | 248 | 281 | 1280×720 | 1229 | 714 KB | `gdi_bitblt` | 80 % |
+| 720p | `dxgi` forzado | 143 | 171 | 1280×720 | 1229 | 29 KB | `dxgi` | **0 %** |
+| 720p | `gdi` forzado | 94 | 100 | 1280×720 | 1229 | 714 KB | `gdi_bitblt` | 80 % |
+| 720p | `diff` sin cambios | 214 | 223 | — | 0 | — | — | 0/30 con imagen |
+| 1080p | `auto`, `max_width` por defecto | 244 | 277 | 1024×576 | 786 | 496 KB | `gdi_bitblt` | 80 % |
+| 1080p | `auto`, ancho nativo | 311 | 349 | 1920×1080 | 2765 | 1,4 MB | `gdi_bitblt` | 80 % |
+| 1080p | `dxgi` forzado | 149 | 179 | 1920×1080 | 2765 | 10 KB | `dxgi` | **0 %** |
+| 1080p | `gdi` forzado | 158 | 186 | 1920×1080 | 2765 | 1,4 MB | `gdi_bitblt` | 80 % |
+| 1080p | `diff` sin cambios | 221 | 252 | — | 0 | — | — | 0/30 con imagen |
 
-Por CLI (`vink screenshot --method gdi`, proceso nuevo por llamada, PNG a disco): p50 **63 ms** (10 muestras, 56–83 ms).
+Por CLI (`vink screenshot --method gdi`, 720p, proceso nuevo por llamada, PNG a disco): p50 **63 ms** (10 muestras, 56–83 ms).
 
-### `fl27` (ventana 1204×678 de área cliente, pantalla de carga)
+### `notepad` (ventana de 1268 px de área cliente)
+
+| Medida | p50 ms | p95 ms | Notas |
+|---|---:|---:|---|
+| Captura de la ventana, `max_width` por defecto | 164 | 182 | 1024×480, 655 tokens, 28 KB, método `dxgi` (100 % no negro) |
+| `vink_type` de un carácter → primera captura `diff` con cambio | 263 | 288 | 20/20 detectados, sondeando `diff` en bucle |
+| `vink_type` con `observe: true` (una llamada) | 833 | 869 | incluye la espera fija de 400 ms de `observe_ms` |
+| **Clics fallidos por coordenadas** | — | — | **24 de 32 controles con nombre (75 %)** quedan fuera si el agente usa las coordenadas de la captura reducida (escala 1,238) |
+
+La tasa de clics se calcula con el árbol UIA real de Notepad: para cada control con nombre, el agente lee su centro en la imagen (centro / escala) y lo envía como coordenada de ventana, que es lo que hace `input.rs` hoy. Fallan todos los de la mitad derecha e inferior (Settings, Close, Maximise, la barra de estado, el formato…); aciertan solo los que están cerca del origen.
+
+### `fl27` (ventana de 1204×678 de área cliente, pantalla de carga)
 
 | Serie | p50 ms | p95 ms | Imagen | Tokens | PNG | Método real |
 |---|---:|---:|---|---:|---:|---|
@@ -53,17 +67,17 @@ Por CLI (`vink screenshot --method gdi`, proceso nuevo por llamada, PNG a disco)
 
 ## Hallazgos
 
-1. **DXGI devuelve frames negros en la Child Session**, tanto con el escritorio quieto como con el juego animando, así que `auto` paga casi siempre DXGI y luego la captura de respaldo: 223–364 ms frente a 94 ms de GDI. La duplicación se crea en cada llamada y no recibe frame nuevo. → **E2.4** (captura persistente) es la mejora de latencia más grande; objetivo < 50 ms p50.
+1. **DXGI devuelve frames negros en la Child Session** al capturar el escritorio entero (720p y 1080p) y la ventana de FL27; con Notepad sí funcionó. Cuando falla, `auto` paga DXGI y luego la captura de respaldo: 223–364 ms frente a 94 ms de GDI a 720p. La duplicación se crea en cada llamada y solo recibe frame si algo cambia justo entonces. → **E2.4** (captura persistente) es la mejora de latencia más grande; objetivo < 50 ms p50.
 2. **El recorte DXGI no coincide con el área cliente**: 1194×645 (y 1204×645 en otra ejecución) frente a 1204×678 con PrintWindow. → revisar el cálculo del rect en E2.4 / E1.11.
-3. **`diff` no ahorra tiempo**, solo tokens: sin cambios cuesta 214 ms, casi lo mismo que una captura completa. Con el juego animando, 28 de 30 llamadas devuelven imagen. → E2.4 (DirtyRects) y E3.1 (`wait_visual`).
-4. **MCP añade ~30 ms por captura** frente al CLI (93 vs 63 ms con GDI), por el PNG en base64 dentro del JSON. → E2.3 (binario en banda).
-5. **Coste por imagen:** 786 tokens a 1024 px y 1229 a 1280 px. Una sesión de 50 capturas a 1024 px ≈ 39 000 tokens solo de imagen.
-6. **Coordenadas (E1.11):** con la ventana de 1280 px y la captura a 1024, la escala es 1,25. Un clic en x = 768 de la imagen cae 192 px a la derecha. Con FL27 sin perfil (1204 → 1024), escala 1,18 y 135 px de error en x = 768. La tasa de clics fallidos se medirá con `notepad`.
-7. **Confirmado E1.5:** el agente elevado escribió las capturas en una ruta elegida por el cliente (la carpeta temporal del cliente), fuera de la carpeta de vink.
-8. `profiles/fl27.toml` apunta a `C:\Games\SP Football Life 2027` y la instalación local está en otra ruta; para el benchmark se usó `--fl27-exe`. El perfil ya avisa de ajustar las rutas.
+3. **`diff` no ahorra tiempo**, solo tokens: sin cambios cuesta 214–221 ms, casi lo mismo que una captura completa. Con el juego animando, 28 de 30 llamadas devuelven imagen. → E2.4 (DirtyRects) y E3.1 (`wait_visual`).
+4. **Ver el efecto de una acción cuesta 263 ms sondeando y 833 ms con `observe`**, que espera un tiempo fijo en lugar de esperar al cambio. → E2.5 (`frame_id`) y E3.1 (`wait_visual`).
+5. **MCP añade ~30 ms por captura** frente al CLI (93 vs 63 ms con GDI), por el PNG en base64 dentro del JSON. → E2.3 (binario en banda).
+6. **Coste por imagen:** 786 tokens a 1024 px, 1229 a 1280 px y 2765 a 1920 px. Una sesión de 50 capturas a 1024 px ≈ 39 000 tokens solo de imagen.
+7. **Coordenadas (E1.11): 75 % de clics fallidos** en Notepad con la captura por defecto. Con FL27 sin perfil (1204 → 1024), escala 1,18 y 135 px de error en x = 768.
+8. **Confirmado E1.5:** el agente elevado escribió las capturas en una ruta elegida por el cliente (la carpeta temporal del cliente), fuera de la carpeta de vink.
+9. **`vink up --width/--height` ignora la resolución sin avisar** si queda una Child Session desconectada: se reconecta a la resolución anterior. Hay que hacer `vink shutdown` antes. → añadido a E1.
+10. `profiles/fl27.toml` apunta a `C:\Games\SP Football Life 2027` y la instalación local está en otra ruta; para el benchmark se usó `--fl27-exe`. El perfil ya avisa de ajustar las rutas.
 
 ## Pendiente para cerrar E0
 
-- [ ] Permitir `notepad.exe` en el agente elevado (desde PowerShell de administrador, junto con la app ya permitida) o usar el autostart estándar, y medir `notepad`: escribir → frame, `observe`, tasa de clics fallidos.
-- [ ] Crear el sample `dx11` y medirlo.
-- [ ] Repetir `desktop` a 1920×1080.
+- [ ] Permitir `dx11-spin.exe` en el agente elevado y medir `dx11` (tecla → app, precisión de clic, captura con animación, FPS).
