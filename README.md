@@ -37,7 +37,7 @@ Microsoft documents the APIs and graphics support vink uses. [Windows Child Sess
    vink auth save
    ```
 
-4. Restart Windows if `setup` just enabled the graphics policy. For apps that require administrator privileges, including some FL27 installations, register the agent again with `vink autostart install --elevated` from an administrator PowerShell window.
+4. Restart Windows if `setup` just enabled the graphics policy. For apps that require administrator privileges, including some FL27 installations, register the agent again with `vink autostart install --elevated` from an administrator PowerShell window. This copies vink to `%ProgramFiles%\vink`, which only administrators can change, and registers a Scheduled Task that starts the agent from there. Run the same command again after `vink update` so the elevated copy matches your version.
 
 The agent listens on `127.0.0.1` and accepts requests from local processes. Commands run through `exec` inherit the agent's privileges. Use elevated autostart only on a trusted machine when a test app requires it.
 

@@ -223,7 +223,7 @@ fn old_path_for(path: &Path) -> PathBuf {
 }
 
 /// Moves `path` aside so a new file can take its place, even while it is running.
-fn move_aside(path: &Path) -> Result<PathBuf> {
+pub(crate) fn move_aside(path: &Path) -> Result<PathBuf> {
     let mut backup = old_path_for(path);
     if backup.exists() && fs::remove_file(&backup).is_err() {
         // A previous leftover is still in use; pick a unique name instead.
@@ -465,6 +465,7 @@ pub fn run_update(opts: UpdateOptions) -> Result<serde_json::Value> {
 
         apply_files(&staging, &install_dir, &files)?;
         let seeded = seed_user_profiles(&install_dir);
+        let elevated_hint = crate::autostart::refresh_elevated_copy();
 
         let restarted = if was_running {
             // Start the session with the new binary, not this (old) process.
@@ -478,7 +479,7 @@ pub fn run_update(opts: UpdateOptions) -> Result<serde_json::Value> {
         };
 
         let still_running = other_running_instances(&exe);
-        let mut notes = Vec::new();
+        let mut notes: Vec<String> = elevated_hint.into_iter().collect();
         if !still_running.is_empty() {
             notes.push(format!(
                 "{} other vink process(es) (e.g. `vink mcp`) keep running the previous version until restarted: PIDs {:?}",
