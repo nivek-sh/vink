@@ -1,0 +1,215 @@
+# vink — Roadmap v2: de herramienta útil a categoría propia
+
+> **Requisito:** empezar cuando el plan de remediación v1 (rama `feat/roadmap-remediation`) esté terminado y fusionado. ✅ Fusionado en `main` (v0.1.0-alpha.9, `fd18c1b`).
+> **Origen:** revisión de cuatro modelos pesados (Claude Fable 5.2, GPT-6.2 Sol, Gemini 4 Neon, DeepSeek V4 Pro), diciembre 2026.
+> **Notas de innovación:** hoy 5,5–7/10; con v1 terminado, 7–8/10. **Objetivo de este plan: 9/10.**
+
+## Tesis
+
+La "sesión aislada para agentes" ya no es diferencial: UiPath PiP y Power Automate PiP ya usan Child Sessions, Microsoft tiene Agent Workspace/MXC y existe Anode (Child Session + MCP). El plan v1 deja a vink en **paridad** (OCR, UIA, replay, regresión visual).
+
+El 9/10 sale de lo que **solo vink puede hacer** porque controla el proceso desde `CreateProcessW` suspendido, inyecta el shim y corre sobre la GPU real:
+
+1. **Tiempo**: congelar y avanzar el reloj de la app mientras el modelo piensa.
+2. **Entrada de juego**: gamepad, ratón relativo, teclas sostenidas.
+3. **Oráculos**: saber *por qué* falló (crash, FPS, VRAM, salida), no solo verlo.
+4. **Reproducibilidad**: misma build, mismo estado, misma evidencia.
+
+**Posicionamiento (3 de 4 modelos llegaron a lo mismo):** *"Playwright + DevTools para apps y juegos de Windows con GPU: un segundo escritorio donde tu agente ejecuta, depura y verifica lo que acaba de compilar, sin quitarte el ratón."*
+
+## Mapa de etapas
+
+```
+E0 Reconciliación ─► E1 Confianza ─► E2 Cimientos ─┬─► E3 Bucle de agente ─┐
+                                                   ├─► E4 Entrada de juego ─┼─► E6 Reproducibilidad ─► E7 Innovación ─► E8 Producto
+                                                   └─► E5 Oráculos ─────────┘
+Planes aparte:  PLAN-TIME-CONTROL (tras E2 + E4.0)   PLAN-SESSION-BACKENDS (tras E2.3)   PLAN-NDP (investigación desde ya; diseño tras E5)
+```
+
+Cada etapa termina en una versión publicable. E3, E4 y E5 pueden avanzar en paralelo.
+
+---
+
+## E0 — Reconciliación y línea base (S, 1–2 días)
+
+El plan v1 cambió mucho código (diff, observe, OCR, UIA, record, `cli/`, `mcp/tools.rs`). Antes de tocar nada:
+
+- [ ] **0.1** Revisar cada hallazgo de E1 contra el código fusionado y marcar los que ya estén resueltos (p. ej. `hide_rdp` ya parece `false` por defecto en MCP).
+- [ ] **0.2** Definir tres **escenarios de referencia** que se usarán para medir todo el plan:
+  - `notepad`: escribir, guardar, verificar texto.
+  - Una app DX11 de ejemplo (sample propio o de Microsoft) con animación continua.
+  - `fl27`: navegar menús e iniciar un partido (juego de mando).
+- [ ] **0.3** Medir y guardar la **línea base** en `docs/benchmarks/baseline.md`:
+  - latencia de captura p50/p95 (1080p y 720p);
+  - tiempo clic → frame observado;
+  - llamadas MCP y tokens de imagen por escenario;
+  - tasa de clics fallidos por coordenadas.
+
+**Hecho cuando:** existe la tabla de línea base y la lista de E1 está depurada.
+
+---
+
+## E1 — Confianza: fallos que rompen la promesa (S, ~1 semana)
+
+Todos encontrados leyendo el código; los marcados ✅ se verificaron.
+
+**Aislamiento**
+- [ ] **1.1** ✅ `find_pids_by_name` (`src/process.rs:251`) busca en todas las sesiones. Filtrar por `ProcessIdToSessionId == sesión actual` en `kill_process`, `launch_app`, `query_process_status` y `scaffold --detect`. `vink stop --profile notepad` hoy cierra el Bloc de notas del escritorio principal.
+- [ ] **1.2** `find_window` usa `contains` en el nombre de proceso (`"code"` casa con `"codec.exe"`): comparar nombre exacto. Comprobar el resultado de `SetForegroundWindow` y no enviar teclado si la ventana pedida no existe.
+- [ ] **1.3** `shutdown` cierra sesiones por `USERNAME` sin dominio (`src/setup.rs:65`): comparar por SID.
+
+**Seguridad**
+- [ ] **1.4** ✅ `resolve_shim_dll_path` (`src/process.rs:283`) reutiliza `%TEMP%\vink\vink_shim_{size}_{mtime}.dll` si existe, sin verificarlo. Nombre predecible + carpeta escribible = DLL arbitraria inyectada por el agente elevado. Verificar hash siempre y, en modo elevado, cargar solo desde la carpeta protegida.
+- [ ] **1.5** Agente elevado: restringir `out_path` de capturas a la carpeta de vink; `kill` solo a procesos de la sesión; `args` y `working_dir` dentro de la allowlist (hoy permiten DLL hijacking sobre un exe permitido).
+- [ ] **1.6** TOCTOU en la verificación SHA-256 de la allowlist (`src/policy.rs`): mantener el exe abierto sin `FILE_SHARE_WRITE` entre la verificación y `CreateProcessW`.
+- [ ] **1.7** `__COMPAT_LAYER` se pone con `std::env::set_var` global: pasarlo en el bloque `lpEnvironment` de `CreateProcessW`.
+- [ ] **1.8** Documentar en `SECURITY.md` que la contraseña se guarda como credencial genérica, legible por cualquier proceso del usuario (con cuenta Microsoft es la contraseña de la cuenta).
+
+**Compatibilidad futura**
+- [ ] **1.9** ✅ El autostart estándar sigue escribiendo `vink-child-agent.vbs` (`src/autostart.rs:72`). Usar `vinkw.exe` (clave Run o tarea no elevada). Microsoft desactiva VBScript por defecto hacia 2027.
+- [ ] **1.10** MCP `initialize` devuelve la versión que pida el cliente: negociar solo versiones soportadas. Revisar el changelog de la especificación MCP 2026-07-28 (Fable indica que cambia `initialize`).
+
+**Agentes**
+- [ ] **1.11** ✅ Captura reducida a 1024 px por defecto (`src/mcp/tools.rs:458`) pero clic en píxeles reales (`src/input.rs:285`). Arreglo inmediato: devolver `scale_x/scale_y/origin` en cada captura y aceptar `coord_space: "image" | "window"` en clic/arrastre. (El contrato completo con `frame_id` llega en E2.5.)
+
+**Recursos**
+- [ ] **1.12** Los PNG de `%TEMP%\vink\mcp_frames` nunca se borran: limpieza por antigüedad/tamaño (desaparecerá con E2.4).
+- [ ] **1.13** `read_profile_logs` carga el archivo entero: leer la cola con seek. `exec` sin tope de bytes en stdout/stderr: añadir tope.
+
+**Producto**
+- [x] **1.14** ✅ Licencia decidida en `main`: AGPL-3.0-or-later para vink y MIT para los SDK (`572024d`, `d0dfff9`).
+- [ ] **1.15** Documentar limitaciones nuevas: juegos lanzados por Steam/Epic se abren en la sesión del launcher; apps de Store/Game Pass no se lanzan por ruta; cuentas con PIN/Entra sin contraseña probablemente fallen.
+
+**Hecho cuando:** cada punto tiene test de regresión (unitario o e2e opt-in) y la tasa de clics fallidos del escenario `notepad` es 0.
+
+---
+
+## E2 — Cimientos del runtime (M, 3–5 semanas)
+
+Todo lo demás se apoya aquí. Hacerlo antes evita seguir construyendo sobre la captura "de un disparo".
+
+- [ ] **2.1 Identidad de ejecución (`run_id`).**
+  - Cada lanzamiento crea un **Job Object** (`AssignProcessToJobObject` + puerto de finalización) y conserva los handles.
+  - Código de salida real (hoy se pierde: `src/process.rs:540`), stdout/stderr en buffer circular, árbol de procesos descendientes.
+  - `stop`, `kill`, `status` y `logs` operan sobre un `run_id`, no sobre un nombre.
+  - Para launchers que delegan en otro proceso: asociar por sesión + hora de creación y avisar cuando no se pueda demostrar la propiedad.
+- [ ] **2.2 Concurrencia y recibos.**
+  - Sustituir el mutex único `busy` (`src/agent.rs:144`) por: lock de input, captura sin lock sobre el último frame, pool de `exec`, `kill` prioritario.
+  - Cada operación lleva un ID y un plazo comprobado al salir de la cola. Estados: `queued → started → done | expired | indeterminate`.
+  - Reintentar con el mismo ID consulta el recibo en vez de repetir la acción.
+- [ ] **2.3 Protocolo v3.**
+  - Conexión persistente con framing por longitud (hoy: una petición por conexión, `src/agent.rs:219`).
+  - Cargas binarias en banda (frames) para no depender de disco compartido.
+  - Negociación de **capacidades** en vez de igualdad exacta de versión.
+  - Suscripción a eventos: ventana creada/destruida/en primer plano (`SetWinEventHook`), proceso terminado (Job), línea de log nueva, pantalla estable.
+- [ ] **2.4 Motor de captura persistente.**
+  - `CaptureEngine` vivo en el agente: **Windows.Graphics.Capture** por HWND como vía principal; `IDXGIOutputDuplication` persistente como respaldo.
+  - Usar `DirtyRects`, `MoveRects`, `LastPresentTime` y `AccumulatedFrames` (hoy se ignoran).
+  - Reescalado en GPU; JPEG/WebP vía WIC además de PNG; sin archivos temporales.
+  - Cada frame lleva **procedencia**: `frame_id`, origen, escala, HWND, timestamp QPC, generación de ventana.
+  - Sustituir la heurística `non_black_ratio` (falla con escenas oscuras).
+  - **Migrar** diff, observe y vídeo en bucle del plan v1 a este motor.
+- [ ] **2.5 Contrato de coordenadas y precondiciones.**
+  - Las acciones aceptan `frame_id`; el agente deshace recorte y escala.
+  - Antes de inyectar input se comprueba: misma sesión, PID, HWND, geometría, primer plano y `WindowFromPoint`. Si algo cambió, se devuelve `stale_frame` y se pide nueva observación.
+  - Opcional: marcas numeradas sobre la captura y `click { mark: 7 }`.
+
+**Hecho cuando:** captura p95 al menos 10× más rápida que la línea base; un `wait_window` largo no bloquea capturas ni `kill`; `stop` nunca toca procesos fuera del run.
+
+---
+
+## E3 — Bucle de agente eficiente (M, 2–3 semanas)
+
+Objetivo: menos idas y vueltas, menos tokens, menos `sleep` a ciegas.
+
+- [ ] **3.1 `vink_wait_visual`**: esperar a `stable` (N ms sin cambios), `changed` (> umbral) o `non_black`, guiado por eventos de E2.4.
+- [ ] **3.2 `vink_act`**: micro-plan atómico en un solo round-trip (`focus → click → wait changed → type → key → wait stable → screenshot`), con `stop_on_error`.
+- [ ] **3.3 Portapapeles**: `vink_clipboard get/set` (texto e imagen) para pegar bloques largos en vez de teclearlos.
+- [ ] **3.4 `vink_verify_change`**: el bucle del agente de código en una llamada: `stop → deploy → marcar offsets de log → launch → wait stable → captura + log delta + estado + métricas`.
+- [ ] **3.5 Logs por ejecución**: `vink_logs` devuelve solo lo nuevo desde el inicio del run (offsets por `run_id`), no líneas de ejecuciones anteriores.
+- [ ] **3.6 MCP Resources**: `vink://session/status`, `vink://run/<id>/logs`, `vink://windows`, con notificaciones de cambio.
+- [ ] **3.7 Observación fusionada**: un único `observe` que devuelve estructura (árbol UIA + OCR con cajas + región cambiada) y solo adjunta imagen cuando hace falta. Se apoya en OCR/UIA del v1.
+
+**Hecho cuando:** en los escenarios de referencia, llamadas MCP y tokens de imagen bajan al menos un 50 % frente a la línea base.
+
+---
+
+## E4 — Entrada de juego (M, 3–4 semanas)
+
+- [ ] **4.0 Endurecer el shim** (prerrequisito de 4.2 y del plan de tiempo):
+  - sustituir el desensamblador de prólogos hecho a mano (`crates/vink-shim/src/lib.rs:374`) por una librería de hooks probada (MinHook o un crate tipo `retour`), o evaluar la vía AppCompat (`sdbinst`) para el caso `hide_rdp`;
+  - sacar la instalación de hooks de `DllMain` (loader lock);
+  - trampolines RW → RX, nunca RWX;
+  - decidir soporte WoW64 (32 bits) según lo que necesiten los launchers reales.
+- [ ] **4.1 Teclado y ratón completos**: `key_down`/`key_up` con *lease* (se sueltan solos si el agente muere), ratón relativo (`MOUSEEVENTF_MOVE` sin `ABSOLUTE`) para cámaras 3D, tabla de teclas completa (numpad, puntuación, scancodes).
+- [ ] **4.2 Gamepad virtual.**
+  - *Spike (2–3 días)* comparando: hook de `XInputGetState/Ex` en el shim (`xinput1_4`, `xinput1_3`, `xinput9_1_0`) alimentado por memoria compartida `Local\vink-xinput-<pid>` (sin driver); `InputInjector.InjectGamepadInput` (¿llega a juegos XInput?); VIIPER. ViGEmBus está archivado desde nov-2023: descartado como base.
+  - Implementar la vía ganadora + herramienta `vink_gamepad` (botones, sticks, gatillos, duraciones, secuencias).
+- [ ] **4.3 Validación con FL27**: navegar menús, pasar, tirar, todo con mando.
+
+**Hecho cuando:** el escenario `fl27` se completa de principio a fin solo con gamepad virtual.
+
+---
+
+## E5 — Oráculos: "DevTools" para apps nativas (M–L, 4–6 semanas)
+
+Lo que convierte a vink en herramienta de diagnóstico y habilita la demo viral.
+
+- [ ] **5.1 Crash forensics**: minidump (WER `LocalDumps` por exe o mini-depurador en el agente) + módulo y offset de la excepción + **el último frame antes del crash**. Detección de cuelgues con `IsHungAppWindow`.
+- [ ] **5.2 Rendimiento por run**: FPS, frametime p95/p99 y parones vía **PresentMon** (ETW) filtrado por PID; VRAM y uso de GPU con PDH (`GPU Engine`, `GPU Process Memory`). Correlacionar input aceptado → present → frame observado para distinguir "la app dejó de presentar" de "vink dejó de capturar".
+- [ ] **5.3 Salida de depuración**: `OutputDebugString` (DBWIN) además de stdout/stderr de E2.1.
+- [ ] **5.4 `vink_health`**: resumen de un run (vivo, colgado, crash, FPS, VRAM, últimas líneas, último frame).
+- [ ] **5.5 `vink bench`**: correr un perfil N segundos y exportar FPS medio, 1 % low, VRAM, a JSON.
+- [ ] **5.6 Audio (opcional)**: WASAPI *process loopback* (`AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK`) para comprobar silencio, clipping o sincronía. Verificar disponibilidad dentro de la Child Session.
+
+**Hecho cuando:** se puede grabar la demo: el agente edita un mod, el juego crashea en segundo plano, vink devuelve *"excepción en `my_mod.dll+0x…`"* con el último frame, el agente corrige y muestra el delta de FPS.
+
+---
+
+## E6 — Reproducibilidad (M, 3–4 semanas)
+
+- [ ] **6.1 Estado hermético**: sección `[state]` en el perfil (saves, `.ini`, cachés, claves `HKCU`) con `vink state save/restore` y `vink run --clean-state`. Snapshot forense automático si el run falla. Opción de redirigir `APPDATA/LOCALAPPDATA` por run vía bloque de entorno. Evaluar clonado de bloques en Dev Drive.
+- [ ] **6.2 Deploy por generaciones**: manifiesto SHA-256 de binarios, assets y config; cada generación en su directorio; promoción con `ReplaceFileW` y diario recuperable para apps de ruta fija; `vink rollback <gen>`. Cada run registra qué generación probó.
+- [ ] **6.3 Paquete de caso**: exportar un run (generación + estado inicial + timeline de acciones + frames + oráculos) que otro desarrollador puede abrir y repetir.
+
+**Hecho cuando:** un segundo desarrollador reproduce un fallo con el paquete de caso, sin reconstruir el entorno a mano.
+
+---
+
+## E7 — Innovaciones (L, cada una con spike previo)
+
+Cada punto empieza con un **spike de investigación** (¿existe ya? ¿se puede reutilizar?) y una decisión go/no-go.
+
+- [ ] **7.1 Compilador de determinismo** (Gemini). Un LLM explora una vez; `vink compile-trace` convierte el journal (record del v1) en un test sin LLM con anclas híbridas (UIA, OCR, template matching NCC en Rust, hashes perceptuales) y aserciones de oráculo. `--heal` invoca al LLM solo en el paso roto. *Spike:* AltTester AI, codegen de Playwright, enfoques *self-healing*.
+- [ ] **7.2 Aislar el cambio que rompe** (Codex). Con dos generaciones (E6.2), aplicar *delta debugging* (ddmin) sobre grupos de archivos declarados en el perfil hasta encontrar la combinación mínima que falla. Oráculo: crash, sin presents, condición visual. *Spike:* implementaciones ddmin existentes.
+- [ ] **7.3 Perfiles como paquetes de habilidades** (Fable). `[[tool]]` y `[[screen]]` en el TOML: verbos de alto nivel ("iniciar partido de exhibición") y un grafo de pantallas, expuestos como herramientas MCP dinámicas (`tools/list_changed`). El agente puede proponerlos tras explorar.
+- [ ] **7.4 Reflejos en el agente (`vink_script`)** (Fable). Guion pequeño (Rhai o Lua) que corre dentro del agente a ritmo de frame: esperar región, buscar plantilla, pulsar, con timeouts. Devuelve traza y frames clave.
+- [ ] **7.5 Procedencia de píxel** (Fable). Integrar la API in-app de **RenderDoc** (MIT): `TriggerCapture` al fallar un test, `vink_pixel_why(x, y)` vía `PixelHistory`, `vink_drawcalls`. Solo builds propios/mods.
+- [ ] **7.6 Harness de evaluación para agentes que juegan** (Fable). Episodios reproducibles (E6), acciones de gamepad (E4) y trayectorias exportables como dataset. Público: laboratorios de agentes (NitroGen, SIMA 2). Depende del plan de tiempo.
+
+---
+
+## E8 — Producto y comunidad (continuo desde E5)
+
+- [ ] **8.1** Grabar la demo de 60 s (E5) y publicar con el nuevo posicionamiento.
+- [ ] **8.2** Página de comparación honesta: Anode, UiPath PiP, Power Automate PiP, Microsoft HCU, Agent Workspace, Cua.
+- [ ] **8.3** Empaquetar como conector del registro de agentes de Windows (ODR / `.mcpb`) para que los agentes del sistema puedan usar vink.
+- [ ] **8.4** Matriz de compatibilidad con 20 apps verificadas (ampliar `COMPATIBILITY.md` del v1).
+- [ ] **8.5** Dos pilotos: un estudio indie/AA y un equipo de app nativa (CAD, audio o vídeo). Medir tiempo de diagnóstico antes/después.
+- [ ] **8.6** Comunidad de mods como canal de distribución (galería de perfiles y paquetes de habilidades de E7.3).
+
+---
+
+## Planes separados
+
+| Plan | Por qué va aparte | Cuándo |
+|---|---|---|
+| [PLAN-TIME-CONTROL.md](PLAN-TIME-CONTROL.md) | Congelar/avanzar el reloj de la app. La idea con más potencial y más riesgo técnico; hay prior art (Hourglass) que estudiar. | Tras E2 y E4.0 |
+| [PLAN-SESSION-BACKENDS.md](PLAN-SESSION-BACKENDS.md) | Agent Workspace/MXC, cuentas dedicadas, Windows Home, passwordless, multi-sesión. Mucha incertidumbre de plataforma y licencias. | Tras E2.3 |
+| [PLAN-NDP.md](PLAN-NDP.md) | "Native DevTools Protocol". Antes de inventar, comprobar si WebDriver BiDi, MCP, HCU u otro ya lo cubren. | Investigación ya; diseño tras E5 |
+
+## Correcciones a la revisión
+
+- **Anode existe** (Child Session + MCP, herramientas `seat_*` incluidas `seat_observe` y `seat_element`): competidor más directo.
+- **BgDesk no se pudo verificar**; tratarlo como no confirmado.
+- La señal de demanda no es un issue de Codex: es una *feature request* de Claude Code (oct-2026) que pide "Isolated Windows GUI testing using RDP Child Sessions".
