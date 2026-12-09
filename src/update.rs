@@ -5,7 +5,7 @@
 //! file in its place, and deletes the leftovers on a later start.
 
 use std::fs;
-use std::io::{self, Read};
+use std::io::{self, IsTerminal, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
@@ -138,16 +138,90 @@ fn fetch_releases(agent: &ureq::Agent) -> Result<Vec<Release>> {
     Ok(releases)
 }
 
-fn download_to(agent: &ureq::Agent, url: &str, dest: &Path) -> Result<()> {
+/// Prints one progress line to stderr, so stdout keeps only the JSON result.
+fn step(msg: impl std::fmt::Display) {
+    eprintln!("[vink update] {msg}");
+}
+
+fn megabytes(bytes: u64) -> String {
+    format!("{:.1} MB", bytes as f64 / 1_048_576.0)
+}
+
+/// Shows how much of a download has arrived: on one line that updates in
+/// place in a terminal, or every 25% when stderr goes to a file or a CI log.
+struct DownloadProgress {
+    total: Option<u64>,
+    interactive: bool,
+    last_reported: u64,
+}
+
+impl DownloadProgress {
+    fn new(total: Option<u64>) -> Self {
+        Self {
+            total,
+            interactive: io::stderr().is_terminal(),
+            last_reported: 0,
+        }
+    }
+
+    fn update(&mut self, done: u64) {
+        let Some(total) = self.total.filter(|&t| t > 0) else {
+            return;
+        };
+        let percent = done * 100 / total;
+        if self.interactive {
+            eprint!(
+                "\r[vink update]   {percent:>3}%  {} of {}",
+                megabytes(done),
+                megabytes(total)
+            );
+            let _ = io::stderr().flush();
+        } else if percent >= self.last_reported + 25 {
+            self.last_reported = percent - percent % 25;
+            step(format_args!("  {}%", self.last_reported));
+        }
+    }
+
+    fn finish(&self) {
+        if self.interactive && self.total.is_some_and(|t| t > 0) {
+            eprintln!();
+        }
+    }
+}
+
+fn download_to(agent: &ureq::Agent, url: &str, dest: &Path, show_progress: bool) -> Result<()> {
     let resp = agent
         .get(url)
         .call()
         .with_context(|| format!("Failed to download {url}"))?;
+    let total = resp
+        .headers()
+        .get("content-length")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse::<u64>().ok());
     let mut reader = resp.into_body().into_reader().take(MAX_ARCHIVE_BYTES + 1);
     let mut file =
         fs::File::create(dest).with_context(|| format!("Failed to create {}", dest.display()))?;
-    let written = io::copy(&mut reader, &mut file)
-        .with_context(|| format!("Failed while downloading {url}"))?;
+    let mut progress = show_progress.then(|| DownloadProgress::new(total));
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut written = 0u64;
+    loop {
+        let n = reader
+            .read(&mut buf)
+            .with_context(|| format!("Failed while downloading {url}"))?;
+        if n == 0 {
+            break;
+        }
+        file.write_all(&buf[..n])
+            .with_context(|| format!("Failed to write {}", dest.display()))?;
+        written += n as u64;
+        if let Some(p) = progress.as_mut() {
+            p.update(written);
+        }
+    }
+    if let Some(p) = &progress {
+        p.finish();
+    }
     if written > MAX_ARCHIVE_BYTES {
         bail!("Download of {url} exceeded {MAX_ARCHIVE_BYTES} bytes; aborting.");
     }
@@ -401,6 +475,16 @@ pub fn run_update(opts: UpdateOptions) -> Result<serde_json::Value> {
     };
 
     let agent = http_agent();
+    if !opts.check_only {
+        step(format_args!(
+            "Installed: {current}. Looking on GitHub for the newest {}...",
+            if include_prerelease {
+                "release, prereleases included"
+            } else {
+                "stable release"
+            }
+        ));
+    }
     let releases = fetch_releases(&agent)?;
     let Some((release, target)) =
         select_release(&releases, opts.version.as_deref(), include_prerelease)
@@ -422,6 +506,12 @@ pub fn run_update(opts: UpdateOptions) -> Result<serde_json::Value> {
         }));
     }
 
+    if !opts.check_only {
+        step(format_args!(
+            "Latest release: {} ({target}).",
+            release.tag_name
+        ));
+    }
     if target == current && !opts.force {
         return Ok(serde_json::json!({
             "updated": false,
@@ -478,8 +568,20 @@ pub fn run_update(opts: UpdateOptions) -> Result<serde_json::Value> {
     let result = (|| -> Result<serde_json::Value> {
         let archive_path = work_dir.join(&archive_name);
         let sums_path = work_dir.join(CHECKSUMS_ASSET);
-        download_to(&agent, &checksums_asset.browser_download_url, &sums_path)?;
-        download_to(&agent, &archive_asset.browser_download_url, &archive_path)?;
+        step(format_args!("Downloading {CHECKSUMS_ASSET}..."));
+        download_to(
+            &agent,
+            &checksums_asset.browser_download_url,
+            &sums_path,
+            false,
+        )?;
+        step(format_args!("Downloading {archive_name}..."));
+        download_to(
+            &agent,
+            &archive_asset.browser_download_url,
+            &archive_path,
+            true,
+        )?;
 
         let sums = fs::read_to_string(&sums_path)?;
         let signature_verified = match RELEASE_PUBLIC_KEY {
@@ -491,11 +593,16 @@ pub fn run_update(opts: UpdateOptions) -> Result<serde_json::Value> {
                     )
                 })?;
                 let sig_path = work_dir.join(CHECKSUMS_SIGNATURE_ASSET);
-                download_to(&agent, &sig_asset.browser_download_url, &sig_path)?;
+                download_to(&agent, &sig_asset.browser_download_url, &sig_path, false)?;
+                step("Verifying the release signature...");
                 verify_checksums_signature(sums.as_bytes(), &fs::read_to_string(&sig_path)?, key)?;
+                step("  Signature OK.");
                 true
             }
-            None => false,
+            None => {
+                step("This build has no release key; checking the SHA-256 checksum only.");
+                false
+            }
         };
         let expected = expected_hash(&sums, &archive_name)
             .with_context(|| format!("{CHECKSUMS_ASSET} has no entry for {archive_name}"))?;
@@ -503,11 +610,14 @@ pub fn run_update(opts: UpdateOptions) -> Result<serde_json::Value> {
         if actual != expected {
             bail!("Checksum mismatch for {archive_name}: expected {expected}, got {actual}.");
         }
+        step("  SHA-256 checksum OK.");
 
         let staging = work_dir.join("staging");
         let files = extract_archive(&archive_path, &staging)?;
+        step(format_args!("Extracted {} files.", files.len()));
 
         let shutdown = if was_running {
+            step("Stopping the session (this closes the apps running in it)...");
             let out = shutdown_session(opts.port, false);
             std::thread::sleep(Duration::from_millis(1_000));
             Some(out)
@@ -515,11 +625,13 @@ pub fn run_update(opts: UpdateOptions) -> Result<serde_json::Value> {
             None
         };
 
+        step(format_args!("Installing into {}...", install_dir.display()));
         apply_files(&staging, &install_dir, &files)?;
         let seeded = seed_user_profiles(&install_dir);
         let elevated_hint = crate::autostart::refresh_elevated_copy();
 
         let restarted = if was_running {
+            step("Starting the session again with the new version...");
             // Start the session with the new binary, not this (old) process.
             let status = std::process::Command::new(&exe)
                 .args(["--port", &opts.port.to_string(), "up"])
@@ -529,6 +641,11 @@ pub fn run_update(opts: UpdateOptions) -> Result<serde_json::Value> {
         } else {
             None
         };
+
+        if restarted == Some(false) {
+            step("  The session did not come back; run `vink up` to see why.");
+        }
+        step(format_args!("Updated {current} -> {target}."));
 
         let still_running = other_running_instances(&exe);
         let mut notes: Vec<String> = elevated_hint.into_iter().collect();
@@ -561,6 +678,22 @@ pub fn run_update(opts: UpdateOptions) -> Result<serde_json::Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Downloads a published release with progress output. Needs the network,
+    /// so it only runs with `cargo test -- --ignored download_shows_progress --nocapture`.
+    #[test]
+    #[ignore]
+    fn download_shows_progress() {
+        let dir = std::env::temp_dir().join(format!("vink-dl-test-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let dest = dir.join("vink.zip");
+        let url = format!(
+            "https://github.com/{REPO}/releases/download/v0.1.0-alpha.5/vink-v0.1.0-alpha.5-windows-x64.zip"
+        );
+        download_to(&http_agent(), &url, &dest, true).unwrap();
+        assert!(fs::metadata(&dest).unwrap().len() > 1_000_000);
+        fs::remove_dir_all(&dir).unwrap();
+    }
 
     fn rel(tag: &str, prerelease: bool, with_asset: bool) -> Release {
         Release {

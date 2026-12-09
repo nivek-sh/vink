@@ -77,7 +77,7 @@ vink update --restart   # stops a running session, updates, and starts it again
 
 While you run an alpha or beta, `vink update` follows prereleases. Stable versions only update to stable releases unless you pass `--prerelease`. Use `--version <tag>` to install a specific release, including an older one.
 
-`vink update` verifies the release checksum and replaces the files in place, so autostart keeps pointing at the same `vink.exe`. It refuses to update while a session is running unless you pass `--restart`. Other vink processes, such as an MCP client running `vink mcp`, keep the previous version until you restart them.
+`vink update` verifies the release checksum and replaces the files in place, so autostart keeps pointing at the same `vink.exe`. It refuses to update while a session is running unless you pass `--restart`. Other vink processes, such as an MCP client running `vink mcp`, keep the previous version until you restart them. Each step (download, signature and checksum, stopping the session, installing, starting it again) is printed to stderr as it happens, and the JSON summary goes to stdout.
 
 ## Quick start
 
