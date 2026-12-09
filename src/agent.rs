@@ -539,6 +539,56 @@ fn handle_request(req: AgentRequest, config: &AgentConfig) -> AgentResponse {
                 Err(e) => AgentResponse::err(format!("{e:#}")),
             }
         }
+        AgentRequest::UiTree {
+            hwnd,
+            process_name,
+            title_contains,
+            name,
+            control_type,
+            max_depth,
+            max_nodes,
+        } => {
+            let Some(win) = find_window(hwnd, process_name.as_deref(), title_contains.as_deref())
+            else {
+                return AgentResponse::err("No matching window found for ui_tree");
+            };
+            let query = crate::uia::UiQuery {
+                name,
+                control_type,
+                exact: false,
+            };
+            match crate::uia::tree(win.hwnd, &query, max_depth, max_nodes) {
+                Ok(v) => AgentResponse::ok(v),
+                Err(e) => AgentResponse::err(format!("{e:#}")),
+            }
+        }
+        AgentRequest::UiAct {
+            hwnd,
+            process_name,
+            title_contains,
+            name,
+            control_type,
+            exact,
+            action,
+            value,
+        } => {
+            if let Err(e) = ensure_safe_for_input(allow_console_input) {
+                return AgentResponse::err(format!("{e:#}"));
+            }
+            let Some(win) = find_window(hwnd, process_name.as_deref(), title_contains.as_deref())
+            else {
+                return AgentResponse::err("No matching window found for ui_act");
+            };
+            let query = crate::uia::UiQuery {
+                name,
+                control_type,
+                exact,
+            };
+            match crate::uia::act(win.hwnd, &query, action, value.as_deref()) {
+                Ok(v) => AgentResponse::ok(v),
+                Err(e) => AgentResponse::err(format!("{e:#}")),
+            }
+        }
         AgentRequest::Shutdown => AgentResponse::ok(serde_json::json!({ "shutting_down": true })),
     }
 }

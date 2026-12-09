@@ -226,6 +226,54 @@ pub enum Commands {
         admin_clients_only: bool,
     },
 
+    /// List a window's controls (UI Automation): names, types and click points
+    UiTree {
+        #[arg(short = 'P', long)]
+        profile: Option<String>,
+        #[arg(long)]
+        process: Option<String>,
+        #[arg(long)]
+        title: Option<String>,
+        #[arg(long)]
+        hwnd: Option<isize>,
+        /// Only controls whose name contains this text
+        #[arg(long)]
+        name: Option<String>,
+        /// Only controls of this type (button, edit, menu_item, check_box, ...)
+        #[arg(long = "type")]
+        control_type: Option<String>,
+        #[arg(long, default_value_t = 12)]
+        depth: u32,
+        #[arg(long, default_value_t = 300)]
+        max: usize,
+    },
+
+    /// Act on a control by name (UI Automation): invoke a button, toggle a check box, set a text box
+    UiAct {
+        /// Control name (contains, case-insensitive; see --exact)
+        #[arg(long)]
+        name: Option<String>,
+        /// Control type (button, edit, menu_item, check_box, ...)
+        #[arg(long = "type")]
+        control_type: Option<String>,
+        /// Name must match exactly (still case-insensitive)
+        #[arg(long)]
+        exact: bool,
+        #[arg(long, value_enum, default_value_t = crate::uia::UiAction::Invoke)]
+        action: crate::uia::UiAction,
+        /// Text for --action set-value
+        #[arg(long)]
+        value: Option<String>,
+        #[arg(short = 'P', long)]
+        profile: Option<String>,
+        #[arg(long)]
+        process: Option<String>,
+        #[arg(long)]
+        title: Option<String>,
+        #[arg(long)]
+        hwnd: Option<isize>,
+    },
+
     /// Read the text in a window or screenshot with Windows OCR; with --find, print where a text is so you can click it
     Ocr {
         /// Read this PNG instead of capturing the session

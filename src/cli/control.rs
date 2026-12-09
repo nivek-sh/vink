@@ -300,6 +300,56 @@ pub fn run(port: u16, command: Commands) -> Result<()> {
                 },
             )
         }
+        C::UiTree {
+            profile,
+            process,
+            title,
+            hwnd,
+            name,
+            control_type,
+            depth,
+            max,
+        } => {
+            let t = target(profile, process, title, hwnd, false).resolve(port)?;
+            send(
+                t.port,
+                AgentRequest::UiTree {
+                    hwnd: t.hwnd,
+                    process_name: t.process,
+                    title_contains: t.title,
+                    name,
+                    control_type,
+                    max_depth: depth,
+                    max_nodes: max,
+                },
+            )
+        }
+        C::UiAct {
+            name,
+            control_type,
+            exact,
+            action,
+            value,
+            profile,
+            process,
+            title,
+            hwnd,
+        } => {
+            let t = target(profile, process, title, hwnd, false).resolve(port)?;
+            send(
+                t.port,
+                AgentRequest::UiAct {
+                    hwnd: t.hwnd,
+                    process_name: t.process,
+                    title_contains: t.title,
+                    name,
+                    control_type,
+                    exact,
+                    action,
+                    value,
+                },
+            )
+        }
         _ => unreachable!("cli::run handles every other command"),
     }
 }

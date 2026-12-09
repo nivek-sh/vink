@@ -328,6 +328,30 @@ struct OcrArgs {
     find: Option<String>,
 }
 
+#[derive(Deserialize)]
+struct UiTreeArgs {
+    #[serde(flatten)]
+    target: Target,
+    name: Option<String>,
+    control_type: Option<String>,
+    max_depth: Option<u32>,
+    max_nodes: Option<usize>,
+}
+
+#[derive(Deserialize)]
+struct UiActArgs {
+    #[serde(flatten)]
+    target: Target,
+    name: Option<String>,
+    control_type: Option<String>,
+    exact: Option<bool>,
+    #[serde(default)]
+    action: crate::uia::UiAction,
+    value: Option<String>,
+    #[serde(flatten)]
+    observe: ObserveArgs,
+}
+
 // ---------------------------------------------------------------------------
 // Handlers
 // ---------------------------------------------------------------------------
@@ -668,6 +692,39 @@ fn ocr(args: Value, ctx: &Ctx) -> Result<Value> {
     )?))
 }
 
+fn ui_tree(args: Value, ctx: &Ctx) -> Result<Value> {
+    let a: UiTreeArgs = parse(args)?;
+    let t = a.target.resolve(ctx.default_port)?;
+    agent(
+        t.port,
+        AgentRequest::UiTree {
+            hwnd: t.hwnd,
+            process_name: t.process,
+            title_contains: t.title,
+            name: a.name,
+            control_type: a.control_type,
+            max_depth: a.max_depth.unwrap_or(12),
+            max_nodes: a.max_nodes.unwrap_or(300),
+        },
+    )
+}
+
+fn ui_act(args: Value, ctx: &Ctx) -> Result<Value> {
+    let a: UiActArgs = parse(args)?;
+    let t = a.target.resolve(ctx.default_port)?;
+    let req = AgentRequest::UiAct {
+        hwnd: t.hwnd,
+        process_name: t.process.clone(),
+        title_contains: t.title.clone(),
+        name: a.name,
+        control_type: a.control_type,
+        exact: a.exact.unwrap_or(false),
+        action: a.action,
+        value: a.value,
+    };
+    input(t, &a.observe, req)
+}
+
 // ---------------------------------------------------------------------------
 // Registry
 // ---------------------------------------------------------------------------
@@ -1001,6 +1058,43 @@ pub static TOOLS: &[Tool] = &[
         ["action"],
         {
             "action": { "type": "string", "enum": ["show", "hide", "toggle", "status"] }
+        }
+    ),
+    tool!(
+        "vink_ui_tree",
+        UiTreeArgs,
+        ui_tree,
+        "List a window's controls through UI Automation: name, type, automation_id and click point (relative to the client area). Filter by name or type. Works for standard Windows apps; games usually expose nothing, so use vink_ocr there.",
+        [],
+        {
+            "profile": { "type": "string" },
+            "process": { "type": "string" },
+            "title": { "type": "string" },
+            "hwnd": { "type": "integer" },
+            "name": { "type": "string", "description": "Only controls whose name contains this text" },
+            "control_type": { "type": "string", "description": "Only this type: button, edit, menu_item, check_box, list_item, tab_item, ..." },
+            "max_depth": { "type": "integer", "description": "Tree depth to walk (default 12)" },
+            "max_nodes": { "type": "integer", "description": "Most controls to return (default 300)" }
+        }
+    ),
+    tool!(
+        "vink_ui_act",
+        UiActArgs,
+        ui_act,
+        "Act on the first control matching a name and/or type through UI Automation, without coordinates: invoke a button or menu item, toggle a check box, select a list item, focus a control or set a text box's value.",
+        [],
+        {
+            "profile": { "type": "string" },
+            "process": { "type": "string" },
+            "title": { "type": "string" },
+            "hwnd": { "type": "integer" },
+            "name": { "type": "string", "description": "Control name (contains, case-insensitive)" },
+            "control_type": { "type": "string", "description": "Control type such as button or edit" },
+            "exact": { "type": "boolean", "description": "Name must match exactly (still case-insensitive)" },
+            "action": { "type": "string", "enum": ["invoke", "click", "focus", "set_value"], "description": "Default invoke: the control's own action, or a click when it has none" },
+            "value": { "type": "string", "description": "Text for set_value" },
+            "observe": { "type": "boolean", "description": "Capture the window before and after and return what changed" },
+            "observe_ms": { "type": "integer", "description": "With observe: ms to wait before the second capture (default 400)" }
         }
     ),
     tool!(

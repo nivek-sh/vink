@@ -171,6 +171,8 @@ To save image tokens, call `vink_screenshot` with `diff: true`: after the first 
 
 `vink_ocr` (or `vink ocr`) reads the text in a window with the OCR engine built into Windows, so it also works in games that expose no accessibility tree. With `find` it returns the matches and their center points; pass them to `vink_click` with the same target and `client_area` to click that text.
 
+For standard Windows apps, `vink_ui_tree` lists the window's controls through UI Automation (name, type, click point) and `vink_ui_act` invokes a button, toggles a check box, selects an item, focuses a control or sets a text box by name, without coordinates. The CLI equivalents are `vink ui-tree` and `vink ui-act`. Apps that draw their own UI, such as games and many launchers, expose no controls; use OCR for those.
+
 ## Usage metrics (optional, local)
 
 vink records nothing by default. `vink metrics enable` starts writing one line per CLI command and MCP tool call to `%LOCALAPPDATA%\vink\metrics.jsonl`: its name, whether it succeeded, and how long it took. No arguments, paths or error messages are recorded, and nothing is sent anywhere. `vink metrics show` summarizes calls, failures and p50/p95 durations per command; `vink metrics disable` stops recording and `vink metrics clear` deletes the log.

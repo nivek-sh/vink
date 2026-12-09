@@ -21,6 +21,7 @@ mod scaffold;
 mod setup;
 mod supervise;
 mod transport;
+mod uia;
 mod update;
 
 fn main() -> anyhow::Result<()> {
