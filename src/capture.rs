@@ -46,7 +46,7 @@ fn compute_non_black_ratio(rgba: &[u8]) -> f32 {
         return 0.0;
     }
     let mut non_black = 0usize;
-    for px in rgba.chunks_exact(4) {
+    for px in rgba.as_chunks::<4>().0 {
         if px[0] > 4 || px[1] > 4 || px[2] > 4 {
             non_black += 1;
         }
@@ -116,11 +116,11 @@ fn crop_rgba(
 
 fn write_png(out_path: &str, width: u32, height: u32, rgba: &[u8]) -> Result<()> {
     let path = Path::new(out_path);
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent)
-                .with_context(|| format!("Creating parent directory {}", parent.display()))?;
-        }
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("Creating parent directory {}", parent.display()))?;
     }
     let file =
         File::create(path).with_context(|| format!("Creating PNG file {}", path.display()))?;
@@ -363,15 +363,14 @@ fn capture_print_window(hwnd_val: isize, client_area: bool) -> Result<RawImage> 
                 cw,
                 ch,
                 PW_CLIENTONLY_FLAG | PW_RENDERFULLCONTENT_FLAG,
-            ) {
-                if compute_non_black_ratio(&rgba) > 0.005 {
-                    return Ok(RawImage {
-                        width: cw,
-                        height: ch,
-                        rgba,
-                        method: "print_window_client",
-                    });
-                }
+            ) && compute_non_black_ratio(&rgba) > 0.005
+            {
+                return Ok(RawImage {
+                    width: cw,
+                    height: ch,
+                    rgba,
+                    method: "print_window_client",
+                });
             }
 
             // Fallback: capture full window with PW_RENDERFULLCONTENT and crop to client rect.
@@ -495,7 +494,12 @@ unsafe fn read_dib_rgba(
     }
 
     let mut rgba = vec![0u8; bgra.len()];
-    for (src, dst) in bgra.chunks_exact(4).zip(rgba.chunks_exact_mut(4)) {
+    for (src, dst) in bgra
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(rgba.as_chunks_mut::<4>().0.iter_mut())
+    {
         dst[0] = src[2];
         dst[1] = src[1];
         dst[2] = src[0];
@@ -541,14 +545,12 @@ pub fn capture_to_png(
                 Some(img) => compute_non_black_ratio(&img.rgba) <= 0.005,
             };
 
-            if need_fallback {
-                if let Some(h) = hwnd {
-                    if let Ok(pw_img) = capture_print_window(h, client_area) {
-                        if compute_non_black_ratio(&pw_img.rgba) > 0.005 || best.is_none() {
-                            best = Some(pw_img);
-                        }
-                    }
-                }
+            if need_fallback
+                && let Some(h) = hwnd
+                && let Ok(pw_img) = capture_print_window(h, client_area)
+                && (compute_non_black_ratio(&pw_img.rgba) > 0.005 || best.is_none())
+            {
+                best = Some(pw_img);
             }
 
             let still_need_fallback = match &best {
@@ -556,12 +558,11 @@ pub fn capture_to_png(
                 Some(img) => compute_non_black_ratio(&img.rgba) <= 0.005,
             };
 
-            if still_need_fallback {
-                if let Ok(gdi_img) = capture_gdi_screen(crop_rect) {
-                    if best.is_none() || compute_non_black_ratio(&gdi_img.rgba) > 0.005 {
-                        best = Some(gdi_img);
-                    }
-                }
+            if still_need_fallback
+                && let Ok(gdi_img) = capture_gdi_screen(crop_rect)
+                && (best.is_none() || compute_non_black_ratio(&gdi_img.rgba) > 0.005)
+            {
+                best = Some(gdi_img);
             }
 
             best.context("All capture methods (DXGI, PrintWindow, GDI) failed")?
@@ -606,7 +607,7 @@ mod tests {
         }
         let dst = resize_rgba_bilinear(&src, 4, 4, 2, 2);
         assert_eq!(dst.len(), 2 * 2 * 4);
-        for px in dst.chunks_exact(4) {
+        for px in dst.as_chunks::<4>().0 {
             assert_eq!(px, &[100, 150, 200, 255]);
         }
         assert!((compute_non_black_ratio(&dst) - 1.0).abs() < f32::EPSILON);

@@ -296,11 +296,11 @@ fn handle_request(
             if let Err(e) = ensure_safe_for_input(allow_console_input) {
                 return AgentResponse::err(format!("{e:#}"));
             }
-            if let Some(proc_name) = focus_process.as_deref() {
-                if let Some(win) = find_window(None, Some(proc_name), None) {
-                    let _ = focus_window(win.hwnd);
-                    std::thread::sleep(Duration::from_millis(60));
-                }
+            if let Some(proc_name) = focus_process.as_deref()
+                && let Some(win) = find_window(None, Some(proc_name), None)
+            {
+                let _ = focus_window(win.hwnd);
+                std::thread::sleep(Duration::from_millis(60));
             }
             match send_key_sequence(&keys, hold_ms, delay_ms) {
                 Ok(()) => AgentResponse::ok(serde_json::json!({ "sent": keys })),
@@ -316,11 +316,11 @@ fn handle_request(
             if let Err(e) = ensure_safe_for_input(allow_console_input) {
                 return AgentResponse::err(format!("{e:#}"));
             }
-            if let Some(proc_name) = focus_process.as_deref() {
-                if let Some(win) = find_window(None, Some(proc_name), None) {
-                    let _ = focus_window(win.hwnd);
-                    std::thread::sleep(Duration::from_millis(60));
-                }
+            if let Some(proc_name) = focus_process.as_deref()
+                && let Some(win) = find_window(None, Some(proc_name), None)
+            {
+                let _ = focus_window(win.hwnd);
+                std::thread::sleep(Duration::from_millis(60));
             }
             match send_unicode_text(&text, hold_ms, delay_ms) {
                 Ok(chars) => AgentResponse::ok(serde_json::json!({ "typed_chars": chars })),
@@ -406,7 +406,14 @@ fn handle_request(
                 Ok(r) => r,
                 Err(e) => return AgentResponse::err(format!("{e:#}")),
             };
-            match send_mouse_drag(x1, y1, x2, y2, button, steps, duration_ms, relative_rect) {
+            match send_mouse_drag(
+                (x1, y1),
+                (x2, y2),
+                button,
+                steps,
+                duration_ms,
+                relative_rect,
+            ) {
                 Ok(((sx1, sy1), (sx2, sy2))) => AgentResponse::ok(serde_json::json!({
                     "from": [sx1, sy1],
                     "to": [sx2, sy2],

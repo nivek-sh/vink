@@ -141,10 +141,9 @@ unsafe fn load_embedded_icon(small: bool) -> HICON {
                 cx,
                 cy,
                 LR_DEFAULTCOLOR,
-            ) {
-                if !handle.0.is_null() {
-                    return HICON(handle.0);
-                }
+            ) && !handle.0.is_null()
+            {
+                return HICON(handle.0);
             }
         }
         LoadIconW(None, IDI_APPLICATION).unwrap_or_default()
@@ -830,14 +829,12 @@ fn run_host_inner(opts: &HostOptions) -> Result<()> {
             let pass_bstr = BSTR::from(creds.password.as_str());
             let adv_ok =
                 dispatch_put(&adv, "ClearTextPassword", VARIANT::from(pass_bstr.clone())).is_ok();
-            if !adv_ok {
-                if let Ok(non_script) = unk.cast::<IMsTscNonScriptable>() {
-                    let hr = unsafe { non_script.put_clear_text_password(pass_bstr.as_ptr()) };
-                    if hr.is_err() {
-                        eprintln!(
-                            "[vink-host] Warning: IMsTscNonScriptable::ClearTextPassword failed: {hr:?}"
-                        );
-                    }
+            if !adv_ok && let Ok(non_script) = unk.cast::<IMsTscNonScriptable>() {
+                let hr = unsafe { non_script.put_clear_text_password(pass_bstr.as_ptr()) };
+                if hr.is_err() {
+                    eprintln!(
+                        "[vink-host] Warning: IMsTscNonScriptable::ClearTextPassword failed: {hr:?}"
+                    );
                 }
             }
         }
@@ -886,14 +883,14 @@ fn run_host_inner(opts: &HostOptions) -> Result<()> {
                 Ok(()) => eprintln!("[vink-host] Configured StartProgram: {cmd}"),
                 Err(e) => eprintln!("[vink-host] Warning: could not set StartProgram: {e}"),
             }
-            if let Ok(exe) = std::env::current_exe() {
-                if let Some(dir) = exe.parent() {
-                    let _ = dispatch_put(
-                        &sec,
-                        "WorkDir",
-                        VARIANT::from(BSTR::from(dir.to_string_lossy().as_ref())),
-                    );
-                }
+            if let Ok(exe) = std::env::current_exe()
+                && let Some(dir) = exe.parent()
+            {
+                let _ = dispatch_put(
+                    &sec,
+                    "WorkDir",
+                    VARIANT::from(BSTR::from(dir.to_string_lossy().as_ref())),
+                );
             }
         }
     }
@@ -924,11 +921,11 @@ fn run_host_inner(opts: &HostOptions) -> Result<()> {
         let mut warned_no_agent = false;
 
         while !stop_flag.load(Ordering::Relaxed) {
-            if reported_sid.is_none() {
-                if let Some(sid) = child_session_id() {
-                    reported_sid = Some(sid);
-                    eprintln!("[vink-host] Child Session ACTIVE! Session ID = {sid}");
-                }
+            if reported_sid.is_none()
+                && let Some(sid) = child_session_id()
+            {
+                reported_sid = Some(sid);
+                eprintln!("[vink-host] Child Session ACTIVE! Session ID = {sid}");
             }
 
             if !reported_agent {
@@ -1002,10 +999,10 @@ fn run_host_inner(opts: &HostOptions) -> Result<()> {
     if do_full_shutdown {
         std::thread::sleep(Duration::from_millis(300));
         let mut sids = find_user_child_sessions();
-        if let Some(sid) = active_sid {
-            if !sids.contains(&sid) {
-                sids.push(sid);
-            }
+        if let Some(sid) = active_sid
+            && !sids.contains(&sid)
+        {
+            sids.push(sid);
         }
         for sid in sids {
             if let Err(e) = logoff_child_session_safe(sid) {

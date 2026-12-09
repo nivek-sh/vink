@@ -335,10 +335,8 @@ pub fn send_mouse_click(
 }
 
 pub fn send_mouse_drag(
-    x1: i32,
-    y1: i32,
-    x2: i32,
-    y2: i32,
+    (x1, y1): (i32, i32),
+    (x2, y2): (i32, i32),
     button: MouseButton,
     steps: u32,
     duration_ms: u64,
@@ -389,7 +387,7 @@ pub fn send_mouse_scroll(
     } else {
         MOUSEEVENTF_WHEEL
     };
-    let wheel_units = (delta.saturating_mul(120)) as i32 as u32;
+    let wheel_units = (delta.saturating_mul(120)) as u32;
     dispatch_inputs(&[make_mouse_input(0, 0, wheel_units, flag)])?;
     Ok(moved_to)
 }

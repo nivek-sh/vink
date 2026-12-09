@@ -643,10 +643,10 @@ fn install_elevated_task(port: u16) -> Result<()> {
         );
     }
 
-    if let Ok(non_elev_vbs) = startup_vbs_path() {
-        if non_elev_vbs.exists() {
-            let _ = std::fs::remove_file(non_elev_vbs);
-        }
+    if let Ok(non_elev_vbs) = startup_vbs_path()
+        && non_elev_vbs.exists()
+    {
+        let _ = std::fs::remove_file(non_elev_vbs);
     }
 
     Ok(())
@@ -684,10 +684,10 @@ fn handle_autostart(action: AutostartAction, elevated: bool, port: u16) -> Resul
                 println!("Removed elevated Scheduled Task: {ELEVATED_TASK_NAME}");
                 removed = true;
             }
-            if let Ok(evbs) = elevated_vbs_path() {
-                if evbs.exists() {
-                    let _ = std::fs::remove_file(evbs);
-                }
+            if let Ok(evbs) = elevated_vbs_path()
+                && evbs.exists()
+            {
+                let _ = std::fs::remove_file(evbs);
             }
             if !removed {
                 println!("No autostart launcher or Scheduled Task was installed.");

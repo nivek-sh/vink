@@ -154,10 +154,10 @@ pub fn shutdown_session(port: u16, keep_session: bool) -> serde_json::Value {
     }
 
     let mut target_sids = find_user_child_sessions();
-    if let Some(sid) = agent_sid {
-        if !target_sids.contains(&sid) {
-            target_sids.push(sid);
-        }
+    if let Some(sid) = agent_sid
+        && !target_sids.contains(&sid)
+    {
+        target_sids.push(sid);
     }
 
     let mut logged_off = Vec::new();
