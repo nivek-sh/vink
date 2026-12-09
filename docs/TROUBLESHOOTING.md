@@ -30,6 +30,11 @@ Start with `vink doctor`. It checks the setup and prints the command that fixes 
 - Some DirectX full-screen exclusive modes do not capture; use windowed or borderless mode.
 - Audio is muted unless the profile or `vink up --audio` enables it.
 - UI Automation and OCR are only as good as the app's accessibility data and the rendered text.
+- Games started through Steam, Epic, or another launcher that is already running on your main desktop open there, in the launcher's session, not in the Child Session. Point the profile at the game's own executable. If the game insists on its launcher, the launcher has to run inside the Child Session too.
+- Microsoft Store and Game Pass apps cannot be launched by path: their executables sit in the protected `WindowsApps` folder. vink does not launch packaged apps yet.
+- vink signs in to the Child Session with your Windows password. Accounts without one (PIN-only Windows Hello, passwordless Microsoft Entra ID) are untested and will probably not sign in automatically.
+- Sessions render at about 30 FPS unless `DWMFRAMEINTERVAL` is set. `vink init` sets it to 15 ms (about 60 FPS); otherwise run `vink setup --frame-interval-ms 15` as administrator. `vink doctor` warns when it is missing.
+- A session keeps the resolution it started with. `vink up --width/--height` on a running session returns a warning; run `vink shutdown` first to change it.
 
 ## Collecting details for a bug report
 

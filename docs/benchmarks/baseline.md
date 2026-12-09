@@ -97,3 +97,14 @@ La tasa de clics se calcula con el árbol UIA real de Notepad: para cada control
 ## Estado
 
 E0 cerrado el 2026-12-09. Los objetivos de cada etapa se comparan contra estas cifras.
+
+## E1 (2026-12-09)
+
+Medido con el cliente MCP de `feat/roadmap-v2` contra el agente elevado de alpha.9, que todavía no tiene los cambios del agente de E1.
+
+| Escenario | Coordenadas de ventana (antes) | `coord_space: "image"` (E1.11) |
+|---|---|---|
+| `notepad`, 34 controles con nombre | 26 de 34 fuera (76 %) | **0 de 34 (0 %)** |
+| `dx11`, 5 clics desde la captura reducida | 5 de 5 fuera (231 px de error máximo) | **0 de 5 (0 px)** |
+
+El objetivo de E1 (0 % de clics fallidos en `notepad`) se cumple usando `coord_space: "image"`. El valor por defecto sigue siendo `window` para no romper a los clientes que ya convierten coordenadas. El resto de cifras no cambian en E1; la latencia de captura es trabajo de E2.4.
