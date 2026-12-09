@@ -8,7 +8,8 @@
 //! $env:VINK_E2E = "1"; cargo test --test e2e -- --nocapture
 //! ```
 //!
-//! Set VINK_E2E_SHUTDOWN=1 to also log the session off at the end.
+//! Set VINK_E2E_SHUTDOWN=1 to also log the session off at the end, and
+//! VINK_E2E_REPAIR=1 to also break a session on purpose and repair it.
 
 use std::process::Command;
 
@@ -110,4 +111,44 @@ fn notepad_round_trip() {
     if std::env::var("VINK_E2E_SHUTDOWN").is_ok_and(|v| v == "1") {
         vink(&["shutdown"]);
     }
+}
+
+/// Stops only the agent, which leaves the host and the Child Session open
+/// with nothing answering (what a crash or an old version leaves behind),
+/// then checks that `up` points to `--repair` and that `up --repair` brings a
+/// working session back. It logs the session off, closing every app in it,
+/// so it runs only with VINK_E2E_REPAIR=1. The new session needs autostart
+/// (`vink autostart install`) to start its agent.
+#[test]
+fn repair_after_agent_stops() {
+    if !std::env::var("VINK_E2E_REPAIR").is_ok_and(|v| v == "1") {
+        eprintln!("skipped: set VINK_E2E_REPAIR=1 (logs the Child Session off)");
+        return;
+    }
+
+    vink(&["up", "--wait-ms", "60000"]);
+    let stopped = vink(&["shutdown", "--keep-session"]);
+    assert_eq!(stopped["agent_stopped"], true, "{stopped}");
+    let status = vink(&["status"]);
+    assert!(status["agent"].is_null(), "{status}");
+
+    let plain = Command::new(env!("CARGO_BIN_EXE_vink"))
+        .args(["up", "--wait-ms", "3000"])
+        .output()
+        .expect("failed to run vink");
+    assert!(!plain.status.success());
+    assert!(
+        String::from_utf8_lossy(&plain.stderr).contains("--repair"),
+        "{}",
+        String::from_utf8_lossy(&plain.stderr)
+    );
+
+    let up = vink(&["up", "--repair", "--wait-ms", "90000"]);
+    assert!(
+        up["repaired"]["logged_off_sessions"]
+            .as_array()
+            .is_some_and(|s| !s.is_empty()),
+        "{up}"
+    );
+    assert_eq!(up["agent"]["is_isolated_session"], true, "{up}");
 }
