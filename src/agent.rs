@@ -625,6 +625,9 @@ pub fn send_request_with_timeout(
 
     let resp: AgentResponse = serde_json::from_str(line.trim())
         .with_context(|| format!("Invalid JSON response from agent: {line}"))?;
+    if matches!(resp, AgentResponse::Ok { .. }) {
+        crate::recorder::record(port, req);
+    }
     Ok(resp)
 }
 

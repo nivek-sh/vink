@@ -173,6 +173,10 @@ To save image tokens, call `vink_screenshot` with `diff: true`: after the first 
 
 For standard Windows apps, `vink_ui_tree` lists the window's controls through UI Automation (name, type, click point) and `vink_ui_act` invokes a button, toggles a check box, selects an item, focuses a control or sets a text box by name, without coordinates. The CLI equivalents are `vink ui-tree` and `vink ui-act`. Apps that draw their own UI, such as games and many launchers, expose no controls; use OCR for those.
 
+## Record and replay
+
+`vink record start session.jsonl` records every request that changes the session (launches, input, UI Automation actions, commands), whether it comes from the CLI or an MCP client, with its timing. `vink record stop` ends the recording, and `vink replay session.jsonl` sends the same requests again (`--speed 2` plays twice as fast, `--speed 0` without pauses). Status queries and screenshots are not recorded.
+
 ## Usage metrics (optional, local)
 
 vink records nothing by default. `vink metrics enable` starts writing one line per CLI command and MCP tool call to `%LOCALAPPDATA%\vink\metrics.jsonl`: its name, whether it succeeded, and how long it took. No arguments, paths or error messages are recorded, and nothing is sent anywhere. `vink metrics show` summarizes calls, failures and p50/p95 durations per command; `vink metrics disable` stops recording and `vink metrics clear` deletes the log.
