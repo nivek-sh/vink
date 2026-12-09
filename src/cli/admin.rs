@@ -25,14 +25,14 @@ pub fn init(port: u16, opts: init::InitOptions, as_admin: bool) -> Result<()> {
     }
 }
 
-pub fn doctor(port: u16, json: bool, markdown_report: bool) -> Result<()> {
+pub fn doctor(port: u16, markdown_report: bool) -> Result<()> {
     let report = doctor::run_doctor(port);
     if markdown_report {
         // A report is for sharing a failing setup too; do not fail the command.
         print!("{}", doctor::render_report(&report));
         return Ok(());
     }
-    if json || super::output::format() == super::output::Format::Json {
+    if super::output::format() == super::output::Format::Json {
         print_json(&report)?;
     } else {
         print!("{}", doctor::render_text(&report));
@@ -45,6 +45,7 @@ pub fn doctor(port: u16, json: bool, markdown_report: bool) -> Result<()> {
 
 pub fn profile(port: u16, action: ProfileCommand) -> Result<()> {
     match action {
+        ProfileCommand::List => print_json(&crate::profile::list_profiles()),
         ProfileCommand::New {
             name,
             exe,

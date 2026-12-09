@@ -43,7 +43,7 @@ Start with `vink doctor`. It checks the setup and prints the command that fixes 
 ## Collecting details for a bug report
 
 ```powershell
-vink doctor --json > doctor.json
+vink doctor --output json > doctor.json
 vink status > status.json
 vink logs --profile <name> --tail 200
 ```

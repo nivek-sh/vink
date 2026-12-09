@@ -27,7 +27,7 @@ Only `[app].name` and `[app].launch_exe` are required. Everything else has the d
 ```toml
 [app]
 name = "mygame"                 # must match the file name (mygame.toml)
-description = "My game"         # optional, shown by `vink profiles`
+description = "My game"         # optional, shown by `vink profile list`
 launch_exe = "C:\\Games\\MyGame\\launcher.exe"
 args = []
 working_dir = "C:\\Games\\MyGame"   # optional; defaults to the folder of launch_exe

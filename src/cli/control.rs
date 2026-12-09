@@ -46,7 +46,6 @@ fn absolute(path: String) -> Result<String> {
 pub fn run(port: u16, command: Commands) -> Result<()> {
     use Commands as C;
     match command {
-        C::Ping => send(port, AgentRequest::Ping),
         C::Windows { all } => send(port, AgentRequest::Windows { only_visible: !all }),
         C::Launch {
             exe,
@@ -56,7 +55,6 @@ pub fn run(port: u16, command: Commands) -> Result<()> {
             timeout_ms,
             run_as_invoker,
             hide_rdp,
-            no_hide_rdp,
             capture_output,
             label,
         } => send(
@@ -68,7 +66,7 @@ pub fn run(port: u16, command: Commands) -> Result<()> {
                 wait_process,
                 timeout_ms,
                 run_as_invoker,
-                hide_rdp: hide_rdp && !no_hide_rdp,
+                hide_rdp,
                 capture_output,
                 label,
             },
@@ -114,18 +112,10 @@ pub fn run(port: u16, command: Commands) -> Result<()> {
                 },
             )
         }
-        C::ProcessStatus { run: Some(run), .. } => send(
-            port,
-            AgentRequest::Runs {
-                run_id: Some(run),
-                label: None,
-            },
-        ),
         C::ProcessStatus {
             profile,
             pid,
             process,
-            run: None,
         } => {
             let t = target(profile, process, None, None, false).resolve(port)?;
             send(

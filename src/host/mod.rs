@@ -46,7 +46,7 @@ pub fn run_child_session_host(opts: HostOptions) -> Result<()> {
 
     if let Some(existing) = find_running_host_hwnd() {
         bail!(
-            "A `vink host` instance is already running (HWND={}). Use `vink preview show` to view it or `vink host-stop` to close it.",
+            "A `vink host` instance is already running (HWND={}). Use `vink preview show` to view it or `vink shutdown --host-only` to close it.",
             existing.0 as isize
         );
     }

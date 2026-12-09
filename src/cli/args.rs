@@ -47,13 +47,6 @@ pub struct Cli {
 
 #[derive(Subcommand)]
 pub enum Commands {
-    /// One-time Administrator setup: enables WTSEnableChildSessions and hardware GPU for RDP
-    Setup {
-        /// Optional DWMFRAMEINTERVAL in ms (e.g. 15 for ~60 FPS; omit to keep Windows default ~30 FPS)
-        #[arg(long)]
-        frame_interval_ms: Option<u32>,
-    },
-
     /// First-time setup in one step: enable Child Sessions (one UAC prompt), register autostart, save credentials, run doctor
     Init {
         /// Register the elevated agent (for apps that need administrator rights)
@@ -76,25 +69,70 @@ pub enum Commands {
         as_admin: bool,
     },
 
+    /// One-time Administrator setup: enables WTSEnableChildSessions and hardware GPU for RDP
+    Setup {
+        /// Optional DWMFRAMEINTERVAL in ms (e.g. 15 for ~60 FPS; omit to keep Windows default ~30 FPS)
+        #[arg(long)]
+        frame_interval_ms: Option<u32>,
+    },
+
     /// Check Windows, setup, autostart, credentials, profiles and the agent, and say how to fix problems
     Doctor {
-        /// Same as `--output json`
-        #[arg(long)]
-        json: bool,
         /// Print a Markdown report without user names or paths, to paste into a GitHub issue
-        #[arg(long, conflicts_with = "json")]
+        #[arg(long)]
         report: bool,
     },
 
     /// Show Windows Child Session status, RDP GPU policies, DXGI adapters, host preview, and live agent status
     Status,
 
-    /// List available application profiles (`profiles/*.toml`)
-    Profiles,
-    /// Create or manage profiles
-    Profile {
-        #[command(subcommand)]
-        action: ProfileCommand,
+    /// Install or remove automatic vink-agent startup for Child Sessions (no-op in main console session)
+    Autostart {
+        #[arg(value_enum)]
+        action: AutostartAction,
+        /// Register an elevated Windows Scheduled Task (run once as Admin) so vink-agent can launch UAC/Admin apps without UAC prompts
+        #[arg(long)]
+        elevated: bool,
+        /// With --elevated: allow the elevated agent to launch this executable (pins its SHA-256; repeatable)
+        #[arg(long, value_name = "EXE")]
+        allow_app: Vec<String>,
+        /// With --elevated: allow the `launch_exe` of this profile (repeatable)
+        #[arg(long, value_name = "PROFILE")]
+        allow_profile: Vec<String>,
+        /// With --elevated: let standard clients run `exec` commands as administrator
+        #[arg(long)]
+        allow_exec: bool,
+        /// With --elevated: only accept requests from elevated administrator clients
+        #[arg(long)]
+        admin_clients_only: bool,
+    },
+
+    /// Save, inspect, or remove unattended Child Session credentials in Windows Credential Manager
+    Auth {
+        #[arg(value_enum)]
+        action: AuthAction,
+        /// Username to store (defaults to COMPUTERNAME\USERNAME; e.g. MicrosoftAccount\email@domain.com)
+        #[arg(long)]
+        user: Option<String>,
+    },
+
+    /// Update vink to the latest GitHub release (follows prereleases while running an alpha/beta)
+    Update {
+        /// Only report whether a newer release exists
+        #[arg(long)]
+        check: bool,
+        /// Install a specific release tag (e.g. v0.1.0-alpha.2), including older ones
+        #[arg(long)]
+        version: Option<String>,
+        /// Include prereleases even when running a stable version
+        #[arg(long)]
+        prerelease: bool,
+        /// Reinstall even if the selected release is already installed
+        #[arg(long)]
+        force: bool,
+        /// Stop a running vink session before updating and start it again afterwards
+        #[arg(long)]
+        restart: bool,
     },
 
     /// Ensure the Child Session host (in system tray) and vink-agent are up and ready (single-command startup)
@@ -123,6 +161,28 @@ pub enum Commands {
         repair: bool,
     },
 
+    /// Gracefully stop vink-agent, close vink host, and log off the Child Session (frees RAM/VRAM/locks)
+    Shutdown {
+        /// Only stop vink-agent without closing `vink host` or logging off the Child Session
+        #[arg(long, conflicts_with = "host_only")]
+        keep_session: bool,
+        /// Only close the `vink host` window, which disconnects the Child Session, without stopping the agent or logging off
+        #[arg(long)]
+        host_only: bool,
+    },
+
+    /// Show, hide, toggle, or inspect the running `vink host` preview window
+    Preview {
+        #[arg(value_enum)]
+        action: PreviewAction,
+    },
+
+    /// Create or manage profiles
+    Profile {
+        #[command(subcommand)]
+        action: ProfileCommand,
+    },
+
     /// Launch an application defined by a profile (optionally bringing up the session, deploying, or restarting first)
     Run {
         /// Profile name (e.g. fl27) or path to a .toml profile
@@ -145,9 +205,10 @@ pub enum Commands {
         no_hide_rdp: bool,
     },
 
-    /// Stop a run, or the runs a profile launched, inside the Child Session without closing the session.
-    /// Windows get WM_CLOSE first; whatever is still running after the grace period is terminated.
-    /// Only processes that belong to the run are touched
+    /// Stop a run, or the runs a profile launched, without closing the session
+    ///
+    /// Windows get WM_CLOSE first; whatever is still running after the grace
+    /// period is terminated. Only processes that belong to the run are touched.
     #[command(group(clap::ArgGroup::new("stop_what").required(true).args(["profile", "run"])))]
     Stop {
         /// Profile name (e.g. fl27) or path to a .toml profile
@@ -191,233 +252,6 @@ pub enum Commands {
         file: Option<String>,
     },
 
-    /// Open and keep alive the Windows Child Session using MsTscAx (foreground host process)
-    Host {
-        #[arg(long, default_value_t = 1280)]
-        width: i32,
-        #[arg(long, default_value_t = 720)]
-        height: i32,
-        /// Start hidden in the system tray (ghost click-through mode, no focus steal)
-        #[arg(long)]
-        background: bool,
-        /// Redirect audio from the Child Session to host speakers (muted by default)
-        #[arg(long)]
-        audio: bool,
-        /// Share clipboard between host and Child Session (disabled by default for isolation)
-        #[arg(long)]
-        clipboard: bool,
-        /// Do NOT set StartProgram to auto-launch vink agent (boots full desktop instead)
-        #[arg(long)]
-        no_start_agent: bool,
-        /// Custom StartProgram command to launch inside the Child Session
-        #[arg(long)]
-        shell: Option<String>,
-    },
-
-    /// Show, hide, toggle, or inspect the running `vink host` preview window
-    Preview {
-        #[arg(value_enum)]
-        action: PreviewAction,
-    },
-
-    /// Gracefully close the running `vink host` window and disconnect the Child Session
-    HostStop,
-
-    /// Run the automation daemon INSIDE the Child Session
-    Agent {
-        /// Allow input injection even if running in the active console session (debugging only)
-        #[arg(long)]
-        allow_console_input: bool,
-        /// Exit silently if running in the main console session (used for automatic Child Session startup)
-        #[arg(long)]
-        only_child_session: bool,
-        /// Disable remote shell command execution (`vink exec`) on this agent
-        #[arg(long)]
-        disable_exec: bool,
-        /// Allow `exec` on an elevated agent that accepts standard clients (off by default)
-        #[arg(long)]
-        allow_exec: bool,
-        /// Only accept requests from elevated administrators (the pipe rejects standard processes)
-        #[arg(long)]
-        admin_clients_only: bool,
-        /// Run the agent as a child process and restart it if it crashes
-        #[arg(long)]
-        supervise: bool,
-    },
-
-    /// Install or remove automatic vink-agent startup for Child Sessions (no-op in main console session)
-    Autostart {
-        #[arg(value_enum)]
-        action: AutostartAction,
-        /// Register an elevated Windows Scheduled Task (run once as Admin) so vink-agent can launch UAC/Admin apps without UAC prompts
-        #[arg(long)]
-        elevated: bool,
-        /// With --elevated: allow the elevated agent to launch this executable (pins its SHA-256; repeatable)
-        #[arg(long, value_name = "EXE")]
-        allow_app: Vec<String>,
-        /// With --elevated: allow the `launch_exe` of this profile (repeatable)
-        #[arg(long, value_name = "PROFILE")]
-        allow_profile: Vec<String>,
-        /// With --elevated: let standard clients run `exec` commands as administrator
-        #[arg(long)]
-        allow_exec: bool,
-        /// With --elevated: only accept requests from elevated administrator clients
-        #[arg(long)]
-        admin_clients_only: bool,
-    },
-
-    /// List a window's controls (UI Automation): names, types and click points
-    UiTree {
-        #[arg(short = 'P', long)]
-        profile: Option<String>,
-        #[arg(long)]
-        process: Option<String>,
-        #[arg(long)]
-        title: Option<String>,
-        #[arg(long)]
-        hwnd: Option<isize>,
-        /// Only controls whose name contains this text
-        #[arg(long)]
-        name: Option<String>,
-        /// Only controls of this type (button, edit, menu_item, check_box, ...)
-        #[arg(long = "type")]
-        control_type: Option<String>,
-        #[arg(long, default_value_t = 12)]
-        depth: u32,
-        #[arg(long, default_value_t = 300)]
-        max: usize,
-    },
-
-    /// Act on a control by name (UI Automation): invoke a button, toggle a check box, set a text box
-    UiAct {
-        /// Control name (contains, case-insensitive; see --exact)
-        #[arg(long)]
-        name: Option<String>,
-        /// Control type (button, edit, menu_item, check_box, ...)
-        #[arg(long = "type")]
-        control_type: Option<String>,
-        /// Name must match exactly (still case-insensitive)
-        #[arg(long)]
-        exact: bool,
-        #[arg(long, value_enum, default_value_t = crate::uia::UiAction::Invoke)]
-        action: crate::uia::UiAction,
-        /// Text for --action set-value
-        #[arg(long)]
-        value: Option<String>,
-        #[arg(short = 'P', long)]
-        profile: Option<String>,
-        #[arg(long)]
-        process: Option<String>,
-        #[arg(long)]
-        title: Option<String>,
-        #[arg(long)]
-        hwnd: Option<isize>,
-    },
-
-    /// Read the text in a window or screenshot with Windows OCR; with --find, print where a text is so you can click it
-    Ocr {
-        /// Read this PNG instead of capturing the session
-        #[arg(long)]
-        image: Option<std::path::PathBuf>,
-        #[arg(short = 'P', long)]
-        profile: Option<String>,
-        #[arg(long)]
-        process: Option<String>,
-        #[arg(long)]
-        title: Option<String>,
-        #[arg(long)]
-        hwnd: Option<isize>,
-        /// Capture only the client area (coordinates then match `vink click --client-area`)
-        #[arg(long)]
-        client_area: bool,
-        /// OCR language tag such as en-US (default: your Windows display languages)
-        #[arg(long)]
-        lang: Option<String>,
-        /// Text to look for (case-insensitive, whole words)
-        #[arg(long)]
-        find: Option<String>,
-    },
-
-    /// Record the requests sent to the agent (from the CLI or MCP clients) to a JSONL file
-    Record {
-        #[command(subcommand)]
-        action: RecordCommand,
-    },
-
-    /// Send a recording's requests to the agent again, with the same pacing
-    Replay {
-        file: std::path::PathBuf,
-        /// Playback speed; 2 plays twice as fast, 0 sends requests back to back
-        #[arg(long, default_value_t = 1.0)]
-        speed: f64,
-        /// Continue after a failed request
-        #[arg(long)]
-        keep_going: bool,
-        /// Send to this agent instance instead of the recorded one
-        #[arg(long = "to-port")]
-        to_port: Option<u16>,
-    },
-
-    /// Run scenario files (TOML) against the Child Session; exits with 1 if any fails
-    Test {
-        /// Scenario files or folders of *.toml scenarios
-        #[arg(required = true)]
-        paths: Vec<std::path::PathBuf>,
-        /// Write a JUnit XML report here
-        #[arg(long)]
-        junit: Option<std::path::PathBuf>,
-        /// Folder for failure frames, screenshots and diff images
-        #[arg(long, default_value = "vink-artifacts")]
-        artifacts: std::path::PathBuf,
-        /// Replace baselines with the current screen instead of comparing
-        #[arg(long)]
-        update_baselines: bool,
-    },
-
-    /// Compare two PNG screenshots pixel by pixel; exits with code 1 when more than --max-ratio of the pixels changed
-    Diff {
-        /// Expected (baseline) image
-        expected: std::path::PathBuf,
-        /// Actual image
-        actual: std::path::PathBuf,
-        /// Largest per-channel difference (0-255) still counted as equal
-        #[arg(long, default_value_t = 8)]
-        threshold: u8,
-        /// Region to ignore, as x,y,width,height (repeatable)
-        #[arg(long, value_name = "X,Y,W,H")]
-        mask: Vec<crate::imagediff::Rect>,
-        /// Largest share of changed pixels (0.0-1.0) that still counts as a match
-        #[arg(long, default_value_t = 0.0)]
-        max_ratio: f64,
-        /// Write an image with the changed pixels in red
-        #[arg(long)]
-        out: Option<std::path::PathBuf>,
-    },
-
-    /// Opt-in local usage metrics: command names, results and durations, kept in %LOCALAPPDATA%\vink and never sent anywhere
-    Metrics {
-        #[arg(value_enum, default_value_t = MetricsAction::Show)]
-        action: MetricsAction,
-    },
-
-    /// Save, inspect, or remove unattended Child Session credentials in Windows Credential Manager
-    Auth {
-        #[arg(value_enum)]
-        action: AuthAction,
-        /// Username to store (defaults to COMPUTERNAME\USERNAME; e.g. MicrosoftAccount\email@domain.com)
-        #[arg(long)]
-        user: Option<String>,
-    },
-
-    /// Check if vink-agent is reachable inside the Child Session
-    Ping,
-
-    /// List windows inside the Child Session
-    Windows {
-        #[arg(long)]
-        all: bool,
-    },
-
     /// Launch an executable inside the Child Session (e.g., FL 2027 start.exe)
     Launch {
         /// Path to the executable to launch
@@ -440,9 +274,6 @@ pub enum Commands {
         /// Inject vink_shim.dll so the app does not detect the remote session (SM_REMOTESESSION). Use only for apps that refuse to run otherwise
         #[arg(long)]
         hide_rdp: bool,
-        /// No longer needed: the shim is off unless you pass --hide-rdp
-        #[arg(long, hide = true, conflicts_with = "hide_rdp")]
-        no_hide_rdp: bool,
         /// Keep the process's stdout and stderr (read them with `vink logs --run`). The process gets no console window
         #[arg(long)]
         capture_output: bool,
@@ -461,6 +292,17 @@ pub enum Commands {
         label: Option<String>,
     },
 
+    /// Terminate a process, or every process of a run, inside the Child Session
+    Kill {
+        #[arg(long)]
+        pid: Option<u32>,
+        #[arg(long)]
+        process: Option<String>,
+        /// Terminate every process of this run (and nothing else)
+        #[arg(long = "run", value_name = "RUN_ID", conflicts_with_all = ["pid", "process"])]
+        run: Option<String>,
+    },
+
     /// Execute a shell command inside the Child Session (hidden, no console window) and return stdout/stderr/exit_code
     Exec {
         /// Command string to run inside the shell
@@ -476,6 +318,22 @@ pub enum Commands {
         timeout_ms: u64,
     },
 
+    /// Check if a process is still running (or get its exit code if it exited/crashed). For runs, use `vink runs`
+    ProcessStatus {
+        #[arg(short = 'P', long)]
+        profile: Option<String>,
+        #[arg(long)]
+        pid: Option<u32>,
+        #[arg(long)]
+        process: Option<String>,
+    },
+
+    /// List windows inside the Child Session
+    Windows {
+        #[arg(long)]
+        all: bool,
+    },
+
     /// Wait for a window to appear (or disappear with --gone) inside the Child Session
     WaitWindow {
         #[arg(short = 'P', long)]
@@ -489,19 +347,6 @@ pub enum Commands {
         gone: bool,
         #[arg(long, default_value_t = 15000)]
         timeout_ms: u64,
-    },
-
-    /// Check if a process is still running (or get its exit code if it exited/crashed)
-    ProcessStatus {
-        #[arg(short = 'P', long)]
-        profile: Option<String>,
-        #[arg(long)]
-        pid: Option<u32>,
-        #[arg(long)]
-        process: Option<String>,
-        /// Status of a run: state, real exit code and process tree
-        #[arg(long = "run", value_name = "RUN_ID", conflicts_with_all = ["profile", "pid", "process"])]
-        run: Option<String>,
     },
 
     /// Focus a window inside the Child Session
@@ -689,49 +534,195 @@ pub enum Commands {
         frame: Option<String>,
     },
 
-    /// Terminate a process, or every process of a run, inside the Child Session
-    Kill {
-        #[arg(long)]
-        pid: Option<u32>,
+    /// List a window's controls (UI Automation): names, types and click points
+    UiTree {
+        #[arg(short = 'P', long)]
+        profile: Option<String>,
         #[arg(long)]
         process: Option<String>,
-        /// Terminate every process of this run (and nothing else)
-        #[arg(long = "run", value_name = "RUN_ID", conflicts_with_all = ["pid", "process"])]
-        run: Option<String>,
+        #[arg(long)]
+        title: Option<String>,
+        #[arg(long)]
+        hwnd: Option<isize>,
+        /// Only controls whose name contains this text
+        #[arg(long)]
+        name: Option<String>,
+        /// Only controls of this type (button, edit, menu_item, check_box, ...)
+        #[arg(long = "type")]
+        control_type: Option<String>,
+        #[arg(long, default_value_t = 12)]
+        depth: u32,
+        #[arg(long, default_value_t = 300)]
+        max: usize,
     },
 
-    /// Gracefully stop vink-agent, close vink host, and log off the Child Session (frees RAM/VRAM/locks)
-    Shutdown {
-        /// Only stop vink-agent without closing `vink host` or logging off the Child Session
+    /// Act on a control by name (UI Automation): invoke a button, toggle a check box, set a text box
+    UiAct {
+        /// Control name (contains, case-insensitive; see --exact)
         #[arg(long)]
-        keep_session: bool,
+        name: Option<String>,
+        /// Control type (button, edit, menu_item, check_box, ...)
+        #[arg(long = "type")]
+        control_type: Option<String>,
+        /// Name must match exactly (still case-insensitive)
+        #[arg(long)]
+        exact: bool,
+        #[arg(long, value_enum, default_value_t = crate::uia::UiAction::Invoke)]
+        action: crate::uia::UiAction,
+        /// Text for --action set-value
+        #[arg(long)]
+        value: Option<String>,
+        #[arg(short = 'P', long)]
+        profile: Option<String>,
+        #[arg(long)]
+        process: Option<String>,
+        #[arg(long)]
+        title: Option<String>,
+        #[arg(long)]
+        hwnd: Option<isize>,
+    },
+
+    /// Read the text in a window or screenshot with Windows OCR; with --find, print where a text is so you can click it
+    Ocr {
+        /// Read this PNG instead of capturing the session
+        #[arg(long)]
+        image: Option<std::path::PathBuf>,
+        #[arg(short = 'P', long)]
+        profile: Option<String>,
+        #[arg(long)]
+        process: Option<String>,
+        #[arg(long)]
+        title: Option<String>,
+        #[arg(long)]
+        hwnd: Option<isize>,
+        /// Capture only the client area (coordinates then match `vink click --client-area`)
+        #[arg(long)]
+        client_area: bool,
+        /// OCR language tag such as en-US (default: your Windows display languages)
+        #[arg(long)]
+        lang: Option<String>,
+        /// Text to look for (case-insensitive, whole words)
+        #[arg(long)]
+        find: Option<String>,
+    },
+
+    /// Run scenario files (TOML) against the Child Session; exits with 1 if any fails
+    Test {
+        /// Scenario files or folders of *.toml scenarios
+        #[arg(required = true)]
+        paths: Vec<std::path::PathBuf>,
+        /// Write a JUnit XML report here
+        #[arg(long)]
+        junit: Option<std::path::PathBuf>,
+        /// Folder for failure frames, screenshots and diff images
+        #[arg(long, default_value = "vink-artifacts")]
+        artifacts: std::path::PathBuf,
+        /// Replace baselines with the current screen instead of comparing
+        #[arg(long)]
+        update_baselines: bool,
+    },
+
+    /// Record the requests sent to the agent (from the CLI or MCP clients) to a JSONL file
+    Record {
+        #[command(subcommand)]
+        action: RecordCommand,
+    },
+
+    /// Send a recording's requests to the agent again, with the same pacing
+    Replay {
+        file: std::path::PathBuf,
+        /// Playback speed; 2 plays twice as fast, 0 sends requests back to back
+        #[arg(long, default_value_t = 1.0)]
+        speed: f64,
+        /// Continue after a failed request
+        #[arg(long)]
+        keep_going: bool,
+        /// Send to this agent instance instead of the recorded one
+        #[arg(long = "to-port")]
+        to_port: Option<u16>,
+    },
+
+    /// Compare two PNG screenshots pixel by pixel; exits with code 1 when more than --max-ratio of the pixels changed
+    Diff {
+        /// Expected (baseline) image
+        expected: std::path::PathBuf,
+        /// Actual image
+        actual: std::path::PathBuf,
+        /// Largest per-channel difference (0-255) still counted as equal
+        #[arg(long, default_value_t = 8)]
+        threshold: u8,
+        /// Region to ignore, as x,y,width,height (repeatable)
+        #[arg(long, value_name = "X,Y,W,H")]
+        mask: Vec<crate::imagediff::Rect>,
+        /// Largest share of changed pixels (0.0-1.0) that still counts as a match
+        #[arg(long, default_value_t = 0.0)]
+        max_ratio: f64,
+        /// Write an image with the changed pixels in red
+        #[arg(long)]
+        out: Option<std::path::PathBuf>,
     },
 
     /// Start the Model Context Protocol (MCP) server over stdio for AI agents (T3 Code, Claude, Codex, etc.)
     Mcp,
 
-    /// Update vink to the latest GitHub release (follows prereleases while running an alpha/beta)
-    Update {
-        /// Only report whether a newer release exists
+    /// Opt-in local usage metrics: command names, results and durations, kept in %LOCALAPPDATA%\vink and never sent anywhere
+    Metrics {
+        #[arg(value_enum, default_value_t = MetricsAction::Show)]
+        action: MetricsAction,
+    },
+
+    /// Open and keep alive the Windows Child Session using MsTscAx (foreground host process)
+    #[command(hide = true)]
+    Host {
+        #[arg(long, default_value_t = 1280)]
+        width: i32,
+        #[arg(long, default_value_t = 720)]
+        height: i32,
+        /// Start hidden in the system tray (ghost click-through mode, no focus steal)
         #[arg(long)]
-        check: bool,
-        /// Install a specific release tag (e.g. v0.1.0-alpha.2), including older ones
+        background: bool,
+        /// Redirect audio from the Child Session to host speakers (muted by default)
         #[arg(long)]
-        version: Option<String>,
-        /// Include prereleases even when running a stable version
+        audio: bool,
+        /// Share clipboard between host and Child Session (disabled by default for isolation)
         #[arg(long)]
-        prerelease: bool,
-        /// Reinstall even if the selected release is already installed
+        clipboard: bool,
+        /// Do NOT set StartProgram to auto-launch vink agent (boots full desktop instead)
         #[arg(long)]
-        force: bool,
-        /// Stop a running vink session before updating and start it again afterwards
+        no_start_agent: bool,
+        /// Custom StartProgram command to launch inside the Child Session
         #[arg(long)]
-        restart: bool,
+        shell: Option<String>,
+    },
+
+    /// Run the automation daemon INSIDE the Child Session
+    #[command(hide = true)]
+    Agent {
+        /// Allow input injection even if running in the active console session (debugging only)
+        #[arg(long)]
+        allow_console_input: bool,
+        /// Exit silently if running in the main console session (used for automatic Child Session startup)
+        #[arg(long)]
+        only_child_session: bool,
+        /// Disable remote shell command execution (`vink exec`) on this agent
+        #[arg(long)]
+        disable_exec: bool,
+        /// Allow `exec` on an elevated agent that accepts standard clients (off by default)
+        #[arg(long)]
+        allow_exec: bool,
+        /// Only accept requests from elevated administrators (the pipe rejects standard processes)
+        #[arg(long)]
+        admin_clients_only: bool,
+        /// Run the agent as a child process and restart it if it crashes
+        #[arg(long)]
+        supervise: bool,
     },
 }
 
 #[derive(Subcommand)]
 pub enum ProfileCommand {
+    /// List the profiles vink finds, in the order it looks for them
+    List,
     /// Write a profile for an executable to your user profile folder (APPDATA/vink/profiles)
     New {
         /// Profile name (letters, digits, - and _)
