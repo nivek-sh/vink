@@ -1,0 +1,222 @@
+{
+  "date": "2026-12-09T16:31:25.916Z",
+  "runs": 30,
+  "mcp_start_ms": 302,
+  "agent": {
+    "version": "0.1.0-alpha.9",
+    "elevated": true,
+    "launch_restricted": true,
+    "gpu": "NVIDIA GeForce RTX 4060 Ti (7949 MB VRAM, display+render)"
+  },
+  "dx11": {
+    "launch_call_ms": 303,
+    "fps_reported_by_app": 32,
+    "capture": [
+      {
+        "label": "window, native width",
+        "args": {
+          "process": "dx11-spin.exe",
+          "client_area": true,
+          "max_width": 1280
+        },
+        "latency_ms": {
+          "n": 30,
+          "p50": 218.7,
+          "p95": 252.4,
+          "min": 186.3,
+          "max": 255.6,
+          "mean": 219.9
+        },
+        "image": {
+          "width": 1280,
+          "height": 701,
+          "mean_png_bytes": 5285,
+          "tokens_per_image": 1196
+        },
+        "method_used": "print_window_client",
+        "native_width": 1280,
+        "mean_non_black_ratio": 1
+      },
+      {
+        "label": "window, default max_width",
+        "args": {
+          "process": "dx11-spin.exe",
+          "client_area": true
+        },
+        "latency_ms": {
+          "n": 30,
+          "p50": 218.7,
+          "p95": 222.2,
+          "min": 213.8,
+          "max": 224.4,
+          "mean": 218.7
+        },
+        "image": {
+          "width": 1024,
+          "height": 560,
+          "mean_png_bytes": 4009.7,
+          "tokens_per_image": 765
+        },
+        "method_used": "print_window_client",
+        "native_width": 1280,
+        "mean_non_black_ratio": 1
+      },
+      {
+        "label": "window, dxgi",
+        "args": {
+          "process": "dx11-spin.exe",
+          "client_area": true,
+          "method": "dxgi",
+          "max_width": 1280
+        },
+        "latency_ms": {
+          "n": 30,
+          "p50": 148.4,
+          "p95": 177.6,
+          "min": 135,
+          "max": 179.7,
+          "mean": 150.8
+        },
+        "image": {
+          "width": 1272,
+          "height": 689,
+          "mean_png_bytes": 5083,
+          "tokens_per_image": 1169
+        },
+        "method_used": "dxgi",
+        "native_width": 1272,
+        "mean_non_black_ratio": 0
+      }
+    ],
+    "diff": {
+      "label": "window, diff (animating)",
+      "latency_ms": {
+        "n": 30,
+        "p50": 218.5,
+        "p95": 250.4,
+        "min": 212.5,
+        "max": 251.8,
+        "mean": 221.7
+      },
+      "calls_returning_image": 30,
+      "runs": 30
+    },
+    "key_to_app_ms": {
+      "n": 20,
+      "p50": 155.6,
+      "p95": 187.4,
+      "min": 154,
+      "max": 205.4,
+      "mean": 162.7
+    },
+    "key_timeouts": 0,
+    "click_to_app_ms": {
+      "n": 8,
+      "p50": 193.2,
+      "p95": 223.1,
+      "min": 155.8,
+      "max": 223.1,
+      "mean": 193
+    },
+    "click_exact": 8,
+    "click_points": 8,
+    "click_errors": [
+      {
+        "sent": [
+          100,
+          100
+        ],
+        "got": [
+          100,
+          100
+        ],
+        "dx": 0,
+        "dy": 0
+      },
+      {
+        "sent": [
+          640,
+          360
+        ],
+        "got": [
+          640,
+          360
+        ],
+        "dx": 0,
+        "dy": 0
+      },
+      {
+        "sent": [
+          1000,
+          200
+        ],
+        "got": [
+          1000,
+          200
+        ],
+        "dx": 0,
+        "dy": 0
+      },
+      {
+        "sent": [
+          300,
+          600
+        ],
+        "got": [
+          300,
+          600
+        ],
+        "dx": 0,
+        "dy": 0
+      },
+      {
+        "sent": [
+          1200,
+          650
+        ],
+        "got": [
+          1200,
+          650
+        ],
+        "dx": 0,
+        "dy": 0
+      },
+      {
+        "sent": [
+          50,
+          400
+        ],
+        "got": [
+          50,
+          400
+        ],
+        "dx": 0,
+        "dy": 0
+      },
+      {
+        "sent": [
+          900,
+          500
+        ],
+        "got": [
+          900,
+          500
+        ],
+        "dx": 0,
+        "dy": 0
+      },
+      {
+        "sent": [
+          700,
+          100
+        ],
+        "got": [
+          700,
+          100
+        ],
+        "dx": 0,
+        "dy": 0
+      }
+    ]
+  }
+}

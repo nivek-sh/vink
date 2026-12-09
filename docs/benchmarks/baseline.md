@@ -21,7 +21,7 @@ Tokens de imagen estimados como `ancho × alto / 750`.
 |---|---|---|
 | `desktop` | Captura del escritorio de la Child Session sin app (control), a 720p y 1080p. | ✅ medido |
 | `notepad` | Escribir → primer frame con cambio; `type` con `observe`; tasa de clics fallidos con la captura reducida. | ✅ medido |
-| `dx11` | [`examples/dx11-spin`](../../examples/dx11-spin): D3D11 con animación continua; todo lo que pinta depende del número de frame o de la entrada, y el título informa del último clic, las entradas recibidas y los FPS. Mide captura bajo GPU, `diff` con movimiento, tecla → app y precisión de clic. | ⏳ falta permitirlo en el agente elevado |
+| `dx11` | [`examples/dx11-spin`](../../examples/dx11-spin): D3D11 con animación continua; todo lo que pinta depende del número de frame o de la entrada, y el título informa del último clic, las entradas recibidas y los FPS. Mide captura bajo GPU, `diff` con movimiento, tecla → app y precisión de clic. | ✅ medido |
 | `fl27` | Juego real con shim: tiempo de lanzamiento, captura del juego, `diff`. Navegar menús e iniciar partido queda para E4 (mando). | ✅ medido hasta la pantalla de carga |
 
 ## Resultados
@@ -54,6 +54,20 @@ Por CLI (`vink screenshot --method gdi`, 720p, proceso nuevo por llamada, PNG a 
 
 La tasa de clics se calcula con el árbol UIA real de Notepad: para cada control con nombre, el agente lee su centro en la imagen (centro / escala) y lo envía como coordenada de ventana, que es lo que hace `input.rs` hoy. Fallan todos los de la mitad derecha e inferior (Settings, Close, Maximise, la barra de estado, el formato…); aciertan solo los que están cerca del origen.
 
+### `dx11` (dx11-spin, ventana de 1280×701 de área cliente)
+
+| Medida | p50 ms | p95 ms | Notas |
+|---|---:|---:|---|
+| Captura, ancho nativo | 219 | 252 | 1280×701, 1196 tokens, `print_window_client` |
+| Captura, `max_width` por defecto | 219 | 222 | 1024×560, 765 tokens |
+| `dxgi` forzado | 148 | 178 | **0 % no negro**, recorte 1272×689 (no coincide con el área cliente) |
+| `diff` (animando) | 219 | 250 | 30/30 con imagen |
+| `vink_key` → la app lo recibe | 156 | 187 | 20/20; la llamada `vink_key` sola tarda 83 ms; sondear `vink_windows` cuesta < 1 ms |
+| `vink_click` → la app lo recibe | 193 | 223 | 8/8 |
+| **Precisión de clic en coordenadas de ventana** | — | — | **8 de 8 exactos** (error 0 px) |
+| **FPS de la app** | — | — | **32** con vsync: límite de RDP (`DWMFRAMEINTERVAL` sin configurar) |
+| Lanzamiento | 303 | — | `vink_launch` hasta que existe el proceso |
+
 ### `fl27` (ventana de 1204×678 de área cliente, pantalla de carga)
 
 | Serie | p50 ms | p95 ms | Imagen | Tokens | PNG | Método real |
@@ -67,7 +81,7 @@ La tasa de clics se calcula con el árbol UIA real de Notepad: para cada control
 
 ## Hallazgos
 
-1. **DXGI devuelve frames negros en la Child Session** al capturar el escritorio entero (720p y 1080p) y la ventana de FL27; con Notepad sí funcionó. Cuando falla, `auto` paga DXGI y luego la captura de respaldo: 223–364 ms frente a 94 ms de GDI a 720p. La duplicación se crea en cada llamada y solo recibe frame si algo cambia justo entonces. → **E2.4** (captura persistente) es la mejora de latencia más grande; objetivo < 50 ms p50.
+1. **DXGI devuelve frames negros en la Child Session** al capturar el escritorio entero (720p y 1080p), la ventana de FL27 y la de dx11-spin (animando a 32 FPS); solo con Notepad funcionó. Cuando falla, `auto` paga DXGI y luego la captura de respaldo: 223–364 ms frente a 94 ms de GDI a 720p. La duplicación se crea en cada llamada y solo recibe frame si algo cambia justo entonces. → **E2.4** (captura persistente) es la mejora de latencia más grande; objetivo < 50 ms p50.
 2. **El recorte DXGI no coincide con el área cliente**: 1194×645 (y 1204×645 en otra ejecución) frente a 1204×678 con PrintWindow. → revisar el cálculo del rect en E2.4 / E1.11.
 3. **`diff` no ahorra tiempo**, solo tokens: sin cambios cuesta 214–221 ms, casi lo mismo que una captura completa. Con el juego animando, 28 de 30 llamadas devuelven imagen. → E2.4 (DirtyRects) y E3.1 (`wait_visual`).
 4. **Ver el efecto de una acción cuesta 263 ms sondeando y 833 ms con `observe`**, que espera un tiempo fijo en lugar de esperar al cambio. → E2.5 (`frame_id`) y E3.1 (`wait_visual`).
@@ -77,7 +91,9 @@ La tasa de clics se calcula con el árbol UIA real de Notepad: para cada control
 8. **Confirmado E1.5:** el agente elevado escribió las capturas en una ruta elegida por el cliente (la carpeta temporal del cliente), fuera de la carpeta de vink.
 9. **`vink up --width/--height` ignora la resolución sin avisar** si queda una Child Session desconectada: se reconecta a la resolución anterior. Hay que hacer `vink shutdown` antes. → añadido a E1.
 10. `profiles/fl27.toml` apunta a `C:\Games\SP Football Life 2027` y la instalación local está en otra ruta; para el benchmark se usó `--fl27-exe`. El perfil ya avisa de ajustar las rutas.
+11. **Las apps van a ~30 FPS**: dx11-spin con vsync da 32 FPS porque RDP limita la sesión cuando `DWMFRAMEINTERVAL` no está configurado (`vink status` muestra `dwm_frame_interval_ms: null`). `vink setup --frame-interval-ms 15` lo sube a ~60, pero `init` no lo pone y `doctor` no lo avisa. Para juegos es el cuello de botella más visible. → añadido a E1.
+12. **La entrada es precisa cuando las coordenadas están en el espacio de la ventana** (8/8 clics exactos en dx11-spin), así que el 75 % de fallos de Notepad es solo el problema de escala de E1.11, no del envío.
 
-## Pendiente para cerrar E0
+## Estado
 
-- [ ] Permitir `dx11-spin.exe` en el agente elevado y medir `dx11` (tecla → app, precisión de clic, captura con animación, FPS).
+E0 cerrado el 2026-12-09. Los objetivos de cada etapa se comparan contra estas cifras.
