@@ -8,6 +8,7 @@ mod host;
 mod init;
 mod input;
 mod mcp;
+mod metrics;
 mod ops;
 mod policy;
 mod process;

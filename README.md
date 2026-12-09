@@ -167,6 +167,10 @@ A client started before you installed vink does not see the new `PATH` until you
 
 The client can start apps, capture screenshots, send keyboard and mouse input, run commands, and read logs. `vink_screenshot` returns the PNG directly to the MCP client.
 
+## Usage metrics (optional, local)
+
+vink records nothing by default. `vink metrics enable` starts writing one line per CLI command and MCP tool call to `%LOCALAPPDATA%\vink\metrics.jsonl`: its name, whether it succeeded, and how long it took. No arguments, paths or error messages are recorded, and nothing is sent anywhere. `vink metrics show` summarizes calls, failures and p50/p95 durations per command; `vink metrics disable` stops recording and `vink metrics clear` deletes the log.
+
 ## Documentation
 
 - [Troubleshooting](docs/TROUBLESHOOTING.md): common errors, their fixes, and known limitations. Run `vink doctor` first.
