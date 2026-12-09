@@ -1,0 +1,105 @@
+{
+  "date": "2026-12-09T16:18:43.875Z",
+  "runs": 30,
+  "mcp_start_ms": 11,
+  "agent": {
+    "version": "0.1.0-alpha.9",
+    "elevated": true,
+    "launch_restricted": true,
+    "gpu": "NVIDIA GeForce RTX 4060 Ti (7949 MB VRAM, display+render)"
+  },
+  "fl27": {
+    "launch_call_ms": 27510,
+    "wait_window_ms": 7,
+    "capture": [
+      {
+        "label": "game window, native width",
+        "args": {
+          "process": "FL_2027.exe",
+          "client_area": true,
+          "max_width": 1280
+        },
+        "latency_ms": {
+          "n": 30,
+          "p50": 282.5,
+          "p95": 514,
+          "min": 216.9,
+          "max": 516.7,
+          "mean": 334
+        },
+        "image": {
+          "width": 1194,
+          "height": 645,
+          "mean_png_bytes": 268049.6,
+          "tokens_per_image": 1027
+        },
+        "method_used": "dxgi",
+        "native_width": 1194,
+        "mean_non_black_ratio": 0.3
+      },
+      {
+        "label": "game window, default max_width",
+        "args": {
+          "process": "FL_2027.exe",
+          "client_area": true
+        },
+        "latency_ms": {
+          "n": 30,
+          "p50": 363.9,
+          "p95": 380.1,
+          "min": 333.9,
+          "max": 407.4,
+          "mean": 360.7
+        },
+        "image": {
+          "width": 1024,
+          "height": 576,
+          "mean_png_bytes": 175094.7,
+          "tokens_per_image": 786
+        },
+        "method_used": "print_window_client",
+        "native_width": 1204,
+        "mean_non_black_ratio": 0.2
+      },
+      {
+        "label": "game window, dxgi",
+        "args": {
+          "process": "FL_2027.exe",
+          "client_area": true,
+          "max_width": 1280,
+          "method": "dxgi"
+        },
+        "latency_ms": {
+          "n": 30,
+          "p50": 186.1,
+          "p95": 218.2,
+          "min": 159,
+          "max": 223.5,
+          "mean": 188.8
+        },
+        "image": {
+          "width": 1194,
+          "height": 645,
+          "mean_png_bytes": 4603,
+          "tokens_per_image": 1027
+        },
+        "method_used": "dxgi",
+        "native_width": 1194,
+        "mean_non_black_ratio": 0
+      }
+    ],
+    "diff": {
+      "label": "game window, diff",
+      "latency_ms": {
+        "n": 30,
+        "p50": 321,
+        "p95": 345.7,
+        "min": 280.4,
+        "max": 370.6,
+        "mean": 320.4
+      },
+      "calls_returning_image": 28,
+      "runs": 30
+    }
+  }
+}
