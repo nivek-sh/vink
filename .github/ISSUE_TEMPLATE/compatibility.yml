@@ -1,0 +1,34 @@
+name: Compatibility report
+description: Tell us whether an app or game works in vink on your setup.
+title: "[compat] "
+labels: ["compatibility"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for testing! Results go into [COMPATIBILITY.md](https://github.com/nivek-sh/vink/blob/main/COMPATIBILITY.md).
+  - type: textarea
+    id: report
+    attributes:
+      label: vink doctor report
+      description: Run `vink doctor --report` and paste the whole output, then fill in the App section at the end.
+      render: markdown
+    validations:
+      required: true
+  - type: dropdown
+    id: result
+    attributes:
+      label: Result
+      options:
+        - Works
+        - Works with the shim (hide_rdp = true)
+        - Starts, but input or capture fails
+        - Does not start
+    validations:
+      required: true
+  - type: textarea
+    id: profile
+    attributes:
+      label: Profile
+      description: The profile you used, if any. Remove paths you do not want to share.
+      render: toml

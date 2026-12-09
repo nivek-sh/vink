@@ -460,9 +460,104 @@ pub fn render_text(report: &Report) -> String {
     out
 }
 
+/// Checks whose summary is hardware or OS information only. The others can
+/// name the user, the install folder or profile paths, so the report leaves
+/// their summaries out.
+const SHAREABLE_SUMMARIES: &[&str] = &["windows_edition", "child_sessions", "gpu_policy", "gpu"];
+
+/// Markdown for a compatibility report or bug report: versions, hardware and
+/// check results, without user names or paths.
+pub fn render_report(report: &Report) -> String {
+    let count = |s: CheckStatus| report.checks.iter().filter(|c| c.status == s).count();
+    let detail = |id: &str| {
+        report
+            .checks
+            .iter()
+            .find(|c| c.id == id)
+            .map(|c| c.summary.clone())
+            .unwrap_or_else(|| "unknown".into())
+    };
+    let status = |s: CheckStatus| match s {
+        CheckStatus::Pass => "ok",
+        CheckStatus::Info => "info",
+        CheckStatus::Warn => "warn",
+        CheckStatus::Fail => "FAIL",
+    };
+
+    let mut out = String::from("### Environment\n\n| | |\n|---|---|\n");
+    out.push_str(&format!("| vink | {} |\n", report.vink_version));
+    out.push_str(&format!("| Windows | {} |\n", detail("windows_edition")));
+    out.push_str(&format!("| GPU | {} |\n", detail("gpu")));
+    out.push_str(&format!(
+        "| Doctor | {} ok, {} info, {} warn, {} fail |\n\n",
+        count(CheckStatus::Pass),
+        count(CheckStatus::Info),
+        count(CheckStatus::Warn),
+        count(CheckStatus::Fail)
+    ));
+
+    out.push_str(
+        "<details><summary>Doctor checks</summary>\n\n| Check | Status | Detail |\n|---|---|---|\n",
+    );
+    for c in &report.checks {
+        let detail = if SHAREABLE_SUMMARIES.contains(&c.id) {
+            c.summary.replace('|', "/")
+        } else {
+            String::new()
+        };
+        out.push_str(&format!(
+            "| {} | {} | {} |\n",
+            c.id,
+            status(c.status),
+            detail
+        ));
+    }
+    out.push_str("\n</details>\n\n");
+    out.push_str(
+        "### App\n\n\
+         - Name and version:\n\
+         - Profile (`hide_rdp` on or off):\n\
+         - Result (works / works with the shim / fails):\n\
+         - Capture method that worked (`dxgi`, `print_window`, `gdi`):\n\
+         - Notes:\n",
+    );
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn report_leaves_out_private_summaries() {
+        let report = Report {
+            vink_version: "9.9.9",
+            ok: true,
+            checks: vec![
+                Check::new(
+                    "windows_edition",
+                    CheckStatus::Pass,
+                    "Windows 11 Pro (build 1)",
+                ),
+                Check::new("gpu", CheckStatus::Pass, "Some GPU"),
+                Check::new(
+                    "credentials",
+                    CheckStatus::Pass,
+                    "Credentials saved for PC\\alice",
+                ),
+                Check::new(
+                    "install",
+                    CheckStatus::Pass,
+                    "Installed in C:\\Users\\alice\\vink",
+                ),
+            ],
+        };
+        let md = render_report(&report);
+        assert!(md.contains("| vink | 9.9.9 |"));
+        assert!(md.contains("Windows 11 Pro (build 1)"));
+        assert!(md.contains("| credentials | ok |  |"));
+        assert!(!md.contains("alice"), "{md}");
+    }
 
     #[test]
     fn recognizes_editions_that_host_child_sessions() {

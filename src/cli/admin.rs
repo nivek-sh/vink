@@ -38,8 +38,13 @@ pub fn init(
     }
 }
 
-pub fn doctor(port: u16, json: bool) -> Result<()> {
+pub fn doctor(port: u16, json: bool, markdown_report: bool) -> Result<()> {
     let report = doctor::run_doctor(port);
+    if markdown_report {
+        // A report is for sharing a failing setup too; do not fail the command.
+        print!("{}", doctor::render_report(&report));
+        return Ok(());
+    }
     if json {
         print_json(&report)?;
     } else {
