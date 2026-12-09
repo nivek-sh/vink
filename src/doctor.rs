@@ -32,7 +32,102 @@ pub struct Check {
     pub status: CheckStatus,
     pub summary: String,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub fix: Option<String>,
+    pub fix: Option<Fix>,
+}
+
+/// How to fix a check: steps in order, and an optional remark about them.
+#[derive(Debug, Clone, Serialize)]
+pub struct Fix {
+    pub steps: Vec<FixStep>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
+/// One step of a [`Fix`]. Commands are kept apart from prose so they can be
+/// shown (and copied) on their own lines.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FixStep {
+    /// A command for a normal PowerShell.
+    Run(String),
+    /// A command for an administrator PowerShell.
+    RunAsAdmin(String),
+    /// Something to do by hand.
+    Manual(String),
+}
+
+impl Fix {
+    fn step(step: FixStep) -> Self {
+        Self {
+            steps: vec![step],
+            note: None,
+        }
+    }
+
+    fn run(command: impl Into<String>) -> Self {
+        Self::step(FixStep::Run(command.into()))
+    }
+
+    fn admin(command: impl Into<String>) -> Self {
+        Self::step(FixStep::RunAsAdmin(command.into()))
+    }
+
+    fn manual(text: impl Into<String>) -> Self {
+        Self::step(FixStep::Manual(text.into()))
+    }
+
+    /// `vink shutdown` then `vink up`.
+    fn restart_session() -> Self {
+        Self::run("vink shutdown").then_run("vink up")
+    }
+
+    fn then_run(mut self, command: impl Into<String>) -> Self {
+        self.steps.push(FixStep::Run(command.into()));
+        self
+    }
+
+    fn then(mut self, text: impl Into<String>) -> Self {
+        self.steps.push(FixStep::Manual(text.into()));
+        self
+    }
+
+    fn note(mut self, text: impl Into<String>) -> Self {
+        self.note = Some(text.into());
+        self
+    }
+
+    /// Lines for the text report: each run of commands under a heading that
+    /// says where to run them, commands indented on their own lines.
+    fn render(&self) -> Vec<String> {
+        let mut lines = Vec::new();
+        let mut prev: Option<&FixStep> = None;
+        for step in &self.steps {
+            let lead = if prev.is_none() { "To fix" } else { "Then" };
+            let same_group = prev.map(std::mem::discriminant) == Some(std::mem::discriminant(step));
+            match step {
+                FixStep::Run(cmd) | FixStep::RunAsAdmin(cmd) => {
+                    if !same_group {
+                        lines.push(match (step, prev) {
+                            (FixStep::RunAsAdmin(_), _) => {
+                                format!("{lead}, run in an administrator PowerShell:")
+                            }
+                            (_, Some(FixStep::RunAsAdmin(_))) => {
+                                format!("{lead}, in a normal PowerShell:")
+                            }
+                            _ => format!("{lead}, run:"),
+                        });
+                    }
+                    lines.push(format!("    {cmd}"));
+                }
+                FixStep::Manual(text) => lines.push(format!("{lead}: {text}")),
+            }
+            prev = Some(step);
+        }
+        if let Some(note) = &self.note {
+            lines.push(note.clone());
+        }
+        lines
+    }
 }
 
 impl Check {
@@ -45,8 +140,8 @@ impl Check {
         }
     }
 
-    fn fix(mut self, fix: impl Into<String>) -> Self {
-        self.fix = Some(fix.into());
+    fn fix(mut self, fix: Fix) -> Self {
+        self.fix = Some(fix);
         self
     }
 }
@@ -90,7 +185,7 @@ fn check_windows() -> Check {
             CheckStatus::Fail,
             format!("{label} cannot host Child Sessions"),
         )
-        .fix("Use Windows 11 Pro, Enterprise, or Education.");
+        .fix(Fix::manual("Use Windows 11 Pro, Enterprise, or Education."));
     }
     if build < 22000 {
         return Check::new(
@@ -114,7 +209,7 @@ fn check_child_sessions() -> Check {
             CheckStatus::Fail,
             "Child Sessions are disabled",
         )
-        .fix("vink setup   # from an administrator PowerShell"),
+        .fix(Fix::admin("vink setup")),
         None => Check::new(
             "child_sessions",
             CheckStatus::Warn,
@@ -135,7 +230,7 @@ fn check_gpu_policy() -> Check {
             CheckStatus::Warn,
             "The hardware GPU policy for remote sessions is not set; apps render in software",
         )
-        .fix("vink setup   # from an administrator PowerShell, then restart Windows"),
+        .fix(Fix::admin("vink setup").then("Restart Windows.")),
     }
 }
 
@@ -146,7 +241,7 @@ fn check_reboot() -> Check {
             CheckStatus::Warn,
             "Windows has a restart pending; policy changes may not apply yet",
         )
-        .fix("Restart Windows.")
+        .fix(Fix::manual("Restart Windows."))
     } else {
         Check::new("reboot", CheckStatus::Pass, "No restart pending")
     }
@@ -164,7 +259,9 @@ fn check_gpu() -> Check {
             CheckStatus::Warn,
             "No hardware GPU found; apps will render in software",
         )
-        .fix("Install the WDDM driver for your graphics card.")
+        .fix(Fix::manual(
+            "Install the WDDM driver for your graphics card.",
+        ))
     } else {
         Check::new(
             "gpu",
@@ -190,7 +287,10 @@ fn check_credentials() -> Check {
             CheckStatus::Warn,
             "No saved credentials; Windows asks for your password each time a session starts",
         )
-        .fix("vink auth save   # for unattended sessions"),
+        .fix(
+            Fix::run("vink auth save")
+                .note("Saved credentials let sessions start without asking for your password."),
+        ),
     }
 }
 
@@ -228,7 +328,7 @@ fn check_autostart() -> Vec<Check> {
                 CheckStatus::Fail,
                 "The elevated autostart task runs a launcher any process can rewrite (vink 0.1.0-alpha.3 layout)",
             )
-            .fix("vink autostart install --elevated   # from an administrator PowerShell"),
+            .fix(Fix::admin("vink autostart install --elevated")),
         );
     } else if elevated_task {
         checks.push(Check::new(
@@ -255,7 +355,7 @@ fn check_autostart() -> Vec<Check> {
                 CheckStatus::Warn,
                 format!("Autostart starts another vink.exe: {target}"),
             )
-            .fix("vink autostart install")
+            .fix(Fix::run("vink autostart install"))
         });
     } else {
         checks.push(
@@ -264,7 +364,7 @@ fn check_autostart() -> Vec<Check> {
                 CheckStatus::Fail,
                 "vink-agent does not start automatically in the Child Session",
             )
-            .fix("vink autostart install"),
+            .fix(Fix::run("vink autostart install")),
         );
     }
 
@@ -289,12 +389,15 @@ fn check_autostart() -> Vec<Check> {
                         elevated_version.unwrap_or_else(|| "an unknown version".into())
                     ),
                 )
-                .fix(format!(
-                    "{}   # from an administrator PowerShell, then `vink shutdown` and `vink up`",
-                    crate::autostart::current_elevated_settings()
-                        .map(|s| s.command())
-                        .unwrap_or_else(|| "vink autostart install --elevated".into())
-                )),
+                .fix(
+                    Fix::admin(
+                        crate::autostart::current_elevated_settings()
+                            .map(|s| s.command())
+                            .unwrap_or_else(|| "vink autostart install --elevated".into()),
+                    )
+                    .then_run("vink shutdown")
+                    .then_run("vink up"),
+                ),
             );
         } else {
             checks.push(Check::new(
@@ -330,7 +433,9 @@ fn check_install_files() -> Check {
             CheckStatus::Warn,
             format!("{} missing next to vink.exe", missing.join(" and ")),
         )
-        .fix("Reinstall vink with install.ps1 or rebuild the workspace.")
+        .fix(Fix::manual(
+            "Reinstall vink with install.ps1 or rebuild the workspace.",
+        ))
     }
 }
 
@@ -371,7 +476,9 @@ fn check_profiles() -> Check {
                 broken.join("; ")
             ),
         )
-        .fix("Fix the TOML, or compare with the bundled notepad.toml.")
+        .fix(Fix::manual(
+            "Fix the TOML, or compare with the bundled notepad.toml.",
+        ))
     }
 }
 
@@ -393,12 +500,15 @@ fn check_agent(port: u16) -> Check {
             CheckStatus::Fail,
             format!("The running agent speaks another protocol than this vink (protocol {PROTOCOL_VERSION})"),
         )
-        .fix("vink shutdown; vink up"),
+        .fix(Fix::restart_session()),
         Ok(AgentResponse::Error { message }) => {
             Check::new("agent", CheckStatus::Warn, format!("vink-agent answered with an error: {message}"))
         }
-        Err(_) => Check::new("agent", CheckStatus::Info, "No session is running")
-            .fix("vink up   # when you want to start one"),
+        Err(_) => Check::new(
+            "agent",
+            CheckStatus::Info,
+            "No session is running; `vink up` starts one",
+        ),
     }
 }
 
@@ -413,18 +523,19 @@ fn running_agent_check(version: &str, isolated: bool, mine: &str) -> Check {
             CheckStatus::Warn,
             format!("vink-agent {version} is running in your desktop session, not a Child Session"),
         )
-        .fix("vink shutdown; vink up");
+        .fix(Fix::restart_session());
     }
     if version != mine {
         return Check::new(
             "agent",
             CheckStatus::Warn,
             format!(
-                "vink-agent {version} is running in the Child Session, but this vink is {mine}; \
-                 the session keeps the old agent until it restarts"
+                "vink-agent {version} is running in the Child Session, but this vink is {mine}"
             ),
         )
-        .fix("vink shutdown; vink up   # closes the apps in the Child Session");
+        .fix(Fix::restart_session().note(
+            "The session keeps the old agent until it restarts. Restarting closes the apps running in it.",
+        ));
     }
     Check::new(
         "agent",
@@ -464,7 +575,9 @@ pub fn render_text(report: &Report) -> String {
         };
         out.push_str(&format!("{mark} {:<15} {}\n", c.id, c.summary));
         if let Some(fix) = &c.fix {
-            out.push_str(&format!("       {:<15} fix: {fix}\n", ""));
+            for line in fix.render() {
+                out.push_str(&format!("{:23}{line}\n", ""));
+            }
         }
     }
     out.push('\n');
@@ -597,14 +710,52 @@ mod tests {
             vink_version: "x",
             ok: true,
             checks: vec![
-                Check::new("a", CheckStatus::Warn, "w").fix("do it"),
+                Check::new("a", CheckStatus::Warn, "w").fix(Fix::manual("Do it.")),
                 Check::new("b", CheckStatus::Pass, "p"),
             ],
         };
         let text = render_text(&r);
         assert!(text.contains("[warn] a"));
-        assert!(text.contains("fix: do it"));
+        assert!(text.contains("To fix: Do it."));
         assert!(text.contains("No blocking problems"));
+    }
+
+    #[test]
+    fn fix_commands_sit_on_their_own_lines() {
+        let fix = Fix::admin("vink autostart install --elevated --allow-profile fl27")
+            .then_run("vink shutdown")
+            .then_run("vink up")
+            .note("This closes the apps.");
+        assert_eq!(
+            fix.render(),
+            [
+                "To fix, run in an administrator PowerShell:",
+                "    vink autostart install --elevated --allow-profile fl27",
+                "Then, in a normal PowerShell:",
+                "    vink shutdown",
+                "    vink up",
+                "This closes the apps.",
+            ]
+        );
+        assert_eq!(
+            Fix::admin("vink setup").then("Restart Windows.").render(),
+            [
+                "To fix, run in an administrator PowerShell:",
+                "    vink setup",
+                "Then: Restart Windows.",
+            ]
+        );
+    }
+
+    #[test]
+    fn fix_json_keeps_commands_apart_from_prose() {
+        let json = serde_json::to_value(Fix::admin("vink setup").then("Restart Windows.")).unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!({
+                "steps": [{ "run_as_admin": "vink setup" }, { "manual": "Restart Windows." }]
+            })
+        );
     }
 
     #[test]
@@ -620,12 +771,12 @@ mod tests {
         assert_eq!(check.status, CheckStatus::Warn);
         assert!(check.summary.contains("0.1.0-alpha.6"));
         assert!(check.summary.contains("0.1.0-alpha.7"));
-        assert!(
-            check
-                .fix
-                .as_deref()
-                .unwrap()
-                .starts_with("vink shutdown; vink up")
+        assert_eq!(
+            check.fix.unwrap().steps,
+            [
+                FixStep::Run("vink shutdown".into()),
+                FixStep::Run("vink up".into())
+            ]
         );
     }
 
