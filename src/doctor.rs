@@ -386,27 +386,7 @@ fn check_agent(port: u16) -> Check {
                 .get("is_isolated_session")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
-            let check = Check::new(
-                "agent",
-                if isolated {
-                    CheckStatus::Pass
-                } else {
-                    CheckStatus::Warn
-                },
-                format!(
-                    "vink-agent {version} is running{}",
-                    if isolated {
-                        " in the Child Session"
-                    } else {
-                        " in your desktop session, not a Child Session"
-                    }
-                ),
-            );
-            if isolated {
-                check
-            } else {
-                check.fix("vink shutdown; vink up")
-            }
+            running_agent_check(version, isolated, env!("CARGO_PKG_VERSION"))
         }
         Ok(AgentResponse::Error { message }) if message.contains("Protocol mismatch") => Check::new(
             "agent",
@@ -420,6 +400,37 @@ fn check_agent(port: u16) -> Check {
         Err(_) => Check::new("agent", CheckStatus::Info, "No session is running")
             .fix("vink up   # when you want to start one"),
     }
+}
+
+/// Judges a running agent from what it reports about itself. An agent keeps
+/// running the binary it started with, so after `vink update` (or after
+/// reinstalling the elevated autostart) the session still runs the old agent
+/// until it is restarted.
+fn running_agent_check(version: &str, isolated: bool, mine: &str) -> Check {
+    if !isolated {
+        return Check::new(
+            "agent",
+            CheckStatus::Warn,
+            format!("vink-agent {version} is running in your desktop session, not a Child Session"),
+        )
+        .fix("vink shutdown; vink up");
+    }
+    if version != mine {
+        return Check::new(
+            "agent",
+            CheckStatus::Warn,
+            format!(
+                "vink-agent {version} is running in the Child Session, but this vink is {mine}; \
+                 the session keeps the old agent until it restarts"
+            ),
+        )
+        .fix("vink shutdown; vink up   # closes the apps in the Child Session");
+    }
+    Check::new(
+        "agent",
+        CheckStatus::Pass,
+        format!("vink-agent {version} is running in the Child Session"),
+    )
 }
 
 pub fn run_doctor(port: u16) -> Report {
@@ -594,6 +605,35 @@ mod tests {
         assert!(text.contains("[warn] a"));
         assert!(text.contains("fix: do it"));
         assert!(text.contains("No blocking problems"));
+    }
+
+    #[test]
+    fn an_agent_matching_this_vink_passes() {
+        let check = running_agent_check("0.1.0", true, "0.1.0");
+        assert_eq!(check.status, CheckStatus::Pass);
+        assert!(check.fix.is_none());
+    }
+
+    #[test]
+    fn an_older_agent_asks_for_a_session_restart() {
+        let check = running_agent_check("0.1.0-alpha.6", true, "0.1.0-alpha.7");
+        assert_eq!(check.status, CheckStatus::Warn);
+        assert!(check.summary.contains("0.1.0-alpha.6"));
+        assert!(check.summary.contains("0.1.0-alpha.7"));
+        assert!(
+            check
+                .fix
+                .as_deref()
+                .unwrap()
+                .starts_with("vink shutdown; vink up")
+        );
+    }
+
+    #[test]
+    fn an_agent_outside_a_child_session_warns() {
+        let check = running_agent_check("0.1.0", false, "0.1.0");
+        assert_eq!(check.status, CheckStatus::Warn);
+        assert!(check.summary.contains("desktop session"));
     }
 
     #[test]
