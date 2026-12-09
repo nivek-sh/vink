@@ -58,7 +58,10 @@ pub fn find(name: &str) -> Option<&'static Tool> {
 
 pub fn call(name: &str, args: Value, default_port: u16) -> Result<Value> {
     let tool = find(name).with_context(|| format!("Unknown MCP tool '{name}'"))?;
-    (tool.handler)(args, &Ctx { default_port })
+    let started = std::time::Instant::now();
+    let result = (tool.handler)(args, &Ctx { default_port });
+    crate::metrics::record("mcp", tool.name, result.is_ok(), started.elapsed());
+    result
 }
 
 fn parse<T: DeserializeOwned>(args: Value) -> Result<T> {

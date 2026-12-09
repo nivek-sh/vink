@@ -226,6 +226,12 @@ pub enum Commands {
         admin_clients_only: bool,
     },
 
+    /// Opt-in local usage metrics: command names, results and durations, kept in %LOCALAPPDATA%\vink and never sent anywhere
+    Metrics {
+        #[arg(value_enum, default_value_t = MetricsAction::Show)]
+        action: MetricsAction,
+    },
+
     /// Save, inspect, or remove unattended Child Session credentials in Windows Credential Manager
     Auth {
         #[arg(value_enum)]
@@ -531,4 +537,16 @@ pub enum AuthAction {
     Save,
     Clear,
     Status,
+}
+
+#[derive(Clone, Copy, clap::ValueEnum)]
+pub enum MetricsAction {
+    /// Start recording command names, results and durations locally
+    Enable,
+    /// Stop recording (keeps the log)
+    Disable,
+    /// Summarize the log per command
+    Show,
+    /// Delete the log
+    Clear,
 }

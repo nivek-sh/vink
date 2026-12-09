@@ -4,23 +4,60 @@ mod admin;
 mod args;
 mod control;
 
-use anyhow::Result;
-use clap::Parser;
+use std::time::Instant;
 
-pub use args::{AuthAction, Cli, Commands, ProfileCommand};
+use anyhow::Result;
+use clap::{CommandFactory, FromArgMatches};
+
+pub use args::{AuthAction, Cli, Commands, MetricsAction, ProfileCommand};
 
 fn print_json(value: &impl serde::Serialize) -> Result<()> {
     println!("{}", serde_json::to_string_pretty(value)?);
     Ok(())
 }
 
+/// Long-running or bookkeeping commands whose duration says nothing.
+const UNMETERED: &[&str] = &["agent", "host", "mcp", "metrics"];
+
 pub fn run() -> Result<()> {
-    let cli = Cli::parse();
+    let matches = Cli::command().get_matches();
+    let name = matches.subcommand_name().unwrap_or_default().to_string();
+    let cli = match Cli::from_arg_matches(&matches) {
+        Ok(cli) => cli,
+        Err(e) => e.format(&mut Cli::command()).exit(),
+    };
     crate::update::cleanup_stale_update_files();
+
+    let started = Instant::now();
+    let result = dispatch(cli);
+    if !UNMETERED.contains(&name.as_str()) {
+        crate::metrics::record("cli", &name, result.is_ok(), started.elapsed());
+    }
+    result
+}
+
+fn metrics(action: MetricsAction) -> Result<()> {
+    use crate::metrics;
+    match action {
+        MetricsAction::Enable => {
+            metrics::set_enabled(true)?;
+            eprintln!(
+                "Recording command names, results and durations locally. `vink metrics show` summarizes them."
+            );
+        }
+        MetricsAction::Disable => metrics::set_enabled(false)?,
+        MetricsAction::Clear => metrics::clear()?,
+        MetricsAction::Show => {}
+    }
+    print_json(&metrics::show())
+}
+
+fn dispatch(cli: Cli) -> Result<()> {
     let port = cli.port;
 
     use Commands as C;
     match cli.command {
+        C::Metrics { action } => metrics(action),
         // Setup, diagnostics and configuration.
         C::Setup { frame_interval_ms } => admin::setup(frame_interval_ms),
         C::Init {
