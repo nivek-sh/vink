@@ -64,7 +64,8 @@ unsafe extern "system" {
         flAllocationType: DWORD,
         flProtect: DWORD,
     ) -> LPVOID;
-    fn VirtualFreeEx(hProcess: HANDLE, lpAddress: LPVOID, dwSize: usize, dwFreeType: DWORD) -> BOOL;
+    fn VirtualFreeEx(hProcess: HANDLE, lpAddress: LPVOID, dwSize: usize, dwFreeType: DWORD)
+    -> BOOL;
     fn WriteProcessMemory(
         hProcess: HANDLE,
         lpBaseAddress: LPVOID,
@@ -310,7 +311,9 @@ unsafe fn inject_self_into_child(h_process: HANDLE, child_pid: DWORD) {
                 WaitForSingleObject(h_thread, 5_000);
                 CloseHandle(h_thread);
             }
-            shim_log(&format!("Propagated vink_shim.dll to child pid={child_pid}"));
+            shim_log(&format!(
+                "Propagated vink_shim.dll to child pid={child_pid}"
+            ));
         }
     }
 
@@ -519,10 +522,7 @@ unsafe fn install_hooks() {
     if !kb_mod.is_null() {
         let cpi = unsafe { GetProcAddress(kb_mod, b"CreateProcessInternalW\0".as_ptr()) };
         if let Some(tramp) = unsafe {
-            install_inline_hook(
-                cpi,
-                hooked_create_process_internal_w as *const () as usize,
-            )
+            install_inline_hook(cpi, hooked_create_process_internal_w as *const () as usize)
         } {
             ORIG_CREATE_PROCESS_INTERNAL_W.store(tramp, Ordering::Release);
             cpi_ok = true;

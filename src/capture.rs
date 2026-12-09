@@ -54,13 +54,7 @@ fn compute_non_black_ratio(rgba: &[u8]) -> f32 {
     non_black as f32 / total_pixels as f32
 }
 
-fn resize_rgba_bilinear(
-    src: &[u8],
-    src_w: u32,
-    src_h: u32,
-    dst_w: u32,
-    dst_h: u32,
-) -> Vec<u8> {
+fn resize_rgba_bilinear(src: &[u8], src_w: u32, src_h: u32, dst_w: u32, dst_h: u32) -> Vec<u8> {
     if src_w == dst_w && src_h == dst_h {
         return src.to_vec();
     }
@@ -180,8 +174,7 @@ fn crop_bgra_to_rgba(
 
 fn capture_dxgi(crop: Option<RECT>) -> Result<RawImage> {
     unsafe {
-        let factory: IDXGIFactory1 =
-            CreateDXGIFactory1().context("CreateDXGIFactory1 failed")?;
+        let factory: IDXGIFactory1 = CreateDXGIFactory1().context("CreateDXGIFactory1 failed")?;
 
         let mut last_err = anyhow::anyhow!("No DXGI output available for duplication");
         let mut adapter_idx = 0u32;
@@ -334,7 +327,9 @@ fn capture_print_window_raw(hwnd: HWND, w: u32, h: u32, flags: u32) -> Result<Ve
         let rgba = if ok {
             read_dib_rgba(hdc_mem, hbmp, w, h)
         } else {
-            Err(anyhow::anyhow!("PrintWindow(flags=0x{flags:X}) returned FALSE"))
+            Err(anyhow::anyhow!(
+                "PrintWindow(flags=0x{flags:X}) returned FALSE"
+            ))
         };
 
         SelectObject(hdc_mem, old);
@@ -529,7 +524,8 @@ pub fn capture_to_png(
     let img = match method {
         CaptureMethod::Dxgi => capture_dxgi(crop_rect)?,
         CaptureMethod::PrintWindow => {
-            let h = hwnd.context("PrintWindow requires a target window (--hwnd/--process/--title)")?;
+            let h =
+                hwnd.context("PrintWindow requires a target window (--hwnd/--process/--title)")?;
             capture_print_window(h, client_area)?
         }
         CaptureMethod::Gdi => capture_gdi_screen(crop_rect)?,
@@ -620,8 +616,7 @@ mod tests {
     fn crop_rgba_extracts_exact_subregion() {
         // 2x2 image: TL red, TR green, BL blue, BR white
         let src = vec![
-            255, 0, 0, 255, 0, 255, 0, 255,
-            0, 0, 255, 255, 255, 255, 255, 255,
+            255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255,
         ];
         let br = crop_rgba(&src, 2, 2, 1, 1, 1, 1).unwrap();
         assert_eq!(br, vec![255, 255, 255, 255]);

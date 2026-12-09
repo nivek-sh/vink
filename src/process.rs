@@ -229,9 +229,10 @@ pub fn focus_window(hwnd_val: isize) -> Result<()> {
         };
         let target_tid = GetWindowThreadProcessId(hwnd, None);
 
-        let attached_fg = fg_tid != 0 && fg_tid != cur_tid
-            && AttachThreadInput(cur_tid, fg_tid, true).as_bool();
-        let attached_target = target_tid != 0 && target_tid != cur_tid
+        let attached_fg =
+            fg_tid != 0 && fg_tid != cur_tid && AttachThreadInput(cur_tid, fg_tid, true).as_bool();
+        let attached_target = target_tid != 0
+            && target_tid != cur_tid
             && AttachThreadInput(cur_tid, target_tid, true).as_bool();
 
         let _ = BringWindowToTop(hwnd);
@@ -356,7 +357,10 @@ unsafe fn inject_dll_into_process(h_process: HANDLE, dll_path: &Path) -> Result<
         )
     };
     if remote_mem.is_null() {
-        bail!("VirtualAllocEx failed: {}", windows::core::Error::from_thread());
+        bail!(
+            "VirtualAllocEx failed: {}",
+            windows::core::Error::from_thread()
+        );
     }
 
     let write_res = unsafe {
@@ -438,7 +442,11 @@ fn spawn_with_optional_shim(
         let child = cmd
             .spawn()
             .with_context(|| format!("Failed to spawn process: {}", exe_path.display()))?;
-        return Ok((child.id(), false, Some("hide-rdp disabled (--no-hide-rdp)".into())));
+        return Ok((
+            child.id(),
+            false,
+            Some("hide-rdp disabled (--no-hide-rdp)".into()),
+        ));
     }
 
     let shim_path = resolve_shim_dll_path();
@@ -525,7 +533,8 @@ fn spawn_with_optional_shim(
             }
         }
     } else {
-        shim_note = Some("vink_shim.dll not found next to vink.exe; launched without hide-rdp shim".into());
+        shim_note =
+            Some("vink_shim.dll not found next to vink.exe; launched without hide-rdp shim".into());
     }
 
     unsafe {
@@ -666,7 +675,10 @@ pub fn wait_for_window(
     }
 }
 
-pub fn query_process_status(pid: Option<u32>, process_name: Option<&str>) -> Result<ProcessStatusResult> {
+pub fn query_process_status(
+    pid: Option<u32>,
+    process_name: Option<&str>,
+) -> Result<ProcessStatusResult> {
     if pid.is_none() && process_name.is_none() {
         bail!("process-status requires --pid and/or --process");
     }
@@ -757,12 +769,11 @@ pub fn exec_command(
                 match spawn_shell_process(&pwsh, &ps_args, working_dir) {
                     Ok(c) => (c, "pwsh"),
                     Err(_) => {
-                        let c = spawn_shell_process(
-                            Path::new("powershell.exe"),
-                            &ps_args,
-                            working_dir,
-                        )
-                        .context("Failed to spawn fallback powershell.exe after pwsh failed")?;
+                        let c =
+                            spawn_shell_process(Path::new("powershell.exe"), &ps_args, working_dir)
+                                .context(
+                                    "Failed to spawn fallback powershell.exe after pwsh failed",
+                                )?;
                         (c, "powershell")
                     }
                 }

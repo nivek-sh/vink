@@ -35,12 +35,8 @@ fn build_agent_status() -> AgentStatus {
     let child_sid = child_session_id();
     let is_isolated_session = session_id != console_session_id && session_id != u32::MAX;
     let elevated = is_current_process_elevated();
-    let (screen_width, screen_height) = unsafe {
-        (
-            GetSystemMetrics(SM_CXSCREEN),
-            GetSystemMetrics(SM_CYSCREEN),
-        )
-    };
+    let (screen_width, screen_height) =
+        unsafe { (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)) };
     AgentStatus {
         pid: unsafe { GetCurrentProcessId() },
         session_id,
@@ -110,8 +106,8 @@ pub fn run_agent_server(
     }
 
     let addr = format!("127.0.0.1:{port}");
-    let listener = TcpListener::bind(&addr)
-        .with_context(|| format!("Failed to bind vink agent on {addr}"))?;
+    let listener =
+        TcpListener::bind(&addr).with_context(|| format!("Failed to bind vink agent on {addr}"))?;
 
     let status = build_agent_status();
     eprintln!(
@@ -274,15 +270,17 @@ fn handle_request(
             max_width,
             method,
         } => {
-            let resolved_hwnd =
-                if hwnd.is_some() || process_name.is_some() || title_contains.is_some() {
-                    match find_window(hwnd, process_name.as_deref(), title_contains.as_deref()) {
-                        Some(w) => Some(w.hwnd),
-                        None => return AgentResponse::err("No matching window found for screenshot"),
-                    }
-                } else {
-                    None
-                };
+            let resolved_hwnd = if hwnd.is_some()
+                || process_name.is_some()
+                || title_contains.is_some()
+            {
+                match find_window(hwnd, process_name.as_deref(), title_contains.as_deref()) {
+                    Some(w) => Some(w.hwnd),
+                    None => return AgentResponse::err("No matching window found for screenshot"),
+                }
+            } else {
+                None
+            };
 
             match capture_to_png(&out_path, resolved_hwnd, client_area, max_width, method) {
                 Ok(res) => AgentResponse::ok(res),
