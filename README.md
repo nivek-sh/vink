@@ -167,6 +167,12 @@ A client started before you installed vink does not see the new `PATH` until you
 
 The client can start apps, capture screenshots, send keyboard and mouse input, run commands, and read logs. `vink_screenshot` returns the PNG directly to the MCP client.
 
+## Documentation
+
+- [Troubleshooting](docs/TROUBLESHOOTING.md): common errors, their fixes, and known limitations. Run `vink doctor` first.
+- [Architecture](docs/ARCHITECTURE.md): how the host, agent, CLI, MCP server and shim fit together.
+- [Security](SECURITY.md): what vink protects, what it does not, and how to report a vulnerability.
+
 ## Build from source
 
 Install stable Rust with the Windows MSVC toolchain and Visual Studio Build Tools with **Desktop development with C++** and the **Windows SDK**. Run these commands from an x64 Developer Command Prompt or Developer PowerShell.

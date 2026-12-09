@@ -1,0 +1,41 @@
+# Troubleshooting
+
+Start with `vink doctor`. It checks the setup and prints the command that fixes each problem. MCP clients can call `vink_doctor`.
+
+## Common errors
+
+| Symptom | Cause | Fix |
+|---|---|---|
+| `Could not connect to vink agent on \\.\pipe\vink\...` | No session is running, or the agent did not start in it. | `vink up`. If it times out, run `vink doctor` and check `autostart` and `credentials`. `vink preview show` shows the Child Session desktop. |
+| `Timed out ... waiting for vink-agent` after `vink up` | Autostart is missing or points to another `vink.exe`, Windows is waiting for a password, or the session is still logging on. | `vink autostart install`, then `vink auth save`. Open `vink preview show` to see a logon prompt. |
+| `Protocol mismatch: this vink-agent ... speaks protocol N` | The agent and the CLI are different vink versions, usually after an update. | `vink shutdown`, then `vink up`. For the elevated agent, also run `vink autostart install --elevated` from an administrator PowerShell. |
+| `This elevated vink-agent only launches apps an administrator allowed` | The elevated agent limits launches for standard clients. | `vink autostart install --elevated --allow-profile <name>` (or `--allow-app <exe>`) from an administrator PowerShell. |
+| `... changed since an administrator allowed it` | The app was updated, so its SHA-256 no longer matches. | Allow it again with the same command. |
+| `` `exec` is disabled on this elevated vink-agent `` | `exec` would run as administrator for any process. | Re-register with `--allow-exec`, or with `--admin-clients-only` and run your client elevated. |
+| `Safety guard blocked input` | The agent runs in your desktop session, not the Child Session. | `vink shutdown`, then `vink up`. Only use `agent --allow-console-input` for debugging. |
+| Screenshots are black | The app renders with an API the selected capture method cannot read, or the window is minimized. | Try `--method print-window` or `--method gdi`. Check `non_black_ratio` in the result. |
+| The app runs slowly or renders in software | The RDP GPU policy is off, or Windows has not restarted since `vink setup`. | `vink setup` from an administrator PowerShell, then restart Windows. `vink doctor` checks both. |
+| The app exits at start or says remote sessions are not supported | The app checks for Remote Desktop. | Set `hide_rdp = true` in the profile to inject `vink_shim.dll`. Do not do this for online games with anti-cheat. |
+| Antivirus flags `vink_shim.dll` or `vink.exe` | DLL injection and API hooking look like malware techniques. | Use signed releases, keep `hide_rdp = false` where possible, or add an exclusion for the vink folder. |
+| `This vink was installed with Scoop` (or winget) from `vink update` | The package manager owns the files. | `scoop update vink` or `winget upgrade nivek-sh.vink`. |
+| `Release ... has no SHA256SUMS.txt.minisig` | Your build verifies release signatures and the release was published before signing started. | Install that release with `install.ps1 -Version <tag>`. |
+
+## Known limitations
+
+- Only Windows 11 Pro x64 is verified. Home editions cannot host Child Sessions.
+- Windows allows one Child Session per user, so one vink session per account. Two apps in the same session share the GPU and VRAM.
+- The Child Session shares your files, network, and credentials. It is not a sandbox.
+- Games with kernel anti-cheat may refuse to run in a remote session, with or without the shim.
+- Some DirectX full-screen exclusive modes do not capture; use windowed or borderless mode.
+- Audio is muted unless the profile or `vink up --audio` enables it.
+- UI Automation and OCR are only as good as the app's accessibility data and the rendered text.
+
+## Collecting details for a bug report
+
+```powershell
+vink doctor --json > doctor.json
+vink status > status.json
+vink logs --profile <name> --tail 200
+```
+
+Attach these files and the output of the failing command to the issue.
