@@ -39,7 +39,7 @@ El plan v1 cambió mucho código (diff, observe, OCR, UIA, record, `cli/`, `mcp/
   - `notepad`: escribir, guardar, verificar texto.
   - Una app DX11 de ejemplo (sample propio o de Microsoft) con animación continua.
   - `fl27`: navegar menús e iniciar un partido (juego de mando).
-- [~] **0.3** (medidos `desktop` 720p/1080p, `notepad` y `fl27` con `bench/baseline.ts`; falta `dx11`) Medir y guardar la **línea base** en `docs/benchmarks/baseline.md`:
+- [x] **0.3** (medidos `desktop` 720p/1080p, `notepad`, `dx11` y `fl27` con `bench/baseline.ts`) Medir y guardar la **línea base** en `docs/benchmarks/baseline.md`:
   - latencia de captura p50/p95 (1080p y 720p);
   - tiempo clic → frame observado;
   - llamadas MCP y tokens de imagen por escenario;
@@ -80,6 +80,7 @@ Todos encontrados leyendo el código. **E0.1 (2026-12-09, alpha.9 `fd18c1b`):** 
 - [x] **1.14** ✅ Licencia decidida en `main`: AGPL-3.0-or-later para vink y MIT para los SDK (`572024d`, `d0dfff9`).
 - [ ] **1.15** Documentar limitaciones nuevas: juegos lanzados por Steam/Epic se abren en la sesión del launcher; apps de Store/Game Pass no se lanzan por ruta; cuentas con PIN/Entra sin contraseña probablemente fallen.
 - [ ] **1.16** `vink up --width/--height` ignora la resolución sin avisar cuando queda una Child Session desconectada (se reconecta a la anterior; hallazgo de E0.3). Avisar o cerrar la sesión antes de aplicar la nueva resolución.
+- [ ] **1.17** La sesión va a ~30 FPS por defecto (`DWMFRAMEINTERVAL` sin configurar; dx11-spin con vsync da 32 FPS). Que `vink init` ofrezca 15 ms (~60 FPS) y que `vink doctor` avise si no está puesto.
 
 **Hecho cuando:** cada punto tiene test de regresión (unitario o e2e opt-in) y la tasa de clics fallidos del escenario `notepad` es 0.
 
