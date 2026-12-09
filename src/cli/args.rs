@@ -91,6 +91,9 @@ pub enum Commands {
         /// Max milliseconds to wait for vink-agent to come online
         #[arg(long, default_value_t = 25000)]
         wait_ms: u64,
+        /// If a session is open but its agent is gone or from another vink version, log it off and start a new one (closes apps running in it)
+        #[arg(long)]
+        repair: bool,
     },
 
     /// Launch an application defined by a profile (optionally bringing up the session, deploying, or restarting first)
@@ -197,6 +200,9 @@ pub enum Commands {
         /// Only accept requests from elevated administrators (the pipe rejects standard processes)
         #[arg(long)]
         admin_clients_only: bool,
+        /// Run the agent as a child process and restart it if it crashes
+        #[arg(long)]
+        supervise: bool,
     },
 
     /// Install or remove automatic vink-agent startup for Child Sessions (no-op in main console session)

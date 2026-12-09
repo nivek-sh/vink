@@ -15,6 +15,7 @@ mod profile;
 mod protocol;
 mod scaffold;
 mod setup;
+mod supervise;
 mod transport;
 mod update;
 

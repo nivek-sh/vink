@@ -76,7 +76,11 @@ fn run_host_inner(opts: &HostOptions) -> Result<()> {
         Some(custom.clone())
     } else if opts.start_agent {
         let exe = std::env::current_exe().context("Could not locate current vink.exe path")?;
-        Some(format!("\"{}\" agent --port {}", exe.display(), opts.port))
+        Some(format!(
+            "\"{}\" agent --supervise --port {}",
+            exe.display(),
+            opts.port
+        ))
     } else {
         None
     };

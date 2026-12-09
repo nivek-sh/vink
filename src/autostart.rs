@@ -76,7 +76,7 @@ fn write_hidden_launcher_vbs(path: &Path, port: u16) -> Result<()> {
     let exe = std::env::current_exe()?;
     let exe_str = exe.to_string_lossy().replace('"', "\"\"");
     let vbs = format!(
-        "Set sh = CreateObject(\"WScript.Shell\")\r\nsh.Run \"\"\"{exe_str}\"\" agent --only-child-session --port {port}\", 0, False\r\n"
+        "Set sh = CreateObject(\"WScript.Shell\")\r\nsh.Run \"\"\"{exe_str}\"\" agent --supervise --only-child-session --port {port}\", 0, False\r\n"
     );
     fs::write(path, vbs)?;
     Ok(())
@@ -164,7 +164,7 @@ pub fn elevated_source_exe() -> Option<PathBuf> {
 
 /// Arguments the elevated task passes to the agent.
 fn elevated_agent_args(port: u16, opts: &AutostartOptions) -> String {
-    let mut args = format!("agent --only-child-session --port {port}");
+    let mut args = format!("agent --supervise --only-child-session --port {port}");
     if opts.allow_exec {
         args.push_str(" --allow-exec");
     }
@@ -427,7 +427,9 @@ mod tests {
             &elevated_agent_args(47291, &AutostartOptions::default()),
         );
         assert!(xml.contains(r"<Command>C:\Program Files\vink\vinkw.exe</Command>"));
-        assert!(xml.contains("<Arguments>agent --only-child-session --port 47291</Arguments>"));
+        assert!(xml.contains(
+            "<Arguments>agent --supervise --only-child-session --port 47291</Arguments>"
+        ));
         assert!(!xml.contains("wscript"));
         assert!(xml.contains("<UserId>PC\\alice</UserId>"));
     }
@@ -458,7 +460,7 @@ mod option_tests {
         };
         assert_eq!(
             elevated_agent_args(5, &opts),
-            "agent --only-child-session --port 5 --allow-exec --admin-clients-only"
+            "agent --supervise --only-child-session --port 5 --allow-exec --admin-clients-only"
         );
     }
 
