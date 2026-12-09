@@ -285,6 +285,8 @@ pub enum CaptureMethod {
     Dxgi,
     PrintWindow,
     Gdi,
+    /// Windows.Graphics.Capture (DWM composition; sees flip-model windows).
+    Wgc,
 }
 
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, clap::ValueEnum)]

@@ -976,7 +976,7 @@ pub static TOOLS: &[Tool] = &[
             "client_area": { "type": "boolean", "description": "Crop to window client area (excludes Windows titlebar)" },
             "max_width": { "type": "integer", "description": "Downscale width in pixels (default 1024 if omitted and not set by profile)" },
             "out_path": { "type": "string", "description": "Optional file path to save the PNG" },
-            "method": { "type": "string", "enum": ["auto", "dxgi", "print_window", "gdi"] },
+            "method": { "type": "string", "enum": ["auto", "dxgi", "print_window", "gdi", "wgc"] },
             "diff": { "type": "boolean", "description": "Return only the region that changed since the previous screenshot of the same target (no image when nothing changed). The first call returns the full frame" }
         }
     ),
