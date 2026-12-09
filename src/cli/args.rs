@@ -54,6 +54,9 @@ pub enum Commands {
         /// Print the report as JSON
         #[arg(long)]
         json: bool,
+        /// Print a Markdown report without user names or paths, to paste into a GitHub issue
+        #[arg(long, conflicts_with = "json")]
+        report: bool,
     },
 
     /// Show Windows Child Session status, RDP GPU policies, DXGI adapters, host preview, and live agent status

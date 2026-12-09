@@ -170,6 +170,7 @@ The client can start apps, capture screenshots, send keyboard and mouse input, r
 ## Documentation
 
 - [Troubleshooting](docs/TROUBLESHOOTING.md): common errors, their fixes, and known limitations. Run `vink doctor` first.
+- [Compatibility](COMPATIBILITY.md): Windows setups and apps that have been tried. Share yours with `vink doctor --report`.
 - [Architecture](docs/ARCHITECTURE.md): how the host, agent, CLI, MCP server and shim fit together.
 - [Security](SECURITY.md): what vink protects, what it does not, and how to report a vulnerability.
 

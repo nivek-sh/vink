@@ -30,7 +30,7 @@ pub fn run() -> Result<()> {
             no_auth,
             as_admin,
         } => admin::init(port, elevated, allow_profile, allow_app, no_auth, as_admin),
-        C::Doctor { json } => admin::doctor(port, json),
+        C::Doctor { json, report } => admin::doctor(port, json, report),
         C::Profile { action } => admin::profile(port, action),
         C::Profiles => print_json(&crate::profile::list_profiles()),
         C::Autostart {
