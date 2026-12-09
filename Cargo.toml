@@ -2,7 +2,7 @@
 members = [".", "crates/vink-shim", "crates/vink-release"]
 
 [workspace.package]
-version = "0.1.0-alpha.3"
+version = "0.1.0-alpha.4"
 
 [package]
 name = "vink"
