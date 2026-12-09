@@ -353,3 +353,230 @@ impl AgentResponse {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::{Value, json};
+
+    /// One request of every kind, with every optional field set.
+    fn all_requests() -> Vec<AgentRequest> {
+        vec![
+            AgentRequest::Ping,
+            AgentRequest::Status,
+            AgentRequest::Windows { only_visible: true },
+            AgentRequest::Launch {
+                exe: r"C:\Windows\notepad.exe".into(),
+                args: vec!["a b".into(), "c".into()],
+                working_dir: Some(r"C:\Temp".into()),
+                wait_process: Some("notepad.exe".into()),
+                timeout_ms: 1_000,
+                run_as_invoker: true,
+                hide_rdp: false,
+            },
+            AgentRequest::Exec {
+                command: "echo hi".into(),
+                shell: ExecShell::Cmd,
+                working_dir: Some(r"C:\Temp".into()),
+                timeout_ms: 2_000,
+            },
+            AgentRequest::Focus {
+                hwnd: Some(42),
+                process_name: Some("a.exe".into()),
+                title_contains: Some("Title".into()),
+            },
+            AgentRequest::WaitWindow {
+                process_name: Some("a.exe".into()),
+                title_contains: Some("T".into()),
+                gone: true,
+                timeout_ms: 3_000,
+            },
+            AgentRequest::ProcessStatus {
+                pid: Some(7),
+                process_name: Some("a.exe".into()),
+            },
+            AgentRequest::Screenshot {
+                out_path: r"C:\Temp\f.png".into(),
+                hwnd: Some(1),
+                process_name: Some("a.exe".into()),
+                title_contains: Some("T".into()),
+                client_area: true,
+                max_width: Some(640),
+                method: CaptureMethod::PrintWindow,
+            },
+            AgentRequest::Key {
+                keys: vec!["Alt+Return".into(), "0x1C".into()],
+                hold_ms: 1,
+                delay_ms: 2,
+                focus_process: Some("a.exe".into()),
+            },
+            AgentRequest::TypeText {
+                text: "héllo ✓".into(),
+                hold_ms: 1,
+                delay_ms: 2,
+                focus_process: None,
+            },
+            AgentRequest::MouseMove {
+                x: -5,
+                y: 10,
+                relative_to_process: Some("a.exe".into()),
+                relative_to_hwnd: Some(3),
+                client_area: true,
+            },
+            AgentRequest::Click {
+                x: 1,
+                y: 2,
+                button: MouseButton::Middle,
+                double: true,
+                relative_to_process: None,
+                relative_to_hwnd: Some(3),
+                client_area: false,
+                hold_ms: 9,
+            },
+            AgentRequest::Drag {
+                x1: 1,
+                y1: 2,
+                x2: 3,
+                y2: 4,
+                button: MouseButton::Right,
+                steps: 5,
+                duration_ms: 6,
+                relative_to_process: Some("a.exe".into()),
+                relative_to_hwnd: None,
+                client_area: true,
+            },
+            AgentRequest::Scroll {
+                delta: -120,
+                horizontal: true,
+                x: Some(1),
+                y: Some(2),
+                relative_to_process: None,
+                relative_to_hwnd: None,
+                client_area: false,
+            },
+            AgentRequest::Kill {
+                pid: Some(1),
+                process_name: Some("a.exe".into()),
+            },
+            AgentRequest::Shutdown,
+        ]
+    }
+
+    fn wire(req: &AgentRequest) -> Value {
+        serde_json::to_value(RequestEnvelopeRef {
+            v: PROTOCOL_VERSION,
+            req,
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn every_request_round_trips_through_the_envelope() {
+        let reqs = all_requests();
+        assert_eq!(reqs.len(), 17, "add new request kinds to all_requests()");
+        for req in reqs {
+            let sent = wire(&req);
+            assert_eq!(sent["v"], PROTOCOL_VERSION);
+            assert!(sent["op"].is_string(), "{sent}");
+            let env: RequestEnvelope = serde_json::from_value(sent.clone()).unwrap();
+            assert_eq!(env.v, PROTOCOL_VERSION);
+            assert_eq!(wire(&env.req), sent);
+        }
+    }
+
+    #[test]
+    fn op_names_are_stable() {
+        let ops: Vec<String> = all_requests()
+            .iter()
+            .map(|r| wire(r)["op"].as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(
+            ops,
+            [
+                "ping",
+                "status",
+                "windows",
+                "launch",
+                "exec",
+                "focus",
+                "wait_window",
+                "process_status",
+                "screenshot",
+                "key",
+                "type_text",
+                "mouse_move",
+                "click",
+                "drag",
+                "scroll",
+                "kill",
+                "shutdown"
+            ]
+        );
+    }
+
+    #[test]
+    fn minimal_requests_fill_defaults() {
+        let env: RequestEnvelope =
+            serde_json::from_value(json!({"v": 2, "op": "click", "x": 1, "y": 2})).unwrap();
+        match env.req {
+            AgentRequest::Click {
+                button,
+                double,
+                client_area,
+                hold_ms,
+                ..
+            } => {
+                assert!(matches!(button, MouseButton::Left));
+                assert!(!double);
+                assert!(!client_area);
+                assert!(hold_ms > 0);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+
+        let env: RequestEnvelope =
+            serde_json::from_value(json!({"v": 2, "op": "exec", "command": "dir"})).unwrap();
+        match env.req {
+            AgentRequest::Exec {
+                shell, timeout_ms, ..
+            } => {
+                assert_eq!(shell, ExecShell::Auto);
+                assert_eq!(timeout_ms, 30_000);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[test]
+    fn missing_version_decodes_as_zero() {
+        let env: RequestEnvelope = serde_json::from_value(json!({"op": "ping"})).unwrap();
+        assert_eq!(env.v, 0);
+    }
+
+    #[test]
+    fn unknown_op_is_rejected() {
+        assert!(
+            serde_json::from_value::<RequestEnvelope>(json!({"v": 2, "op": "format_c"})).is_err()
+        );
+    }
+
+    #[test]
+    fn responses_use_a_status_tag() {
+        let ok = serde_json::to_value(AgentResponse::ok(json!({"a": 1}))).unwrap();
+        assert_eq!(ok, json!({"status": "ok", "data": {"a": 1}}));
+        let err = serde_json::to_value(AgentResponse::err("nope")).unwrap();
+        assert_eq!(err, json!({"status": "error", "message": "nope"}));
+    }
+
+    #[test]
+    fn status_from_an_older_agent_still_parses() {
+        let status: AgentStatus = serde_json::from_value(json!({
+            "pid": 1, "session_id": 2, "console_session_id": 1,
+            "child_session_id": 2, "is_isolated_session": true, "elevated": false,
+            "gpu_adapters": [], "screen_width": 1280, "screen_height": 720
+        }))
+        .unwrap();
+        assert_eq!(status.protocol_version, 0);
+        assert!(status.exec_enabled.is_none());
+    }
+}

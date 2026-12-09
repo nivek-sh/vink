@@ -538,6 +538,27 @@ mod tests {
     use super::*;
 
     #[test]
+    fn bundled_profiles_parse() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("profiles");
+        let mut count = 0;
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().is_some_and(|e| e == "toml") {
+                let text = std::fs::read_to_string(&path).unwrap();
+                let prof: Profile =
+                    toml::from_str(&text).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+                assert!(!prof.app.name.is_empty(), "{}", path.display());
+                assert_eq!(
+                    path.file_stem().unwrap().to_string_lossy(),
+                    prof.app.name,
+                    "profile file name and [app].name differ"
+                );
+                count += 1;
+            }
+        }
+        assert!(count >= 2);
+    }
+    #[test]
     fn parses_profile_toml_with_defaults() {
         let raw = r#"
 [app]
