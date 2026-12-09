@@ -9,13 +9,23 @@ use windows::Win32::System::Console::{
     CONSOLE_MODE, ENABLE_ECHO_INPUT, GetConsoleMode, GetStdHandle, STD_INPUT_HANDLE, SetConsoleMode,
 };
 use windows::core::{PCWSTR, PWSTR, w};
+use zeroize::{Zeroize, Zeroizing};
 
 const CRED_TARGET: PCWSTR = w!("vink/child-session");
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct SavedCredentials {
     pub user: String,
-    pub password: String,
+    pub password: Zeroizing<String>,
+}
+
+impl std::fmt::Debug for SavedCredentials {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SavedCredentials")
+            .field("user", &self.user)
+            .field("password", &"<redacted>")
+            .finish()
+    }
 }
 
 impl SavedCredentials {
@@ -38,7 +48,7 @@ pub fn default_username() -> String {
     }
 }
 
-fn read_password_hidden(prompt: &str) -> Result<String> {
+fn read_password_hidden(prompt: &str) -> Result<Zeroizing<String>> {
     print!("{prompt}");
     io::stdout().flush()?;
 
@@ -51,7 +61,7 @@ fn read_password_hidden(prompt: &str) -> Result<String> {
             let _ = SetConsoleMode(handle, new_mode);
         }
 
-        let mut line = String::new();
+        let mut line = Zeroizing::new(String::new());
         let read_res = io::stdin().lock().read_line(&mut line);
 
         if has_console {
@@ -60,7 +70,9 @@ fn read_password_hidden(prompt: &str) -> Result<String> {
         }
 
         read_res.context("Failed reading password from stdin")?;
-        Ok(line.trim_end_matches(&['\r', '\n'][..]).to_string())
+        Ok(Zeroizing::new(
+            line.trim_end_matches(&['\r', '\n'][..]).to_string(),
+        ))
     }
 }
 
@@ -86,8 +98,9 @@ pub fn save_credentials(user: &str, password: &str) -> Result<()> {
         .chain(std::iter::once(0))
         .collect();
     let mut user_wide: Vec<u16> = user.encode_utf16().chain(std::iter::once(0)).collect();
-    let pass_wide: Vec<u16> = password.encode_utf16().collect();
-    let pass_bytes: Vec<u8> = pass_wide.iter().flat_map(|u| u.to_le_bytes()).collect();
+    let pass_wide: Zeroizing<Vec<u16>> = Zeroizing::new(password.encode_utf16().collect());
+    let pass_bytes: Zeroizing<Vec<u8>> =
+        Zeroizing::new(pass_wide.iter().flat_map(|u| u.to_le_bytes()).collect());
 
     let cred = CREDENTIALW {
         Type: CRED_TYPE_GENERIC,
@@ -122,16 +135,21 @@ pub fn load_credentials() -> Option<SavedCredentials> {
         let password = if !cred.CredentialBlob.is_null() && cred.CredentialBlobSize > 0 {
             let bytes =
                 std::slice::from_raw_parts(cred.CredentialBlob, cred.CredentialBlobSize as usize);
-            let u16s: Vec<u16> = bytes
+            let mut u16s: Vec<u16> = bytes
                 .as_chunks::<2>()
                 .0
                 .iter()
                 .map(|c| u16::from_le_bytes([c[0], c[1]]))
                 .collect();
-            String::from_utf16_lossy(&u16s)
+            let password = String::from_utf16_lossy(&u16s);
+            u16s.zeroize();
+            // Wipe the buffer CredReadW returned before releasing it.
+            std::ptr::write_bytes(cred.CredentialBlob, 0, cred.CredentialBlobSize as usize);
+            password
         } else {
             String::new()
         };
+        let password = Zeroizing::new(password);
         CredFree(pcred.cast());
 
         if user.is_empty() {
@@ -159,14 +177,29 @@ mod tests {
     fn splits_domain_and_username() {
         let c1 = SavedCredentials {
             user: r"PC01\alice".into(),
-            password: "secret".into(),
+            password: Zeroizing::new("secret".into()),
         };
         assert_eq!(c1.split_domain_user(), (Some("PC01"), "alice"));
 
         let c2 = SavedCredentials {
             user: "alice".into(),
-            password: "secret".into(),
+            password: Zeroizing::new("secret".into()),
         };
         assert_eq!(c2.split_domain_user(), (None, "alice"));
+    }
+}
+
+#[cfg(test)]
+mod redaction_tests {
+    use super::*;
+
+    #[test]
+    fn debug_output_hides_the_password() {
+        let c = SavedCredentials {
+            user: "alice".into(),
+            password: Zeroizing::new("hunter2".into()),
+        };
+        let s = format!("{c:?}");
+        assert!(s.contains("alice") && !s.contains("hunter2"));
     }
 }

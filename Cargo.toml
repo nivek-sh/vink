@@ -21,6 +21,7 @@ sha2 = "0.11.3"
 toml = "0.8"
 ureq = { version = "3.6.0", default-features = false, features = ["native-tls-no-default", "gzip", "json"] }
 windows-core = "0.62"
+zeroize = "1"
 zip = { version = "9.9.0", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 
 [dependencies.windows]
