@@ -7,6 +7,7 @@ import { Vink } from "@vink/sdk";
 
 const vink = await Vink.start();               // `vink` on PATH, or { exe: "C:\...\vink.exe" }
 await vink.run("notepad", { restart: true });
+await vink.key(["Ctrl+N"], { process: "notepad.exe" });  // a new tab: Notepad reopens your last session
 await vink.type("hello from vink", { process: "notepad.exe" });
 const found = await vink.ocr({ process: "notepad.exe", client_area: true, find: "hello" });
 const shot = await vink.screenshot({ process: "notepad.exe", diff: true });

@@ -85,6 +85,7 @@ While you run an alpha or beta, `vink update` follows prereleases. Stable versio
 vink profiles
 vink up --profile notepad
 vink run --profile notepad
+vink key Ctrl+N --profile notepad    # a new tab: Notepad reopens the tabs of your last session
 vink type "Testing vink" --profile notepad
 vink screenshot --profile notepad --out frame.png
 vink preview show
@@ -205,6 +206,7 @@ from vink_sdk import Vink
 
 with Vink() as vink:
     vink.run("notepad", restart=True)
+    vink.key(["Ctrl+N"], process="notepad.exe")      # a new tab, not your documents
     vink.type("hello", process="notepad.exe")
     vink.click_text("File", process="notepad.exe")   # OCR, then click
 ```

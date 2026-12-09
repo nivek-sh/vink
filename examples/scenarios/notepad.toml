@@ -19,6 +19,13 @@ restart = true
 do = "wait_window"
 timeout_ms = 15000
 
+# Windows 11 Notepad reopens the tabs of its last session: type into a new
+# tab so the test never touches your documents.
+[[steps]]
+label = "open a new tab"
+do = "key"
+keys = ["Ctrl+N"]
+
 [[steps]]
 label = "type a line"
 do = "type"
@@ -41,6 +48,12 @@ running = true
 # baseline = "baselines/notepad.png"
 # max_ratio = 0.005
 # masks = ["0,0,200,30"]
+
+# Empty the tab so Notepad does not restore it next time.
+[[steps]]
+label = "clear the tab"
+do = "key"
+keys = ["Ctrl+A", "Delete"]
 
 [[steps]]
 do = "kill"
