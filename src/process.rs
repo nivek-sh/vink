@@ -592,12 +592,14 @@ pub fn launch_app(
     let mut target_hwnd = None;
 
     while Instant::now() < deadline {
-        if let Some(win) = find_window(None, Some(target_proc), None) {
-            if win.visible && win.width > 100 && win.height > 100 {
-                target_pid = Some(win.pid);
-                target_hwnd = Some(win.hwnd);
-                break;
-            }
+        if let Some(win) = find_window(None, Some(target_proc), None)
+            && win.visible
+            && win.width > 100
+            && win.height > 100
+        {
+            target_pid = Some(win.pid);
+            target_hwnd = Some(win.hwnd);
+            break;
         }
         if target_pid.is_none() {
             target_pid = find_pids_by_name(target_proc).into_iter().next();

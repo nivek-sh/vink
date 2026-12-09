@@ -68,10 +68,12 @@ pub fn find_user_child_sessions() -> Vec<u32> {
     let cur_sid = current_session_id();
     let cur_user = std::env::var("USERNAME").unwrap_or_default().to_lowercase();
 
-    if let Some(csid) = child_session_id() {
-        if csid != 0 && csid != console_sid && csid != cur_sid {
-            sessions.push(csid);
-        }
+    if let Some(csid) = child_session_id()
+        && csid != 0
+        && csid != console_sid
+        && csid != cur_sid
+    {
+        sessions.push(csid);
     }
 
     unsafe {

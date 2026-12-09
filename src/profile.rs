@@ -200,10 +200,9 @@ impl Profile {
         if let Some(fname) = Path::new(&self.app.launch_exe)
             .file_name()
             .map(|s| s.to_string_lossy().into_owned())
+            && !procs.iter().any(|p| p.eq_ignore_ascii_case(&fname))
         {
-            if !procs.iter().any(|p| p.eq_ignore_ascii_case(&fname)) {
-                procs.push(fname);
-            }
+            procs.push(fname);
         }
         procs
     }
@@ -227,13 +226,13 @@ pub fn profile_search_dirs() -> Vec<PathBuf> {
         dirs.push(dir);
     }
 
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(exe_dir) = exe.parent() {
-            dirs.push(exe_dir.join("profiles"));
-            // Support running directly from target/release/vink.exe inside the repo.
-            if let Some(repo_root) = exe_dir.parent().and_then(Path::parent) {
-                dirs.push(repo_root.join("profiles"));
-            }
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(exe_dir) = exe.parent()
+    {
+        dirs.push(exe_dir.join("profiles"));
+        // Support running directly from target/release/vink.exe inside the repo.
+        if let Some(repo_root) = exe_dir.parent().and_then(Path::parent) {
+            dirs.push(repo_root.join("profiles"));
         }
     }
 
@@ -374,10 +373,10 @@ fn copy_path_recursive(
     if file_needs_copy(src, &final_dst, force)? {
         let len = fs::metadata(src)?.len();
         if !dry_run {
-            if let Some(parent) = final_dst.parent() {
-                if !parent.as_os_str().is_empty() {
-                    fs::create_dir_all(parent)?;
-                }
+            if let Some(parent) = final_dst.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                fs::create_dir_all(parent)?;
             }
             fs::copy(src, &final_dst).with_context(|| {
                 format!(
@@ -423,10 +422,10 @@ fn run_deploy_command(
     if dry_run {
         return Ok(report);
     }
-    if let Some(cwd) = &entry.cwd {
-        if !Path::new(cwd).is_dir() {
-            bail!("Deploy command working directory does not exist: {cwd}");
-        }
+    if let Some(cwd) = &entry.cwd
+        && !Path::new(cwd).is_dir()
+    {
+        bail!("Deploy command working directory does not exist: {cwd}");
     }
 
     let started = std::time::Instant::now();
@@ -497,10 +496,10 @@ pub fn read_profile_logs(
     let mut out = Vec::new();
 
     for path_str in &profile.logs.files {
-        if let Some(ref f) = filter_lower {
-            if !path_str.to_lowercase().contains(f) {
-                continue;
-            }
+        if let Some(ref f) = filter_lower
+            && !path_str.to_lowercase().contains(f)
+        {
+            continue;
         }
         let path = Path::new(path_str);
         if !path.is_file() {

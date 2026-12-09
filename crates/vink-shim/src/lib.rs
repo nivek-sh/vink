@@ -1,4 +1,4 @@
-#![allow(non_snake_case, non_camel_case_types)]
+#![allow(non_snake_case, non_camel_case_types, clippy::upper_case_acronyms)]
 
 use std::ffi::c_void;
 use std::fs::OpenOptions;
@@ -292,8 +292,8 @@ unsafe fn inject_self_into_child(h_process: HANDLE, child_pid: DWORD) {
         return;
     }
 
-    let k32 = unsafe { GetModuleHandleA(b"kernel32.dll\0".as_ptr()) };
-    let load_lib = unsafe { GetProcAddress(k32, b"LoadLibraryW\0".as_ptr()) };
+    let k32 = unsafe { GetModuleHandleA(c"kernel32.dll".as_ptr().cast()) };
+    let load_lib = unsafe { GetProcAddress(k32, c"LoadLibraryW".as_ptr().cast()) };
     if !load_lib.is_null() {
         let h_thread = unsafe {
             CreateRemoteThread(
@@ -494,9 +494,9 @@ unsafe fn install_hooks() {
     }
 
     // 1) Inline hook user32!GetSystemMetrics (+ ForDpi).
-    let u32_mod = unsafe { GetModuleHandleA(b"user32.dll\0".as_ptr()) };
+    let u32_mod = unsafe { GetModuleHandleA(c"user32.dll".as_ptr().cast()) };
     if !u32_mod.is_null() {
-        let gsm = unsafe { GetProcAddress(u32_mod, b"GetSystemMetrics\0".as_ptr()) };
+        let gsm = unsafe { GetProcAddress(u32_mod, c"GetSystemMetrics".as_ptr().cast()) };
         if let Some(tramp) =
             unsafe { install_inline_hook(gsm, hooked_get_system_metrics as *const () as usize) }
         {
@@ -504,7 +504,7 @@ unsafe fn install_hooks() {
             gsm_ok = true;
         }
 
-        let gsm_dpi = unsafe { GetProcAddress(u32_mod, b"GetSystemMetricsForDpi\0".as_ptr()) };
+        let gsm_dpi = unsafe { GetProcAddress(u32_mod, c"GetSystemMetricsForDpi".as_ptr().cast()) };
         if let Some(tramp) = unsafe {
             install_inline_hook(
                 gsm_dpi,
@@ -518,9 +518,9 @@ unsafe fn install_hooks() {
     // 2) Inline hook kernelbase!CreateProcessInternalW so ALL child process creation
     //    (CreateProcessW/A, ShellExecuteW/Ex, .NET Process.Start, sider.exe -> FL_2027.exe)
     //    automatically propagates vink_shim.dll before the child runs a single instruction.
-    let kb_mod = unsafe { GetModuleHandleA(b"kernelbase.dll\0".as_ptr()) };
+    let kb_mod = unsafe { GetModuleHandleA(c"kernelbase.dll".as_ptr().cast()) };
     if !kb_mod.is_null() {
-        let cpi = unsafe { GetProcAddress(kb_mod, b"CreateProcessInternalW\0".as_ptr()) };
+        let cpi = unsafe { GetProcAddress(kb_mod, c"CreateProcessInternalW".as_ptr().cast()) };
         if let Some(tramp) = unsafe {
             install_inline_hook(cpi, hooked_create_process_internal_w as *const () as usize)
         } {
@@ -530,16 +530,16 @@ unsafe fn install_hooks() {
     }
 
     // 3) If wtsapi32.dll is already loaded, inline hook WTSQuerySessionInformationW/A too.
-    let wts_mod = unsafe { GetModuleHandleA(b"wtsapi32.dll\0".as_ptr()) };
+    let wts_mod = unsafe { GetModuleHandleA(c"wtsapi32.dll".as_ptr().cast()) };
     if !wts_mod.is_null() {
-        let qw = unsafe { GetProcAddress(wts_mod, b"WTSQuerySessionInformationW\0".as_ptr()) };
+        let qw = unsafe { GetProcAddress(wts_mod, c"WTSQuerySessionInformationW".as_ptr().cast()) };
         if let Some(tramp) =
             unsafe { install_inline_hook(qw, hooked_wts_query_w as *const () as usize) }
         {
             ORIG_WTS_QUERY_W.store(tramp, Ordering::Release);
             wts_ok = true;
         }
-        let qa = unsafe { GetProcAddress(wts_mod, b"WTSQuerySessionInformationA\0".as_ptr()) };
+        let qa = unsafe { GetProcAddress(wts_mod, c"WTSQuerySessionInformationA".as_ptr().cast()) };
         if let Some(tramp) =
             unsafe { install_inline_hook(qa, hooked_wts_query_a as *const () as usize) }
         {
@@ -553,6 +553,12 @@ unsafe fn install_hooks() {
     ));
 }
 
+/// DLL entry point called by the Windows loader.
+///
+/// # Safety
+///
+/// Only the Windows loader may call this function, with the arguments it documents
+/// for `DllMain`.
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn DllMain(
     hinst_dll: HMODULE,

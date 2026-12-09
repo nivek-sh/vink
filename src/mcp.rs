@@ -913,9 +913,7 @@ pub fn handle_jsonrpc_message(msg: &Value, default_port: u16) -> Option<Value> {
     let params = msg.get("params").cloned().unwrap_or_else(|| json!({}));
 
     // Notifications (no `id`) do not receive a JSON-RPC response.
-    let Some(req_id) = id else {
-        return None;
-    };
+    let req_id = id?;
 
     let response = match method {
         "initialize" => {

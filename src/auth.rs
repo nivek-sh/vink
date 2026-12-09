@@ -123,7 +123,9 @@ pub fn load_credentials() -> Option<SavedCredentials> {
             let bytes =
                 std::slice::from_raw_parts(cred.CredentialBlob, cred.CredentialBlobSize as usize);
             let u16s: Vec<u16> = bytes
-                .chunks_exact(2)
+                .as_chunks::<2>()
+                .0
+                .iter()
                 .map(|c| u16::from_le_bytes([c[0], c[1]]))
                 .collect();
             String::from_utf16_lossy(&u16s)
