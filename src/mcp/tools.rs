@@ -319,6 +319,15 @@ struct DiffArgs {
     out_path: Option<String>,
 }
 
+#[derive(Deserialize)]
+struct OcrArgs {
+    #[serde(flatten)]
+    target: Target,
+    image: Option<String>,
+    lang: Option<String>,
+    find: Option<String>,
+}
+
 // ---------------------------------------------------------------------------
 // Handlers
 // ---------------------------------------------------------------------------
@@ -638,6 +647,25 @@ fn diff(args: Value, _ctx: &Ctx) -> Result<Value> {
         "diff": result,
         "highlight": a.out_path,
     })))
+}
+
+fn ocr(args: Value, ctx: &Ctx) -> Result<Value> {
+    let a: OcrArgs = parse(args)?;
+    let source = match a.image {
+        Some(path) => crate::ocr::OcrSource::File(path.into()),
+        None => {
+            let t = a.target.resolve(ctx.default_port)?;
+            let mut shot = Shot::new(&t, None, CaptureMethod::Auto);
+            // Full resolution, so coordinates match vink_click.
+            shot.max_width = None;
+            crate::ocr::OcrSource::Capture(shot)
+        }
+    };
+    Ok(text_result(crate::ocr::run(
+        source,
+        a.lang.as_deref(),
+        a.find.as_deref(),
+    )?))
 }
 
 // ---------------------------------------------------------------------------
@@ -973,6 +1001,23 @@ pub static TOOLS: &[Tool] = &[
         ["action"],
         {
             "action": { "type": "string", "enum": ["show", "hide", "toggle", "status"] }
+        }
+    ),
+    tool!(
+        "vink_ocr",
+        OcrArgs,
+        ocr,
+        "Read the text in a window (or a saved PNG) with Windows OCR. Works for any app, including games. With find, returns where that text is: pass center_x/center_y to vink_click with the same target and client_area to click it.",
+        [],
+        {
+            "profile": { "type": "string" },
+            "process": { "type": "string" },
+            "title": { "type": "string" },
+            "hwnd": { "type": "integer" },
+            "client_area": { "type": "boolean", "description": "Capture only the client area; match this in vink_click" },
+            "image": { "type": "string", "description": "Read this PNG instead of capturing" },
+            "lang": { "type": "string", "description": "OCR language tag such as en-US (default: the Windows display languages)" },
+            "find": { "type": "string", "description": "Text to look for (case-insensitive, whole words)" }
         }
     ),
     tool!(
