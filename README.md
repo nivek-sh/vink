@@ -24,20 +24,17 @@ Microsoft documents the APIs and graphics support vink uses. [Windows Child Sess
 
    The script downloads the latest release, verifies its SHA-256 checksum, installs it to `%LOCALAPPDATA%\Programs\vink`, and adds that folder to your user `PATH`. It also copies the example profiles to `%APPDATA%\vink\profiles` without overwriting existing ones. Open a new terminal afterwards so `vink` works from any folder.
 
-2. Open **PowerShell as administrator** and enable Child Sessions.
+2. In a new regular PowerShell window, run the setup. Windows asks once for administrator approval.
 
    ```powershell
-   vink setup
+   vink init
    ```
 
-3. In a regular PowerShell window, register the agent to start automatically and follow the prompt to save your credentials in Windows Credential Manager.
+   `init` enables Child Sessions and the GPU policy (`vink setup`), registers the agent to start in the Child Session (`vink autostart install`), saves your credentials in Windows Credential Manager (`vink auth save`), and finishes with `vink doctor`. You can also run those commands yourself; `setup` needs an administrator PowerShell.
 
-   ```powershell
-   vink autostart install
-   vink auth save
-   ```
+3. Restart Windows if this was the first setup, so Child Sessions use your GPU. Run `vink doctor` at any time to check the installation; it prints the command that fixes each problem.
 
-4. Restart Windows if `setup` just enabled the graphics policy. For apps that require administrator privileges, including some FL27 installations, register the agent again with `vink autostart install --elevated` from an administrator PowerShell window. This copies vink to `%ProgramFiles%\vink`, which only administrators can change, and registers a Scheduled Task that starts the agent from there. Run the same command again after `vink update` so the elevated copy matches your version.
+4. For apps that require administrator privileges, including some FL27 installations, use `vink init --elevated --allow-profile fl27`, or register the agent again with `vink autostart install --elevated` from an administrator PowerShell window. This copies vink to `%ProgramFiles%\vink`, which only administrators can change, and registers a Scheduled Task that starts the agent from there. Run the same command again after `vink update` so the elevated copy matches your version.
 
    Because standard processes can reach an elevated agent, it only launches apps an administrator allowed, and refuses `exec`:
 

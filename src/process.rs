@@ -309,7 +309,7 @@ fn resolve_shim_dll_path() -> Option<PathBuf> {
     Some(candidate)
 }
 
-fn quote_win_arg(arg: &str) -> String {
+pub(crate) fn quote_win_arg(arg: &str) -> String {
     if !arg.is_empty() && !arg.chars().any(|c| c == ' ' || c == '\t' || c == '"') {
         return arg.to_string();
     }

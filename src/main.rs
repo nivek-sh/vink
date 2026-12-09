@@ -4,6 +4,7 @@ mod autostart;
 mod capture;
 mod doctor;
 mod host;
+mod init;
 mod input;
 mod mcp;
 mod ops;
@@ -57,6 +58,25 @@ enum Commands {
         /// Optional DWMFRAMEINTERVAL in ms (e.g. 15 for ~60 FPS; omit to keep Windows default ~30 FPS)
         #[arg(long)]
         frame_interval_ms: Option<u32>,
+    },
+
+    /// First-time setup in one step: enable Child Sessions (one UAC prompt), register autostart, save credentials, run doctor
+    Init {
+        /// Register the elevated agent (for apps that need administrator rights)
+        #[arg(long)]
+        elevated: bool,
+        /// With --elevated: allow this profile's launch_exe (repeatable)
+        #[arg(long, value_name = "PROFILE")]
+        allow_profile: Vec<String>,
+        /// With --elevated: allow this executable (repeatable)
+        #[arg(long, value_name = "EXE")]
+        allow_app: Vec<String>,
+        /// Do not ask for credentials
+        #[arg(long)]
+        no_auth: bool,
+        /// Internal: run the administrator half inside the elevated process
+        #[arg(long, hide = true)]
+        as_admin: bool,
     },
 
     /// Check Windows, setup, autostart, credentials, profiles and the agent, and say how to fix problems
@@ -569,6 +589,25 @@ fn main() -> Result<()> {
             });
             println!("{}", serde_json::to_string_pretty(&out)?);
             Ok(())
+        }
+        Commands::Init {
+            elevated,
+            allow_profile,
+            allow_app,
+            no_auth,
+            as_admin,
+        } => {
+            let opts = init::InitOptions {
+                elevated,
+                allow_profiles: allow_profile,
+                allow_apps: allow_app,
+                no_auth,
+            };
+            if as_admin {
+                init::run_admin_phase(cli.port, &opts)
+            } else {
+                init::run_init(cli.port, &opts)
+            }
         }
         Commands::Doctor { json } => {
             let report = doctor::run_doctor(cli.port);
