@@ -82,7 +82,15 @@ pub enum AgentRequest {
         process_name: Option<String>,
     },
     Screenshot {
+        /// Where the agent writes the PNG. Ignored with `inline`; kept so
+        /// agents older than `inline` still write the file.
+        #[serde(default)]
         out_path: String,
+        /// Return the PNG in the response (`png_base64`) instead of writing
+        /// a file; the client writes it. Elevated agents that serve standard
+        /// clients only accept inline requests.
+        #[serde(default)]
+        inline: bool,
         #[serde(default)]
         hwnd: Option<isize>,
         #[serde(default)]
@@ -335,6 +343,9 @@ pub struct CaptureResult {
     pub orig_height: u32,
     pub method_used: String,
     pub non_black_ratio: f32,
+    /// The PNG, when the request asked for `inline`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub png_base64: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -437,6 +448,7 @@ mod tests {
             },
             AgentRequest::Screenshot {
                 out_path: r"C:\Temp\f.png".into(),
+                inline: true,
                 hwnd: Some(1),
                 process_name: Some("a.exe".into()),
                 title_contains: Some("T".into()),

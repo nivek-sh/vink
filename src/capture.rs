@@ -1,5 +1,3 @@
-use std::fs::File;
-use std::io::BufWriter;
 use std::path::Path;
 use std::thread;
 use std::time::Duration;
@@ -114,7 +112,20 @@ fn crop_rgba(
     Ok(out)
 }
 
-fn write_png(out_path: &str, width: u32, height: u32, rgba: &[u8]) -> Result<()> {
+fn encode_png(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>> {
+    let mut out = Vec::new();
+    {
+        let mut encoder = png::Encoder::new(&mut out, width, height);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        let mut writer = encoder.write_header().context("Writing PNG header")?;
+        writer.write_image_data(rgba).context("Writing PNG data")?;
+    }
+    Ok(out)
+}
+
+/// Writes PNG bytes to `out_path`, creating its folder.
+pub fn write_png_file(out_path: &str, png: &[u8]) -> Result<()> {
     let path = Path::new(out_path);
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
@@ -122,15 +133,7 @@ fn write_png(out_path: &str, width: u32, height: u32, rgba: &[u8]) -> Result<()>
         std::fs::create_dir_all(parent)
             .with_context(|| format!("Creating parent directory {}", parent.display()))?;
     }
-    let file =
-        File::create(path).with_context(|| format!("Creating PNG file {}", path.display()))?;
-    let w = BufWriter::new(file);
-    let mut encoder = png::Encoder::new(w, width, height);
-    encoder.set_color(png::ColorType::Rgba);
-    encoder.set_depth(png::BitDepth::Eight);
-    let mut writer = encoder.write_header().context("Writing PNG header")?;
-    writer.write_image_data(rgba).context("Writing PNG data")?;
-    Ok(())
+    std::fs::write(path, png).with_context(|| format!("Writing PNG file {}", path.display()))
 }
 
 fn crop_bgra_to_rgba(
@@ -508,8 +511,10 @@ unsafe fn read_dib_rgba(
     Ok(rgba)
 }
 
+/// Captures and encodes a PNG. With `out_path` the PNG is written there;
+/// without it, it is returned in `png_base64`.
 pub fn capture_to_png(
-    out_path: &str,
+    out_path: Option<&str>,
     hwnd: Option<isize>,
     client_area: bool,
     max_width: Option<u32>,
@@ -582,16 +587,24 @@ pub fn capture_to_png(
     };
 
     let non_black_ratio = compute_non_black_ratio(&final_rgba);
-    write_png(out_path, final_w, final_h, &final_rgba)?;
+    let png = encode_png(final_w, final_h, &final_rgba)?;
+    let png_base64 = match out_path {
+        Some(p) => {
+            write_png_file(p, &png)?;
+            None
+        }
+        None => Some(crate::base64::encode(&png)),
+    };
 
     Ok(CaptureResult {
-        path: out_path.to_string(),
+        path: out_path.unwrap_or_default().to_string(),
         width: final_w,
         height: final_h,
         orig_width,
         orig_height,
         method_used: img.method.to_string(),
         non_black_ratio,
+        png_base64,
     })
 }
 

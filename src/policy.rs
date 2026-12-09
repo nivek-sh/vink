@@ -5,32 +5,62 @@
 //! `--admin-clients-only`, such an agent therefore:
 //!
 //! - refuses `exec` unless an administrator registered it with `--allow-exec`;
-//! - launches only executables an administrator allowed, and only while their
-//!   SHA-256 still matches the one recorded when they were allowed.
+//! - launches only executables an administrator allowed, only while their
+//!   SHA-256 still matches the one recorded when they were allowed, only with
+//!   the arguments recorded then (none for `--allow-app`, the profile's for
+//!   `--allow-profile`), and only from the executable's folder or the
+//!   profile's working folder;
+//! - keeps the executable open, so nobody can change or replace it, from the
+//!   hash check until the process is created;
+//! - returns screenshots inline instead of writing files (see `agent.rs`).
 //!
 //! The allow list lives in the protected elevated folder (`%ProgramFiles%\vink`).
 
-use std::fs;
+use std::fs::{self, File};
+use std::io::Read;
+use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use crate::autostart::elevated_install_dir;
-use crate::update::sha256_hex;
 
 const ALLOWLIST_FILE: &str = "allowed-apps.json";
+const FILE_SHARE_READ: u32 = 0x1;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AllowedApp {
     pub path: String,
     pub sha256: String,
+    /// Arguments the app may be launched with. Missing means none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub args: Option<Vec<String>>,
+    /// Working folder allowed besides the executable's own folder.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub working_dir: Option<String>,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub struct AllowedApps {
     #[serde(default)]
     pub apps: Vec<AllowedApp>,
+}
+
+/// How an app may be launched, as recorded when an administrator allowed it.
+#[derive(Debug, Default, Clone)]
+pub struct LaunchSpec {
+    pub args: Vec<String>,
+    pub working_dir: Option<String>,
+}
+
+/// An allowed executable held open (no writers, no renames or deletes) from
+/// the hash check until it is launched. Launch `path`, not the client's string.
+#[derive(Debug)]
+pub struct LaunchGuard {
+    pub path: String,
+    _file: File,
 }
 
 pub fn allowlist_path() -> PathBuf {
@@ -48,19 +78,50 @@ fn load_allowlist_from(path: &Path) -> AllowedApps {
         .unwrap_or_default()
 }
 
-/// Canonical, comparable form of an executable path.
-fn canonical(exe: &Path) -> Result<String> {
-    let p = fs::canonicalize(exe)
-        .with_context(|| format!("Executable not found: {}", exe.display()))?;
-    Ok(p.display().to_string())
+/// Canonical, comparable form of a path.
+fn canonical(p: &Path) -> Result<String> {
+    let c = fs::canonicalize(p).with_context(|| format!("Not found: {}", p.display()))?;
+    Ok(c.display().to_string())
+}
+
+fn sha256_of(file: &mut File) -> Result<String> {
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hasher
+        .finalize()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect())
+}
+
+/// Opens `path` for reading while denying writes, renames and deletes.
+fn open_locked(path: &str) -> Result<File> {
+    fs::OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ)
+        .open(path)
+        .with_context(|| format!("Could not open {path} without letting others change it"))
 }
 
 /// Adds (or re-pins) an executable in the allow list at `list_path`.
-fn allow_app_in(list_path: &Path, exe: &Path) -> Result<AllowedApp> {
+fn allow_app_in(list_path: &Path, exe: &Path, spec: &LaunchSpec) -> Result<AllowedApp> {
     let path = canonical(exe)?;
+    let working_dir = match &spec.working_dir {
+        Some(d) => Some(canonical(Path::new(d))?),
+        None => None,
+    };
     let entry = AllowedApp {
-        sha256: sha256_hex(Path::new(&path))?,
+        sha256: sha256_of(&mut open_locked(&path)?)?,
         path,
+        args: (!spec.args.is_empty()).then(|| spec.args.clone()),
+        working_dir,
     };
     let mut list = load_allowlist_from(list_path);
     list.apps
@@ -73,11 +134,17 @@ fn allow_app_in(list_path: &Path, exe: &Path) -> Result<AllowedApp> {
     Ok(entry)
 }
 
-pub fn allow_app(exe: &Path) -> Result<AllowedApp> {
-    allow_app_in(&allowlist_path(), exe)
+/// Allows `exe` with the arguments and working folder in `spec`.
+pub fn allow_app(exe: &Path, spec: &LaunchSpec) -> Result<AllowedApp> {
+    allow_app_in(&allowlist_path(), exe, spec)
 }
 
-fn check_launch_in(list: &AllowedApps, exe: &Path) -> Result<()> {
+fn check_launch_in(
+    list: &AllowedApps,
+    exe: &Path,
+    args: &[String],
+    working_dir: Option<&str>,
+) -> Result<LaunchGuard> {
     let path = canonical(exe)?;
     let Some(entry) = list
         .apps
@@ -89,7 +156,35 @@ fn check_launch_in(list: &AllowedApps, exe: &Path) -> Result<()> {
             exe.display()
         );
     };
-    let actual = sha256_hex(Path::new(&path))?;
+
+    let allowed_args = entry.args.as_deref().unwrap_or(&[]);
+    if args != allowed_args {
+        bail!(
+            "{path} may only be launched with the arguments an administrator allowed ({allowed_args:?}), not {args:?}. To allow other arguments, put them in a profile and run `vink autostart install --elevated --allow-profile <name>` from an administrator PowerShell."
+        );
+    }
+
+    if let Some(dir) = working_dir {
+        let dir = canonical(Path::new(dir))?;
+        let exe_dir = Path::new(&path)
+            .parent()
+            .map(|p| p.display().to_string())
+            .unwrap_or_default();
+        let ok = dir.eq_ignore_ascii_case(&exe_dir)
+            || entry
+                .working_dir
+                .as_deref()
+                .is_some_and(|w| dir.eq_ignore_ascii_case(w));
+        if !ok {
+            bail!(
+                "{path} may only start in its own folder or the working folder an administrator allowed, not {dir}. Allow a profile with that working_dir with `vink autostart install --elevated --allow-profile <name>`."
+            );
+        }
+    }
+
+    // Hash through a handle that keeps the file from changing until launch.
+    let mut file = open_locked(&path)?;
+    let actual = sha256_of(&mut file)?;
     if !actual.eq_ignore_ascii_case(&entry.sha256) {
         bail!(
             "{path} changed since an administrator allowed it (SHA-256 {actual}, expected {}). If you updated the app, allow it again with `vink autostart install --elevated --allow-app \"{}\"` from an administrator PowerShell.",
@@ -97,11 +192,29 @@ fn check_launch_in(list: &AllowedApps, exe: &Path) -> Result<()> {
             exe.display()
         );
     }
-    Ok(())
+    Ok(LaunchGuard {
+        path: without_verbatim_prefix(&path).to_string(),
+        _file: file,
+    })
 }
 
-pub fn check_launch_allowed(exe: &Path) -> Result<()> {
-    check_launch_in(&load_allowlist(), exe)
+/// `C:\x` from `\\?\C:\x`: some apps derive their folders from the path they
+/// were started with and break on the verbatim form.
+fn without_verbatim_prefix(path: &str) -> &str {
+    match path.strip_prefix(r"\\?\") {
+        Some(rest) if !rest.starts_with(r"UNC\") => rest,
+        _ => path,
+    }
+}
+
+/// Checks a launch against the allow list. Keep the guard alive until the
+/// process is created.
+pub fn check_launch_allowed(
+    exe: &Path,
+    args: &[String],
+    working_dir: Option<&str>,
+) -> Result<LaunchGuard> {
+    check_launch_in(&load_allowlist(), exe, args, working_dir)
 }
 
 #[cfg(test)]
@@ -115,6 +228,10 @@ mod tests {
         dir
     }
 
+    fn none() -> LaunchSpec {
+        LaunchSpec::default()
+    }
+
     #[test]
     fn allows_only_listed_apps_with_matching_hash() {
         let dir = temp_dir("hash");
@@ -124,22 +241,26 @@ mod tests {
         fs::write(&other, b"other").unwrap();
         let list_path = dir.join(ALLOWLIST_FILE);
 
-        allow_app_in(&list_path, &app).unwrap();
+        allow_app_in(&list_path, &app, &none()).unwrap();
         let list = load_allowlist_from(&list_path);
-        assert!(check_launch_in(&list, &app).is_ok());
+        assert!(check_launch_in(&list, &app, &[], None).is_ok());
 
-        let err = check_launch_in(&list, &other).unwrap_err().to_string();
+        let err = check_launch_in(&list, &other, &[], None)
+            .unwrap_err()
+            .to_string();
         assert!(err.contains("not one of them"), "{err}");
 
         fs::write(&app, b"tampered").unwrap();
-        let err = check_launch_in(&list, &app).unwrap_err().to_string();
+        let err = check_launch_in(&list, &app, &[], None)
+            .unwrap_err()
+            .to_string();
         assert!(err.contains("changed since"), "{err}");
 
         // Allowing it again pins the new hash and keeps a single entry.
-        allow_app_in(&list_path, &app).unwrap();
+        allow_app_in(&list_path, &app, &none()).unwrap();
         let list = load_allowlist_from(&list_path);
         assert_eq!(list.apps.len(), 1);
-        assert!(check_launch_in(&list, &app).is_ok());
+        assert!(check_launch_in(&list, &app, &[], None).is_ok());
         let _ = fs::remove_dir_all(dir);
     }
 
@@ -148,7 +269,104 @@ mod tests {
         let dir = temp_dir("empty");
         let app = dir.join("game.exe");
         fs::write(&app, b"x").unwrap();
-        assert!(check_launch_in(&AllowedApps::default(), &app).is_err());
+        assert!(check_launch_in(&AllowedApps::default(), &app, &[], None).is_err());
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn arguments_must_match_what_was_allowed() {
+        let dir = temp_dir("args");
+        let app = dir.join("game.exe");
+        fs::write(&app, b"x").unwrap();
+        let list_path = dir.join(ALLOWLIST_FILE);
+
+        // --allow-app: no arguments.
+        allow_app_in(&list_path, &app, &none()).unwrap();
+        let list = load_allowlist_from(&list_path);
+        let err = check_launch_in(&list, &app, &["/c".into(), "calc".into()], None)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("arguments"), "{err}");
+
+        // --allow-profile: exactly the profile's arguments.
+        let spec = LaunchSpec {
+            args: vec!["-windowed".into()],
+            working_dir: None,
+        };
+        allow_app_in(&list_path, &app, &spec).unwrap();
+        let list = load_allowlist_from(&list_path);
+        assert!(check_launch_in(&list, &app, &["-windowed".into()], None).is_ok());
+        assert!(check_launch_in(&list, &app, &[], None).is_err());
+        assert!(check_launch_in(&list, &app, &["-windowed".into(), "-x".into()], None).is_err());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn working_dir_must_be_the_app_folder_or_the_allowed_one() {
+        let dir = temp_dir("cwd");
+        let app = dir.join("game.exe");
+        fs::write(&app, b"x").unwrap();
+        let data = dir.join("data");
+        let elsewhere = dir.join("elsewhere");
+        fs::create_dir_all(&data).unwrap();
+        fs::create_dir_all(&elsewhere).unwrap();
+        let list_path = dir.join(ALLOWLIST_FILE);
+        let s = |p: &Path| p.display().to_string();
+
+        allow_app_in(&list_path, &app, &none()).unwrap();
+        let list = load_allowlist_from(&list_path);
+        assert!(check_launch_in(&list, &app, &[], Some(&s(&dir))).is_ok());
+        assert!(check_launch_in(&list, &app, &[], Some(&s(&elsewhere))).is_err());
+
+        let spec = LaunchSpec {
+            args: vec![],
+            working_dir: Some(s(&data)),
+        };
+        allow_app_in(&list_path, &app, &spec).unwrap();
+        let list = load_allowlist_from(&list_path);
+        assert!(check_launch_in(&list, &app, &[], Some(&s(&data))).is_ok());
+        assert!(check_launch_in(&list, &app, &[], Some(&s(&elsewhere))).is_err());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn allowed_exe_cannot_change_while_the_guard_is_held() {
+        let dir = temp_dir("toctou");
+        let app = dir.join("game.exe");
+        fs::write(&app, b"original").unwrap();
+        let list_path = dir.join(ALLOWLIST_FILE);
+        allow_app_in(&list_path, &app, &none()).unwrap();
+        let list = load_allowlist_from(&list_path);
+
+        let guard = check_launch_in(&list, &app, &[], None).unwrap();
+        assert!(fs::write(&app, b"swapped").is_err());
+        assert!(fs::rename(&app, dir.join("moved.exe")).is_err());
+        assert!(fs::remove_file(&app).is_err());
+        // Reading (as CreateProcess does) still works.
+        assert_eq!(fs::read(&guard.path).unwrap(), b"original");
+        drop(guard);
+        assert!(fs::write(&app, b"swapped").is_ok());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn launch_path_drops_the_verbatim_prefix() {
+        assert_eq!(
+            without_verbatim_prefix(r"\\?\C:\Games\a.exe"),
+            r"C:\Games\a.exe"
+        );
+        assert_eq!(without_verbatim_prefix(r"C:\a.exe"), r"C:\a.exe");
+        assert_eq!(
+            without_verbatim_prefix(r"\\?\UNC\srv\share\a.exe"),
+            r"\\?\UNC\srv\share\a.exe"
+        );
+    }
+
+    #[test]
+    fn old_allow_lists_without_args_still_load() {
+        let list: AllowedApps =
+            serde_json::from_str(r#"{"apps":[{"path":"C:\\a.exe","sha256":"00"}]}"#).unwrap();
+        assert_eq!(list.apps[0].args, None);
+        assert_eq!(list.apps[0].working_dir, None);
     }
 }

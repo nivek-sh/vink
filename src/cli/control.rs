@@ -151,18 +151,24 @@ pub fn run(port: u16, command: Commands) -> Result<()> {
             let t = target(profile, process, title, hwnd, client_area).resolve(port)?;
             let max_width =
                 max_width.or_else(|| t.profile.as_ref().and_then(|p| p.capture.max_width));
-            send(
-                t.port,
-                AgentRequest::Screenshot {
-                    out_path: absolute(out)?,
-                    hwnd: t.hwnd,
-                    process_name: t.process,
-                    title_contains: t.title,
-                    client_area: t.client_area,
-                    max_width,
-                    method,
-                },
-            )
+            let out_path = absolute(out)?;
+            let req = AgentRequest::Screenshot {
+                out_path: out_path.clone(),
+                inline: true,
+                hwnd: t.hwnd,
+                process_name: t.process,
+                title_contains: t.title,
+                client_area: t.client_area,
+                max_width,
+                method,
+            };
+            match send_request(t.port, &req)? {
+                AgentResponse::Ok { mut data } => {
+                    crate::frames::save_inline_png(&mut data, &out_path)?;
+                    super::print_json(&data)
+                }
+                AgentResponse::Error { message } => bail!("Agent error: {message}"),
+            }
         }
         C::Key {
             keys,
