@@ -59,6 +59,22 @@ pub fn default_frame_path() -> String {
         .into_owned()
 }
 
+/// Writes the PNG of an inline screenshot response to `out_path` and drops
+/// the base64 from `data`. Agents older than inline screenshots wrote the
+/// file themselves and send no PNG, so then there is nothing to do.
+pub fn save_inline_png(data: &mut Value, out_path: &str) -> Result<()> {
+    let Some(obj) = data.as_object_mut() else {
+        return Ok(());
+    };
+    let Some(Value::String(b64)) = obj.remove("png_base64") else {
+        return Ok(());
+    };
+    let png = crate::base64::decode(&b64).context("Agent sent an invalid PNG")?;
+    crate::capture::write_png_file(out_path, &png)?;
+    obj.insert("path".into(), Value::String(out_path.to_string()));
+    Ok(())
+}
+
 pub struct Frame {
     pub path: String,
     pub meta: Value,
@@ -71,6 +87,7 @@ pub fn capture(shot: &Shot, out_path: Option<String>) -> Result<Frame> {
         shot.port,
         &AgentRequest::Screenshot {
             out_path: path.clone(),
+            inline: true,
             hwnd: shot.hwnd,
             process_name: shot.process.clone(),
             title_contains: shot.title.clone(),
@@ -79,7 +96,10 @@ pub fn capture(shot: &Shot, out_path: Option<String>) -> Result<Frame> {
             method: shot.method,
         },
     )? {
-        AgentResponse::Ok { data } => data,
+        AgentResponse::Ok { mut data } => {
+            save_inline_png(&mut data, &path)?;
+            data
+        }
         AgentResponse::Error { message } => anyhow::bail!("Agent error: {message}"),
     };
     let image = imagediff::load_png(std::path::Path::new(&path))

@@ -220,12 +220,21 @@ fn task_xml(user_id: &str, command: &Path, arguments: &str) -> String {
     )
 }
 
-/// Executables named by `--allow-app` and `--allow-profile`.
-fn apps_to_allow(opts: &AutostartOptions) -> Result<Vec<PathBuf>> {
-    let mut apps: Vec<PathBuf> = opts.allow_apps.iter().map(PathBuf::from).collect();
+/// Executables named by `--allow-app` (no arguments) and `--allow-profile`
+/// (the profile's arguments and working folder).
+fn apps_to_allow(opts: &AutostartOptions) -> Result<Vec<(PathBuf, crate::policy::LaunchSpec)>> {
+    let mut apps: Vec<_> = opts
+        .allow_apps
+        .iter()
+        .map(|a| (PathBuf::from(a), crate::policy::LaunchSpec::default()))
+        .collect();
     for name in &opts.allow_profiles {
         let (_, prof) = crate::profile::load_profile(name)?;
-        apps.push(PathBuf::from(prof.app.launch_exe));
+        let spec = crate::policy::LaunchSpec {
+            args: prof.app.args.clone(),
+            working_dir: prof.app.working_dir.clone(),
+        };
+        apps.push((PathBuf::from(prof.app.launch_exe), spec));
     }
     Ok(apps)
 }
@@ -245,8 +254,8 @@ fn install_elevated_task(port: u16, opts: &AutostartOptions) -> Result<()> {
     let apps = apps_to_allow(opts)?;
     let dest_dir = elevated_install_dir();
     copy_to_elevated_dir(&src_dir, &dest_dir)?;
-    for app in &apps {
-        let entry = crate::policy::allow_app(app)?;
+    for (app, spec) in &apps {
+        let entry = crate::policy::allow_app(app, spec)?;
         println!(
             "Allowed the elevated agent to launch {} (SHA-256 {})",
             entry.path, entry.sha256

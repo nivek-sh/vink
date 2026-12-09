@@ -1,6 +1,7 @@
 mod agent;
 mod auth;
 mod autostart;
+mod base64;
 mod capture;
 mod cli;
 mod doctor;

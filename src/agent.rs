@@ -276,13 +276,22 @@ fn handle_request(req: AgentRequest, config: &AgentConfig) -> AgentResponse {
             run_as_invoker,
             hide_rdp,
         } => {
-            if config.restrict_launch
-                && let Err(e) = crate::policy::check_launch_allowed(std::path::Path::new(&exe))
-            {
-                return AgentResponse::err(format!("{e:#}"));
-            }
+            // Held until the process exists, so the checked file is the one launched.
+            let guard = if config.restrict_launch {
+                match crate::policy::check_launch_allowed(
+                    std::path::Path::new(&exe),
+                    &args,
+                    working_dir.as_deref(),
+                ) {
+                    Ok(g) => Some(g),
+                    Err(e) => return AgentResponse::err(format!("{e:#}")),
+                }
+            } else {
+                None
+            };
+            let exe = guard.as_ref().map_or(exe.as_str(), |g| g.path.as_str());
             match launch_app(
-                &exe,
+                exe,
                 &args,
                 working_dir.as_deref(),
                 wait_process.as_deref(),
@@ -352,6 +361,7 @@ fn handle_request(req: AgentRequest, config: &AgentConfig) -> AgentResponse {
         }
         AgentRequest::Screenshot {
             out_path,
+            inline,
             hwnd,
             process_name,
             title_contains,
@@ -371,7 +381,16 @@ fn handle_request(req: AgentRequest, config: &AgentConfig) -> AgentResponse {
                 None
             };
 
-            match capture_to_png(&out_path, resolved_hwnd, client_area, max_width, method) {
+            // A file written by an elevated agent at a path a standard client
+            // chose could overwrite protected files (through a junction, for
+            // example), so such an agent only returns the PNG.
+            if !inline && config.restrict_launch {
+                return AgentResponse::err(
+                    "This elevated vink-agent does not write files for standard clients; it returns screenshots inline. Update vink on the client side (the CLI or MCP server) to the agent's version.",
+                );
+            }
+            let out = (!inline).then_some(out_path.as_str());
+            match capture_to_png(out, resolved_hwnd, client_area, max_width, method) {
                 Ok(res) => AgentResponse::ok(res),
                 Err(e) => AgentResponse::err(format!("{e:#}")),
             }
@@ -704,6 +723,31 @@ mod policy_tests {
             true,
         );
         assert!(c.allow_exec && c.restrict_launch);
+    }
+
+    #[test]
+    fn restricted_agent_never_writes_screenshot_files() {
+        let c = resolve(ExecFlags::default(), false, true);
+        let dir = std::env::temp_dir().join(format!("vink_no_write_{}", std::process::id()));
+        let out = dir.join("planted.png");
+        let res = handle_request(
+            AgentRequest::Screenshot {
+                out_path: out.display().to_string(),
+                inline: false,
+                hwnd: None,
+                process_name: None,
+                title_contains: None,
+                client_area: false,
+                max_width: Some(64),
+                method: crate::protocol::CaptureMethod::Gdi,
+            },
+            &c,
+        );
+        match res {
+            AgentResponse::Error { message } => assert!(message.contains("inline"), "{message}"),
+            AgentResponse::Ok { .. } => panic!("restricted agent wrote a screenshot file"),
+        }
+        assert!(!out.exists());
     }
 
     #[test]
