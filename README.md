@@ -82,7 +82,7 @@ While you run an alpha or beta, `vink update` follows prereleases. Stable versio
 ## Quick start
 
 ```powershell
-vink profiles
+vink profile list
 vink up --profile notepad
 vink run --profile notepad
 vink key Ctrl+N --profile notepad    # a new tab: Notepad reopens the tabs of your last session

@@ -231,9 +231,8 @@ fn dispatch(cli: Cli) -> Result<()> {
             },
             as_admin,
         ),
-        C::Doctor { json, report } => admin::doctor(port, json, report),
+        C::Doctor { report } => admin::doctor(port, report),
         C::Profile { action } => admin::profile(port, action),
-        C::Profiles => print_json(&crate::profile::list_profiles()),
         C::Autostart {
             action,
             elevated,
@@ -400,8 +399,10 @@ fn dispatch(cli: Cli) -> Result<()> {
             custom_shell: shell,
         }),
         C::Preview { action } => print_json(&crate::host::control_preview(action)?),
-        C::HostStop => print_json(&crate::host::stop_running_host()?),
-        C::Shutdown { keep_session } => {
+        C::Shutdown {
+            host_only: true, ..
+        } => print_json(&crate::host::stop_running_host()?),
+        C::Shutdown { keep_session, .. } => {
             print_json(&crate::ops::shutdown_session(port, keep_session))
         }
 
