@@ -241,7 +241,7 @@ Cargo builds `target\release\vink.exe` and `target\release\vink_shim.dll`. `vink
 
 ## License
 
-vink is free software under the [GNU Affero General Public License v3.0 or later](LICENSE). You can use it for any purpose, including testing commercial games and apps, without sharing your own code: the license covers vink, not the apps you test with it. If you distribute a modified vink, or offer one to others over a network (for example as a hosted service), you must publish your changes under the same license.
+vink is Copyright (C) 2026 Kevin Rojas and free software under the [GNU Affero General Public License v3.0 or later](LICENSE). You can use it for any purpose, including testing commercial games and apps, without sharing your own code: the license covers vink, not the apps you test with it. If you distribute a modified vink, or offer one to others over a network (for example as a hosted service), you must publish your changes under the same license.
 
 The [Python](sdk/python) and [TypeScript](sdk/typescript) SDKs, the [profiles](profiles) and the [examples](examples) are under the [MIT License](sdk/python/LICENSE), so you can use them in code under any license.
 
