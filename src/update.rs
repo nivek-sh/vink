@@ -629,6 +629,9 @@ pub fn run_update(opts: UpdateOptions) -> Result<serde_json::Value> {
         apply_files(&staging, &install_dir, &files)?;
         let seeded = seed_user_profiles(&install_dir);
         let elevated_hint = crate::autostart::refresh_elevated_copy();
+        if let Some(hint) = &elevated_hint {
+            step(hint);
+        }
 
         let restarted = if was_running {
             step("Starting the session again with the new version...");
