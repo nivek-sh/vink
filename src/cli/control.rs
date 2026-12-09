@@ -1,0 +1,304 @@
+//! Commands that send one request to the running agent and print its reply.
+
+use anyhow::{Result, bail};
+
+use super::Commands;
+use crate::agent::send_request;
+use crate::ops::WindowTarget;
+use crate::protocol::{AgentRequest, AgentResponse};
+
+fn send(port: u16, req: AgentRequest) -> Result<()> {
+    match send_request(port, &req)? {
+        AgentResponse::Ok { data } => super::print_json(&data),
+        AgentResponse::Error { message } => bail!("Agent error: {message}"),
+    }
+}
+
+/// CLI flags are plain switches: `--client-area` forces it on, otherwise the
+/// profile decides.
+fn target(
+    profile: Option<String>,
+    process: Option<String>,
+    title: Option<String>,
+    hwnd: Option<isize>,
+    client_area: bool,
+) -> WindowTarget {
+    WindowTarget {
+        profile,
+        process,
+        title,
+        hwnd,
+        client_area: client_area.then_some(true),
+    }
+}
+
+fn absolute(path: String) -> Result<String> {
+    if std::path::Path::new(&path).is_absolute() {
+        Ok(path)
+    } else {
+        Ok(std::env::current_dir()?
+            .join(&path)
+            .to_string_lossy()
+            .into_owned())
+    }
+}
+
+pub fn run(port: u16, command: Commands) -> Result<()> {
+    use Commands as C;
+    match command {
+        C::Ping => send(port, AgentRequest::Ping),
+        C::Windows { all } => send(port, AgentRequest::Windows { only_visible: !all }),
+        C::Launch {
+            exe,
+            args,
+            cwd,
+            wait_process,
+            timeout_ms,
+            run_as_invoker,
+            no_hide_rdp,
+        } => send(
+            port,
+            AgentRequest::Launch {
+                exe,
+                args,
+                working_dir: cwd,
+                wait_process,
+                timeout_ms,
+                run_as_invoker,
+                hide_rdp: !no_hide_rdp,
+            },
+        ),
+        C::Exec {
+            command,
+            shell,
+            cwd,
+            timeout_ms,
+        } => send(
+            port,
+            AgentRequest::Exec {
+                command,
+                shell,
+                working_dir: cwd,
+                timeout_ms,
+            },
+        ),
+        C::Kill { pid, process } => send(
+            port,
+            AgentRequest::Kill {
+                pid,
+                process_name: process,
+            },
+        ),
+        C::WaitWindow {
+            profile,
+            process,
+            title,
+            gone,
+            timeout_ms,
+        } => {
+            let t = target(profile, process, title, None, false).resolve(port)?;
+            send(
+                t.port,
+                AgentRequest::WaitWindow {
+                    process_name: t.process,
+                    title_contains: t.title,
+                    gone,
+                    timeout_ms,
+                },
+            )
+        }
+        C::ProcessStatus {
+            profile,
+            pid,
+            process,
+        } => {
+            let t = target(profile, process, None, None, false).resolve(port)?;
+            send(
+                t.port,
+                AgentRequest::ProcessStatus {
+                    pid,
+                    process_name: t.process,
+                },
+            )
+        }
+        C::Focus {
+            profile,
+            hwnd,
+            process,
+            title,
+        } => {
+            let t = target(profile, process, title, hwnd, false).resolve(port)?;
+            send(
+                t.port,
+                AgentRequest::Focus {
+                    hwnd: t.hwnd,
+                    process_name: t.process,
+                    title_contains: t.title,
+                },
+            )
+        }
+        C::Screenshot {
+            out,
+            profile,
+            hwnd,
+            process,
+            title,
+            client_area,
+            max_width,
+            method,
+        } => {
+            let t = target(profile, process, title, hwnd, client_area).resolve(port)?;
+            let max_width =
+                max_width.or_else(|| t.profile.as_ref().and_then(|p| p.capture.max_width));
+            send(
+                t.port,
+                AgentRequest::Screenshot {
+                    out_path: absolute(out)?,
+                    hwnd: t.hwnd,
+                    process_name: t.process,
+                    title_contains: t.title,
+                    client_area: t.client_area,
+                    max_width,
+                    method,
+                },
+            )
+        }
+        C::Key {
+            keys,
+            profile,
+            hold_ms,
+            delay_ms,
+            process,
+        } => {
+            let t = target(profile, process, None, None, false).resolve(port)?;
+            send(
+                t.port,
+                AgentRequest::Key {
+                    keys,
+                    hold_ms,
+                    delay_ms,
+                    focus_process: t.process,
+                },
+            )
+        }
+        C::Type {
+            text,
+            profile,
+            hold_ms,
+            delay_ms,
+            process,
+        } => {
+            let t = target(profile, process, None, None, false).resolve(port)?;
+            send(
+                t.port,
+                AgentRequest::TypeText {
+                    text,
+                    hold_ms,
+                    delay_ms,
+                    focus_process: t.process,
+                },
+            )
+        }
+        C::MouseMove {
+            x,
+            y,
+            profile,
+            process,
+            hwnd,
+            client_area,
+        } => {
+            let t = target(profile, process, None, hwnd, client_area).resolve(port)?;
+            send(
+                t.port,
+                AgentRequest::MouseMove {
+                    x,
+                    y,
+                    relative_to_process: t.process,
+                    relative_to_hwnd: t.hwnd,
+                    client_area: t.client_area,
+                },
+            )
+        }
+        C::Click {
+            x,
+            y,
+            profile,
+            button,
+            double,
+            process,
+            hwnd,
+            client_area,
+            hold_ms,
+        } => {
+            let t = target(profile, process, None, hwnd, client_area).resolve(port)?;
+            send(
+                t.port,
+                AgentRequest::Click {
+                    x,
+                    y,
+                    button,
+                    double,
+                    relative_to_process: t.process,
+                    relative_to_hwnd: t.hwnd,
+                    client_area: t.client_area,
+                    hold_ms,
+                },
+            )
+        }
+        C::Drag {
+            x1,
+            y1,
+            x2,
+            y2,
+            profile,
+            button,
+            steps,
+            duration_ms,
+            process,
+            hwnd,
+            client_area,
+        } => {
+            let t = target(profile, process, None, hwnd, client_area).resolve(port)?;
+            send(
+                t.port,
+                AgentRequest::Drag {
+                    x1,
+                    y1,
+                    x2,
+                    y2,
+                    button,
+                    steps,
+                    duration_ms,
+                    relative_to_process: t.process,
+                    relative_to_hwnd: t.hwnd,
+                    client_area: t.client_area,
+                },
+            )
+        }
+        C::Scroll {
+            delta,
+            profile,
+            horizontal,
+            x,
+            y,
+            process,
+            hwnd,
+            client_area,
+        } => {
+            let t = target(profile, process, None, hwnd, client_area).resolve(port)?;
+            send(
+                t.port,
+                AgentRequest::Scroll {
+                    delta,
+                    horizontal,
+                    x,
+                    y,
+                    relative_to_process: t.process,
+                    relative_to_hwnd: t.hwnd,
+                    client_area: t.client_area,
+                },
+            )
+        }
+        _ => unreachable!("cli::run handles every other command"),
+    }
+}

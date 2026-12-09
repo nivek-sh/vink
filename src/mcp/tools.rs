@@ -5,7 +5,7 @@
 //! args struct, a handler and one registry entry; the schema/struct agreement
 //! is checked by the tests at the bottom of this file.
 
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
@@ -13,14 +13,14 @@ use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
 use super::base64_encode;
-use crate::agent::{send_request, send_request_with_timeout};
+use crate::agent::send_request;
 use crate::host::{PreviewAction, control_preview};
 use crate::ops::{
-    ensure_session_up, load_optional_profile, shutdown_session, stop_profile_processes,
+    RunOptions, UpOptions, WindowTarget as Target, profile_logs, run_profile, shutdown_session,
+    status_snapshot, stop_profile,
 };
-use crate::profile::{Profile, list_profiles, load_profile, read_profile_logs, run_deploy};
+use crate::profile::{list_profiles, load_profile, run_deploy};
 use crate::protocol::{AgentRequest, AgentResponse, CaptureMethod, ExecShell, MouseButton};
-use crate::setup::query_system_status;
 
 /// Per-call context shared by every handler.
 pub struct Ctx {
@@ -89,53 +89,6 @@ fn unwrap_agent(resp: AgentResponse) -> Result<Value> {
 
 fn agent(port: u16, req: AgentRequest) -> Result<Value> {
     Ok(text_result(unwrap_agent(send_request(port, &req)?)?))
-}
-
-/// Window targeting shared by the input/capture tools. A profile supplies the
-/// agent instance, the default process and the default client-area setting.
-#[derive(Debug, Default, Deserialize)]
-struct Target {
-    profile: Option<String>,
-    process: Option<String>,
-    title: Option<String>,
-    hwnd: Option<isize>,
-    client_area: Option<bool>,
-}
-
-struct Resolved {
-    port: u16,
-    process: Option<String>,
-    title: Option<String>,
-    hwnd: Option<isize>,
-    client_area: bool,
-    profile: Option<Profile>,
-}
-
-impl Target {
-    fn resolve(self, ctx: &Ctx) -> Result<Resolved> {
-        let profile = load_optional_profile(self.profile.as_deref())?;
-        let port = profile
-            .as_ref()
-            .map(|p| p.effective_port(ctx.default_port))
-            .unwrap_or(ctx.default_port);
-        let process = self
-            .process
-            .or_else(|| profile.as_ref().and_then(|p| p.app.target_process.clone()));
-        let client_area = self.client_area.unwrap_or_else(|| {
-            profile
-                .as_ref()
-                .map(|p| p.capture.client_area)
-                .unwrap_or(false)
-        });
-        Ok(Resolved {
-            port,
-            process,
-            title: self.title,
-            hwnd: self.hwnd,
-            client_area,
-            profile,
-        })
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -337,21 +290,7 @@ struct ShutdownArgs {
 
 fn status(args: Value, ctx: &Ctx) -> Result<Value> {
     parse::<NoArgs>(args)?;
-    let sys = query_system_status();
-    let preview = control_preview(PreviewAction::Status).ok();
-    let agent = match send_request_with_timeout(
-        ctx.default_port,
-        &AgentRequest::Status,
-        Duration::from_millis(500),
-    ) {
-        Ok(AgentResponse::Ok { data }) => Some(data),
-        _ => None,
-    };
-    Ok(text_result(json!({
-        "host": sys,
-        "host_window": preview,
-        "agent": agent,
-    })))
+    Ok(text_result(status_snapshot(ctx.default_port)))
 }
 
 fn doctor(args: Value, ctx: &Ctx) -> Result<Value> {
@@ -368,106 +307,40 @@ fn profiles(args: Value, _ctx: &Ctx) -> Result<Value> {
 
 fn up(args: Value, ctx: &Ctx) -> Result<Value> {
     let a: UpArgs = parse(args)?;
-    let prof = load_optional_profile(a.profile.as_deref())?;
-    let port = prof
-        .as_ref()
-        .map(|p| p.effective_port(ctx.default_port))
-        .unwrap_or(ctx.default_port);
-    let width = a
-        .width
-        .or_else(|| prof.as_ref().map(|p| p.session.width))
-        .unwrap_or(1280);
-    let height = a
-        .height
-        .or_else(|| prof.as_ref().map(|p| p.session.height))
-        .unwrap_or(720);
-    let background = if a.visible.unwrap_or(false) {
-        false
-    } else {
-        prof.as_ref().map(|p| p.session.background).unwrap_or(true)
-    };
-    let audio = a.audio.unwrap_or(false) || prof.as_ref().map(|p| p.session.audio).unwrap_or(false);
-    let clipboard =
-        a.clipboard.unwrap_or(false) || prof.as_ref().map(|p| p.session.clipboard).unwrap_or(false);
-    let res = ensure_session_up(
-        port,
-        width,
-        height,
-        background,
-        audio,
-        clipboard,
-        a.wait_ms.unwrap_or(25_000),
+    let res = crate::ops::up(
+        ctx.default_port,
+        &UpOptions {
+            profile: a.profile,
+            width: a.width,
+            height: a.height,
+            visible: a.visible.unwrap_or(false),
+            audio: a.audio.unwrap_or(false),
+            clipboard: a.clipboard.unwrap_or(false),
+            wait_ms: a.wait_ms.unwrap_or(25_000),
+        },
     )?;
     Ok(text_result(res))
 }
 
 fn run(args: Value, ctx: &Ctx) -> Result<Value> {
     let a: RunArgs = parse(args)?;
-    let (prof_path, prof) = load_profile(&a.profile)?;
-    let port = prof.effective_port(ctx.default_port);
-
-    let up_res = if a.up.unwrap_or(true) {
-        Some(ensure_session_up(
-            port,
-            prof.session.width,
-            prof.session.height,
-            prof.session.background,
-            prof.session.audio,
-            prof.session.clipboard,
-            25_000,
-        )?)
-    } else {
-        None
-    };
-
-    let stopped = if a.restart.unwrap_or(false) {
-        let s = stop_profile_processes(port, &prof);
-        std::thread::sleep(Duration::from_millis(500));
-        Some(s)
-    } else {
-        None
-    };
-
-    let force_deploy = a.force_deploy.unwrap_or(false);
-    let deploy_report = if a.deploy.unwrap_or(false) || force_deploy {
-        Some(run_deploy(&prof, force_deploy, false)?)
-    } else {
-        None
-    };
-
-    let hide_rdp = !a.no_hide_rdp.unwrap_or(false) && prof.app.hide_rdp;
-    let launch_data = unwrap_agent(send_request(
-        port,
-        &AgentRequest::Launch {
-            exe: prof.app.launch_exe.clone(),
-            args: prof.app.args.clone(),
-            working_dir: prof.app.working_dir.clone(),
-            wait_process: prof.app.target_process.clone(),
-            timeout_ms: prof.app.wait_timeout_ms,
-            run_as_invoker: prof.app.run_as_invoker,
-            hide_rdp,
+    let res = run_profile(
+        ctx.default_port,
+        &a.profile,
+        &RunOptions {
+            up: a.up.unwrap_or(true),
+            deploy: a.deploy.unwrap_or(false),
+            force_deploy: a.force_deploy.unwrap_or(false),
+            restart: a.restart.unwrap_or(false),
+            no_hide_rdp: a.no_hide_rdp.unwrap_or(false),
         },
-    )?)?;
-
-    Ok(text_result(json!({
-        "profile": prof.app.name,
-        "profile_path": prof_path.display().to_string(),
-        "up": up_res,
-        "stopped": stopped,
-        "deploy": deploy_report,
-        "launch": launch_data,
-    })))
+    )?;
+    Ok(text_result(res))
 }
 
 fn stop(args: Value, ctx: &Ctx) -> Result<Value> {
     let a: ProfileArgs = parse(args)?;
-    let (_, prof) = load_profile(&a.profile)?;
-    let port = prof.effective_port(ctx.default_port);
-    let stopped = stop_profile_processes(port, &prof);
-    Ok(text_result(json!({
-        "profile": prof.app.name,
-        "results": stopped,
-    })))
+    Ok(text_result(stop_profile(ctx.default_port, &a.profile)?))
 }
 
 fn deploy(args: Value, _ctx: &Ctx) -> Result<Value> {
@@ -479,12 +352,11 @@ fn deploy(args: Value, _ctx: &Ctx) -> Result<Value> {
 
 fn logs(args: Value, _ctx: &Ctx) -> Result<Value> {
     let a: LogsArgs = parse(args)?;
-    let (_, prof) = load_profile(&a.profile)?;
-    let logs = read_profile_logs(&prof, a.tail.unwrap_or(80), a.file.as_deref());
-    Ok(text_result(json!({
-        "profile": prof.app.name,
-        "files": logs,
-    })))
+    Ok(text_result(profile_logs(
+        &a.profile,
+        a.tail.unwrap_or(80),
+        a.file.as_deref(),
+    )?))
 }
 
 fn launch(args: Value, ctx: &Ctx) -> Result<Value> {
@@ -528,7 +400,7 @@ fn windows(args: Value, ctx: &Ctx) -> Result<Value> {
 
 fn focus(args: Value, ctx: &Ctx) -> Result<Value> {
     let a: TargetArgs = parse(args)?;
-    let t = a.target.resolve(ctx)?;
+    let t = a.target.resolve(ctx.default_port)?;
     agent(
         t.port,
         AgentRequest::Focus {
@@ -541,7 +413,7 @@ fn focus(args: Value, ctx: &Ctx) -> Result<Value> {
 
 fn wait_window(args: Value, ctx: &Ctx) -> Result<Value> {
     let a: WaitWindowArgs = parse(args)?;
-    let t = a.target.resolve(ctx)?;
+    let t = a.target.resolve(ctx.default_port)?;
     agent(
         t.port,
         AgentRequest::WaitWindow {
@@ -555,7 +427,7 @@ fn wait_window(args: Value, ctx: &Ctx) -> Result<Value> {
 
 fn process_status(args: Value, ctx: &Ctx) -> Result<Value> {
     let a: ProcessStatusArgs = parse(args)?;
-    let t = a.target.resolve(ctx)?;
+    let t = a.target.resolve(ctx.default_port)?;
     agent(
         t.port,
         AgentRequest::ProcessStatus {
@@ -579,7 +451,7 @@ fn default_frame_path() -> String {
 
 fn screenshot(args: Value, ctx: &Ctx) -> Result<Value> {
     let a: ScreenshotArgs = parse(args)?;
-    let t = a.target.resolve(ctx)?;
+    let t = a.target.resolve(ctx.default_port)?;
     let max_width = a
         .max_width
         .or_else(|| t.profile.as_ref().and_then(|p| p.capture.max_width))
@@ -623,7 +495,7 @@ fn key(args: Value, ctx: &Ctx) -> Result<Value> {
     if a.keys.is_empty() {
         bail!("'keys' array must contain at least one key name");
     }
-    let t = a.target.resolve(ctx)?;
+    let t = a.target.resolve(ctx.default_port)?;
     agent(
         t.port,
         AgentRequest::Key {
@@ -637,7 +509,7 @@ fn key(args: Value, ctx: &Ctx) -> Result<Value> {
 
 fn type_text(args: Value, ctx: &Ctx) -> Result<Value> {
     let a: TypeArgs = parse(args)?;
-    let t = a.target.resolve(ctx)?;
+    let t = a.target.resolve(ctx.default_port)?;
     agent(
         t.port,
         AgentRequest::TypeText {
@@ -651,7 +523,7 @@ fn type_text(args: Value, ctx: &Ctx) -> Result<Value> {
 
 fn mouse_move(args: Value, ctx: &Ctx) -> Result<Value> {
     let a: MouseMoveArgs = parse(args)?;
-    let t = a.target.resolve(ctx)?;
+    let t = a.target.resolve(ctx.default_port)?;
     agent(
         t.port,
         AgentRequest::MouseMove {
@@ -666,7 +538,7 @@ fn mouse_move(args: Value, ctx: &Ctx) -> Result<Value> {
 
 fn click(args: Value, ctx: &Ctx) -> Result<Value> {
     let a: ClickArgs = parse(args)?;
-    let t = a.target.resolve(ctx)?;
+    let t = a.target.resolve(ctx.default_port)?;
     agent(
         t.port,
         AgentRequest::Click {
@@ -684,7 +556,7 @@ fn click(args: Value, ctx: &Ctx) -> Result<Value> {
 
 fn drag(args: Value, ctx: &Ctx) -> Result<Value> {
     let a: DragArgs = parse(args)?;
-    let t = a.target.resolve(ctx)?;
+    let t = a.target.resolve(ctx.default_port)?;
     agent(
         t.port,
         AgentRequest::Drag {
@@ -704,7 +576,7 @@ fn drag(args: Value, ctx: &Ctx) -> Result<Value> {
 
 fn scroll(args: Value, ctx: &Ctx) -> Result<Value> {
     let a: ScrollArgs = parse(args)?;
-    let t = a.target.resolve(ctx)?;
+    let t = a.target.resolve(ctx.default_port)?;
     agent(
         t.port,
         AgentRequest::Scroll {
