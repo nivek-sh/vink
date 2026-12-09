@@ -2,8 +2,9 @@
 //! `observe` and OCR.
 
 use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
 use serde_json::Value;
@@ -129,9 +130,53 @@ pub fn last_scale(key: &str) -> Option<FrameScale> {
     guard.as_ref()?.get(key).copied()
 }
 
+/// Frames older than this are deleted from the default frame folder.
+const FRAME_MAX_AGE: Duration = Duration::from_secs(60 * 60);
+/// At most this many frames are kept there.
+const FRAME_MAX_COUNT: usize = 200;
+
+/// Deletes `frame_*.png` files in `dir` older than `max_age`, then the oldest
+/// ones beyond `max_count`. Returns how many it deleted.
+fn prune_frames(dir: &Path, max_age: Duration, max_count: usize) -> usize {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    let now = SystemTime::now();
+    let mut frames: Vec<(SystemTime, PathBuf)> = entries
+        .flatten()
+        .filter(|e| {
+            let name = e.file_name();
+            let name = name.to_string_lossy();
+            name.starts_with("frame_") && name.ends_with(".png")
+        })
+        .filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path())))
+        .collect();
+    frames.sort_by_key(|f| std::cmp::Reverse(f.0));
+    let mut deleted = 0;
+    for (i, (modified, path)) in frames.iter().enumerate() {
+        let too_old = now.duration_since(*modified).unwrap_or_default() > max_age;
+        if (too_old || i >= max_count) && std::fs::remove_file(path).is_ok() {
+            deleted += 1;
+        }
+    }
+    deleted
+}
+
+/// Prunes the default frame folder at most every 30 s per process.
+fn prune_frames_now_and_then(dir: &Path) {
+    static LAST: Mutex<Option<Instant>> = Mutex::new(None);
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    if last.is_some_and(|t| t.elapsed() < Duration::from_secs(30)) {
+        return;
+    }
+    *last = Some(Instant::now());
+    prune_frames(dir, FRAME_MAX_AGE, FRAME_MAX_COUNT);
+}
+
 pub fn default_frame_path() -> String {
     let dir = std::env::temp_dir().join("vink").join("mcp_frames");
     let _ = std::fs::create_dir_all(&dir);
+    prune_frames_now_and_then(&dir);
     let ts = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos())
@@ -215,6 +260,38 @@ mod tests {
         assert!(!s.is_scaled());
         assert_eq!(s.to_window(123, 456), (123, 456));
         assert!(FrameScale::from_meta(&json!({ "width": 0, "height": 0 })).is_none());
+    }
+
+    #[test]
+    fn prune_deletes_old_and_excess_frames_only() {
+        let dir = std::env::temp_dir().join(format!("vink_prune_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for i in 0..5 {
+            std::fs::write(dir.join(format!("frame_{i}.png")), b"x").unwrap();
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        std::fs::write(dir.join("keep.txt"), b"x").unwrap();
+        let old = dir.join("frame_old.png");
+        std::fs::write(&old, b"x").unwrap();
+        let f = std::fs::File::options().write(true).open(&old).unwrap();
+        f.set_modified(SystemTime::now() - Duration::from_secs(7200))
+            .unwrap();
+        drop(f);
+
+        // The old one goes, then the oldest beyond 3 of the rest.
+        assert_eq!(prune_frames(&dir, Duration::from_secs(3600), 3), 3);
+        let mut left: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        left.sort();
+        assert_eq!(
+            left,
+            ["frame_2.png", "frame_3.png", "frame_4.png", "keep.txt"]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
