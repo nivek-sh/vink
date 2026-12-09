@@ -527,6 +527,40 @@ unsafe fn inject_dll_into_process(h_process: HANDLE, dll_path: &Path) -> Result<
     Ok(())
 }
 
+const CREATE_UNICODE_ENVIRONMENT_FLAG: u32 = 0x0000_0400;
+
+/// A UTF-16 environment block for `CreateProcessW`: `vars` with `overrides`
+/// replacing variables of the same name (case-insensitive), sorted by name as
+/// Windows expects, each `NAME=value\0`, ending with an extra `\0`.
+fn environment_block(
+    vars: impl IntoIterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
+    overrides: &[(&str, &str)],
+) -> Vec<u16> {
+    use std::os::windows::ffi::OsStrExt;
+    let mut entries: Vec<(Vec<u16>, Vec<u16>)> = vars
+        .into_iter()
+        .filter(|(k, _)| {
+            !overrides
+                .iter()
+                .any(|(o, _)| k.to_string_lossy().eq_ignore_ascii_case(o))
+        })
+        .map(|(k, v)| (k.encode_wide().collect(), v.encode_wide().collect()))
+        .collect();
+    for (k, v) in overrides {
+        entries.push((k.encode_utf16().collect(), v.encode_utf16().collect()));
+    }
+    entries.sort_by_key(|(k, _)| String::from_utf16_lossy(k).to_uppercase());
+    let mut block = Vec::new();
+    for (k, v) in entries {
+        block.extend(k);
+        block.push(u16::from(b'='));
+        block.extend(v);
+        block.push(0);
+    }
+    block.push(0);
+    block
+}
+
 fn spawn_with_optional_shim(
     exe_path: &Path,
     args: &[String],
@@ -573,14 +607,15 @@ fn spawn_with_optional_shim(
             .collect()
     });
 
-    // If run_as_invoker is requested, set __COMPAT_LAYER temporarily while spawning.
-    let prev_compat = if run_as_invoker {
-        let prev = std::env::var_os("__COMPAT_LAYER");
-        unsafe { std::env::set_var("__COMPAT_LAYER", "RunAsInvoker") };
-        Some(prev)
-    } else {
-        None
-    };
+    // RunAsInvoker goes into the child's environment block only. Setting it on
+    // the agent's own environment would leak into launches running on other
+    // request threads at the same time.
+    let env_block = run_as_invoker
+        .then(|| environment_block(std::env::vars_os(), &[("__COMPAT_LAYER", "RunAsInvoker")]));
+    let mut flags = CREATE_SUSPENDED.0;
+    if env_block.is_some() {
+        flags |= CREATE_UNICODE_ENVIRONMENT_FLAG;
+    }
 
     let si = STARTUPINFOW {
         cb: std::mem::size_of::<STARTUPINFOW>() as u32,
@@ -595,8 +630,8 @@ fn spawn_with_optional_shim(
             None,
             None,
             false,
-            PROCESS_CREATION_FLAGS(CREATE_SUSPENDED.0),
-            None,
+            PROCESS_CREATION_FLAGS(flags),
+            env_block.as_ref().map(|b| b.as_ptr() as *const c_void),
             cwd_wide
                 .as_ref()
                 .map(|w| PCWSTR(w.as_ptr()))
@@ -605,13 +640,6 @@ fn spawn_with_optional_shim(
             &mut pi,
         )
     };
-
-    if let Some(prev) = prev_compat {
-        match prev {
-            Some(v) => unsafe { std::env::set_var("__COMPAT_LAYER", v) },
-            None => unsafe { std::env::remove_var("__COMPAT_LAYER") },
-        }
-    }
 
     create_res.with_context(|| format!("Failed to spawn process: {}", exe_path.display()))?;
 
@@ -991,6 +1019,17 @@ mod tests {
         std::fs::write(&src, b"rebuilt shim").unwrap();
         assert_ne!(stage_verified_copy(&src, &out).unwrap(), first);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn environment_block_overrides_and_sorts() {
+        let vars = [("Path", r"C:\bin"), ("__compat_layer", "Old"), ("A", "1")]
+            .map(|(k, v)| (k.into(), v.into()));
+        let block = environment_block(vars, &[("__COMPAT_LAYER", "RunAsInvoker")]);
+        let text = String::from_utf16(&block).unwrap();
+        assert_eq!(text, "A=1\0Path=C:\\bin\0__COMPAT_LAYER=RunAsInvoker\0\0");
+        // The agent's own environment is untouched.
+        assert!(std::env::var_os("__COMPAT_LAYER").is_none());
     }
 
     #[test]
