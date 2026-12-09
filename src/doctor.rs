@@ -294,12 +294,16 @@ fn check_credentials() -> Check {
     }
 }
 
+/// Where the standard autostart points: the vink.exe its Run entry starts.
 fn startup_launcher_target() -> Option<String> {
-    let path = std::env::var_os("APPDATA").map(|d| {
-        Path::new(&d)
-            .join(r"Microsoft\Windows\Start Menu\Programs\Startup")
-            .join("vink-child-agent.vbs")
-    })?;
+    let cmd = crate::autostart::startup_run_command()?;
+    crate::autostart::run_command_target(&cmd).map(|p| p.display().to_string())
+}
+
+/// The vink.exe the Startup-folder VBScript launcher (up to 0.1.0-alpha.9)
+/// starts, when that launcher is still there.
+fn legacy_vbs_target() -> Option<String> {
+    let path = crate::autostart::startup_vbs_path().ok()?;
     let vbs = fs::read_to_string(path).ok()?;
     let start = vbs.find("\"\"\"")? + 3;
     let end = vbs[start..].find("\"\"")? + start;
@@ -339,6 +343,15 @@ fn check_autostart() -> Vec<Check> {
                 elevated_exe_path().with_file_name("vinkw.exe").display()
             ),
         ));
+    } else if startup.is_none() && legacy_vbs_target().is_some() {
+        checks.push(
+            Check::new(
+                "autostart",
+                CheckStatus::Warn,
+                "Autostart uses a VBScript launcher in the Startup folder; Windows is turning VBScript off",
+            )
+            .fix(Fix::run("vink autostart install")),
+        );
     } else if let Some(target) = &startup {
         let current = exe
             .as_deref()
