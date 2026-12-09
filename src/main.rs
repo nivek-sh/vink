@@ -12,6 +12,7 @@ mod policy;
 mod process;
 mod profile;
 mod protocol;
+mod scaffold;
 mod setup;
 mod transport;
 mod update;
@@ -91,6 +92,11 @@ enum Commands {
 
     /// List available application profiles (`profiles/*.toml`)
     Profiles,
+    /// Create or manage profiles
+    Profile {
+        #[command(subcommand)]
+        action: ProfileCommand,
+    },
 
     /// Ensure the Child Session host (in system tray) and vink-agent are up and ready (single-command startup)
     Up {
@@ -513,6 +519,32 @@ enum Commands {
     },
 }
 
+#[derive(Subcommand)]
+enum ProfileCommand {
+    /// Write a profile for an executable to your user profile folder (APPDATA/vink/profiles)
+    New {
+        /// Profile name (letters, digits, - and _)
+        name: String,
+        /// Executable the profile launches
+        #[arg(long)]
+        exe: std::path::PathBuf,
+        #[arg(long)]
+        description: Option<String>,
+        /// Launch the app once in the running session to find the process that owns its main window
+        #[arg(long)]
+        detect: bool,
+        /// Seconds to watch for windows with --detect
+        #[arg(long, default_value_t = 20)]
+        detect_timeout: u64,
+        /// Overwrite an existing profile
+        #[arg(long)]
+        force: bool,
+        /// Write the profile to this path instead
+        #[arg(long)]
+        out: Option<std::path::PathBuf>,
+    },
+}
+
 #[derive(Clone, Copy, clap::ValueEnum)]
 enum AuthAction {
     Save,
@@ -619,6 +651,33 @@ fn main() -> Result<()> {
             if !report.ok {
                 std::process::exit(1);
             }
+            Ok(())
+        }
+        Commands::Profile {
+            action:
+                ProfileCommand::New {
+                    name,
+                    exe,
+                    description,
+                    detect,
+                    detect_timeout,
+                    force,
+                    out,
+                },
+        } => {
+            let res = scaffold::new_profile(
+                cli.port,
+                &scaffold::NewProfileOptions {
+                    name,
+                    exe,
+                    description,
+                    detect,
+                    detect_timeout: Duration::from_secs(detect_timeout),
+                    force,
+                    out,
+                },
+            )?;
+            println!("{}", serde_json::to_string_pretty(&res)?);
             Ok(())
         }
         Commands::Profiles => {
