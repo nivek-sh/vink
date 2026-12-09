@@ -77,7 +77,7 @@ vink update --restart   # stops a running session, updates, and starts it again
 
 While you run an alpha or beta, `vink update` follows prereleases. Stable versions only update to stable releases unless you pass `--prerelease`. Use `--version <tag>` to install a specific release, including an older one.
 
-`vink update` verifies the release checksum and replaces the files in place, so autostart keeps pointing at the same `vink.exe`. It refuses to update while a session is running unless you pass `--restart`. Other vink processes, such as an MCP client running `vink mcp`, keep the previous version until you restart them. Each step (download, signature and checksum, stopping the session, installing, starting it again) is printed to stderr as it happens, and the JSON summary goes to stdout. If you use elevated autostart and did not run the update as administrator, the elevated agent keeps the old version: `vink update` prints the exact `vink autostart install --elevated ...` command to run from an administrator PowerShell, with your instance, `--allow-*` options and allowed apps (by profile name when a profile launches them), and warns about allowed apps that changed since they were allowed. `vink doctor` and `vink autostart status` show the same command.
+`vink update` verifies the release checksum and replaces the files in place, so autostart keeps pointing at the same `vink.exe`. It refuses to update while a session is running unless you pass `--restart`. Other vink processes, such as an MCP client running `vink mcp`, keep the previous version until you restart them. Each step (download, signature and checksum, stopping the session, installing, starting it again) is printed to stderr as it happens; with `--output json` (or when stdout is piped) a JSON summary goes to stdout. If you use elevated autostart and did not run the update as administrator, the elevated agent keeps the old version: `vink update` prints the exact `vink autostart install --elevated ...` command to run from an administrator PowerShell, with your instance, `--allow-*` options and allowed apps (by profile name when a profile launches them), and warns about allowed apps that changed since they were allowed. `vink doctor` and `vink autostart status` show the same command.
 
 ## Quick start
 
@@ -94,6 +94,8 @@ vink shutdown
 ```
 
 `up` opens the session with its preview hidden. Use the vink icon in the Windows notification area to show it. Clicking **X** hides the preview and keeps the session running. `stop --profile notepad` closes the app, while `shutdown` also logs off the Child Session.
+
+At a terminal, commands print readable text. When stdout is piped or redirected they print JSON, so scripts can parse it. `--output text` or `--output json` (or the `VINK_OUTPUT` environment variable) picks one explicitly. The MCP server always answers in JSON.
 
 ## Test Football Life 2027 or another app
 

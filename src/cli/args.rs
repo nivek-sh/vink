@@ -17,6 +17,17 @@ pub struct Cli {
     #[arg(long, global = true, default_value_t = DEFAULT_PORT)]
     pub port: u16,
 
+    /// Result format: text for people, json for scripts and agents; auto picks text at a terminal and json when piped
+    #[arg(
+        long,
+        global = true,
+        value_enum,
+        env = "VINK_OUTPUT",
+        default_value = "auto",
+        value_name = "FORMAT"
+    )]
+    pub output: super::output::OutputArg,
+
     #[command(subcommand)]
     pub command: Commands,
 }
@@ -51,7 +62,7 @@ pub enum Commands {
 
     /// Check Windows, setup, autostart, credentials, profiles and the agent, and say how to fix problems
     Doctor {
-        /// Print the report as JSON
+        /// Same as `--output json`
         #[arg(long)]
         json: bool,
         /// Print a Markdown report without user names or paths, to paste into a GitHub issue
