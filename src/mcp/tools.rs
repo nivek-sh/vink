@@ -370,7 +370,7 @@ fn launch(args: Value, ctx: &Ctx) -> Result<Value> {
             wait_process: a.wait_process,
             timeout_ms: a.timeout_ms.unwrap_or(30_000),
             run_as_invoker: a.run_as_invoker.unwrap_or(false),
-            hide_rdp: a.hide_rdp.unwrap_or(true),
+            hide_rdp: a.hide_rdp.unwrap_or(false),
         },
     )
 }
@@ -691,7 +691,7 @@ pub static TOOLS: &[Tool] = &[
             "deploy": { "type": "boolean", "description": "Run the profile [[deploy]] steps (file copies and host commands such as build/install scripts) before launching; a failing command aborts the launch" },
             "force_deploy": { "type": "boolean", "description": "Like deploy, but copy files even if unchanged" },
             "restart": { "type": "boolean", "description": "Stop existing profile processes before launching" },
-            "no_hide_rdp": { "type": "boolean", "description": "Disable vink_shim.dll SM_REMOTESESSION shim" }
+            "no_hide_rdp": { "type": "boolean", "description": "Do not inject vink_shim.dll even if the profile sets hide_rdp = true" }
         }
     ),
     tool!(
@@ -732,7 +732,7 @@ pub static TOOLS: &[Tool] = &[
         "vink_launch",
         LaunchArgs,
         launch,
-        "Launch any executable directly inside the isolated Child Session (with hide_rdp shim enabled by default).",
+        "Launch any executable directly inside the isolated Child Session.",
         ["exe"],
         {
             "exe": { "type": "string", "description": "Absolute path to the executable" },
@@ -741,7 +741,7 @@ pub static TOOLS: &[Tool] = &[
             "wait_process": { "type": "string", "description": "Optional process name to wait for (e.g. FL_2027.exe)" },
             "timeout_ms": { "type": "integer", "description": "Wait timeout in ms (default 30000)" },
             "run_as_invoker": { "type": "boolean" },
-            "hide_rdp": { "type": "boolean", "description": "Inject vink_shim.dll to hide SM_REMOTESESSION (default true)" }
+            "hide_rdp": { "type": "boolean", "description": "Inject vink_shim.dll to hide SM_REMOTESESSION (default false). Only for apps that refuse to run in a remote session; avoid with anti-cheat games." }
         }
     ),
     tool!(

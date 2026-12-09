@@ -445,7 +445,7 @@ fn spawn_with_optional_shim(
         return Ok((
             child.id(),
             false,
-            Some("hide-rdp disabled (--no-hide-rdp)".into()),
+            Some("hide-rdp shim not requested".into()),
         ));
     }
 

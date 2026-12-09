@@ -34,7 +34,7 @@ pub struct AppSection {
     pub target_process: Option<String>,
     #[serde(default = "default_wait_timeout_ms")]
     pub wait_timeout_ms: u64,
-    #[serde(default = "default_true")]
+    #[serde(default)]
     pub hide_rdp: bool,
     #[serde(default)]
     pub run_as_invoker: bool,
@@ -572,7 +572,7 @@ files = ["C:\\Games\\sider.log"]
 "#;
         let prof: Profile = toml::from_str(raw).unwrap();
         assert_eq!(prof.app.name, "fl27");
-        assert!(prof.app.hide_rdp);
+        assert!(!prof.app.hide_rdp);
         assert_eq!(prof.session.width, 1280);
         assert_eq!(prof.session.height, 720);
         assert!(prof.session.background);

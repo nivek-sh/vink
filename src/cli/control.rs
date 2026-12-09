@@ -55,6 +55,7 @@ pub fn run(port: u16, command: Commands) -> Result<()> {
             wait_process,
             timeout_ms,
             run_as_invoker,
+            hide_rdp,
             no_hide_rdp,
         } => send(
             port,
@@ -65,7 +66,7 @@ pub fn run(port: u16, command: Commands) -> Result<()> {
                 wait_process,
                 timeout_ms,
                 run_as_invoker,
-                hide_rdp: !no_hide_rdp,
+                hide_rdp: hide_rdp && !no_hide_rdp,
             },
         ),
         C::Exec {

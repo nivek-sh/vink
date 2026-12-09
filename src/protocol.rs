@@ -45,7 +45,7 @@ pub enum AgentRequest {
         timeout_ms: u64,
         #[serde(default)]
         run_as_invoker: bool,
-        #[serde(default = "default_true")]
+        #[serde(default)]
         hide_rdp: bool,
     },
     Exec {
@@ -180,10 +180,6 @@ pub enum AgentRequest {
         process_name: Option<String>,
     },
     Shutdown,
-}
-
-fn default_true() -> bool {
-    true
 }
 
 fn default_hold_ms() -> u64 {
@@ -543,6 +539,16 @@ mod tests {
                 assert_eq!(shell, ExecShell::Auto);
                 assert_eq!(timeout_ms, 30_000);
             }
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[test]
+    fn launch_does_not_inject_the_shim_unless_asked() {
+        let env: RequestEnvelope =
+            serde_json::from_value(json!({"v": 2, "op": "launch", "exe": "a.exe"})).unwrap();
+        match env.req {
+            AgentRequest::Launch { hide_rdp, .. } => assert!(!hide_rdp),
             other => panic!("unexpected {other:?}"),
         }
     }
