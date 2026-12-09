@@ -1,20 +1,24 @@
 use anyhow::{Context, Result, bail};
 use serde::Serialize;
-use windows::Win32::Foundation::{CloseHandle, ERROR_SUCCESS, HANDLE};
+use windows::Win32::Foundation::{CloseHandle, ERROR_SUCCESS, HANDLE, HLOCAL, LocalFree};
 use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory1};
-use windows::Win32::Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation};
+use windows::Win32::Security::Authorization::ConvertSidToStringSidW;
+use windows::Win32::Security::{
+    GetTokenInformation, LookupAccountNameW, PSID, SID_NAME_USE, TOKEN_ELEVATION, TOKEN_QUERY,
+    TokenElevation,
+};
 use windows::Win32::System::Registry::{
     HKEY, HKEY_LOCAL_MACHINE, KEY_READ, KEY_WRITE, REG_DWORD, REG_OPTION_NON_VOLATILE,
     REG_VALUE_TYPE, RegCloseKey, RegCreateKeyExW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
 };
 use windows::Win32::System::RemoteDesktop::{
-    ProcessIdToSessionId, WTS_CURRENT_SERVER_HANDLE, WTS_SESSION_INFOW, WTSActive, WTSDisconnected,
-    WTSEnableChildSessions, WTSEnumerateSessionsW, WTSFreeMemory, WTSGetActiveConsoleSessionId,
-    WTSGetChildSessionId, WTSIsChildSessionsEnabled, WTSLogoffSession, WTSQuerySessionInformationW,
-    WTSUserName,
+    ProcessIdToSessionId, WTS_CURRENT_SERVER_HANDLE, WTS_INFO_CLASS, WTS_SESSION_INFOW, WTSActive,
+    WTSDisconnected, WTSDomainName, WTSEnableChildSessions, WTSEnumerateSessionsW, WTSFreeMemory,
+    WTSGetActiveConsoleSessionId, WTSGetChildSessionId, WTSIsChildSessionsEnabled,
+    WTSLogoffSession, WTSQuerySessionInformationW, WTSUserName,
 };
 use windows::Win32::System::Threading::{GetCurrentProcess, GetCurrentProcessId, OpenProcessToken};
-use windows::core::{BOOL, PCWSTR, w};
+use windows::core::{BOOL, PCWSTR, PWSTR, w};
 
 const TS_POLICY_SUBKEY: PCWSTR = w!(r"SOFTWARE\Policies\Microsoft\Windows NT\Terminal Services");
 const WINSTATIONS_SUBKEY: PCWSTR =
@@ -66,7 +70,11 @@ pub fn find_user_child_sessions() -> Vec<u32> {
     let mut sessions = Vec::new();
     let console_sid = active_console_session_id();
     let cur_sid = current_session_id();
-    let cur_user = std::env::var("USERNAME").unwrap_or_default().to_lowercase();
+    // Compare accounts by SID: a user name alone matches a local and a domain
+    // account with the same name.
+    let Ok(me) = crate::transport::current_user_sid_string() else {
+        return sessions;
+    };
 
     if let Some(csid) = child_session_id()
         && csid != 0
@@ -98,23 +106,8 @@ pub fn find_user_child_sessions() -> Vec<u32> {
                 if info.State != WTSActive && info.State != WTSDisconnected {
                     continue;
                 }
-                let mut p_buf = windows::core::PWSTR::null();
-                let mut bytes = 0u32;
-                if WTSQuerySessionInformationW(
-                    Some(WTS_CURRENT_SERVER_HANDLE),
-                    sid,
-                    WTSUserName,
-                    &mut p_buf,
-                    &mut bytes,
-                )
-                .is_ok()
-                    && !p_buf.is_null()
-                {
-                    let uname = p_buf.to_string().unwrap_or_default().to_lowercase();
-                    WTSFreeMemory(p_buf.0.cast());
-                    if !cur_user.is_empty() && uname == cur_user {
-                        sessions.push(sid);
-                    }
+                if session_account_sid(sid).as_deref() == Some(me.as_str()) {
+                    sessions.push(sid);
                 }
             }
             WTSFreeMemory(p_info.cast());
@@ -122,6 +115,80 @@ pub fn find_user_child_sessions() -> Vec<u32> {
     }
 
     sessions
+}
+
+fn session_info_string(session: u32, class: WTS_INFO_CLASS) -> Option<String> {
+    unsafe {
+        let mut buf = PWSTR::null();
+        let mut bytes = 0u32;
+        WTSQuerySessionInformationW(
+            Some(WTS_CURRENT_SERVER_HANDLE),
+            session,
+            class,
+            &mut buf,
+            &mut bytes,
+        )
+        .ok()?;
+        if buf.is_null() {
+            return None;
+        }
+        let s = buf.to_string().unwrap_or_default();
+        WTSFreeMemory(buf.0.cast());
+        Some(s)
+    }
+}
+
+/// String SID of the account logged on to `session`, or `None` when nobody is.
+fn session_account_sid(session: u32) -> Option<String> {
+    let user = session_info_string(session, WTSUserName).filter(|u| !u.is_empty())?;
+    let domain = session_info_string(session, WTSDomainName).unwrap_or_default();
+    account_sid_string(&domain, &user)
+}
+
+/// String SID of `domain\user`, or of `user` alone when `domain` is empty.
+pub(crate) fn account_sid_string(domain: &str, user: &str) -> Option<String> {
+    let name: Vec<u16> = if domain.is_empty() {
+        user.to_string()
+    } else {
+        format!("{domain}\\{user}")
+    }
+    .encode_utf16()
+    .chain(Some(0))
+    .collect();
+    unsafe {
+        let mut sid_len = 0u32;
+        let mut dom_len = 0u32;
+        let mut use_ = SID_NAME_USE::default();
+        let _ = LookupAccountNameW(
+            PCWSTR::null(),
+            PCWSTR(name.as_ptr()),
+            None,
+            &mut sid_len,
+            None,
+            &mut dom_len,
+            &mut use_,
+        );
+        if sid_len == 0 {
+            return None;
+        }
+        let mut sid = vec![0u8; sid_len as usize];
+        let mut dom = vec![0u16; dom_len.max(1) as usize];
+        LookupAccountNameW(
+            PCWSTR::null(),
+            PCWSTR(name.as_ptr()),
+            Some(PSID(sid.as_mut_ptr().cast())),
+            &mut sid_len,
+            Some(PWSTR(dom.as_mut_ptr())),
+            &mut dom_len,
+            &mut use_,
+        )
+        .ok()?;
+        let mut out = PWSTR::null();
+        ConvertSidToStringSidW(PSID(sid.as_mut_ptr().cast()), &mut out).ok()?;
+        let s = out.to_string().ok();
+        let _ = LocalFree(Some(HLOCAL(out.0.cast())));
+        s
+    }
 }
 
 /// Safely log off an isolated Child Session. Refuses to ever log off session 0,
@@ -380,5 +447,26 @@ pub fn windows_version() -> WindowsVersion {
         product_name: read_hklm_string(key, w!("ProductName")),
         edition_id: read_hklm_string(key, w!("EditionID")),
         build: read_hklm_string(key, w!("CurrentBuildNumber")).and_then(|b| b.trim().parse().ok()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn account_sid_matches_the_token_and_tells_accounts_apart() {
+        let me = crate::transport::current_user_sid_string().unwrap();
+        let user = std::env::var("USERNAME").unwrap();
+        let domain = std::env::var("USERDOMAIN").unwrap_or_default();
+        assert_eq!(
+            account_sid_string(&domain, &user).as_deref(),
+            Some(me.as_str())
+        );
+        assert_eq!(
+            account_sid_string("NT AUTHORITY", "SYSTEM").as_deref(),
+            Some("S-1-5-18")
+        );
+        assert_eq!(account_sid_string("", "vink-no-such-account-xyz"), None);
     }
 }
