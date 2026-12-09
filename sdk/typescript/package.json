@@ -1,0 +1,20 @@
+{
+  "name": "@vink/sdk",
+  "version": "0.1.0",
+  "description": "Drive Windows apps in an isolated Child Session through vink",
+  "license": "UNLICENSED",
+  "type": "module",
+  "main": "dist/index.js",
+  "types": "dist/index.d.ts",
+  "files": ["dist"],
+  "engines": { "node": ">=18" },
+  "os": ["win32"],
+  "scripts": {
+    "build": "tsc",
+    "test": "node --test test/*.test.ts"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "typescript": "^5.6.0"
+  }
+}

@@ -196,6 +196,19 @@ For CI, the repository is also a GitHub Action. Child Sessions need Windows 11 P
 
 `vink record start session.jsonl` records every request that changes the session (launches, input, UI Automation actions, commands), whether it comes from the CLI or an MCP client, with its timing. `vink record stop` ends the recording, and `vink replay session.jsonl` sends the same requests again (`--speed 2` plays twice as fast, `--speed 0` without pauses). Status queries and screenshots are not recorded.
 
+## Python and TypeScript SDKs
+
+To drive vink from your own test code, use the [Python SDK](sdk/python/README.md) or the [TypeScript SDK](sdk/typescript/README.md). Both start `vink mcp` and call its tools, so they have every capability described above and the same security checks:
+
+```python
+from vink_sdk import Vink
+
+with Vink() as vink:
+    vink.run("notepad", restart=True)
+    vink.type("hello", process="notepad.exe")
+    vink.click_text("File", process="notepad.exe")   # OCR, then click
+```
+
 ## Usage metrics (optional, local)
 
 vink records nothing by default. `vink metrics enable` starts writing one line per CLI command and MCP tool call to `%LOCALAPPDATA%\vink\metrics.jsonl`: its name, whether it succeeded, and how long it took. No arguments, paths or error messages are recorded, and nothing is sent anywhere. `vink metrics show` summarizes calls, failures and p50/p95 durations per command; `vink metrics disable` stops recording and `vink metrics clear` deletes the log.

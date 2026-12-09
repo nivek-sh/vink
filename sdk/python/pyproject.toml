@@ -1,0 +1,14 @@
+[build-system]
+requires = ["hatchling>=1.24"]
+build-backend = "hatchling.build"
+
+[project]
+name = "vink-sdk"
+version = "0.1.0"
+description = "Drive Windows apps in an isolated Child Session through vink"
+readme = "README.md"
+requires-python = ">=3.9"
+classifiers = ["Operating System :: Microsoft :: Windows"]
+
+[tool.hatch.build.targets.wheel]
+packages = ["vink_sdk"]

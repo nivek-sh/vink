@@ -1,0 +1,228 @@
+// vink SDK for TypeScript and JavaScript.
+//
+// Drives vink through `vink mcp` over stdio, so it gets every MCP tool
+// (screenshots with diff, OCR, UI Automation, input with observe, profiles)
+// and the same named-pipe checks the vink CLI does.
+//
+//   import { Vink } from "@vink/sdk";
+//   const vink = await Vink.start();
+//   await vink.run("notepad");
+//   await vink.type("hello", { process: "notepad.exe" });
+//   const shot = await vink.screenshot({ process: "notepad.exe" });
+//   await vink.close();
+
+import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
+import { createInterface } from "node:readline";
+
+export interface StartOptions {
+  /** Path of vink.exe (default: `vink` on PATH). */
+  exe?: string;
+  /** Agent instance number (default 47291). */
+  port?: number;
+}
+
+/** Window targeting shared by most tools. */
+export interface Target {
+  profile?: string;
+  process?: string;
+  title?: string;
+  hwnd?: number;
+  client_area?: boolean;
+}
+
+export interface ToolResult {
+  /** Text parts joined. */
+  text: string;
+  /** The text parsed as JSON, when it is JSON. */
+  data: unknown;
+  /** PNG images returned by the tool. */
+  images: Buffer[];
+}
+
+export class VinkError extends Error {
+  readonly tool: string;
+  constructor(tool: string, message: string) {
+    super(`${tool}: ${message}`);
+    this.name = "VinkError";
+    this.tool = tool;
+  }
+}
+
+type Pending = { resolve: (v: any) => void; reject: (e: Error) => void };
+
+export class Vink {
+  private readonly child: ChildProcessWithoutNullStreams;
+  private readonly pending = new Map<number, Pending>();
+  private nextId = 1;
+  private exited: Error | undefined;
+
+  private constructor(child: ChildProcessWithoutNullStreams) {
+    this.child = child;
+    const lines = createInterface({ input: child.stdout });
+    lines.on("line", (line) => this.onLine(line));
+    child.on("exit", (code) => {
+      this.exited = new Error(`vink mcp exited with code ${code}`);
+      for (const p of this.pending.values()) p.reject(this.exited);
+      this.pending.clear();
+    });
+  }
+
+  /** Starts `vink mcp` and completes the MCP handshake. */
+  static async start(opts: StartOptions = {}): Promise<Vink> {
+    const args = opts.port ? ["--port", String(opts.port), "mcp"] : ["mcp"];
+    const child = spawn(opts.exe ?? "vink", args, { stdio: ["pipe", "pipe", "pipe"] });
+    const vink = new Vink(child);
+    await new Promise<void>((resolve, reject) => {
+      child.once("spawn", () => resolve());
+      child.once("error", reject);
+    });
+    await vink.request("initialize", {
+      protocolVersion: "2024-11-05",
+      capabilities: {},
+      clientInfo: { name: "vink-sdk-ts", version: "0.1.0" },
+    });
+    vink.notify("notifications/initialized");
+    return vink;
+  }
+
+  private onLine(line: string): void {
+    if (!line.trim()) return;
+    let msg: any;
+    try {
+      msg = JSON.parse(line);
+    } catch {
+      return;
+    }
+    const p = this.pending.get(msg.id);
+    if (!p) return;
+    this.pending.delete(msg.id);
+    if (msg.error) p.reject(new Error(msg.error.message ?? "JSON-RPC error"));
+    else p.resolve(msg.result);
+  }
+
+  private send(msg: object): void {
+    if (this.exited) throw this.exited;
+    this.child.stdin.write(JSON.stringify(msg) + "\n");
+  }
+
+  private notify(method: string, params?: object): void {
+    this.send({ jsonrpc: "2.0", method, ...(params ? { params } : {}) });
+  }
+
+  private request(method: string, params?: object): Promise<any> {
+    const id = this.nextId++;
+    return new Promise((resolve, reject) => {
+      this.pending.set(id, { resolve, reject });
+      try {
+        this.send({ jsonrpc: "2.0", id, method, ...(params ? { params } : {}) });
+      } catch (e) {
+        this.pending.delete(id);
+        reject(e as Error);
+      }
+    });
+  }
+
+  /** Names and schemas of every vink tool. */
+  async tools(): Promise<{ name: string; description: string; inputSchema: object }[]> {
+    return (await this.request("tools/list")).tools;
+  }
+
+  /** Calls any vink MCP tool. Throws VinkError when the tool reports an error. */
+  async call(tool: string, args: object = {}): Promise<ToolResult> {
+    const result = await this.request("tools/call", { name: tool, arguments: args });
+    const content: any[] = result.content ?? [];
+    const text = content
+      .filter((c) => c.type === "text")
+      .map((c) => c.text)
+      .join("\n");
+    if (result.isError) throw new VinkError(tool, text);
+    let data: unknown = undefined;
+    try {
+      data = JSON.parse(text);
+    } catch {
+      data = undefined;
+    }
+    const images = content
+      .filter((c) => c.type === "image")
+      .map((c) => Buffer.from(c.data, "base64"));
+    return { text, data, images };
+  }
+
+  status() {
+    return this.call("vink_status");
+  }
+  doctor() {
+    return this.call("vink_doctor");
+  }
+  up(args: { profile?: string; width?: number; height?: number; repair?: boolean } = {}) {
+    return this.call("vink_up", args);
+  }
+  run(profile: string, args: { restart?: boolean; deploy?: boolean } = {}) {
+    return this.call("vink_run", { profile, ...args });
+  }
+  stop(profile: string) {
+    return this.call("vink_stop", { profile });
+  }
+  launch(exe: string, args: { args?: string[]; wait_process?: string; hide_rdp?: boolean } = {}) {
+    return this.call("vink_launch", { exe, ...args });
+  }
+  exec(command: string, args: { shell?: "auto" | "pwsh" | "powershell" | "cmd"; cwd?: string } = {}) {
+    return this.call("vink_exec", { command, ...args });
+  }
+  windows(all = false) {
+    return this.call("vink_windows", { all });
+  }
+  /** Screenshot; with `diff`, only the region changed since the last one. */
+  screenshot(target: Target & { diff?: boolean; max_width?: number; out_path?: string } = {}) {
+    return this.call("vink_screenshot", target);
+  }
+  click(x: number, y: number, target: Target & { button?: "left" | "right" | "middle"; double?: boolean; observe?: boolean } = {}) {
+    return this.call("vink_click", { x, y, ...target });
+  }
+  key(keys: string[], target: Target & { observe?: boolean } = {}) {
+    return this.call("vink_key", { keys, ...target });
+  }
+  type(text: string, target: Target & { observe?: boolean } = {}) {
+    return this.call("vink_type", { text, ...target });
+  }
+  scroll(delta: number, target: Target & { x?: number; y?: number } = {}) {
+    return this.call("vink_scroll", { delta, ...target });
+  }
+  ocr(target: Target & { find?: string; lang?: string; image?: string } = {}) {
+    return this.call("vink_ocr", target);
+  }
+  uiTree(target: Target & { name?: string; control_type?: string } = {}) {
+    return this.call("vink_ui_tree", target);
+  }
+  uiAct(target: Target & { name?: string; control_type?: string; action?: "invoke" | "click" | "focus" | "set_value"; value?: string }) {
+    return this.call("vink_ui_act", target);
+  }
+  diff(expected: string, actual: string, args: { threshold?: number; masks?: string[]; max_ratio?: number } = {}) {
+    return this.call("vink_diff", { expected, actual, ...args });
+  }
+
+  /** Finds `text` with OCR and clicks its center. Throws when it is not on screen. */
+  async clickText(text: string, target: Target = {}): Promise<ToolResult> {
+    const t = { ...target, client_area: target.client_area ?? true };
+    const found: any = (await this.ocr({ ...t, find: text })).data;
+    const m = found?.matches?.[0];
+    if (!m) throw new VinkError("clickText", `'${text}' is not on screen`);
+    return this.click(m.center_x, m.center_y, t);
+  }
+
+  /** Stops the `vink mcp` process. The session keeps running. */
+  async close(): Promise<void> {
+    if (this.exited) return;
+    this.child.stdin.end();
+    await new Promise<void>((resolve) => {
+      const timer = setTimeout(() => {
+        this.child.kill();
+        resolve();
+      }, 2000);
+      this.child.once("exit", () => {
+        clearTimeout(timer);
+        resolve();
+      });
+    });
+  }
+}
