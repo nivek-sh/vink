@@ -81,6 +81,36 @@ fn dispatch(cli: Cli) -> Result<()> {
     use Commands as C;
     match cli.command {
         C::Metrics { action } => metrics(action),
+        C::Ocr {
+            image,
+            profile,
+            process,
+            title,
+            hwnd,
+            client_area,
+            lang,
+            find,
+        } => {
+            let source = match image {
+                Some(path) => crate::ocr::OcrSource::File(path),
+                None => {
+                    let t = crate::ops::WindowTarget {
+                        profile,
+                        process,
+                        title,
+                        hwnd,
+                        client_area: client_area.then_some(true),
+                    }
+                    .resolve(port)?;
+                    let mut shot = crate::frames::Shot::new(&t, None, Default::default());
+                    // Full resolution: OCR needs the pixels, and coordinates
+                    // then match click coordinates.
+                    shot.max_width = None;
+                    crate::ocr::OcrSource::Capture(shot)
+                }
+            };
+            print_json(&crate::ocr::run(source, lang.as_deref(), find.as_deref())?)
+        }
         C::Diff {
             expected,
             actual,

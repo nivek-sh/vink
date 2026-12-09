@@ -166,7 +166,10 @@ Register `vink mcp` as a local server over `stdio`. Adjust the configuration for
 A client started before you installed vink does not see the new `PATH` until you restart it. You can also set `command` to the full path, such as `C:\\Users\\<you>\\AppData\\Local\\Programs\\vink\\vink.exe`.
 
 The client can start apps, capture screenshots, send keyboard and mouse input, run commands, and read logs. `vink_screenshot` returns the PNG directly to the MCP client.
+
 To save image tokens, call `vink_screenshot` with `diff: true`: after the first frame it returns only the region that changed since the previous screenshot of the same target, and no image when nothing changed. The input tools (`vink_click`, `vink_key`, `vink_type`, `vink_scroll`, `vink_drag`, `vink_mouse_move`) take `observe: true`, which captures the target before and after the action and returns what changed plus new lines in the profile's log files. `vink_diff` compares two saved screenshots.
+
+`vink_ocr` (or `vink ocr`) reads the text in a window with the OCR engine built into Windows, so it also works in games that expose no accessibility tree. With `find` it returns the matches and their center points; pass them to `vink_click` with the same target and `client_area` to click that text.
 
 ## Usage metrics (optional, local)
 

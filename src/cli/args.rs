@@ -226,6 +226,30 @@ pub enum Commands {
         admin_clients_only: bool,
     },
 
+    /// Read the text in a window or screenshot with Windows OCR; with --find, print where a text is so you can click it
+    Ocr {
+        /// Read this PNG instead of capturing the session
+        #[arg(long)]
+        image: Option<std::path::PathBuf>,
+        #[arg(short = 'P', long)]
+        profile: Option<String>,
+        #[arg(long)]
+        process: Option<String>,
+        #[arg(long)]
+        title: Option<String>,
+        #[arg(long)]
+        hwnd: Option<isize>,
+        /// Capture only the client area (coordinates then match `vink click --client-area`)
+        #[arg(long)]
+        client_area: bool,
+        /// OCR language tag such as en-US (default: your Windows display languages)
+        #[arg(long)]
+        lang: Option<String>,
+        /// Text to look for (case-insensitive, whole words)
+        #[arg(long)]
+        find: Option<String>,
+    },
+
     /// Compare two PNG screenshots pixel by pixel; exits with code 1 when more than --max-ratio of the pixels changed
     Diff {
         /// Expected (baseline) image
