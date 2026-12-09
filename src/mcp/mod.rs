@@ -1,5 +1,6 @@
 //! MCP stdio server (JSON-RPC 2.0). Tools live in [`tools`].
 
+mod observe;
 mod tools;
 
 use std::io::{self, BufRead, Write};

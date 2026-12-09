@@ -5,19 +5,19 @@
 //! args struct, a handler and one registry entry; the schema/struct agreement
 //! is checked by the tests at the bottom of this file.
 
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
-use super::base64_encode;
+use super::observe::{self, Shot};
 use crate::agent::send_request;
 use crate::host::{PreviewAction, control_preview};
 use crate::ops::{
-    RunOptions, UpOptions, WindowTarget as Target, profile_logs, run_profile, shutdown_session,
-    status_snapshot, stop_profile,
+    ResolvedTarget, RunOptions, UpOptions, WindowTarget as Target, profile_logs, run_profile,
+    shutdown_session, status_snapshot, stop_profile,
 };
 use crate::profile::{list_profiles, load_profile, run_deploy};
 use crate::protocol::{AgentRequest, AgentResponse, CaptureMethod, ExecShell, MouseButton};
@@ -197,6 +197,14 @@ struct ScreenshotArgs {
     out_path: Option<String>,
     #[serde(default)]
     method: CaptureMethod,
+    diff: Option<bool>,
+}
+
+/// `observe` options shared by the input tools.
+#[derive(Deserialize, Default)]
+struct ObserveArgs {
+    observe: Option<bool>,
+    observe_ms: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -204,6 +212,8 @@ struct KeyArgs {
     keys: Vec<String>,
     #[serde(flatten)]
     target: Target,
+    #[serde(flatten)]
+    observe: ObserveArgs,
     hold_ms: Option<u64>,
     delay_ms: Option<u64>,
 }
@@ -213,6 +223,8 @@ struct TypeArgs {
     text: String,
     #[serde(flatten)]
     target: Target,
+    #[serde(flatten)]
+    observe: ObserveArgs,
     hold_ms: Option<u64>,
     delay_ms: Option<u64>,
 }
@@ -223,6 +235,8 @@ struct MouseMoveArgs {
     y: i32,
     #[serde(flatten)]
     target: Target,
+    #[serde(flatten)]
+    observe: ObserveArgs,
 }
 
 #[derive(Deserialize)]
@@ -235,6 +249,8 @@ struct ClickArgs {
     hold_ms: Option<u64>,
     #[serde(flatten)]
     target: Target,
+    #[serde(flatten)]
+    observe: ObserveArgs,
 }
 
 #[derive(Deserialize)]
@@ -249,6 +265,8 @@ struct DragArgs {
     duration_ms: Option<u64>,
     #[serde(flatten)]
     target: Target,
+    #[serde(flatten)]
+    observe: ObserveArgs,
 }
 
 #[derive(Deserialize)]
@@ -259,6 +277,8 @@ struct ScrollArgs {
     y: Option<i32>,
     #[serde(flatten)]
     target: Target,
+    #[serde(flatten)]
+    observe: ObserveArgs,
 }
 
 #[derive(Deserialize)]
@@ -453,57 +473,23 @@ fn process_status(args: Value, ctx: &Ctx) -> Result<Value> {
     )
 }
 
-fn default_frame_path() -> String {
-    let dir = std::env::temp_dir().join("vink").join("mcp_frames");
-    let _ = std::fs::create_dir_all(&dir);
-    let ts = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis())
-        .unwrap_or(0);
-    dir.join(format!("frame_{ts}.png"))
-        .to_string_lossy()
-        .into_owned()
-}
-
 fn screenshot(args: Value, ctx: &Ctx) -> Result<Value> {
     let a: ScreenshotArgs = parse(args)?;
     let t = a.target.resolve(ctx.default_port)?;
-    let max_width = a
-        .max_width
-        .or_else(|| t.profile.as_ref().and_then(|p| p.capture.max_width))
-        .or(Some(1024));
-    let out_path = a.out_path.unwrap_or_else(default_frame_path);
+    let shot = Shot::new(&t, a.max_width, a.method);
+    observe::screenshot(&shot, a.out_path, a.diff.unwrap_or(false))
+}
 
-    let data = unwrap_agent(send_request(
-        t.port,
-        &AgentRequest::Screenshot {
-            out_path: out_path.clone(),
-            hwnd: t.hwnd,
-            process_name: t.process,
-            title_contains: t.title,
-            client_area: t.client_area,
-            max_width,
-            method: a.method,
-        },
-    )?)?;
-
-    let png_bytes = std::fs::read(&out_path)
-        .with_context(|| format!("Failed reading captured screenshot at {out_path}"))?;
-
-    Ok(json!({
-        "content": [
-            {
-                "type": "image",
-                "data": base64_encode(&png_bytes),
-                "mimeType": "image/png",
-            },
-            {
-                "type": "text",
-                "text": serde_json::to_string_pretty(&data).unwrap_or_default(),
-            }
-        ],
-        "isError": false,
-    }))
+/// Sends an input request; with `observe`, also returns what it changed.
+fn input(t: ResolvedTarget, obs: &ObserveArgs, req: AgentRequest) -> Result<Value> {
+    if !obs.observe.unwrap_or(false) {
+        return agent(t.port, req);
+    }
+    let shot = Shot::new(&t, None, CaptureMethod::Auto);
+    let settle = Duration::from_millis(obs.observe_ms.unwrap_or(400));
+    observe::observed(&shot, t.profile.as_ref(), settle, || {
+        unwrap_agent(send_request(t.port, &req)?)
+    })
 }
 
 fn key(args: Value, ctx: &Ctx) -> Result<Value> {
@@ -512,99 +498,87 @@ fn key(args: Value, ctx: &Ctx) -> Result<Value> {
         bail!("'keys' array must contain at least one key name");
     }
     let t = a.target.resolve(ctx.default_port)?;
-    agent(
-        t.port,
-        AgentRequest::Key {
-            keys: a.keys,
-            hold_ms: a.hold_ms.unwrap_or(80),
-            delay_ms: a.delay_ms.unwrap_or(80),
-            focus_process: t.process,
-        },
-    )
+    let req = AgentRequest::Key {
+        keys: a.keys,
+        hold_ms: a.hold_ms.unwrap_or(80),
+        delay_ms: a.delay_ms.unwrap_or(80),
+        focus_process: t.process.clone(),
+    };
+    input(t, &a.observe, req)
 }
 
 fn type_text(args: Value, ctx: &Ctx) -> Result<Value> {
     let a: TypeArgs = parse(args)?;
     let t = a.target.resolve(ctx.default_port)?;
-    agent(
-        t.port,
-        AgentRequest::TypeText {
-            text: a.text,
-            hold_ms: a.hold_ms.unwrap_or(20),
-            delay_ms: a.delay_ms.unwrap_or(25),
-            focus_process: t.process,
-        },
-    )
+    let req = AgentRequest::TypeText {
+        text: a.text,
+        hold_ms: a.hold_ms.unwrap_or(20),
+        delay_ms: a.delay_ms.unwrap_or(25),
+        focus_process: t.process.clone(),
+    };
+    input(t, &a.observe, req)
 }
 
 fn mouse_move(args: Value, ctx: &Ctx) -> Result<Value> {
     let a: MouseMoveArgs = parse(args)?;
     let t = a.target.resolve(ctx.default_port)?;
-    agent(
-        t.port,
-        AgentRequest::MouseMove {
-            x: a.x,
-            y: a.y,
-            relative_to_process: t.process,
-            relative_to_hwnd: t.hwnd,
-            client_area: t.client_area,
-        },
-    )
+    let req = AgentRequest::MouseMove {
+        x: a.x,
+        y: a.y,
+        relative_to_process: t.process.clone(),
+        relative_to_hwnd: t.hwnd,
+        client_area: t.client_area,
+    };
+    input(t, &a.observe, req)
 }
 
 fn click(args: Value, ctx: &Ctx) -> Result<Value> {
     let a: ClickArgs = parse(args)?;
     let t = a.target.resolve(ctx.default_port)?;
-    agent(
-        t.port,
-        AgentRequest::Click {
-            x: a.x,
-            y: a.y,
-            button: a.button,
-            double: a.double.unwrap_or(false),
-            relative_to_process: t.process,
-            relative_to_hwnd: t.hwnd,
-            client_area: t.client_area,
-            hold_ms: a.hold_ms.unwrap_or(60),
-        },
-    )
+    let req = AgentRequest::Click {
+        x: a.x,
+        y: a.y,
+        button: a.button,
+        double: a.double.unwrap_or(false),
+        relative_to_process: t.process.clone(),
+        relative_to_hwnd: t.hwnd,
+        client_area: t.client_area,
+        hold_ms: a.hold_ms.unwrap_or(60),
+    };
+    input(t, &a.observe, req)
 }
 
 fn drag(args: Value, ctx: &Ctx) -> Result<Value> {
     let a: DragArgs = parse(args)?;
     let t = a.target.resolve(ctx.default_port)?;
-    agent(
-        t.port,
-        AgentRequest::Drag {
-            x1: a.x1,
-            y1: a.y1,
-            x2: a.x2,
-            y2: a.y2,
-            button: a.button,
-            steps: a.steps.unwrap_or(15),
-            duration_ms: a.duration_ms.unwrap_or(250),
-            relative_to_process: t.process,
-            relative_to_hwnd: t.hwnd,
-            client_area: t.client_area,
-        },
-    )
+    let req = AgentRequest::Drag {
+        x1: a.x1,
+        y1: a.y1,
+        x2: a.x2,
+        y2: a.y2,
+        button: a.button,
+        steps: a.steps.unwrap_or(15),
+        duration_ms: a.duration_ms.unwrap_or(250),
+        relative_to_process: t.process.clone(),
+        relative_to_hwnd: t.hwnd,
+        client_area: t.client_area,
+    };
+    input(t, &a.observe, req)
 }
 
 fn scroll(args: Value, ctx: &Ctx) -> Result<Value> {
     let a: ScrollArgs = parse(args)?;
     let t = a.target.resolve(ctx.default_port)?;
-    agent(
-        t.port,
-        AgentRequest::Scroll {
-            delta: a.delta,
-            horizontal: a.horizontal.unwrap_or(false),
-            x: a.x,
-            y: a.y,
-            relative_to_process: t.process,
-            relative_to_hwnd: t.hwnd,
-            client_area: t.client_area,
-        },
-    )
+    let req = AgentRequest::Scroll {
+        delta: a.delta,
+        horizontal: a.horizontal.unwrap_or(false),
+        x: a.x,
+        y: a.y,
+        relative_to_process: t.process.clone(),
+        relative_to_hwnd: t.hwnd,
+        client_area: t.client_area,
+    };
+    input(t, &a.observe, req)
 }
 
 fn kill(args: Value, ctx: &Ctx) -> Result<Value> {
@@ -866,7 +840,8 @@ pub static TOOLS: &[Tool] = &[
             "client_area": { "type": "boolean", "description": "Crop to window client area (excludes Windows titlebar)" },
             "max_width": { "type": "integer", "description": "Downscale width in pixels (default 1024 if omitted and not set by profile)" },
             "out_path": { "type": "string", "description": "Optional file path to save the PNG" },
-            "method": { "type": "string", "enum": ["auto", "dxgi", "print_window", "gdi"] }
+            "method": { "type": "string", "enum": ["auto", "dxgi", "print_window", "gdi"] },
+            "diff": { "type": "boolean", "description": "Return only the region that changed since the previous screenshot of the same target (no image when nothing changed). The first call returns the full frame" }
         }
     ),
     tool!(
@@ -880,7 +855,9 @@ pub static TOOLS: &[Tool] = &[
             "profile": { "type": "string" },
             "process": { "type": "string", "description": "Optional process to focus before sending keys" },
             "hold_ms": { "type": "integer", "description": "Key hold duration in ms (default 80; games need ~60-100ms)" },
-            "delay_ms": { "type": "integer", "description": "Delay between keys in ms (default 80)" }
+            "delay_ms": { "type": "integer", "description": "Delay between keys in ms (default 80)" },
+            "observe": { "type": "boolean", "description": "Capture the target before and after the action and return only the region that changed (no image when nothing changed), plus new lines in the profile log files" },
+            "observe_ms": { "type": "integer", "description": "With observe: ms to wait after the action before the second capture (default 400)" }
         }
     ),
     tool!(
@@ -894,7 +871,9 @@ pub static TOOLS: &[Tool] = &[
             "profile": { "type": "string" },
             "process": { "type": "string" },
             "hold_ms": { "type": "integer" },
-            "delay_ms": { "type": "integer" }
+            "delay_ms": { "type": "integer" },
+            "observe": { "type": "boolean", "description": "Capture the target before and after the action and return only the region that changed (no image when nothing changed), plus new lines in the profile log files" },
+            "observe_ms": { "type": "integer", "description": "With observe: ms to wait after the action before the second capture (default 400)" }
         }
     ),
     tool!(
@@ -909,7 +888,9 @@ pub static TOOLS: &[Tool] = &[
             "profile": { "type": "string" },
             "process": { "type": "string" },
             "hwnd": { "type": "integer" },
-            "client_area": { "type": "boolean" }
+            "client_area": { "type": "boolean" },
+            "observe": { "type": "boolean", "description": "Capture the target before and after the action and return only the region that changed (no image when nothing changed), plus new lines in the profile log files" },
+            "observe_ms": { "type": "integer", "description": "With observe: ms to wait after the action before the second capture (default 400)" }
         }
     ),
     tool!(
@@ -927,7 +908,9 @@ pub static TOOLS: &[Tool] = &[
             "process": { "type": "string" },
             "hwnd": { "type": "integer" },
             "client_area": { "type": "boolean" },
-            "hold_ms": { "type": "integer" }
+            "hold_ms": { "type": "integer" },
+            "observe": { "type": "boolean", "description": "Capture the target before and after the action and return only the region that changed (no image when nothing changed), plus new lines in the profile log files" },
+            "observe_ms": { "type": "integer", "description": "With observe: ms to wait after the action before the second capture (default 400)" }
         }
     ),
     tool!(
@@ -947,7 +930,9 @@ pub static TOOLS: &[Tool] = &[
             "profile": { "type": "string" },
             "process": { "type": "string" },
             "hwnd": { "type": "integer" },
-            "client_area": { "type": "boolean" }
+            "client_area": { "type": "boolean" },
+            "observe": { "type": "boolean", "description": "Capture the target before and after the action and return only the region that changed (no image when nothing changed), plus new lines in the profile log files" },
+            "observe_ms": { "type": "integer", "description": "With observe: ms to wait after the action before the second capture (default 400)" }
         }
     ),
     tool!(
@@ -964,7 +949,9 @@ pub static TOOLS: &[Tool] = &[
             "profile": { "type": "string" },
             "process": { "type": "string" },
             "hwnd": { "type": "integer" },
-            "client_area": { "type": "boolean" }
+            "client_area": { "type": "boolean" },
+            "observe": { "type": "boolean", "description": "Capture the target before and after the action and return only the region that changed (no image when nothing changed), plus new lines in the profile log files" },
+            "observe_ms": { "type": "integer", "description": "With observe: ms to wait after the action before the second capture (default 400)" }
         }
     ),
     tool!(
