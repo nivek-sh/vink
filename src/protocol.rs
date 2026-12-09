@@ -374,6 +374,12 @@ pub struct ExecResult {
     pub stdout: String,
     pub stderr: String,
     pub timed_out: bool,
+    /// stdout was longer than the cap (1 MiB) and was cut.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stdout_truncated: bool,
+    /// stderr was longer than the cap (1 MiB) and was cut.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stderr_truncated: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
