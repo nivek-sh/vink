@@ -1,0 +1,436 @@
+{
+  "date": "2026-12-09T19:13:33.862Z",
+  "runs": 20,
+  "mcp_start_ms": 11,
+  "agent": {
+    "version": "0.1.0-alpha.9",
+    "elevated": true,
+    "launch_restricted": true,
+    "gpu": "NVIDIA GeForce RTX 4060 Ti (7949 MB VRAM, display+render)"
+  },
+  "desktop": {
+    "screen": "1280x720",
+    "series": [
+      {
+        "label": "auto, default max_width",
+        "args": {},
+        "latency_ms": {
+          "n": 20,
+          "p50": 250,
+          "p95": 282.2,
+          "min": 215.2,
+          "max": 283.3,
+          "mean": 248.2
+        },
+        "image": {
+          "width": 1024,
+          "height": 576,
+          "mean_png_bytes": 501597,
+          "tokens_per_image": 786
+        },
+        "method_used": "gdi_bitblt",
+        "native_width": 1280,
+        "mean_non_black_ratio": 0.8
+      },
+      {
+        "label": "auto, native width",
+        "args": {
+          "max_width": 1280
+        },
+        "latency_ms": {
+          "n": 20,
+          "p50": 248.8,
+          "p95": 253.1,
+          "min": 215.4,
+          "max": 260.2,
+          "mean": 242.4
+        },
+        "image": {
+          "width": 1280,
+          "height": 720,
+          "mean_png_bytes": 731597,
+          "tokens_per_image": 1229
+        },
+        "method_used": "gdi_bitblt",
+        "native_width": 1280,
+        "mean_non_black_ratio": 0.8
+      },
+      {
+        "label": "dxgi, native width",
+        "args": {
+          "method": "dxgi",
+          "max_width": 1280
+        },
+        "latency_ms": {
+          "n": 20,
+          "p50": 142.5,
+          "p95": 184.3,
+          "min": 132.1,
+          "max": 190.3,
+          "mean": 149.6
+        },
+        "image": {
+          "width": 1280,
+          "height": 720,
+          "mean_png_bytes": 5309,
+          "tokens_per_image": 1229
+        },
+        "method_used": "dxgi",
+        "native_width": 1280,
+        "mean_non_black_ratio": 0
+      },
+      {
+        "label": "gdi, native width",
+        "args": {
+          "method": "gdi",
+          "max_width": 1280
+        },
+        "latency_ms": {
+          "n": 20,
+          "p50": 93.8,
+          "p95": 97,
+          "min": 88.4,
+          "max": 98.8,
+          "mean": 93.6
+        },
+        "image": {
+          "width": 1280,
+          "height": 720,
+          "mean_png_bytes": 731597,
+          "tokens_per_image": 1229
+        },
+        "method_used": "gdi_bitblt",
+        "native_width": 1280,
+        "mean_non_black_ratio": 0.8
+      }
+    ],
+    "diff_static": {
+      "label": "diff, nothing changing",
+      "latency_ms": {
+        "n": 20,
+        "p50": 217,
+        "p95": 222.2,
+        "min": 185.3,
+        "max": 222.9,
+        "mean": 210.8
+      },
+      "calls_returning_image": 0,
+      "runs": 20
+    }
+  },
+  "notepad": {
+    "input_to_changed_frame_ms": {
+      "n": 20,
+      "p50": 267.6,
+      "p95": 283.6,
+      "min": 232.1,
+      "max": 297.4,
+      "mean": 265.9
+    },
+    "input_to_changed_frame_timeouts": 0,
+    "type_with_observe_ms": {
+      "n": 10,
+      "p50": 841.4,
+      "p95": 869,
+      "min": 795.5,
+      "max": 869,
+      "mean": 841
+    },
+    "capture": {
+      "label": "window, default max_width",
+      "args": {
+        "process": "notepad.exe",
+        "client_area": true
+      },
+      "latency_ms": {
+        "n": 20,
+        "p50": 164.8,
+        "p95": 187.7,
+        "min": 147.9,
+        "max": 208.3,
+        "mean": 167
+      },
+      "image": {
+        "width": 1024,
+        "height": 495,
+        "mean_png_bytes": 32890,
+        "tokens_per_image": 676
+      },
+      "method_used": "dxgi",
+      "native_width": 1268,
+      "mean_non_black_ratio": 1
+    },
+    "coordinates": {
+      "native_width": 1268,
+      "image_width": 1024,
+      "scale": 1.238,
+      "miss_px_at_x": 183,
+      "note": "miss_px_at_x is the horizontal error of a click at 75% of the image width when image coordinates are sent as window coordinates (input.rs adds raw x/y to the window rect).",
+      "named_controls": 36,
+      "controls_missed": 28,
+      "click_miss_rate": 0.778,
+      "missed": [
+        "text:Untitled",
+        "tab_item:Untitled. Unmodified.",
+        "text:Untitled",
+        "tab_item:Untitled. Unmodified.",
+        "text:Untitled",
+        "tab_item:xxxxxxxxxxxxxxxxxxxxyyyyyyyyyy. Modified.",
+        "text:xxxxxxxxxxxxxxxxxxxxyyyyyyyyyy",
+        "button:Add New Tab",
+        "menu_item:View",
+        "button:Headings",
+        "button:Lists",
+        "button:Bold (Ctrl+B)",
+        "button:Italic (Ctrl+I)",
+        "button:Strikethrough (Ctrl+Shift+X)",
+        "button:Link (Ctrl+K)",
+        "button:Table",
+        "button:Clear formatting (Ctrl+Space)",
+        "button:What's new",
+        "button:Settings",
+        "text:Line 1,\nColumn 31",
+        "text:30 characters",
+        "text:Plain text",
+        "text:Zoom",
+        "text: Windows (CRLF)",
+        "text: UTF-8",
+        "button:Minimise",
+        "button:Maximise",
+        "button:Close"
+      ],
+      "with_coord_space_image": {
+        "controls_missed": 0,
+        "click_miss_rate": 0,
+        "missed": []
+      }
+    }
+  },
+  "dx11": {
+    "clicks_from_downscaled_screenshot": {
+      "window": {
+        "points": 5,
+        "misses": 5,
+        "max_error_px": 231
+      },
+      "image": {
+        "points": 5,
+        "misses": 0,
+        "max_error_px": 0
+      },
+      "scale": [
+        1.25,
+        1.2518
+      ]
+    },
+    "launch_call_ms": 278,
+    "fps_reported_by_app": 32,
+    "capture": [
+      {
+        "label": "window, native width",
+        "args": {
+          "process": "dx11-spin.exe",
+          "client_area": true,
+          "max_width": 1280
+        },
+        "latency_ms": {
+          "n": 20,
+          "p50": 218.9,
+          "p95": 251.5,
+          "min": 190.2,
+          "max": 254.3,
+          "mean": 223.3
+        },
+        "image": {
+          "width": 1280,
+          "height": 701,
+          "mean_png_bytes": 5283.7,
+          "tokens_per_image": 1196
+        },
+        "method_used": "print_window_client",
+        "native_width": 1280,
+        "mean_non_black_ratio": 1
+      },
+      {
+        "label": "window, default max_width",
+        "args": {
+          "process": "dx11-spin.exe",
+          "client_area": true
+        },
+        "latency_ms": {
+          "n": 20,
+          "p50": 218,
+          "p95": 252.3,
+          "min": 211.1,
+          "max": 254.7,
+          "mean": 223.4
+        },
+        "image": {
+          "width": 1024,
+          "height": 560,
+          "mean_png_bytes": 4003.2,
+          "tokens_per_image": 765
+        },
+        "method_used": "print_window_client",
+        "native_width": 1280,
+        "mean_non_black_ratio": 1
+      },
+      {
+        "label": "window, dxgi",
+        "args": {
+          "process": "dx11-spin.exe",
+          "client_area": true,
+          "method": "dxgi",
+          "max_width": 1280
+        },
+        "latency_ms": {
+          "n": 20,
+          "p50": 150.7,
+          "p95": 162.5,
+          "min": 135.6,
+          "max": 166.2,
+          "mean": 150.8
+        },
+        "image": {
+          "width": 1272,
+          "height": 689,
+          "mean_png_bytes": 5083,
+          "tokens_per_image": 1169
+        },
+        "method_used": "dxgi",
+        "native_width": 1272,
+        "mean_non_black_ratio": 0
+      }
+    ],
+    "diff": {
+      "label": "window, diff (animating)",
+      "latency_ms": {
+        "n": 20,
+        "p50": 218.1,
+        "p95": 246.3,
+        "min": 194.9,
+        "max": 246.5,
+        "mean": 220.6
+      },
+      "calls_returning_image": 20,
+      "runs": 20
+    },
+    "key_to_app_ms": {
+      "n": 20,
+      "p50": 156.4,
+      "p95": 211.2,
+      "min": 152.3,
+      "max": 217.5,
+      "mean": 168.6
+    },
+    "key_timeouts": 0,
+    "click_to_app_ms": {
+      "n": 8,
+      "p50": 212.4,
+      "p95": 248.9,
+      "min": 186,
+      "max": 248.9,
+      "mean": 220.1
+    },
+    "click_exact": 8,
+    "click_points": 8,
+    "click_errors": [
+      {
+        "sent": [
+          100,
+          100
+        ],
+        "got": [
+          100,
+          100
+        ],
+        "dx": 0,
+        "dy": 0
+      },
+      {
+        "sent": [
+          640,
+          360
+        ],
+        "got": [
+          640,
+          360
+        ],
+        "dx": 0,
+        "dy": 0
+      },
+      {
+        "sent": [
+          1000,
+          200
+        ],
+        "got": [
+          1000,
+          200
+        ],
+        "dx": 0,
+        "dy": 0
+      },
+      {
+        "sent": [
+          300,
+          600
+        ],
+        "got": [
+          300,
+          600
+        ],
+        "dx": 0,
+        "dy": 0
+      },
+      {
+        "sent": [
+          1200,
+          650
+        ],
+        "got": [
+          1200,
+          650
+        ],
+        "dx": 0,
+        "dy": 0
+      },
+      {
+        "sent": [
+          50,
+          400
+        ],
+        "got": [
+          50,
+          400
+        ],
+        "dx": 0,
+        "dy": 0
+      },
+      {
+        "sent": [
+          900,
+          500
+        ],
+        "got": [
+          900,
+          500
+        ],
+        "dx": 0,
+        "dy": 0
+      },
+      {
+        "sent": [
+          700,
+          100
+        ],
+        "got": [
+          700,
+          100
+        ],
+        "dx": 0,
+        "dy": 0
+      }
+    ]
+  }
+}

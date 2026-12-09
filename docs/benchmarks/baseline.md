@@ -100,11 +100,20 @@ E0 cerrado el 2026-12-09. Los objetivos de cada etapa se comparan contra estas c
 
 ## E1 (2026-12-09)
 
-Medido con el cliente MCP de `feat/roadmap-v2` contra el agente elevado de alpha.9, que todavía no tiene los cambios del agente de E1.
+Medido con el cliente y el agente elevado de `feat/roadmap-v2` (reinstalado en Program Files). Datos en [`raw/2026-12-09-e1-agent.json`](raw/2026-12-09-e1-agent.json).
 
 | Escenario | Coordenadas de ventana (antes) | `coord_space: "image"` (E1.11) |
 |---|---|---|
-| `notepad`, 34 controles con nombre | 26 de 34 fuera (76 %) | **0 de 34 (0 %)** |
+| `notepad`, 36 controles con nombre | 28 de 36 fuera (78 %) | **0 de 36 (0 %)** |
 | `dx11`, 5 clics desde la captura reducida | 5 de 5 fuera (231 px de error máximo) | **0 de 5 (0 px)** |
 
-El objetivo de E1 (0 % de clics fallidos en `notepad`) se cumple usando `coord_space: "image"`. El valor por defecto sigue siendo `window` para no romper a los clientes que ya convierten coordenadas. El resto de cifras no cambian en E1; la latencia de captura es trabajo de E2.4.
+El objetivo de E1 (0 % de clics fallidos en `notepad`) se cumple usando `coord_space: "image"`. El valor por defecto sigue siendo `window` para no romper a los clientes que ya convierten coordenadas.
+
+Las capturas ahora viajan en línea (base64) y el cliente escribe el archivo; las latencias no cambian (escritorio `gdi` 94 ms, `auto` 250 ms, Notepad 165 ms, dx11 219 ms, tecla → app 156 ms, FPS 32). La latencia de captura es trabajo de E2.4 y los 32 FPS se quitan con `DWMFRAMEINTERVAL` (E1.17).
+
+Comprobado en vivo contra el agente elevado nuevo:
+- Rechaza una captura que pide escribir un archivo (no se crea) y devuelve la captura en línea.
+- Rechaza lanzar `notepad.exe` con argumentos, con otra carpeta de trabajo o un exe fuera de la lista.
+- Un Bloc de notas abierto en el escritorio principal no aparece en `process_status`, `kill` lo rechaza y `vink stop --profile notepad` solo cierra el de la Child Session.
+- `vink key` a un proceso sin ventana devuelve error y no envía teclas.
+- `--run-as-invoker` lanza con el bloque de entorno propio.
