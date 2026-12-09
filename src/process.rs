@@ -373,26 +373,44 @@ fn resolve_shim_dll_path() -> Option<PathBuf> {
         return None;
     }
 
-    // Stage a versioned copy in %TEMP%\vink\ so target processes never lock
-    // target\release\vink_shim.dll during rebuilds.
-    if let Ok(meta) = std::fs::metadata(&candidate) {
-        let mtime = meta
-            .modified()
-            .ok()
-            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
-        let size = meta.len();
-        let stage_dir = std::env::temp_dir().join("vink");
-        if std::fs::create_dir_all(&stage_dir).is_ok() {
-            let staged = stage_dir.join(format!("vink_shim_{size}_{mtime}.dll"));
-            if staged.exists() || std::fs::copy(&candidate, &staged).is_ok() {
-                return Some(staged);
-            }
-        }
+    // An elevated agent injects into elevated apps: load the DLL only from its
+    // own folder (Program Files for the elevated autostart), never from a
+    // folder the user can write to.
+    if crate::setup::is_current_process_elevated() {
+        return Some(candidate);
     }
 
-    Some(candidate)
+    // Stage a copy in %TEMP%\vink\ so target processes never lock
+    // target\release\vink_shim.dll during rebuilds.
+    match stage_verified_copy(&candidate, &std::env::temp_dir().join("vink")) {
+        Ok(staged) => Some(staged),
+        Err(_) => Some(candidate),
+    }
+}
+
+/// Copies `src` into `dir` under a name derived from its SHA-256 and returns
+/// the copy. An existing copy is reused only if its hash still matches, so a
+/// file planted under the expected name is replaced instead of loaded.
+fn stage_verified_copy(src: &Path, dir: &Path) -> Result<PathBuf> {
+    let hash = crate::update::sha256_hex(src)?;
+    std::fs::create_dir_all(dir)?;
+    let stem = src.file_stem().and_then(|s| s.to_str()).unwrap_or("file");
+    let ext = src.extension().and_then(|s| s.to_str()).unwrap_or("bin");
+    let staged = dir.join(format!("{stem}_{}.{ext}", &hash[..16]));
+    if crate::update::sha256_hex(&staged).ok().as_deref() == Some(hash.as_str()) {
+        return Ok(staged);
+    }
+    // A target process may still hold an older, tampered copy open; write a
+    // fresh file next to it and move it into place.
+    let tmp = dir.join(format!("{stem}_{}.{}.tmp", &hash[..16], std::process::id()));
+    std::fs::copy(src, &tmp)?;
+    std::fs::rename(&tmp, &staged).inspect_err(|_| {
+        let _ = std::fs::remove_file(&tmp);
+    })?;
+    if crate::update::sha256_hex(&staged)? != hash {
+        bail!("Staged copy {} does not match its source", staged.display());
+    }
+    Ok(staged)
 }
 
 pub(crate) fn quote_win_arg(arg: &str) -> String {
@@ -950,6 +968,30 @@ pub fn exec_command(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn staged_copy_replaces_a_planted_file() {
+        let dir = std::env::temp_dir().join(format!("vink_stage_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("vink_shim.dll");
+        std::fs::write(&src, b"real shim").unwrap();
+        let out = dir.join("staged");
+
+        let first = stage_verified_copy(&src, &out).unwrap();
+        assert_eq!(std::fs::read(&first).unwrap(), b"real shim");
+
+        // Someone replaces the staged copy under the same name.
+        std::fs::write(&first, b"planted").unwrap();
+        let second = stage_verified_copy(&src, &out).unwrap();
+        assert_eq!(second, first);
+        assert_eq!(std::fs::read(&second).unwrap(), b"real shim");
+
+        // A new build gets a new name.
+        std::fs::write(&src, b"rebuilt shim").unwrap();
+        assert_ne!(stage_verified_copy(&src, &out).unwrap(), first);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn process_names_match_exactly() {
