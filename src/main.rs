@@ -17,6 +17,7 @@ mod policy;
 mod process;
 mod profile;
 mod protocol;
+mod recorder;
 mod scaffold;
 mod setup;
 mod supervise;

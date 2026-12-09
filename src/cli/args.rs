@@ -298,6 +298,26 @@ pub enum Commands {
         find: Option<String>,
     },
 
+    /// Record the requests sent to the agent (from the CLI or MCP clients) to a JSONL file
+    Record {
+        #[command(subcommand)]
+        action: RecordCommand,
+    },
+
+    /// Send a recording's requests to the agent again, with the same pacing
+    Replay {
+        file: std::path::PathBuf,
+        /// Playback speed; 2 plays twice as fast, 0 sends requests back to back
+        #[arg(long, default_value_t = 1.0)]
+        speed: f64,
+        /// Continue after a failed request
+        #[arg(long)]
+        keep_going: bool,
+        /// Send to this agent instance instead of the recorded one
+        #[arg(long = "to-port")]
+        to_port: Option<u16>,
+    },
+
     /// Compare two PNG screenshots pixel by pixel; exits with code 1 when more than --max-ratio of the pixels changed
     Diff {
         /// Expected (baseline) image
@@ -641,4 +661,19 @@ pub enum MetricsAction {
     Show,
     /// Delete the log
     Clear,
+}
+
+#[derive(Subcommand)]
+pub enum RecordCommand {
+    /// Start recording to FILE
+    Start {
+        file: std::path::PathBuf,
+        /// Overwrite FILE if it exists
+        #[arg(long)]
+        force: bool,
+    },
+    /// Stop the active recording
+    Stop,
+    /// Show whether a recording is active
+    Status,
 }

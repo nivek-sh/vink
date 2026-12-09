@@ -9,7 +9,7 @@ use std::time::Instant;
 use anyhow::Result;
 use clap::{CommandFactory, FromArgMatches};
 
-pub use args::{AuthAction, Cli, Commands, MetricsAction, ProfileCommand};
+pub use args::{AuthAction, Cli, Commands, MetricsAction, ProfileCommand, RecordCommand};
 
 fn print_json(value: &impl serde::Serialize) -> Result<()> {
     println!("{}", serde_json::to_string_pretty(value)?);
@@ -17,7 +17,7 @@ fn print_json(value: &impl serde::Serialize) -> Result<()> {
 }
 
 /// Long-running or bookkeeping commands whose duration says nothing.
-const UNMETERED: &[&str] = &["agent", "host", "mcp", "metrics"];
+const UNMETERED: &[&str] = &["agent", "host", "mcp", "metrics", "record"];
 
 pub fn run() -> Result<()> {
     let matches = Cli::command().get_matches();
@@ -81,6 +81,31 @@ fn dispatch(cli: Cli) -> Result<()> {
     use Commands as C;
     match cli.command {
         C::Metrics { action } => metrics(action),
+        C::Record { action } => print_json(&match action {
+            RecordCommand::Start { file, force } => crate::recorder::start(&file, force)?,
+            RecordCommand::Stop => crate::recorder::stop()?,
+            RecordCommand::Status => crate::recorder::status(),
+        }),
+        C::Replay {
+            file,
+            speed,
+            keep_going,
+            to_port,
+        } => {
+            let out = crate::recorder::replay(
+                &file,
+                &crate::recorder::ReplayOptions {
+                    speed,
+                    port: to_port,
+                    keep_going,
+                },
+            )?;
+            print_json(&out)?;
+            if out["failed"].as_u64().unwrap_or(0) > 0 {
+                std::process::exit(1);
+            }
+            Ok(())
+        }
         C::Ocr {
             image,
             profile,
