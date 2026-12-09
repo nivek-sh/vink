@@ -40,7 +40,7 @@ pub struct HostOptions {
 pub fn run_child_session_host(opts: HostOptions) -> Result<()> {
     if is_child_sessions_enabled() != Some(true) {
         bail!(
-            "Windows Child Sessions are NOT enabled yet. Run `vink setup` once in an Administrator PowerShell first."
+            "Windows Child Sessions are NOT enabled yet. Run `vink setup` once first (Windows asks for administrator approval)."
         );
     }
 

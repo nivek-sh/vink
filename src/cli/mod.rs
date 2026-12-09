@@ -7,7 +7,7 @@ pub mod output;
 
 use std::time::Instant;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use clap::{CommandFactory, FromArgMatches};
 
 pub use args::{AuthAction, Cli, Commands, MetricsAction, ProfileCommand, RecordCommand};
@@ -26,8 +26,30 @@ pub fn run() -> Result<()> {
         Ok(cli) => cli,
         Err(e) => e.format(&mut Cli::command()).exit(),
     };
+    if let Some(relay) = &cli.elevated_relay {
+        crate::elevate::attach_relay(relay)?;
+    }
+    if let Some(dir) = &cli.elevated_cwd {
+        std::env::set_current_dir(dir)
+            .with_context(|| format!("Could not change to {}", dir.display()))?;
+    }
     output::init(cli.output);
     crate::update::cleanup_stale_update_files();
+
+    // Commands that need administrator rights start an elevated copy of
+    // themselves from a standard console and relay its output.
+    if cli.elevated_relay.is_none()
+        && !crate::setup::is_current_process_elevated()
+        && let Some(what) = crate::elevate::admin_reason(&cli.command)
+    {
+        eprintln!("{what} needs administrator rights; Windows will ask for approval.");
+        let format = match output::format() {
+            output::Format::Text => "text",
+            output::Format::Json => "json",
+        };
+        let code = crate::elevate::run_elevated(&crate::elevate::forwarded_args(format))?;
+        std::process::exit(code as i32);
+    }
 
     let started = Instant::now();
     let result = dispatch(cli);

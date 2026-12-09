@@ -5,6 +5,7 @@ mod base64;
 mod capture;
 mod cli;
 mod doctor;
+mod elevate;
 mod frames;
 mod host;
 mod imagediff;

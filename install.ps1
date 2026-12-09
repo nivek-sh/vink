@@ -262,12 +262,12 @@ function Install-Vink {
         Write-Host ''
         Write-Host 'Your vink autostart still points to another vink.exe:' -ForegroundColor Yellow
         $stale | ForEach-Object { Write-Host "    $($_.Exe)" }
-        Write-Host 'Register it again with the installed version (use an administrator PowerShell for --elevated):'
+        Write-Host 'Register it again with the installed version (--elevated asks Windows for administrator approval):'
         Write-Host '    vink autostart install --elevated'
     } elseif ((Get-ElevatedVersion) -and (Get-ElevatedVersion) -ne $installed) {
         Write-Host ''
         Write-Host "The elevated agent in $(Get-ElevatedDir) still runs $(Get-ElevatedVersion)." -ForegroundColor Yellow
-        Write-Host 'Update it from an administrator PowerShell:'
+        Write-Host 'Update it (Windows asks for administrator approval):'
         Write-Host '    vink autostart install --elevated'
     } elseif (-not (Get-AutostartTargets)) {
         Write-Host ''

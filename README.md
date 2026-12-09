@@ -30,11 +30,11 @@ Microsoft documents the APIs and graphics support vink uses. [Windows Child Sess
    vink init
    ```
 
-   `init` enables Child Sessions and the GPU policy (`vink setup`), registers the agent to start in the Child Session (`vink autostart install`), saves your credentials in Windows Credential Manager (`vink auth save`), and finishes with `vink doctor`. You can also run those commands yourself; `setup` needs an administrator PowerShell.
+   `init` enables Child Sessions and the GPU policy (`vink setup`), registers the agent to start in the Child Session (`vink autostart install`), saves your credentials in Windows Credential Manager (`vink auth save`), and finishes with `vink doctor`. You can also run those commands yourself; commands that need administrator rights, such as `setup`, ask Windows for approval themselves, so a normal PowerShell is enough.
 
 3. Restart Windows if this was the first setup, so Child Sessions use your GPU. Run `vink doctor` at any time to check the installation; it prints the command that fixes each problem.
 
-4. For apps that require administrator privileges, including some FL27 installations, use `vink init --elevated --allow-profile fl27`, or register the agent again with `vink autostart install --elevated` from an administrator PowerShell window. This copies vink to `%ProgramFiles%\vink`, which only administrators can change, and registers a Scheduled Task that starts the agent from there. Run the same command again after `vink update` so the elevated copy matches your version.
+4. For apps that require administrator privileges, including some FL27 installations, use `vink init --elevated --allow-profile fl27`, or register the agent again with `vink autostart install --elevated` (Windows asks for administrator approval). This copies vink to `%ProgramFiles%\vink`, which only administrators can change, and registers a Scheduled Task that starts the agent from there. Run the same command again after `vink update` so the elevated copy matches your version.
 
    Because standard processes can reach an elevated agent, it only launches apps an administrator allowed, and refuses `exec`:
 
@@ -77,7 +77,7 @@ vink update --restart   # stops a running session, updates, and starts it again
 
 While you run an alpha or beta, `vink update` follows prereleases. Stable versions only update to stable releases unless you pass `--prerelease`. Use `--version <tag>` to install a specific release, including an older one.
 
-`vink update` verifies the release checksum and replaces the files in place, so autostart keeps pointing at the same `vink.exe`. It refuses to update while a session is running unless you pass `--restart`. Other vink processes, such as an MCP client running `vink mcp`, keep the previous version until you restart them. Each step (download, signature and checksum, stopping the session, installing, starting it again) is printed to stderr as it happens; with `--output json` (or when stdout is piped) a JSON summary goes to stdout. If you use elevated autostart and did not run the update as administrator, the elevated agent keeps the old version: `vink update` prints the exact `vink autostart install --elevated ...` command to run from an administrator PowerShell, with your instance, `--allow-*` options and allowed apps (by profile name when a profile launches them), and warns about allowed apps that changed since they were allowed. `vink doctor` and `vink autostart status` show the same command.
+`vink update` verifies the release checksum and replaces the files in place, so autostart keeps pointing at the same `vink.exe`. It refuses to update while a session is running unless you pass `--restart`. Other vink processes, such as an MCP client running `vink mcp`, keep the previous version until you restart them. Each step (download, signature and checksum, stopping the session, installing, starting it again) is printed to stderr as it happens; with `--output json` (or when stdout is piped) a JSON summary goes to stdout. If you use elevated autostart and did not run the update as administrator, the elevated agent keeps the old version: `vink update` prints the exact `vink autostart install --elevated ...` command to run (it asks Windows for administrator approval), with your instance, `--allow-*` options and allowed apps (by profile name when a profile launches them), and warns about allowed apps that changed since they were allowed. `vink doctor` and `vink autostart status` show the same command.
 
 ## Quick start
 

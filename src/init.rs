@@ -1,18 +1,13 @@
 //! `vink init`: first-time setup with a single UAC prompt.
 //!
 //! The administrator steps (`vink setup` and, with `--elevated`, the elevated
-//! autostart) run in one elevated child process. Everything else runs as the
-//! user: the standard autostart launcher and the saved credentials.
+//! autostart) run in one elevated child process whose output appears in this
+//! console (see `elevate`). Everything else runs as the user: the standard
+//! autostart launcher and the saved credentials.
 
-use anyhow::{Context, Result, bail};
-use windows::Win32::Foundation::{CloseHandle, HANDLE};
-use windows::Win32::System::Threading::{GetExitCodeProcess, INFINITE, WaitForSingleObject};
-use windows::Win32::UI::Shell::{SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW};
-use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
-use windows::core::{HSTRING, w};
+use anyhow::{Result, bail};
 
 use crate::autostart::{AutostartAction, AutostartOptions, handle_autostart};
-use crate::process::quote_win_arg;
 use crate::setup::{
     dwm_frame_interval_ms, init_frame_interval, is_current_process_elevated, run_setup,
 };
@@ -55,76 +50,32 @@ fn admin_args(port: u16, opts: &InitOptions) -> Vec<String> {
     args
 }
 
-/// Starts this vink.exe elevated with `args` and waits for it.
-fn run_elevated(args: &[String]) -> Result<u32> {
-    let exe = std::env::current_exe().context("Could not locate vink.exe")?;
-    let file = HSTRING::from(exe.as_os_str());
-    let params = HSTRING::from(
-        args.iter()
-            .map(|a| quote_win_arg(a))
-            .collect::<Vec<_>>()
-            .join(" "),
-    );
-    let mut info = SHELLEXECUTEINFOW {
-        cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
-        fMask: SEE_MASK_NOCLOSEPROCESS,
-        lpVerb: w!("runas"),
-        lpFile: windows::core::PCWSTR(file.as_ptr()),
-        lpParameters: windows::core::PCWSTR(params.as_ptr()),
-        nShow: SW_SHOWNORMAL.0,
-        ..Default::default()
-    };
-    unsafe {
-        ShellExecuteExW(&mut info)
-            .context("The administrator step was cancelled or could not start")?;
-    }
-    let process: HANDLE = info.hProcess;
-    if process.is_invalid() {
-        bail!("Windows did not return the elevated process");
-    }
-    let mut code = 1u32;
-    unsafe {
-        WaitForSingleObject(process, INFINITE);
-        let _ = GetExitCodeProcess(process, &mut code);
-        let _ = CloseHandle(process);
-    }
-    Ok(code)
-}
-
 /// The administrator half of `vink init`, run inside the elevated child.
+/// Its output and errors reach the user's console through the relay.
 pub fn run_admin_phase(port: u16, opts: &InitOptions) -> Result<()> {
     if !is_current_process_elevated() {
         bail!("`vink init --as-admin` must run elevated");
     }
-    let result = (|| -> Result<()> {
-        println!("==> Enabling Child Sessions and the GPU policy (vink setup)");
-        let interval = init_frame_interval(opts.frame_interval_ms, dwm_frame_interval_ms());
-        if let Some(ms) = interval {
-            println!("==> Setting the session frame interval to {ms} ms (DWMFRAMEINTERVAL)");
-        }
-        run_setup(interval)?;
-        if opts.elevated {
-            println!("==> Registering the elevated agent");
-            handle_autostart(
-                AutostartAction::Install,
-                AutostartOptions {
-                    elevated: true,
-                    allow_apps: opts.allow_apps.clone(),
-                    allow_profiles: opts.allow_profiles.clone(),
-                    ..Default::default()
-                },
-                port,
-            )?;
-        }
-        Ok(())
-    })();
-    if let Err(e) = &result {
-        eprintln!("\nThe administrator step failed: {e:#}");
-        eprintln!("Press Enter to close this window.");
-        let mut s = String::new();
-        let _ = std::io::stdin().read_line(&mut s);
+    println!("==> Enabling Child Sessions and the GPU policy (vink setup)");
+    let interval = init_frame_interval(opts.frame_interval_ms, dwm_frame_interval_ms());
+    if let Some(ms) = interval {
+        println!("==> Setting the session frame interval to {ms} ms (DWMFRAMEINTERVAL)");
     }
-    result
+    run_setup(interval)?;
+    if opts.elevated {
+        println!("==> Registering the elevated agent");
+        handle_autostart(
+            AutostartAction::Install,
+            AutostartOptions {
+                elevated: true,
+                allow_apps: opts.allow_apps.clone(),
+                allow_profiles: opts.allow_profiles.clone(),
+                ..Default::default()
+            },
+            port,
+        )?;
+    }
+    Ok(())
 }
 
 pub fn run_init(port: u16, opts: &InitOptions) -> Result<()> {
@@ -134,11 +85,9 @@ pub fn run_init(port: u16, opts: &InitOptions) -> Result<()> {
         run_admin_phase(port, opts)?;
     } else {
         println!("==> Running the administrator step");
-        let code = run_elevated(&admin_args(port, opts))?;
+        let code = crate::elevate::run_elevated(&admin_args(port, opts))?;
         if code != 0 {
-            bail!(
-                "The administrator step failed (exit code {code}). Run `vink setup` from an administrator PowerShell to see why."
-            );
+            bail!("The administrator step failed (exit code {code}); see the messages above.");
         }
     }
 
