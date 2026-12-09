@@ -387,11 +387,9 @@ fn copy_path_recursive(
                 )
             })?;
         }
-        report.copied.push(format!(
-            "{} -> {}",
-            src.display(),
-            final_dst.display()
-        ));
+        report
+            .copied
+            .push(format!("{} -> {}", src.display(), final_dst.display()));
         report.bytes_copied += len;
     } else {
         report.skipped.push(final_dst.display().to_string());
@@ -407,7 +405,11 @@ fn tail_lines(text: &str, n: usize) -> String {
 }
 
 /// Runs a deploy command on the host and fails the deploy if it does not exit with 0.
-fn run_deploy_command(entry: &DeployEntry, cmd: &str, dry_run: bool) -> Result<DeployCommandReport> {
+fn run_deploy_command(
+    entry: &DeployEntry,
+    cmd: &str,
+    dry_run: bool,
+) -> Result<DeployCommandReport> {
     let mut report = DeployCommandReport {
         run: cmd.to_string(),
         cwd: entry.cwd.clone(),
@@ -442,7 +444,8 @@ fn run_deploy_command(entry: &DeployEntry, cmd: &str, dry_run: bool) -> Result<D
     } else if res.exit_code != Some(0) {
         Some(format!(
             "failed with exit code {}",
-            res.exit_code.map_or("unknown".to_string(), |c| c.to_string())
+            res.exit_code
+                .map_or("unknown".to_string(), |c| c.to_string())
         ))
     } else {
         None

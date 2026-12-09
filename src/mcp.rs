@@ -326,7 +326,9 @@ fn unwrap_agent(resp: AgentResponse) -> Result<Value> {
 }
 
 fn arg_str(args: &Value, key: &str) -> Option<String> {
-    args.get(key).and_then(|v| v.as_str()).map(|s| s.to_string())
+    args.get(key)
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string())
 }
 
 fn arg_bool(args: &Value, key: &str, default: bool) -> bool {
@@ -419,13 +421,14 @@ fn execute_tool(name: &str, args: &Value, default_port: u16) -> Result<Value> {
             } else {
                 prof.as_ref().map(|p| p.session.background).unwrap_or(true)
             };
-            let audio =
-                arg_bool(args, "audio", false) || prof.as_ref().map(|p| p.session.audio).unwrap_or(false);
+            let audio = arg_bool(args, "audio", false)
+                || prof.as_ref().map(|p| p.session.audio).unwrap_or(false);
             let clipboard = arg_bool(args, "clipboard", false)
                 || prof.as_ref().map(|p| p.session.clipboard).unwrap_or(false);
             let wait_ms = arg_u64(args, "wait_ms").unwrap_or(25_000);
 
-            let res = ensure_session_up(port, width, height, background, audio, clipboard, wait_ms)?;
+            let res =
+                ensure_session_up(port, width, height, background, audio, clipboard, wait_ms)?;
             Ok(text_result(res))
         }
         "vink_run" => {
@@ -473,7 +476,11 @@ fn execute_tool(name: &str, args: &Value, default_port: u16) -> Result<Value> {
                     wait_process: prof.app.target_process.clone(),
                     timeout_ms: prof.app.wait_timeout_ms,
                     run_as_invoker: prof.app.run_as_invoker,
-                    hide_rdp: if no_hide_rdp { false } else { prof.app.hide_rdp },
+                    hide_rdp: if no_hide_rdp {
+                        false
+                    } else {
+                        prof.app.hide_rdp
+                    },
                 },
             )?)?;
 
@@ -629,7 +636,11 @@ fn execute_tool(name: &str, args: &Value, default_port: u16) -> Result<Value> {
             let client_area = args
                 .get("client_area")
                 .and_then(|v| v.as_bool())
-                .unwrap_or_else(|| prof.as_ref().map(|p| p.capture.client_area).unwrap_or(false));
+                .unwrap_or_else(|| {
+                    prof.as_ref()
+                        .map(|p| p.capture.client_area)
+                        .unwrap_or(false)
+                });
             let max_width = arg_u64(args, "max_width")
                 .map(|n| n as u32)
                 .or_else(|| prof.as_ref().and_then(|p| p.capture.max_width))
@@ -747,7 +758,11 @@ fn execute_tool(name: &str, args: &Value, default_port: u16) -> Result<Value> {
             let client_area = args
                 .get("client_area")
                 .and_then(|v| v.as_bool())
-                .unwrap_or_else(|| prof.as_ref().map(|p| p.capture.client_area).unwrap_or(false));
+                .unwrap_or_else(|| {
+                    prof.as_ref()
+                        .map(|p| p.capture.client_area)
+                        .unwrap_or(false)
+                });
             let data = unwrap_agent(send_request(
                 port,
                 &AgentRequest::MouseMove {
@@ -773,7 +788,11 @@ fn execute_tool(name: &str, args: &Value, default_port: u16) -> Result<Value> {
             let client_area = args
                 .get("client_area")
                 .and_then(|v| v.as_bool())
-                .unwrap_or_else(|| prof.as_ref().map(|p| p.capture.client_area).unwrap_or(false));
+                .unwrap_or_else(|| {
+                    prof.as_ref()
+                        .map(|p| p.capture.client_area)
+                        .unwrap_or(false)
+                });
             let data = unwrap_agent(send_request(
                 port,
                 &AgentRequest::Click {
@@ -804,7 +823,11 @@ fn execute_tool(name: &str, args: &Value, default_port: u16) -> Result<Value> {
             let client_area = args
                 .get("client_area")
                 .and_then(|v| v.as_bool())
-                .unwrap_or_else(|| prof.as_ref().map(|p| p.capture.client_area).unwrap_or(false));
+                .unwrap_or_else(|| {
+                    prof.as_ref()
+                        .map(|p| p.capture.client_area)
+                        .unwrap_or(false)
+                });
             let data = unwrap_agent(send_request(
                 port,
                 &AgentRequest::Drag {
@@ -834,7 +857,11 @@ fn execute_tool(name: &str, args: &Value, default_port: u16) -> Result<Value> {
             let client_area = args
                 .get("client_area")
                 .and_then(|v| v.as_bool())
-                .unwrap_or_else(|| prof.as_ref().map(|p| p.capture.client_area).unwrap_or(false));
+                .unwrap_or_else(|| {
+                    prof.as_ref()
+                        .map(|p| p.capture.client_area)
+                        .unwrap_or(false)
+                });
             let data = unwrap_agent(send_request(
                 port,
                 &AgentRequest::Scroll {

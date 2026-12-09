@@ -45,7 +45,9 @@ fn main() {
     }
 
     let Some(rc_exe) = find_rc_exe() else {
-        println!("cargo:warning=rc.exe not found; building vink.exe without embedded icon resource");
+        println!(
+            "cargo:warning=rc.exe not found; building vink.exe without embedded icon resource"
+        );
         return;
     };
 
@@ -60,10 +62,7 @@ fn main() {
 
     match status {
         Ok(s) if s.success() && res_file.is_file() => {
-            println!(
-                "cargo:rustc-link-arg-bin=vink={}",
-                res_file.display()
-            );
+            println!("cargo:rustc-link-arg-bin=vink={}", res_file.display());
         }
         Ok(s) => {
             println!("cargo:warning=rc.exe exited with status {s}; building without embedded icon");

@@ -135,7 +135,8 @@ pub fn shutdown_session(port: u16, keep_session: bool) -> serde_json::Value {
             .and_then(|v| v.as_u64())
             .map(|v| v as u32);
     }
-    if send_request_with_timeout(port, &AgentRequest::Shutdown, Duration::from_millis(500)).is_ok() {
+    if send_request_with_timeout(port, &AgentRequest::Shutdown, Duration::from_millis(500)).is_ok()
+    {
         agent_stopped = true;
     }
 

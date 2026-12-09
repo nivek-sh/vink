@@ -831,7 +831,11 @@ fn main() -> Result<()> {
                     wait_process: prof.app.target_process.clone(),
                     timeout_ms: prof.app.wait_timeout_ms,
                     run_as_invoker: prof.app.run_as_invoker,
-                    hide_rdp: if no_hide_rdp { false } else { prof.app.hide_rdp },
+                    hide_rdp: if no_hide_rdp {
+                        false
+                    } else {
+                        prof.app.hide_rdp
+                    },
                 },
             )?;
 
@@ -1056,8 +1060,11 @@ fn main() -> Result<()> {
                 .unwrap_or(cli.port);
             let proc_name =
                 process.or_else(|| prof.as_ref().and_then(|p| p.app.target_process.clone()));
-            let effective_client_area =
-                client_area || prof.as_ref().map(|p| p.capture.client_area).unwrap_or(false);
+            let effective_client_area = client_area
+                || prof
+                    .as_ref()
+                    .map(|p| p.capture.client_area)
+                    .unwrap_or(false);
             let effective_max_width =
                 max_width.or_else(|| prof.as_ref().and_then(|p| p.capture.max_width));
             let abs_out = if std::path::Path::new(&out).is_absolute() {
@@ -1144,8 +1151,11 @@ fn main() -> Result<()> {
                 .unwrap_or(cli.port);
             let proc_name =
                 process.or_else(|| prof.as_ref().and_then(|p| p.app.target_process.clone()));
-            let effective_client_area =
-                client_area || prof.as_ref().map(|p| p.capture.client_area).unwrap_or(false);
+            let effective_client_area = client_area
+                || prof
+                    .as_ref()
+                    .map(|p| p.capture.client_area)
+                    .unwrap_or(false);
             print_agent_response(send_request(
                 port,
                 &AgentRequest::MouseMove {
@@ -1175,8 +1185,11 @@ fn main() -> Result<()> {
                 .unwrap_or(cli.port);
             let proc_name =
                 process.or_else(|| prof.as_ref().and_then(|p| p.app.target_process.clone()));
-            let effective_client_area =
-                client_area || prof.as_ref().map(|p| p.capture.client_area).unwrap_or(false);
+            let effective_client_area = client_area
+                || prof
+                    .as_ref()
+                    .map(|p| p.capture.client_area)
+                    .unwrap_or(false);
             print_agent_response(send_request(
                 port,
                 &AgentRequest::Click {
@@ -1211,8 +1224,11 @@ fn main() -> Result<()> {
                 .unwrap_or(cli.port);
             let proc_name =
                 process.or_else(|| prof.as_ref().and_then(|p| p.app.target_process.clone()));
-            let effective_client_area =
-                client_area || prof.as_ref().map(|p| p.capture.client_area).unwrap_or(false);
+            let effective_client_area = client_area
+                || prof
+                    .as_ref()
+                    .map(|p| p.capture.client_area)
+                    .unwrap_or(false);
             print_agent_response(send_request(
                 port,
                 &AgentRequest::Drag {
@@ -1246,8 +1262,11 @@ fn main() -> Result<()> {
                 .unwrap_or(cli.port);
             let proc_name =
                 process.or_else(|| prof.as_ref().and_then(|p| p.app.target_process.clone()));
-            let effective_client_area =
-                client_area || prof.as_ref().map(|p| p.capture.client_area).unwrap_or(false);
+            let effective_client_area = client_area
+                || prof
+                    .as_ref()
+                    .map(|p| p.capture.client_area)
+                    .unwrap_or(false);
             print_agent_response(send_request(
                 port,
                 &AgentRequest::Scroll {

@@ -6,8 +6,7 @@ use windows::Win32::Security::Credentials::{
     CredWriteW,
 };
 use windows::Win32::System::Console::{
-    CONSOLE_MODE, ENABLE_ECHO_INPUT, GetConsoleMode, GetStdHandle, STD_INPUT_HANDLE,
-    SetConsoleMode,
+    CONSOLE_MODE, ENABLE_ECHO_INPUT, GetConsoleMode, GetStdHandle, STD_INPUT_HANDLE, SetConsoleMode,
 };
 use windows::core::{PCWSTR, PWSTR, w};
 
@@ -68,7 +67,9 @@ fn read_password_hidden(prompt: &str) -> Result<String> {
 pub fn save_credentials_interactive(user_override: Option<String>) -> Result<String> {
     let user = user_override.unwrap_or_else(default_username);
     if user.trim().is_empty() {
-        bail!("Username cannot be empty. Pass --user \"DOMAIN\\user\" or --user \"MicrosoftAccount\\email\".");
+        bail!(
+            "Username cannot be empty. Pass --user \"DOMAIN\\user\" or --user \"MicrosoftAccount\\email\"."
+        );
     }
 
     let password = read_password_hidden(&format!(
@@ -119,10 +120,8 @@ pub fn load_credentials() -> Option<SavedCredentials> {
             String::new()
         };
         let password = if !cred.CredentialBlob.is_null() && cred.CredentialBlobSize > 0 {
-            let bytes = std::slice::from_raw_parts(
-                cred.CredentialBlob,
-                cred.CredentialBlobSize as usize,
-            );
+            let bytes =
+                std::slice::from_raw_parts(cred.CredentialBlob, cred.CredentialBlobSize as usize);
             let u16s: Vec<u16> = bytes
                 .chunks_exact(2)
                 .map(|c| u16::from_le_bytes([c[0], c[1]]))

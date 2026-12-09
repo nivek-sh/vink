@@ -34,11 +34,11 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SWP_NOSIZE, SWP_SHOWWINDOW, SendMessageTimeoutW, SendMessageW, SetForegroundWindow,
     SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowPos, ShowWindow, TPM_BOTTOMALIGN,
     TPM_LEFTALIGN, TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage, WINDOW_STYLE, WM_APP,
-    WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_LBUTTONDBLCLK, WM_NULL, WM_RBUTTONUP, WM_SETICON,
-    WM_SIZE, WNDCLASSW, WS_CHILD, WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_VISIBLE,
+    WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_LBUTTONDBLCLK, WM_NULL, WM_RBUTTONUP, WM_SETICON, WM_SIZE,
+    WNDCLASSW, WS_CHILD, WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    WS_EX_TRANSPARENT, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_VISIBLE,
 };
-use windows::core::{BOOL, BSTR, GUID, HRESULT, Interface, IUnknown, IUnknown_Vtbl, PCWSTR, s, w};
+use windows::core::{BOOL, BSTR, GUID, HRESULT, IUnknown, IUnknown_Vtbl, Interface, PCWSTR, s, w};
 
 use crate::agent::send_request_with_timeout;
 use crate::auth::load_credentials;
@@ -78,16 +78,12 @@ unsafe trait IMsRdpExtendedSettings: IUnknown {
         bstr_property_name: *const u16,
         p_value: *const VARIANT,
     ) -> HRESULT;
-    unsafe fn get_property(
-        &self,
-        bstr_property_name: *const u16,
-        p_value: *mut VARIANT,
-    ) -> HRESULT;
+    unsafe fn get_property(&self, bstr_property_name: *const u16, p_value: *mut VARIANT)
+    -> HRESULT;
 }
 
 type FnAtlAxWinInit = unsafe extern "system" fn() -> BOOL;
-type FnAtlAxGetControl =
-    unsafe extern "system" fn(hwnd: HWND, pp_unk: *mut *mut c_void) -> HRESULT;
+type FnAtlAxGetControl = unsafe extern "system" fn(hwnd: HWND, pp_unk: *mut *mut c_void) -> HRESULT;
 
 pub struct HostOptions {
     pub width: i32,
@@ -281,8 +277,7 @@ unsafe fn apply_preview_mode(hwnd: HWND, visible: bool) {
         PREVIEW_VISIBLE.store(true, Ordering::SeqCst);
     } else {
         let style = WINDOW_STYLE(WS_POPUP.0 | WS_VISIBLE.0);
-        let ex_style =
-            WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW;
+        let ex_style = WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW;
 
         unsafe {
             let _ = ShowWindow(hwnd, SW_HIDE);
@@ -320,14 +315,8 @@ unsafe extern "system" fn host_wnd_proc(
                     let ax_hwnd = HWND(child_ptr as *mut c_void);
                     let mut rc = RECT::default();
                     if GetClientRect(hwnd, &mut rc).is_ok() {
-                        let _ = MoveWindow(
-                            ax_hwnd,
-                            0,
-                            0,
-                            rc.right - rc.left,
-                            rc.bottom - rc.top,
-                            true,
-                        );
+                        let _ =
+                            MoveWindow(ax_hwnd, 0, 0, rc.right - rc.left, rc.bottom - rc.top, true);
                     }
                 }
                 LRESULT(0)
@@ -345,13 +334,11 @@ unsafe extern "system" fn host_wnd_proc(
                 apply_preview_mode(hwnd, next);
                 LRESULT(if next { 1 } else { 0 })
             }
-            WM_VINK_PREVIEW_STATUS => {
-                LRESULT(if PREVIEW_VISIBLE.load(Ordering::SeqCst) {
-                    1
-                } else {
-                    0
-                })
-            }
+            WM_VINK_PREVIEW_STATUS => LRESULT(if PREVIEW_VISIBLE.load(Ordering::SeqCst) {
+                1
+            } else {
+                0
+            }),
             WM_VINK_TRAY_CALLBACK => {
                 let mouse_msg = (lparam.0 & 0xFFFF) as u32;
                 match mouse_msg {
@@ -742,7 +729,10 @@ fn run_host_inner(opts: &HostOptions) -> Result<()> {
             "{8B918B82-7985-4C24-89DF-C33AD2BBFBCD}",
             "MsRdpClient9NotSafeForScripting",
         ),
-        ("{A3BC03A0-041D-42E3-AD22-882B7865C9C5}", "MsTscAx.MsTscAx.9"),
+        (
+            "{A3BC03A0-041D-42E3-AD22-882B7865C9C5}",
+            "MsTscAx.MsTscAx.9",
+        ),
     ];
 
     let mut control_ptr: *mut c_void = std::ptr::null_mut();
@@ -787,9 +777,7 @@ fn run_host_inner(opts: &HostOptions) -> Result<()> {
     eprintln!("[vink-host] Created RDP ActiveX control: {chosen_label}");
 
     let unk = unsafe { IUnknown::from_raw(control_ptr) };
-    let disp: IDispatch = unk
-        .cast()
-        .context("Failed to query IDispatch on MsTscAx")?;
+    let disp: IDispatch = unk.cast().context("Failed to query IDispatch on MsTscAx")?;
     let ext: IMsRdpExtendedSettings = unk
         .cast()
         .context("Failed to query IMsRdpExtendedSettings on MsTscAx")?;
@@ -890,7 +878,11 @@ fn run_host_inner(opts: &HostOptions) -> Result<()> {
         }
 
         if let Some(cmd) = &start_program {
-            match dispatch_put(&sec, "StartProgram", VARIANT::from(BSTR::from(cmd.as_str()))) {
+            match dispatch_put(
+                &sec,
+                "StartProgram",
+                VARIANT::from(BSTR::from(cmd.as_str())),
+            ) {
                 Ok(()) => eprintln!("[vink-host] Configured StartProgram: {cmd}"),
                 Err(e) => eprintln!("[vink-host] Warning: could not set StartProgram: {e}"),
             }
