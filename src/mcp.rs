@@ -62,6 +62,12 @@ fn list_tools_payload() -> Value {
                 &[],
             ),
             tool_def(
+                "vink_doctor",
+                "Diagnose the vink installation: Windows edition, Child Session setup, GPU policy, autostart, credentials, profiles and the agent. Returns each check with a fix command.",
+                json!({}),
+                &[],
+            ),
+            tool_def(
                 "vink_profiles",
                 "List available application/game profiles (profiles/*.toml) such as fl27 and notepad.",
                 json!({}),
@@ -402,6 +408,7 @@ fn execute_tool(name: &str, args: &Value, default_port: u16) -> Result<Value> {
                 "agent": agent,
             })))
         }
+        "vink_doctor" => Ok(text_result(json!(crate::doctor::run_doctor(default_port)))),
         "vink_profiles" => Ok(text_result(json!(list_profiles()))),
         "vink_up" => {
             let prof = load_optional_profile(arg_str(args, "profile").as_deref())?;

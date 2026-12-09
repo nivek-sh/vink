@@ -2,6 +2,7 @@ mod agent;
 mod auth;
 mod autostart;
 mod capture;
+mod doctor;
 mod host;
 mod input;
 mod mcp;
@@ -56,6 +57,13 @@ enum Commands {
         /// Optional DWMFRAMEINTERVAL in ms (e.g. 15 for ~60 FPS; omit to keep Windows default ~30 FPS)
         #[arg(long)]
         frame_interval_ms: Option<u32>,
+    },
+
+    /// Check Windows, setup, autostart, credentials, profiles and the agent, and say how to fix problems
+    Doctor {
+        /// Print the report as JSON
+        #[arg(long)]
+        json: bool,
     },
 
     /// Show Windows Child Session status, RDP GPU policies, DXGI adapters, host preview, and live agent status
@@ -560,6 +568,18 @@ fn main() -> Result<()> {
                 "agent": agent_status,
             });
             println!("{}", serde_json::to_string_pretty(&out)?);
+            Ok(())
+        }
+        Commands::Doctor { json } => {
+            let report = doctor::run_doctor(cli.port);
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                print!("{}", doctor::render_text(&report));
+            }
+            if !report.ok {
+                std::process::exit(1);
+            }
             Ok(())
         }
         Commands::Profiles => {
