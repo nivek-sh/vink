@@ -33,6 +33,12 @@ fn main() {
     println!("cargo:rerun-if-changed=assets/vink.rc");
     println!("cargo:rerun-if-changed=assets/vink.ico");
 
+    // clap's derived parser for the large `Commands` enum needs more than the
+    // default 1 MB main-thread stack in unoptimized builds.
+    if env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
+        println!("cargo:rustc-link-arg-bin=vink=/STACK:8388608");
+    }
+
     if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;
     }
