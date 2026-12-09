@@ -1,0 +1,763 @@
+//! Runs: every app the agent launches gets a run id and a Job Object.
+//!
+//! The job holds the launched process and everything it starts (children
+//! join their parent's job), so the agent knows the process tree, keeps the
+//! handles that give real exit codes, and can stop exactly what it started:
+//! `stop` and `kill` on a run never touch a process outside it. A launcher
+//! that hands off to a process outside the job (a broker, an elevation, a
+//! service) is linked to the run by session and start time, and reported as
+//! `inferred` because vink cannot prove it owns it.
+//!
+//! One completion port receives the events of every job (new process,
+//! process exit, job empty). With `capture_output`, stdout and stderr go to
+//! ring buffers.
+
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use anyhow::{Context, Result, bail};
+use serde::{Deserialize, Serialize};
+use windows::Win32::Foundation::{
+    CloseHandle, FILETIME, HANDLE, HWND, INVALID_HANDLE_VALUE, LPARAM, STILL_ACTIVE, WPARAM,
+};
+use windows::Win32::Storage::FileSystem::ReadFile;
+use windows::Win32::System::IO::{CreateIoCompletionPort, GetQueuedCompletionStatus, OVERLAPPED};
+use windows::Win32::System::JobObjects::{
+    AssignProcessToJobObject, CreateJobObjectW, IsProcessInJob,
+    JOBOBJECT_ASSOCIATE_COMPLETION_PORT, JobObjectAssociateCompletionPortInformation,
+    JobObjectBasicProcessIdList, QueryInformationJobObject, SetInformationJobObject,
+    TerminateJobObject,
+};
+use windows::Win32::System::Threading::{
+    GetExitCodeProcess, GetProcessTimes, INFINITE, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, TerminateProcess,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    EnumWindows, GetWindowThreadProcessId, IsWindowVisible, PostMessageW, WM_CLOSE,
+};
+use windows::core::BOOL;
+
+// Job notifications (winnt.h).
+const MSG_ACTIVE_PROCESS_ZERO: u32 = 4;
+const MSG_NEW_PROCESS: u32 = 6;
+const MSG_EXIT_PROCESS: u32 = 7;
+const MSG_ABNORMAL_EXIT_PROCESS: u32 = 8;
+
+/// Runs remembered; the oldest finished ones are forgotten first.
+const KEEP_RUNS: usize = 64;
+/// Processes remembered per run.
+const KEEP_PROCESSES: usize = 256;
+/// Bytes of output kept per stream.
+const OUTPUT_CAP: usize = 256 * 1024;
+/// Exit code given to processes `stop` and `kill` terminate.
+const TERMINATED_EXIT_CODE: u32 = 1;
+
+/// An owned kernel handle.
+struct Handle(HANDLE);
+
+// SAFETY: kernel handles may be used from any thread.
+unsafe impl Send for Handle {}
+unsafe impl Sync for Handle {}
+
+impl Drop for Handle {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            unsafe {
+                let _ = CloseHandle(self.0);
+            }
+        }
+    }
+}
+
+/// How a process came to belong to a run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Ownership {
+    /// In the run's job: the launched process or one of its descendants.
+    Job,
+    /// Outside the job, started in this session after the launch: probably
+    /// handed off by a launcher, but not provably the run's.
+    Inferred,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RunProcess {
+    pub pid: u32,
+    pub name: String,
+    pub running: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<u32>,
+    pub ownership: Ownership,
+}
+
+/// What `runs` reports about a run.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RunInfo {
+    pub run_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    pub exe: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub args: Vec<String>,
+    /// Milliseconds since the Unix epoch.
+    pub started_ms: u64,
+    /// Some process of the run is still running.
+    pub running: bool,
+    /// Exit code of the launched process, once it exited.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<u32>,
+    pub processes: Vec<RunProcess>,
+    pub output_captured: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+}
+
+/// Captured output, newest last.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct RunOutput {
+    pub run_id: String,
+    pub stdout: Vec<String>,
+    pub stderr: Vec<String>,
+    /// Older output was dropped to keep the last 256 KB per stream.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub truncated: bool,
+}
+
+/// What `stop` and `kill` did.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct StopResult {
+    pub run_id: String,
+    /// Processes that exited after their windows were asked to close.
+    pub closed: Vec<u32>,
+    /// Processes that were terminated.
+    pub terminated: Vec<u32>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+}
+
+/// The last bytes a stream wrote.
+#[derive(Default)]
+struct Ring {
+    bytes: VecDeque<u8>,
+    dropped: bool,
+}
+
+impl Ring {
+    fn push(&mut self, data: &[u8]) {
+        self.bytes.extend(data);
+        let excess = self.bytes.len().saturating_sub(OUTPUT_CAP);
+        if excess > 0 {
+            self.bytes.drain(..excess);
+            self.dropped = true;
+        }
+    }
+
+    fn tail(&self, lines: usize) -> Vec<String> {
+        let (a, b) = self.bytes.as_slices();
+        let text = String::from_utf8_lossy(&[a, b].concat()).into_owned();
+        let all: Vec<&str> = text.lines().collect();
+        all[all.len().saturating_sub(lines)..]
+            .iter()
+            .map(|l| l.to_string())
+            .collect()
+    }
+}
+
+#[derive(Default)]
+struct Output {
+    stdout: Mutex<Ring>,
+    stderr: Mutex<Ring>,
+}
+
+struct Proc {
+    pid: u32,
+    name: String,
+    handle: Option<Handle>,
+    ownership: Ownership,
+    exit_code: Option<u32>,
+}
+
+impl Proc {
+    fn open(pid: u32, ownership: Ownership) -> Self {
+        let handle = unsafe {
+            OpenProcess(
+                PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE | PROCESS_TERMINATE,
+                false,
+                pid,
+            )
+            .or_else(|_| OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid))
+        }
+        .ok()
+        .map(Handle);
+        Self {
+            pid,
+            name: crate::process::process_name_for_pid(pid),
+            handle,
+            ownership,
+            exit_code: None,
+        }
+    }
+
+    /// Reads the exit code once the process is gone.
+    fn refresh(&mut self) {
+        if self.exit_code.is_some() {
+            return;
+        }
+        if let Some(h) = &self.handle {
+            let mut code = 0u32;
+            if unsafe { GetExitCodeProcess(h.0, &mut code) }.is_ok()
+                && code != STILL_ACTIVE.0 as u32
+            {
+                self.exit_code = Some(code);
+            }
+        }
+    }
+
+    fn running(&self) -> bool {
+        self.handle.is_some() && self.exit_code.is_none()
+    }
+
+    fn report(&self) -> RunProcess {
+        RunProcess {
+            pid: self.pid,
+            name: self.name.clone(),
+            running: self.running(),
+            exit_code: self.exit_code,
+            ownership: self.ownership,
+        }
+    }
+}
+
+struct Run {
+    id: String,
+    key: usize,
+    label: Option<String>,
+    exe: String,
+    args: Vec<String>,
+    started_ms: u64,
+    /// When the launch began (FILETIME), to tell processes started after it.
+    started_ft: u64,
+    job: Option<Handle>,
+    /// The launched process first.
+    procs: Vec<Proc>,
+    output: Option<Arc<Output>>,
+    warnings: Vec<String>,
+}
+
+impl Run {
+    fn refresh(&mut self) {
+        for p in &mut self.procs {
+            p.refresh();
+        }
+    }
+
+    fn running(&self) -> bool {
+        self.procs.iter().any(Proc::running)
+    }
+
+    fn proc_mut(&mut self, pid: u32) -> Option<&mut Proc> {
+        // A pid can be reused; the newest entry is the live one.
+        self.procs.iter_mut().rev().find(|p| p.pid == pid)
+    }
+
+    fn info(&mut self) -> RunInfo {
+        self.refresh();
+        RunInfo {
+            run_id: self.id.clone(),
+            label: self.label.clone(),
+            exe: self.exe.clone(),
+            args: self.args.clone(),
+            started_ms: self.started_ms,
+            running: self.running(),
+            exit_code: self.procs.first().and_then(|p| p.exit_code),
+            processes: self.procs.iter().map(Proc::report).collect(),
+            output_captured: self.output.is_some(),
+            warnings: self.warnings.clone(),
+        }
+    }
+
+    /// Pids the job holds now (a process can join between two events).
+    fn job_pids(&self) -> Vec<u32> {
+        let Some(job) = &self.job else {
+            return Vec::new();
+        };
+        let mut buf = vec![0usize; 2 + 1024];
+        let ok = unsafe {
+            QueryInformationJobObject(
+                Some(job.0),
+                JobObjectBasicProcessIdList,
+                buf.as_mut_ptr().cast(),
+                (buf.len() * std::mem::size_of::<usize>()) as u32,
+                None,
+            )
+        };
+        if ok.is_err() {
+            return Vec::new();
+        }
+        // JOBOBJECT_BASIC_PROCESS_ID_LIST: two u32 counts, then the ids.
+        let listed = (buf[0] >> 32) as usize;
+        buf[1..1 + listed.min(1024)]
+            .iter()
+            .map(|&p| p as u32)
+            .collect()
+    }
+
+    fn track(&mut self, pid: u32, ownership: Ownership) {
+        if self.procs.iter().any(|p| p.pid == pid && p.running()) {
+            return;
+        }
+        if self.procs.len() >= KEEP_PROCESSES {
+            // Forget the oldest finished descendant, never the launched one.
+            if let Some(i) = self.procs.iter().skip(1).position(|p| !p.running()) {
+                self.procs.remove(i + 1);
+            } else {
+                return;
+            }
+        }
+        self.procs.push(Proc::open(pid, ownership));
+    }
+}
+
+struct Registry {
+    next: usize,
+    runs: Vec<Run>,
+}
+
+static REGISTRY: Mutex<Registry> = Mutex::new(Registry {
+    next: 1,
+    runs: Vec::new(),
+});
+
+fn registry() -> MutexGuard<'static, Registry> {
+    REGISTRY.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+impl Registry {
+    fn get(&mut self, id: &str) -> Result<&mut Run> {
+        self.runs
+            .iter_mut()
+            .find(|r| r.id == id)
+            .with_context(|| {
+                format!(
+                    "Run {id} is unknown to this agent (it was restarted, or the run is older than its last {KEEP_RUNS})"
+                )
+            })
+    }
+
+    fn make_room(&mut self) {
+        while self.runs.len() >= KEEP_RUNS {
+            let finished = self.runs.iter_mut().position(|r| {
+                r.refresh();
+                !r.running()
+            });
+            match finished {
+                Some(i) => {
+                    self.runs.remove(i);
+                }
+                None => {
+                    self.runs.remove(0);
+                }
+            }
+        }
+    }
+}
+
+/// The completion port every job reports to, and the thread reading it.
+fn port() -> Option<HANDLE> {
+    static PORT: OnceLock<Option<Handle>> = OnceLock::new();
+    PORT.get_or_init(|| {
+        let port = unsafe { CreateIoCompletionPort(INVALID_HANDLE_VALUE, None, 0, 1) }.ok()?;
+        let raw = port.0 as usize;
+        std::thread::spawn(move || read_job_events(HANDLE(raw as *mut _)));
+        Some(Handle(port))
+    })
+    .as_ref()
+    .map(|h| h.0)
+}
+
+fn read_job_events(port: HANDLE) {
+    loop {
+        let mut msg = 0u32;
+        let mut key = 0usize;
+        let mut overlapped: *mut OVERLAPPED = std::ptr::null_mut();
+        if unsafe { GetQueuedCompletionStatus(port, &mut msg, &mut key, &mut overlapped, INFINITE) }
+            .is_err()
+            && overlapped.is_null()
+        {
+            continue;
+        }
+        let pid = overlapped as usize as u32;
+        let mut reg = registry();
+        let Some(run) = reg.runs.iter_mut().find(|r| r.key == key) else {
+            continue;
+        };
+        match msg {
+            MSG_NEW_PROCESS => run.track(pid, Ownership::Job),
+            MSG_EXIT_PROCESS | MSG_ABNORMAL_EXIT_PROCESS => {
+                if let Some(p) = run.proc_mut(pid) {
+                    p.refresh();
+                }
+            }
+            MSG_ACTIVE_PROCESS_ZERO => run.refresh(),
+            _ => {}
+        }
+    }
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// Now as a FILETIME (100 ns ticks since 1601).
+fn filetime_now() -> u64 {
+    const UNIX_EPOCH_AS_FILETIME: u64 = 116_444_736_000_000_000;
+    let since_unix = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64 / 100)
+        .unwrap_or(0);
+    UNIX_EPOCH_AS_FILETIME + since_unix
+}
+
+/// When a process started (FILETIME).
+fn process_start(pid: u32) -> Option<u64> {
+    unsafe {
+        let h = Handle(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?);
+        let mut t = [FILETIME::default(); 4];
+        let [c, e, k, u] = &mut t;
+        GetProcessTimes(h.0, c, e, k, u).ok()?;
+        Some(((t[0].dwHighDateTime as u64) << 32) | t[0].dwLowDateTime as u64)
+    }
+}
+
+/// Reads a pipe into a ring until the writer closes it.
+fn drain(pipe: Handle, output: Arc<Output>, stderr: bool) {
+    std::thread::spawn(move || {
+        let pipe = pipe;
+        let mut buf = [0u8; 8192];
+        loop {
+            let mut read = 0u32;
+            let ok = unsafe { ReadFile(pipe.0, Some(&mut buf), Some(&mut read), None) };
+            if ok.is_err() || read == 0 {
+                break;
+            }
+            let ring = if stderr {
+                &output.stderr
+            } else {
+                &output.stdout
+            };
+            ring.lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(&buf[..read as usize]);
+        }
+    });
+}
+
+/// A process just created suspended, to register before it runs.
+pub struct NewProcess<'a> {
+    pub process: HANDLE,
+    pub pid: u32,
+    pub exe: &'a str,
+    pub args: &'a [String],
+    pub label: Option<String>,
+    /// Read ends of the stdout and stderr pipes, when output is captured.
+    pub output: Option<(HANDLE, HANDLE)>,
+    /// When the launch began (FILETIME).
+    pub started_ft: u64,
+}
+
+pub fn launch_time() -> u64 {
+    filetime_now()
+}
+
+/// Puts a suspended process in a new job and remembers it as a run. Takes
+/// ownership of `process` and the output pipes. Returns the run id; a job
+/// that could not be set up is a warning on the run, not an error.
+pub fn register(p: NewProcess) -> String {
+    let mut warnings = Vec::new();
+    let mut reg = registry();
+    reg.make_room();
+    let key = reg.next;
+    reg.next += 1;
+    let id = format!("r{}-{key}", std::process::id());
+
+    let job = unsafe { CreateJobObjectW(None, None) }.ok().map(Handle);
+    match &job {
+        Some(job) => {
+            if let Some(port) = port() {
+                let assoc = JOBOBJECT_ASSOCIATE_COMPLETION_PORT {
+                    CompletionKey: key as *mut _,
+                    CompletionPort: port,
+                };
+                let _ = unsafe {
+                    SetInformationJobObject(
+                        job.0,
+                        JobObjectAssociateCompletionPortInformation,
+                        (&assoc as *const JOBOBJECT_ASSOCIATE_COMPLETION_PORT).cast(),
+                        std::mem::size_of::<JOBOBJECT_ASSOCIATE_COMPLETION_PORT>() as u32,
+                    )
+                };
+            }
+            if let Err(e) = unsafe { AssignProcessToJobObject(job.0, p.process) } {
+                warnings.push(format!(
+                    "Could not put the process in a job ({e}); only the launched process is tracked"
+                ));
+            }
+        }
+        None => {
+            warnings.push("Could not create a job; only the launched process is tracked".into())
+        }
+    }
+
+    let output = p.output.map(|(out, err)| {
+        let output = Arc::new(Output::default());
+        drain(Handle(out), output.clone(), false);
+        drain(Handle(err), output.clone(), true);
+        output
+    });
+    let root = Proc {
+        pid: p.pid,
+        name: crate::process::process_name_for_pid(p.pid),
+        handle: Some(Handle(p.process)),
+        ownership: Ownership::Job,
+        exit_code: None,
+    };
+    reg.runs.push(Run {
+        id: id.clone(),
+        key,
+        label: p.label,
+        exe: p.exe.to_string(),
+        args: p.args.to_vec(),
+        started_ms: now_ms(),
+        started_ft: p.started_ft,
+        job,
+        procs: vec![root],
+        output,
+        warnings,
+    });
+    id
+}
+
+/// Links `pid` (the window a launch waited for) to the run. Returns how it
+/// belongs to the run, or `None` with a warning when it was running before
+/// the launch.
+pub fn adopt(run_id: &str, pid: u32) -> Option<Ownership> {
+    let mut reg = registry();
+    let run = reg.get(run_id).ok()?;
+    let in_job = run.job.as_ref().is_some_and(|job| unsafe {
+        let Ok(h) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
+            return false;
+        };
+        let h = Handle(h);
+        let mut result = BOOL(0);
+        IsProcessInJob(h.0, Some(job.0), &mut result).is_ok() && result.as_bool()
+    });
+    if in_job {
+        run.track(pid, Ownership::Job);
+        return Some(Ownership::Job);
+    }
+    let same_session = crate::process::process_session_id(pid)
+        .is_some_and(|s| s == crate::setup::current_session_id());
+    // FILETIME ticks are 100 ns; allow clock granularity.
+    let started_after = process_start(pid).is_some_and(|t| t + 10_000_000 >= run.started_ft);
+    if same_session && started_after {
+        run.track(pid, Ownership::Inferred);
+        run.warnings.push(format!(
+            "pid {pid} started outside the run's job (a launcher handed it off); it is linked to the run by session and start time, so vink cannot prove it owns it"
+        ));
+        Some(Ownership::Inferred)
+    } else {
+        run.warnings.push(format!(
+            "pid {pid} was already running before this launch; it is not part of the run"
+        ));
+        None
+    }
+}
+
+pub fn info(run_id: &str) -> Result<RunInfo> {
+    Ok(registry().get(run_id)?.info())
+}
+
+/// Every run, or those with `label`, newest last.
+pub fn list(label: Option<&str>) -> Vec<RunInfo> {
+    registry()
+        .runs
+        .iter_mut()
+        .filter(|r| label.is_none_or(|l| r.label.as_deref() == Some(l)))
+        .map(Run::info)
+        .collect()
+}
+
+/// Ids of the running runs with `label`.
+pub fn running_with_label(label: &str) -> Vec<String> {
+    registry()
+        .runs
+        .iter_mut()
+        .filter(|r| r.label.as_deref() == Some(label))
+        .filter_map(|r| {
+            r.refresh();
+            r.running().then(|| r.id.clone())
+        })
+        .collect()
+}
+
+pub fn output(run_id: &str, tail_lines: usize) -> Result<RunOutput> {
+    let mut reg = registry();
+    let run = reg.get(run_id)?;
+    let Some(out) = run.output.clone() else {
+        bail!(
+            "Run {run_id} was launched without capture_output, so its stdout and stderr were not kept"
+        );
+    };
+    drop(reg);
+    let stdout = out.stdout.lock().unwrap_or_else(|e| e.into_inner());
+    let stderr = out.stderr.lock().unwrap_or_else(|e| e.into_inner());
+    Ok(RunOutput {
+        run_id: run_id.to_string(),
+        stdout: stdout.tail(tail_lines),
+        stderr: stderr.tail(tail_lines),
+        truncated: stdout.dropped || stderr.dropped,
+    })
+}
+
+/// Exit code of `pid` when a run launched it: known even after the process
+/// is gone. `None` when no run knows the pid.
+pub fn exit_code_of(pid: u32) -> Option<Option<u32>> {
+    let mut reg = registry();
+    let p = reg.runs.iter_mut().rev().find_map(|r| r.proc_mut(pid))?;
+    p.refresh();
+    Some(p.exit_code)
+}
+
+/// Live pids of the run: its job's processes and the inferred ones.
+fn live_pids(run: &mut Run) -> Vec<u32> {
+    for pid in run.job_pids() {
+        run.track(pid, Ownership::Job);
+    }
+    run.refresh();
+    run.procs
+        .iter()
+        .filter(|p| p.running())
+        .map(|p| p.pid)
+        .collect()
+}
+
+fn close_windows_of(pids: &[u32]) -> usize {
+    struct Ctx<'a> {
+        pids: &'a [u32],
+        posted: usize,
+    }
+    unsafe extern "system" fn each(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let ctx = unsafe { &mut *(lparam.0 as *mut Ctx) };
+        let mut pid = 0u32;
+        unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+        if ctx.pids.contains(&pid)
+            && unsafe { IsWindowVisible(hwnd) }.as_bool()
+            && unsafe { PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)) }.is_ok()
+        {
+            ctx.posted += 1;
+        }
+        BOOL(1)
+    }
+    let mut ctx = Ctx { pids, posted: 0 };
+    unsafe {
+        let _ = EnumWindows(Some(each), LPARAM(&mut ctx as *mut Ctx as isize));
+    }
+    ctx.posted
+}
+
+/// Stops a run: with `grace`, asks its windows to close and waits up to
+/// that long, then terminates whatever is left (the job and the inferred
+/// processes). Never touches a process outside the run.
+pub fn stop(run_id: &str, grace: Duration) -> Result<StopResult> {
+    let before = {
+        let mut reg = registry();
+        live_pids(reg.get(run_id)?)
+    };
+    let mut result = StopResult {
+        run_id: run_id.to_string(),
+        ..Default::default()
+    };
+    if before.is_empty() {
+        return Ok(result);
+    }
+    if !grace.is_zero() && close_windows_of(&before) > 0 {
+        let deadline = Instant::now() + grace;
+        while Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(100));
+            let mut reg = registry();
+            if live_pids(reg.get(run_id)?).is_empty() {
+                break;
+            }
+        }
+    }
+    let mut reg = registry();
+    let run = reg.get(run_id)?;
+    let left = live_pids(run);
+    result.closed = before
+        .iter()
+        .copied()
+        .filter(|p| !left.contains(p))
+        .collect();
+    if left.is_empty() {
+        return Ok(result);
+    }
+    if let Some(job) = &run.job {
+        let _ = unsafe { TerminateJobObject(job.0, TERMINATED_EXIT_CODE) };
+    }
+    for p in run.procs.iter().filter(|p| left.contains(&p.pid)) {
+        if p.ownership == Ownership::Inferred
+            && let Some(h) = &p.handle
+        {
+            let _ = unsafe { TerminateProcess(h.0, TERMINATED_EXIT_CODE) };
+        }
+    }
+    // Termination is asynchronous; give the processes a moment to go.
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let mut still = left.clone();
+    while !still.is_empty() && Instant::now() < deadline {
+        drop(reg);
+        std::thread::sleep(Duration::from_millis(50));
+        reg = registry();
+        still = live_pids(reg.get(run_id)?);
+    }
+    result.terminated = left
+        .iter()
+        .copied()
+        .filter(|p| !still.contains(p))
+        .collect();
+    if !still.is_empty() {
+        result.warnings.push(format!(
+            "Processes {still:?} did not exit after being terminated"
+        ));
+    }
+    Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rings_keep_the_newest_bytes_and_whole_lines() {
+        let mut r = Ring::default();
+        r.push(b"one\ntwo\nthree\n");
+        assert_eq!(r.tail(2), ["two", "three"]);
+        assert_eq!(r.tail(10), ["one", "two", "three"]);
+        assert!(!r.dropped);
+        r.push(&vec![b'x'; OUTPUT_CAP]);
+        assert_eq!(r.bytes.len(), OUTPUT_CAP);
+        assert!(r.dropped);
+    }
+
+    #[test]
+    fn unknown_runs_are_an_error() {
+        assert!(info("r0-0").is_err());
+        assert!(stop("r0-0", Duration::ZERO).is_err());
+        assert!(output("r0-0", 10).is_err());
+        assert_eq!(exit_code_of(u32::MAX - 1), None);
+    }
+}

@@ -430,6 +430,8 @@ impl Runner<'_> {
                         timeout_ms: *timeout_ms,
                         run_as_invoker: false,
                         hide_rdp: false,
+                        capture_output: false,
+                        label: None,
                     },
                 )?;
             }
@@ -616,6 +618,7 @@ impl Runner<'_> {
                     AgentRequest::Kill {
                         pid: None,
                         process_name: Some(process.clone()),
+                        run_id: None,
                     },
                 )?;
             }

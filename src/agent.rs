@@ -17,7 +17,7 @@ use crate::input::{
     send_unicode_text,
 };
 use crate::process::{
-    exec_command, find_window, focus_window, kill_process, launch_app, list_windows,
+    LaunchSpec, exec_command, find_window, focus_window, kill_process, launch_app, list_windows,
     query_process_status, wait_for_window, window_client_screen_rect,
 };
 use crate::protocol::{
@@ -353,6 +353,8 @@ fn handle_request(req: AgentRequest, config: &AgentConfig) -> AgentResponse {
             timeout_ms,
             run_as_invoker,
             hide_rdp,
+            capture_output,
+            label,
         } => {
             // Held until the process exists, so the checked file is the one launched.
             let guard = if config.restrict_launch {
@@ -368,15 +370,17 @@ fn handle_request(req: AgentRequest, config: &AgentConfig) -> AgentResponse {
                 None
             };
             let exe = guard.as_ref().map_or(exe.as_str(), |g| g.path.as_str());
-            match launch_app(
+            match launch_app(LaunchSpec {
                 exe,
-                &args,
-                working_dir.as_deref(),
-                wait_process.as_deref(),
+                args: &args,
+                working_dir: working_dir.as_deref(),
+                wait_process: wait_process.as_deref(),
                 timeout_ms,
                 run_as_invoker,
                 hide_rdp,
-            ) {
+                capture_output,
+                label,
+            }) {
                 Ok(res) => AgentResponse::ok(res),
                 Err(e) => AgentResponse::err(format!("{e:#}")),
             }
@@ -656,9 +660,49 @@ fn handle_request(req: AgentRequest, config: &AgentConfig) -> AgentResponse {
                 Err(e) => AgentResponse::err(format!("{e:#}")),
             }
         }
-        AgentRequest::Kill { pid, process_name } => {
-            match kill_process(pid, process_name.as_deref()) {
-                Ok(killed) => AgentResponse::ok(serde_json::json!({ "killed_pids": killed })),
+        AgentRequest::Kill {
+            run_id: Some(run_id),
+            ..
+        } => match crate::runs::stop(&run_id, Duration::ZERO) {
+            Ok(res) => AgentResponse::ok(res),
+            Err(e) => AgentResponse::err(format!("{e:#}")),
+        },
+        AgentRequest::Kill {
+            pid, process_name, ..
+        } => match kill_process(pid, process_name.as_deref()) {
+            Ok(killed) => AgentResponse::ok(serde_json::json!({ "killed_pids": killed })),
+            Err(e) => AgentResponse::err(format!("{e:#}")),
+        },
+        AgentRequest::Stop {
+            run_id,
+            label,
+            grace_ms,
+        } => {
+            let grace = Duration::from_millis(grace_ms);
+            let ids = match (run_id, label) {
+                (Some(id), _) => vec![id],
+                (None, Some(label)) => crate::runs::running_with_label(&label),
+                (None, None) => return AgentResponse::err("stop needs a run_id or a label"),
+            };
+            let results: Result<Vec<_>> =
+                ids.iter().map(|id| crate::runs::stop(id, grace)).collect();
+            match results {
+                Ok(stopped) => AgentResponse::ok(serde_json::json!({ "stopped": stopped })),
+                Err(e) => AgentResponse::err(format!("{e:#}")),
+            }
+        }
+        AgentRequest::Runs { run_id, label } => match run_id {
+            Some(id) => match crate::runs::info(&id) {
+                Ok(info) => AgentResponse::ok(info),
+                Err(e) => AgentResponse::err(format!("{e:#}")),
+            },
+            None => AgentResponse::ok(serde_json::json!({
+                "runs": crate::runs::list(label.as_deref())
+            })),
+        },
+        AgentRequest::RunOutput { run_id, tail_lines } => {
+            match crate::runs::output(&run_id, tail_lines) {
+                Ok(out) => AgentResponse::ok(out),
                 Err(e) => AgentResponse::err(format!("{e:#}")),
             }
         }

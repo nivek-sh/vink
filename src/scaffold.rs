@@ -149,6 +149,8 @@ fn detect_target_process(port: u16, exe: &Path, timeout: Duration) -> Result<Str
             timeout_ms: 0,
             run_as_invoker: false,
             hide_rdp: false,
+            capture_output: false,
+            label: None,
         },
     )?;
     if let AgentResponse::Error { message, .. } = launch {
@@ -223,6 +225,7 @@ pub fn new_profile(port: u16, opts: &NewProfileOptions) -> Result<serde_json::Va
                 &AgentRequest::Kill {
                     pid: None,
                     process_name: Some(name.clone()),
+                    run_id: None,
                 },
             );
         }

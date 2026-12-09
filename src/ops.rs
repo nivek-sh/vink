@@ -230,7 +230,7 @@ pub fn run_profile(default_port: u16, spec: &str, opts: &RunOptions) -> Result<s
     };
 
     let stopped = if opts.restart {
-        let s = stop_profile_processes(port, &prof);
+        let s = stop_profile_runs(port, &prof, Duration::ZERO);
         std::thread::sleep(Duration::from_millis(500));
         Some(s)
     } else {
@@ -253,6 +253,8 @@ pub fn run_profile(default_port: u16, spec: &str, opts: &RunOptions) -> Result<s
             timeout_ms: prof.app.wait_timeout_ms,
             run_as_invoker: prof.app.run_as_invoker,
             hide_rdp: !opts.no_hide_rdp && prof.app.hide_rdp,
+            capture_output: false,
+            label: Some(prof.app.name.clone()),
         },
     )? {
         AgentResponse::Ok { data } => data,
@@ -270,13 +272,49 @@ pub fn run_profile(default_port: u16, spec: &str, opts: &RunOptions) -> Result<s
 }
 
 /// Stop every process a profile lists.
-pub fn stop_profile(default_port: u16, spec: &str) -> Result<serde_json::Value> {
+pub fn stop_profile(default_port: u16, spec: &str, grace: Duration) -> Result<serde_json::Value> {
     let (_, prof) = load_profile(spec)?;
     let port = prof.effective_port(default_port);
-    Ok(serde_json::json!({
-        "profile": prof.app.name,
-        "results": stop_profile_processes(port, &prof),
-    }))
+    let mut out = stop_profile_runs(port, &prof, grace);
+    out["profile"] = prof.app.name.clone().into();
+    Ok(out)
+}
+
+/// Stops the runs a profile launched (labelled with its name). Only when the
+/// agent knows no such run, for example after it restarted, falls back to
+/// killing the profile's processes by name.
+pub fn stop_profile_runs(port: u16, prof: &Profile, grace: Duration) -> serde_json::Value {
+    let label = prof.app.name.clone();
+    let known = send_request(
+        port,
+        &AgentRequest::Runs {
+            run_id: None,
+            label: Some(label.clone()),
+        },
+    );
+    let known = matches!(
+        known,
+        Ok(AgentResponse::Ok { ref data })
+            if data["runs"].as_array().is_some_and(|runs| !runs.is_empty())
+    );
+    if known {
+        return match send_request(
+            port,
+            &AgentRequest::Stop {
+                run_id: None,
+                label: Some(label),
+                grace_ms: grace.as_millis() as u64,
+            },
+        ) {
+            Ok(AgentResponse::Ok { data }) => serde_json::json!({ "runs": data["stopped"] }),
+            Ok(AgentResponse::Error { message, .. }) => serde_json::json!({ "error": message }),
+            Err(e) => serde_json::json!({ "error": format!("{e:#}") }),
+        };
+    }
+    serde_json::json!({
+        "results": stop_profile_processes(port, prof),
+        "note": "No run launched from this profile is known to the agent, so its processes were stopped by name. Processes with those names outside vink were stopped too.",
+    })
 }
 
 /// Trailing lines of a profile's log files.
@@ -403,6 +441,7 @@ pub fn stop_profile_processes(port: u16, prof: &Profile) -> Vec<serde_json::Valu
             &AgentRequest::Kill {
                 pid: None,
                 process_name: Some(proc_name.clone()),
+                run_id: None,
             },
         );
         match res {

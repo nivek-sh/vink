@@ -60,6 +60,8 @@ pub fn is_recordable(req: &AgentRequest) -> bool {
             | AgentRequest::Windows { .. }
             | AgentRequest::ProcessStatus { .. }
             | AgentRequest::Screenshot { .. }
+            | AgentRequest::Runs { .. }
+            | AgentRequest::RunOutput { .. }
             | AgentRequest::UiTree { .. }
             | AgentRequest::Shutdown
     )
@@ -357,7 +359,8 @@ mod tests {
         }));
         assert!(is_recordable(&AgentRequest::Kill {
             pid: Some(1),
-            process_name: None
+            process_name: None,
+            run_id: None
         }));
         assert!(is_recordable(&AgentRequest::TypeText {
             text: "x".into(),

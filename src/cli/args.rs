@@ -145,11 +145,20 @@ pub enum Commands {
         no_hide_rdp: bool,
     },
 
-    /// Stop all processes defined by a profile inside the Child Session without closing the session
+    /// Stop a run, or the runs a profile launched, inside the Child Session without closing the session.
+    /// Windows get WM_CLOSE first; whatever is still running after the grace period is terminated.
+    /// Only processes that belong to the run are touched
+    #[command(group(clap::ArgGroup::new("stop_what").required(true).args(["profile", "run"])))]
     Stop {
         /// Profile name (e.g. fl27) or path to a .toml profile
         #[arg(short = 'P', long)]
-        profile: String,
+        profile: Option<String>,
+        /// Run id returned by launch (e.g. r1234-1)
+        #[arg(long = "run", value_name = "RUN_ID")]
+        run: Option<String>,
+        /// Milliseconds to wait after asking windows to close before terminating
+        #[arg(long, default_value_t = 3000)]
+        grace_ms: u64,
     },
 
     /// Run a profile's `[[deploy]]` steps in order: copy changed files (`from`/`to`) and run host commands (`run`)
@@ -165,12 +174,16 @@ pub enum Commands {
         dry_run: bool,
     },
 
-    /// Tail log files configured in a profile's `[logs]` section
+    /// Tail log files configured in a profile's `[logs]` section, or the stdout/stderr of a run launched with --capture-output
+    #[command(group(clap::ArgGroup::new("logs_of").required(true).args(["profile", "run"])))]
     Logs {
         /// Profile name (e.g. fl27) or path to a .toml profile
         #[arg(short = 'P', long)]
-        profile: String,
-        /// Number of trailing lines to read per log file
+        profile: Option<String>,
+        /// Run id returned by launch (e.g. r1234-1)
+        #[arg(long = "run", value_name = "RUN_ID")]
+        run: Option<String>,
+        /// Number of trailing lines to read per log file or stream
         #[arg(long, default_value_t = 80)]
         tail: usize,
         /// Filter to log files whose path contains this substring
@@ -430,6 +443,22 @@ pub enum Commands {
         /// No longer needed: the shim is off unless you pass --hide-rdp
         #[arg(long, hide = true, conflicts_with = "hide_rdp")]
         no_hide_rdp: bool,
+        /// Keep the process's stdout and stderr (read them with `vink logs --run`). The process gets no console window
+        #[arg(long)]
+        capture_output: bool,
+        /// Label for the run, used to find or stop it later (`vink runs --label`)
+        #[arg(long)]
+        label: Option<String>,
+    },
+
+    /// List the runs the agent launched, or show one: state, exit code and process tree
+    Runs {
+        /// Show only this run
+        #[arg(long = "run", value_name = "RUN_ID")]
+        run: Option<String>,
+        /// Show only runs with this label
+        #[arg(long)]
+        label: Option<String>,
     },
 
     /// Execute a shell command inside the Child Session (hidden, no console window) and return stdout/stderr/exit_code
@@ -470,6 +499,9 @@ pub enum Commands {
         pid: Option<u32>,
         #[arg(long)]
         process: Option<String>,
+        /// Status of a run: state, real exit code and process tree
+        #[arg(long = "run", value_name = "RUN_ID", conflicts_with_all = ["profile", "pid", "process"])]
+        run: Option<String>,
     },
 
     /// Focus a window inside the Child Session
@@ -657,12 +689,15 @@ pub enum Commands {
         frame: Option<String>,
     },
 
-    /// Terminate a process inside the Child Session
+    /// Terminate a process, or every process of a run, inside the Child Session
     Kill {
         #[arg(long)]
         pid: Option<u32>,
         #[arg(long)]
         process: Option<String>,
+        /// Terminate every process of this run (and nothing else)
+        #[arg(long = "run", value_name = "RUN_ID", conflicts_with_all = ["pid", "process"])]
+        run: Option<String>,
     },
 
     /// Gracefully stop vink-agent, close vink host, and log off the Child Session (frees RAM/VRAM/locks)
@@ -753,4 +788,28 @@ pub enum RecordCommand {
     Stop,
     /// Show whether a recording is active
     Status,
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::{CommandFactory, Parser};
+
+    use super::Cli;
+
+    #[test]
+    fn the_cli_definition_is_consistent() {
+        Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn stop_and_logs_take_a_profile_or_a_run_but_not_both() {
+        let parse = |args: &[&str]| Cli::try_parse_from(args).is_ok();
+        assert!(parse(&["vink", "stop", "-P", "fl27"]));
+        assert!(parse(&["vink", "stop", "--run", "r1-1"]));
+        assert!(!parse(&["vink", "stop"]));
+        assert!(!parse(&["vink", "stop", "-P", "fl27", "--run", "r1-1"]));
+        assert!(parse(&["vink", "logs", "--run", "r1-1", "--tail", "5"]));
+        assert!(!parse(&["vink", "logs"]));
+        assert!(!parse(&["vink", "kill", "--run", "r1-1", "--pid", "3"]));
+    }
 }

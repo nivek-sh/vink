@@ -21,6 +21,7 @@ mod profile;
 mod protocol;
 mod provenance;
 mod recorder;
+mod runs;
 mod scaffold;
 mod scenario;
 mod setup;
