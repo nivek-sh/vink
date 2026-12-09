@@ -147,3 +147,28 @@ Hallazgos:
 - WGC no dibuja el borde amarillo de captura (`IsBorderRequired = false`), y su recorte del área cliente coincide con el de PrintWindow.
 - La primera captura de cada ventana cuesta ~200–290 ms: dispositivo, sesión y primer frame. Las siguientes, 10–20 ms. Las sesiones sin uso se cierran a los 60 s.
 - `vink_type` con `observe` sigue en ~540 ms por la espera fija. Eso es trabajo de E3.1 (`wait_visual`).
+
+## E2.4 completo y E2.5 (2026-12-09)
+
+Medido directamente contra el pipe del agente estándar de desarrollo (sin arrancar el CLI en cada petición), 20–30 peticiones por fila. Por eso el PNG del escritorio da aquí 17 ms y no los 51 ms de la tabla anterior, que se midió con el arnés de `bench/`, que sí arranca el CLI en cada petición.
+
+| Medida (p50 / p95 ms) | Resultado |
+|---|---|
+| Escritorio con fondo de pantalla, PNG, 1024 px | 18 / 28 (452 KB) |
+| Escritorio con fondo de pantalla, JPEG 85, 1024 px | **12 / 21 (74 KB)** |
+| Escritorio con fondo de pantalla, JPEG 70, 1024 px | 11 / 15 (52 KB) |
+| Escritorio, `since_frame` sin cambios | **0,2 / 0,3** (sin imagen) |
+| Notepad, `since_frame` sin cambios | **2,2 / 4,6** (sin imagen) |
+| MCP `vink_screenshot` con `diff`, sin cambios | 3 (antes 24) |
+
+- **`since_frame`:** cada captura lleva un `frame_id` y el contador de frames de WGC. Si el objetivo no presentó ningún frame nuevo, el agente responde `unchanged` sin copiar, reescalar ni codificar. `diff` y `observe` del servidor MCP lo usan: un `diff` sin cambios ya no captura nada.
+- **JPEG vía WIC:** la imagen del escritorio pesa 6 veces menos. En las ventanas de interfaz plana el PNG ya es pequeño (Notepad: 15 KB) y JPEG no aporta. Windows no trae codificador WebP, solo decodificador, así que WebP queda fuera.
+- **Regiones redibujadas (`DirtyRegions`, Windows 11 24H2+):** con `since_frame`, la respuesta trae `changed_region` según el compositor. En Notepad es grueso: una letra marca toda el área de texto, porque la app redibuja su swap chain entera. Por eso el diff de píxeles sigue decidiendo qué región se devuelve.
+- **`blank`** sustituye a `non_black_ratio` como señal: cierto solo si todos los píxeles son del mismo color casi negro, que es lo que devuelve una captura fallida. Una escena oscura con algo de detalle ya no cuenta como fallo. `non_black_ratio` se mantiene en la respuesta para los scripts que lo leen.
+- **E2.5, comprobado en vivo:**
+  - Con `frame_id`, un clic sobre la imagen a 640 px cae en el píxel de pantalla esperado. Las esquinas (0,0) y (639,383) llegan a las esquinas del área cliente.
+  - Mover la ventana devuelve `stale_frame` con la geometría vieja y la nueva.
+  - Otra ventana encima del punto devuelve `stale_frame` con su título y proceso.
+  - Un id desconocido también devuelve `stale_frame`.
+  - Un punto fuera de la imagen da error.
+  - `vink key --frame` enfoca la ventana del frame antes de enviar.
