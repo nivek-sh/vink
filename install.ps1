@@ -106,7 +106,14 @@ function Test-Administrator {
 }
 
 function Get-AutostartTargets {
-    # The autostart launchers embed the path of the vink.exe that registered them.
+    # Standard autostart (0.1.0-alpha.10+): a Run entry starting the vinkw.exe
+    # next to the vink.exe that registered it.
+    $runKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
+    $run = (Get-ItemProperty -LiteralPath $runKey -Name 'vink-child-agent' -ErrorAction SilentlyContinue).'vink-child-agent'
+    if ($run -and $run -match '^"([^"]+)"') {
+        [pscustomobject]@{ Launcher = "$runKey\vink-child-agent"; Exe = (Join-Path (Split-Path -Parent $Matches[1]) 'vink.exe') }
+    }
+    # Older launchers embed the path of the vink.exe that registered them.
     $launchers = @(
         (Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs\Startup\vink-child-agent.vbs'),
         (Join-Path $env:LOCALAPPDATA 'vink\vink-child-agent.vbs')

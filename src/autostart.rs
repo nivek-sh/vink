@@ -29,7 +29,122 @@ pub fn system_tool(name: &str) -> PathBuf {
     PathBuf::from(root).join("System32").join(name)
 }
 
-fn startup_vbs_path() -> Result<PathBuf> {
+/// Per-user Run key: Explorer starts its entries at every logon of this
+/// account, including the Child Session.
+const RUN_SUBKEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+const RUN_VALUE: &str = "vink-child-agent";
+
+/// Command line registered under the Run key: the windowless launcher next
+/// to this vink.exe, so no console window opens and no script host is needed.
+fn run_command(vinkw: &Path, port: u16) -> String {
+    format!(
+        "\"{}\" agent --supervise --only-child-session --port {port}",
+        vinkw.display()
+    )
+}
+
+/// The vink.exe a Run command starts (vinkw.exe starts the vink.exe next to it).
+pub fn run_command_target(cmd: &str) -> Option<PathBuf> {
+    let rest = cmd.trim().strip_prefix('"')?;
+    let end = rest.find('"')?;
+    Some(PathBuf::from(&rest[..end]).with_file_name("vink.exe"))
+}
+
+fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(Some(0)).collect()
+}
+
+fn read_user_string(subkey: &str, value: &str) -> Option<String> {
+    use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_SZ, RegGetValueW};
+    use windows::core::PCWSTR;
+    let (k, v) = (wide(subkey), wide(value));
+    let mut size = 0u32;
+    unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            PCWSTR(k.as_ptr()),
+            PCWSTR(v.as_ptr()),
+            RRF_RT_REG_SZ,
+            None,
+            None,
+            Some(&mut size),
+        )
+        .ok()
+        .ok()?;
+        let mut buf = vec![0u16; (size as usize).div_ceil(2)];
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            PCWSTR(k.as_ptr()),
+            PCWSTR(v.as_ptr()),
+            RRF_RT_REG_SZ,
+            None,
+            Some(buf.as_mut_ptr().cast()),
+            Some(&mut size),
+        )
+        .ok()
+        .ok()?;
+        let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        Some(String::from_utf16_lossy(&buf[..len]))
+    }
+}
+
+fn write_user_string(subkey: &str, value: &str, data: &str) -> Result<()> {
+    use windows::Win32::System::Registry::{HKEY_CURRENT_USER, REG_SZ, RegSetKeyValueW};
+    use windows::core::PCWSTR;
+    let (k, v, d) = (wide(subkey), wide(value), wide(data));
+    unsafe {
+        RegSetKeyValueW(
+            HKEY_CURRENT_USER,
+            PCWSTR(k.as_ptr()),
+            PCWSTR(v.as_ptr()),
+            REG_SZ.0,
+            Some(d.as_ptr().cast()),
+            (d.len() * 2) as u32,
+        )
+        .ok()
+        .with_context(|| format!(r"Writing HKCU\{subkey}\{value}"))
+    }
+}
+
+/// Deletes a value; true when it existed.
+fn delete_user_value(subkey: &str, value: &str) -> bool {
+    use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RegDeleteKeyValueW};
+    use windows::core::PCWSTR;
+    let (k, v) = (wide(subkey), wide(value));
+    unsafe { RegDeleteKeyValueW(HKEY_CURRENT_USER, PCWSTR(k.as_ptr()), PCWSTR(v.as_ptr())) }.is_ok()
+}
+
+/// The standard autostart command, when it is installed.
+pub fn startup_run_command() -> Option<String> {
+    read_user_string(RUN_SUBKEY, RUN_VALUE)
+}
+
+fn install_standard_autostart(port: u16) -> Result<String> {
+    let vinkw = std::env::current_exe()
+        .context("Could not locate vink.exe")?
+        .with_file_name("vinkw.exe");
+    if !vinkw.is_file() {
+        bail!(
+            "{} is missing; reinstall vink so the windowless launcher sits next to vink.exe.",
+            vinkw.display()
+        );
+    }
+    let cmd = run_command(&vinkw, port);
+    write_user_string(RUN_SUBKEY, RUN_VALUE, &cmd)?;
+    remove_startup_vbs();
+    Ok(cmd)
+}
+
+/// Startup-folder VBScript launcher used up to 0.1.0-alpha.9. Windows is
+/// turning VBScript off, so it is replaced by the Run key.
+fn remove_startup_vbs() -> bool {
+    startup_vbs_path()
+        .ok()
+        .filter(|p| p.exists())
+        .is_some_and(|p| fs::remove_file(p).is_ok())
+}
+
+pub fn startup_vbs_path() -> Result<PathBuf> {
     let appdata = std::env::var("APPDATA")
         .map_err(|_| anyhow::anyhow!("APPDATA environment variable not set"))?;
     Ok(PathBuf::from(appdata)
@@ -67,19 +182,6 @@ fn current_windows_user_id() -> String {
     } else {
         user
     }
-}
-
-fn write_hidden_launcher_vbs(path: &Path, port: u16) -> Result<()> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let exe = std::env::current_exe()?;
-    let exe_str = exe.to_string_lossy().replace('"', "\"\"");
-    let vbs = format!(
-        "Set sh = CreateObject(\"WScript.Shell\")\r\nsh.Run \"\"\"{exe_str}\"\" agent --supervise --only-child-session --port {port}\", 0, False\r\n"
-    );
-    fs::write(path, vbs)?;
-    Ok(())
 }
 
 fn xml_escape(s: &str) -> String {
@@ -291,11 +393,9 @@ fn install_elevated_task(port: u16, opts: &AutostartOptions) -> Result<()> {
         );
     }
 
-    if let Ok(non_elev_vbs) = startup_vbs_path()
-        && non_elev_vbs.exists()
-    {
-        let _ = fs::remove_file(non_elev_vbs);
-    }
+    // The elevated task replaces the standard autostart.
+    delete_user_value(RUN_SUBKEY, RUN_VALUE);
+    remove_startup_vbs();
     remove_legacy_launcher();
     Ok(())
 }
@@ -466,7 +566,6 @@ pub struct AutostartOptions {
 }
 
 pub fn handle_autostart(action: AutostartAction, opts: AutostartOptions, port: u16) -> Result<()> {
-    let vbs_path = startup_vbs_path()?;
     let elevated_only = !opts.allow_apps.is_empty()
         || !opts.allow_profiles.is_empty()
         || opts.allow_exec
@@ -486,19 +585,21 @@ pub fn handle_autostart(action: AutostartAction, opts: AutostartOptions, port: u
                     elevated_install_dir().display()
                 );
             } else {
-                write_hidden_launcher_vbs(&vbs_path, port)?;
+                let cmd = install_standard_autostart(port)?;
                 remove_legacy_launcher();
                 println!(
-                    "Installed standard (non-elevated) Child Session autostart launcher:\n  {}\n(Tip: for UAC/Admin apps like FL 2027, run `vink autostart install --elevated` once as Administrator.)",
-                    vbs_path.display()
+                    "Installed standard (non-elevated) Child Session autostart:\n  HKCU\\{RUN_SUBKEY}\\{RUN_VALUE} = {cmd}\n(Tip: for UAC/Admin apps like FL 2027, run `vink autostart install --elevated` once as Administrator.)"
                 );
             }
         }
         AutostartAction::Remove => {
             let mut removed = false;
-            if vbs_path.exists() {
-                fs::remove_file(&vbs_path)?;
-                println!("Removed Startup launcher: {}", vbs_path.display());
+            if delete_user_value(RUN_SUBKEY, RUN_VALUE) {
+                println!("Removed standard autostart: HKCU\\{RUN_SUBKEY}\\{RUN_VALUE}");
+                removed = true;
+            }
+            if remove_startup_vbs() {
+                println!("Removed the old Startup-folder launcher (vink-child-agent.vbs)");
                 removed = true;
             }
             if is_elevated_task_installed() {
@@ -541,8 +642,8 @@ pub fn handle_autostart(action: AutostartAction, opts: AutostartOptions, port: u
                     "elevated_admin_clients_only": task_installed && elevated_task_has_arg("--admin-clients-only"),
                     "elevated_allowed_apps": crate::policy::load_allowlist().apps,
                     "elevated_reinstall_command": task_installed.then(|| current_elevated_settings().map(|s| s.command())).flatten(),
-                    "startup_vbs_installed": vbs_path.exists(),
-                    "startup_vbs_path": vbs_path.display().to_string(),
+                    "startup_run_command": startup_run_command(),
+                    "startup_vbs_installed": startup_vbs_path().is_ok_and(|p| p.exists()),
             }))?;
         }
     }
@@ -552,6 +653,38 @@ pub fn handle_autostart(action: AutostartAction, opts: AutostartOptions, port: u
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn run_command_points_at_the_launcher_next_to_vink() {
+        let cmd = run_command(Path::new(r"C:\Users\a b\vink\vinkw.exe"), 47291);
+        assert_eq!(
+            cmd,
+            r#""C:\Users\a b\vink\vinkw.exe" agent --supervise --only-child-session --port 47291"#
+        );
+        assert_eq!(
+            run_command_target(&cmd),
+            Some(PathBuf::from(r"C:\Users\a b\vink\vink.exe"))
+        );
+        assert_eq!(run_command_target("vinkw.exe agent"), None);
+    }
+
+    #[test]
+    fn user_registry_values_round_trip() {
+        let key = format!(r"Software\vink-test-{}", std::process::id());
+        assert_eq!(read_user_string(&key, "v"), None);
+        write_user_string(&key, "v", "hello wörld").unwrap();
+        assert_eq!(read_user_string(&key, "v").as_deref(), Some("hello wörld"));
+        assert!(delete_user_value(&key, "v"));
+        assert!(!delete_user_value(&key, "v"));
+        assert_eq!(read_user_string(&key, "v"), None);
+        let k = wide(&key);
+        unsafe {
+            let _ = windows::Win32::System::Registry::RegDeleteKeyW(
+                windows::Win32::System::Registry::HKEY_CURRENT_USER,
+                windows::core::PCWSTR(k.as_ptr()),
+            );
+        }
+    }
 
     #[test]
     fn task_runs_the_protected_launcher_directly() {
