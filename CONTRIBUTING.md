@@ -51,4 +51,10 @@ The [Python](sdk/python) and [TypeScript](sdk/typescript) SDKs talk to `vink mcp
 
 ## License of contributions
 
-By contributing you agree that your contribution is provided under the same terms as the project.
+vink is under the AGPL-3.0-or-later; the SDKs, profiles and examples are under MIT. By opening a pull request you agree that:
+
+1. your contribution is under the same license as the files it changes;
+2. you have the right to contribute it (it is your own work, or you have permission);
+3. you grant the maintainer a perpetual, worldwide, non-exclusive, royalty-free license to use, modify and distribute your contribution under other license terms as well, including commercial licenses.
+
+Point 3 lets the project offer commercial licenses to companies that cannot use AGPL code, which pays for its development. Your contribution always stays available under the open-source license.

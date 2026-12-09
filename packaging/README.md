@@ -20,5 +20,4 @@ and writes:
 
 Run the script after each release. `vink update` refuses to replace a Scoop or
 winget installation and prints the package manager's update command instead.
-Set `-License` once the project has a license; the default, `Proprietary`,
-matches a repository without one.
+The manifests declare the AGPL-3.0-or-later license (`-License` overrides it).

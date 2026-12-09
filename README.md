@@ -234,3 +234,11 @@ cargo build --workspace --release --locked
 ```
 
 Cargo builds `target\release\vink.exe` and `target\release\vink_shim.dll`. `vink update` does not update a build inside `target\`; pull and rebuild instead. GitHub Actions builds and publishes the Windows x64 ZIP, its `SHA256SUMS.txt`, and `install.ps1` when you push a tag that matches the Cargo version, such as `v0.1.0-alpha.2`.
+
+## License
+
+vink is free software under the [GNU Affero General Public License v3.0 or later](LICENSE). You can use it for any purpose, including testing commercial games and apps, without sharing your own code: the license covers vink, not the apps you test with it. If you distribute a modified vink, or offer one to others over a network (for example as a hosted service), you must publish your changes under the same license.
+
+The [Python](sdk/python) and [TypeScript](sdk/typescript) SDKs, the [profiles](profiles) and the [examples](examples) are under the [MIT License](sdk/python/LICENSE), so you can use them in code under any license.
+
+If you want to ship vink, or a modified vink, inside a closed-source product, ask for a commercial license by opening an issue.

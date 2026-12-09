@@ -30,6 +30,7 @@ vink stays a free local tool. Paid services would only make sense for work that 
 - **Hosted Windows GPU runners** for CI, running the same scenarios and profiles as a developer's PC.
 - **Team features**: shared baselines for screenshot tests, a history of runs with their frames and logs.
 - **Support** for studios and QA teams that depend on vink.
+- **Commercial licenses** for companies that want to ship vink inside a closed-source product (see [License](../README.md#license)).
 
 Nothing here will be built before there is evidence people want it. Evidence we will look for:
 
