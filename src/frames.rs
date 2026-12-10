@@ -9,7 +9,6 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use anyhow::{Context, Result};
 use serde_json::Value;
 
-use crate::agent::send_request;
 use crate::imagediff::{self, Image};
 use crate::ops::ResolvedTarget;
 use crate::protocol::{AgentRequest, AgentResponse, CaptureMethod, ImageFormat};
@@ -201,22 +200,26 @@ pub fn default_frame_path(format: ImageFormat) -> String {
         .into_owned()
 }
 
-/// Writes the image of an inline screenshot response to `out_path`, drops
-/// the base64 from `data` and returns the image's bytes. A response
-/// without an image (`unchanged`) writes nothing.
-pub fn save_inline_image(data: &mut Value, out_path: &str) -> Result<Option<Vec<u8>>> {
-    let Some(obj) = data.as_object_mut() else {
-        return Ok(None);
+/// Asks the agent for a screenshot and writes its image to `out_path`,
+/// adding `path` to the answer. An answer without an image (`unchanged`)
+/// writes nothing.
+pub fn screenshot(
+    port: u16,
+    req: &AgentRequest,
+    out_path: &str,
+) -> Result<(Value, Option<Vec<u8>>)> {
+    crate::client::require(port, "attachments")?;
+    let reply = crate::client::request(port, req, std::time::Duration::from_secs(3))?;
+    let mut data = match reply.resp {
+        AgentResponse::Ok { data } => data,
+        AgentResponse::Error { message, .. } => anyhow::bail!("Agent error: {message}"),
     };
-    let png = obj.remove("png_base64");
-    let jpeg = obj.remove("jpeg_base64");
-    let Some(Value::String(b64)) = png.or(jpeg) else {
-        return Ok(None);
-    };
-    let bytes = crate::base64::decode(&b64).context("Agent sent an invalid image")?;
-    crate::capture::write_png_file(out_path, &bytes)?;
-    obj.insert("path".into(), Value::String(out_path.to_string()));
-    Ok(Some(bytes))
+    if reply.attachment.is_empty() {
+        return Ok((data, None));
+    }
+    crate::capture::write_png_file(out_path, &reply.attachment)?;
+    data["path"] = Value::String(out_path.to_string());
+    Ok((data, Some(reply.attachment)))
 }
 
 /// A screenshot as the agent answered it.
@@ -239,11 +242,9 @@ pub fn request(
     since: Option<&str>,
 ) -> Result<Captured> {
     let path = out_path.unwrap_or_else(|| default_frame_path(format));
-    let (meta, bytes) = match send_request(
+    let (meta, bytes) = screenshot(
         shot.port,
         &AgentRequest::Screenshot {
-            out_path: path.clone(),
-            inline: true,
             hwnd: shot.hwnd,
             process_name: shot.process.clone(),
             title_contains: shot.title.clone(),
@@ -254,16 +255,11 @@ pub fn request(
             quality,
             since_frame: since.map(str::to_string),
         },
-    )? {
-        AgentResponse::Ok { mut data } => {
-            let bytes = save_inline_image(&mut data, &path)?;
-            if let Some(id) = frame_id(&data) {
-                remember_frame(shot.target_key(), id);
-            }
-            (data, bytes)
-        }
-        AgentResponse::Error { message, .. } => anyhow::bail!("Agent error: {message}"),
-    };
+        &path,
+    )?;
+    if let Some(id) = frame_id(&meta) {
+        remember_frame(shot.target_key(), id);
+    }
     Ok(Captured { path, meta, bytes })
 }
 

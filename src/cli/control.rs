@@ -160,8 +160,6 @@ pub fn run(port: u16, command: Commands) -> Result<()> {
                 max_width.or_else(|| t.profile.as_ref().and_then(|p| p.capture.max_width));
             let out_path = absolute(out)?;
             let req = AgentRequest::Screenshot {
-                out_path: out_path.clone(),
-                inline: true,
                 hwnd: t.hwnd,
                 process_name: t.process,
                 title_contains: t.title,
@@ -172,13 +170,8 @@ pub fn run(port: u16, command: Commands) -> Result<()> {
                 quality,
                 since_frame,
             };
-            match send_request(t.port, &req)? {
-                AgentResponse::Ok { mut data } => {
-                    crate::frames::save_inline_image(&mut data, &out_path)?;
-                    super::print_json(&data)
-                }
-                AgentResponse::Error { message, .. } => bail!("Agent error: {message}"),
-            }
+            let (data, _) = crate::frames::screenshot(t.port, &req, &out_path)?;
+            super::print_json(&data)
         }
         C::Key {
             keys,

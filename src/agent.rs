@@ -1,4 +1,5 @@
-use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
@@ -21,15 +22,17 @@ use crate::process::{
     query_process_status, wait_for_window, window_client_screen_rect,
 };
 use crate::protocol::{
-    AgentRequest, AgentResponse, AgentStatus, PROTOCOL_VERSION, RequestEnvelope,
-    RequestEnvelopeRef, ResponseEnvelope,
+    AgentRequest, AgentResponse, AgentStatus, PROTOCOL_VERSION, RequestEnvelope, ResponseEnvelope,
 };
 use crate::provenance::{self, Checked, Plan};
 use crate::setup::{
     active_console_session_id, child_session_id, current_session_id, enumerate_gpu_adapters,
     is_current_process_elevated,
 };
-use crate::transport::{PipeAccess, PipeClient, PipeConnection, PipeListener, pipe_name};
+use crate::transport::{Pipe, PipeAccess, PipeListener, pipe_name};
+use crate::wire;
+
+pub use crate::client::{send_request, send_request_with_timeout};
 
 /// Settings an agent applies to every request.
 #[derive(Debug, Clone)]
@@ -280,7 +283,7 @@ pub fn run_agent_server(config: AgentConfig) -> Result<()> {
                 // One thread per client, so a client that never sends a request
                 // cannot block the others.
                 std::thread::spawn(move || {
-                    if let Err(e) = handle_connection(conn, &state) {
+                    if let Err(e) = handle_connection(conn, state) {
                         eprintln!("[vink-agent] Connection error: {e:#}");
                     }
                 });
@@ -293,58 +296,169 @@ pub fn run_agent_server(config: AgentConfig) -> Result<()> {
     }
 }
 
-/// Parses one request line and checks that the client speaks this protocol.
-pub fn decode_request(line: &str) -> Result<RequestEnvelope, AgentResponse> {
-    let env = serde_json::from_str::<RequestEnvelope>(line.trim())
-        .map_err(|e| AgentResponse::err(format!("Invalid JSON request: {e}")))?;
-    if env.v != PROTOCOL_VERSION {
-        return Err(AgentResponse::err(format!(
-            "Protocol mismatch: this vink-agent ({}) speaks protocol {PROTOCOL_VERSION}, the client sent {}. Restart the session with `vink shutdown` and `vink up` so both run the same vink version.",
-            env!("CARGO_PKG_VERSION"),
-            env.v
-        )));
-    }
-    Ok(env)
+/// How long a new client may take to send its hello.
+const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Requests one connection may have running at once.
+const MAX_IN_FLIGHT: usize = 64;
+
+/// One client connection: requests run on their own threads and answer
+/// through `reply`, one frame at a time.
+struct Connection {
+    pipe: Pipe,
+    write: Mutex<()>,
+    in_flight: AtomicUsize,
 }
 
-fn handle_connection(mut conn: PipeConnection, state: &AgentState) -> Result<()> {
-    let line = conn.read_line()?;
-    if line.is_empty() {
+impl Connection {
+    fn reply(
+        &self,
+        seq: Option<u64>,
+        resp: &AgentResponse,
+        receipt: Option<&crate::dispatch::Receipt>,
+        attachment: &[u8],
+    ) -> Result<()> {
+        let json = serde_json::to_value(ResponseEnvelope { seq, resp, receipt })?;
+        let _turn = self.write.lock().unwrap_or_else(|e| e.into_inner());
+        wire::write_frame(&self.pipe, &json, attachment, Some(Duration::from_secs(30)))
+    }
+}
+
+/// Reads the client's hello and answers it. `false` when the client is not
+/// one this agent can serve; it has been told why.
+fn greet(pipe: &Pipe) -> Result<bool> {
+    let mut magic = [0u8; wire::MAGIC.len()];
+    if pipe.read_exact(&mut magic, Some(HELLO_TIMEOUT)).is_err() {
+        return Ok(false);
+    }
+    if magic != wire::MAGIC {
+        // A client of an older vink sends a JSON line: answer in kind.
+        if magic[0] == b'{' {
+            let mut line = serde_json::to_string(&AgentResponse::err(format!(
+                "Protocol mismatch: this vink-agent ({}) speaks protocol {PROTOCOL_VERSION}, the client is from an older vink. Restart the session with `vink shutdown` and `vink up` so both run the same vink version.",
+                env!("CARGO_PKG_VERSION")
+            )))?;
+            line.push('\n');
+            let _ = pipe.write_all(line.as_bytes(), Some(Duration::from_secs(2)));
+            pipe.flush();
+        }
+        return Ok(false);
+    }
+    let Some(frame) = wire::read_frame(pipe, Some(HELLO_TIMEOUT))? else {
+        return Ok(false);
+    };
+    let theirs: wire::Hello = serde_json::from_value(frame.json["hello"].clone())
+        .context("The client sent an invalid hello")?;
+    if theirs.protocol != PROTOCOL_VERSION {
+        let message = format!(
+            "Protocol mismatch: this vink-agent ({}) speaks protocol {PROTOCOL_VERSION}, the client ({}) speaks protocol {}. Restart the session with `vink shutdown` and `vink up` so both run the same vink version.",
+            env!("CARGO_PKG_VERSION"),
+            theirs.vink_version,
+            theirs.protocol
+        );
+        wire::write_frame(
+            pipe,
+            &serde_json::json!({ "error": { "message": message } }),
+            &[],
+            Some(Duration::from_secs(2)),
+        )?;
+        pipe.flush();
+        return Ok(false);
+    }
+    let hello = wire::Hello::new(theirs.shared_features());
+    wire::write_frame(
+        pipe,
+        &serde_json::json!({ "hello": hello }),
+        &[],
+        Some(HELLO_TIMEOUT),
+    )?;
+    Ok(true)
+}
+
+fn handle_connection(pipe: Pipe, state: Arc<AgentState>) -> Result<()> {
+    if !greet(&pipe)? {
         return Ok(());
     }
-
-    let mut shutdown = false;
-    let (response, receipt) = match decode_request(&line) {
-        Ok(env) => {
-            shutdown = matches!(env.req, AgentRequest::Shutdown);
-            match env.req {
-                AgentRequest::Receipt { request_id } => {
-                    (receipt_response(&state.dispatcher, &request_id), None)
-                }
-                AgentRequest::Status => {
-                    let mut resp = handle_request(AgentRequest::Status, &state.config);
-                    if let AgentResponse::Ok { data } = &mut resp {
-                        data["lanes"] = state.dispatcher.lanes();
-                    }
-                    (resp, None)
-                }
-                req => state.dispatcher.run(env.id, env.deadline_ms, req, |r| {
-                    handle_request(r, &state.config)
-                }),
+    let conn = Arc::new(Connection {
+        pipe,
+        write: Mutex::new(()),
+        in_flight: AtomicUsize::new(0),
+    });
+    while let Some(frame) = wire::read_frame(&conn.pipe, None)? {
+        let seq = frame.json.get("seq").and_then(serde_json::Value::as_u64);
+        let env = match serde_json::from_value::<RequestEnvelope>(frame.json) {
+            Ok(env) => env,
+            Err(e) => {
+                conn.reply(
+                    seq,
+                    &AgentResponse::err(format!("Invalid request: {e}")),
+                    None,
+                    &[],
+                )?;
+                continue;
             }
+        };
+        if conn.in_flight.fetch_add(1, Ordering::SeqCst) >= MAX_IN_FLIGHT {
+            conn.in_flight.fetch_sub(1, Ordering::SeqCst);
+            conn.reply(
+                seq,
+                &AgentResponse::err_code(
+                    "busy",
+                    format!("This connection already has {MAX_IN_FLIGHT} requests running."),
+                ),
+                None,
+                &[],
+            )?;
+            continue;
         }
-        Err(resp) => (resp, None),
-    };
-
-    conn.write_line(&serde_json::to_string(&ResponseEnvelope {
-        resp: &response,
-        receipt: receipt.as_ref(),
-    })?)?;
-    if shutdown {
-        eprintln!("[vink-agent] Shutting down.");
-        std::process::exit(0);
+        let (conn, state) = (Arc::clone(&conn), Arc::clone(&state));
+        std::thread::spawn(move || {
+            let seq = env.seq;
+            let shutdown = matches!(env.req, AgentRequest::Shutdown);
+            let (resp, receipt, attachment) = serve(&state, env);
+            let sent = conn.reply(seq, &resp, receipt.as_ref(), &attachment);
+            conn.in_flight.fetch_sub(1, Ordering::SeqCst);
+            if shutdown {
+                conn.pipe.flush();
+                eprintln!("[vink-agent] Shutting down.");
+                std::process::exit(0);
+            }
+            if let Err(e) = sent {
+                eprintln!("[vink-agent] Could not answer a request: {e:#}");
+            }
+        });
     }
     Ok(())
+}
+
+/// Runs one request: its answer, its receipt and its binary payload.
+fn serve(
+    state: &AgentState,
+    env: RequestEnvelope,
+) -> (AgentResponse, Option<crate::dispatch::Receipt>, Vec<u8>) {
+    match env.req {
+        AgentRequest::Receipt { request_id } => (
+            receipt_response(&state.dispatcher, &request_id),
+            None,
+            Vec::new(),
+        ),
+        AgentRequest::Status => {
+            let (mut resp, _) = handle_request(AgentRequest::Status, &state.config);
+            if let AgentResponse::Ok { data } = &mut resp {
+                data["lanes"] = state.dispatcher.lanes();
+            }
+            (resp, None, Vec::new())
+        }
+        req => {
+            let mut attachment = Vec::new();
+            let (resp, receipt) = state.dispatcher.run(env.id, env.deadline_ms, req, |r| {
+                let (resp, bin) = handle_request(r, &state.config);
+                attachment = bin;
+                resp
+            });
+            (resp, receipt, attachment)
+        }
+    }
 }
 
 /// The `receipt` op: what happened to a request, without waiting for it.
@@ -362,7 +476,55 @@ fn receipt_response(dispatcher: &crate::dispatch::Dispatcher, id: &str) -> Agent
     }
 }
 
-fn handle_request(req: AgentRequest, config: &AgentConfig) -> AgentResponse {
+/// Handles a request: its answer and the binary payload that goes with it.
+fn handle_request(req: AgentRequest, config: &AgentConfig) -> (AgentResponse, Vec<u8>) {
+    match req {
+        AgentRequest::Screenshot {
+            hwnd,
+            process_name,
+            title_contains,
+            client_area,
+            max_width,
+            method,
+            format,
+            quality,
+            since_frame,
+        } => {
+            let resolved_hwnd =
+                if hwnd.is_some() || process_name.is_some() || title_contains.is_some() {
+                    match find_window(hwnd, process_name.as_deref(), title_contains.as_deref()) {
+                        Some(w) => Some(w.hwnd),
+                        None => {
+                            return (
+                                AgentResponse::err("No matching window found for screenshot"),
+                                Vec::new(),
+                            );
+                        }
+                    }
+                } else {
+                    None
+                };
+            let req = CaptureRequest {
+                hwnd: resolved_hwnd,
+                client_area,
+                max_width,
+                method,
+                format,
+                quality,
+                since_frame: since_frame.as_deref(),
+            };
+            // The image travels as the answer's attachment, so the agent
+            // never writes files for its clients.
+            match capture_frame(&req) {
+                Ok((res, image)) => (AgentResponse::ok(res), image),
+                Err(e) => (AgentResponse::err(format!("{e:#}")), Vec::new()),
+            }
+        }
+        req => (act(req, config), Vec::new()),
+    }
+}
+
+fn act(req: AgentRequest, config: &AgentConfig) -> AgentResponse {
     let allow_console_input = config.allow_console_input;
     let allow_exec = config.allow_exec;
     match req {
@@ -473,53 +635,8 @@ fn handle_request(req: AgentRequest, config: &AgentConfig) -> AgentResponse {
                 Err(e) => AgentResponse::err(format!("{e:#}")),
             }
         }
-        AgentRequest::Screenshot {
-            out_path,
-            inline,
-            hwnd,
-            process_name,
-            title_contains,
-            client_area,
-            max_width,
-            method,
-            format,
-            quality,
-            since_frame,
-        } => {
-            let resolved_hwnd = if hwnd.is_some()
-                || process_name.is_some()
-                || title_contains.is_some()
-            {
-                match find_window(hwnd, process_name.as_deref(), title_contains.as_deref()) {
-                    Some(w) => Some(w.hwnd),
-                    None => return AgentResponse::err("No matching window found for screenshot"),
-                }
-            } else {
-                None
-            };
-
-            // A file written by an elevated agent at a path a standard client
-            // chose could overwrite protected files (through a junction, for
-            // example), so such an agent only returns the image.
-            if !inline && config.restrict_launch {
-                return AgentResponse::err(
-                    "This elevated vink-agent does not write files for standard clients; it returns screenshots inline. Update vink on the client side (the CLI or MCP server) to the agent's version.",
-                );
-            }
-            let req = CaptureRequest {
-                out_path: (!inline).then_some(out_path.as_str()),
-                hwnd: resolved_hwnd,
-                client_area,
-                max_width,
-                method,
-                format,
-                quality,
-                since_frame: since_frame.as_deref(),
-            };
-            match capture_frame(&req) {
-                Ok(res) => AgentResponse::ok(res),
-                Err(e) => AgentResponse::err(format!("{e:#}")),
-            }
+        AgentRequest::Screenshot { .. } => {
+            AgentResponse::err("screenshot is answered by handle_request")
         }
         AgentRequest::Key {
             keys,
@@ -792,125 +909,106 @@ fn handle_request(req: AgentRequest, config: &AgentConfig) -> AgentResponse {
     }
 }
 
-/// How long an input or exec request may wait for its lane before the agent
-/// drops it unrun.
-const QUEUE_DEADLINE: Duration = Duration::from_secs(15);
-
-fn new_request_id() -> String {
-    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let started = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis())
-        .unwrap_or(0);
-    format!("c{}-{started}-{n}", std::process::id())
-}
-
-/// After a lost response: the result of request `id` from its receipt, or
-/// an error saying it is still running. `None` when the agent does not know
-/// the id (the request never arrived, or the agent restarted).
-fn recover_from_receipt(port: u16, id: &str, waited: Duration) -> Result<Option<AgentResponse>> {
-    let Ok(AgentResponse::Ok { data }) = send_request(
-        port,
-        &AgentRequest::Receipt {
-            request_id: id.to_string(),
-        },
-    ) else {
-        return Ok(None);
-    };
-    let state = data["receipt"]["state"].as_str().unwrap_or_default();
-    if matches!(state, "queued" | "started") {
-        bail!(
-            "No answer from the agent within {} s: it is still running {} (request {id}). It was not sent again.",
-            waited.as_secs(),
-            data["receipt"]["op"].as_str().unwrap_or("the request")
-        );
-    }
-    Ok(serde_json::from_value(data["response"].clone()).ok())
-}
-
-pub fn send_request(port: u16, req: &AgentRequest) -> Result<AgentResponse> {
-    send_request_with_timeout(port, req, Duration::from_secs(3))
-}
-
-pub fn send_request_with_timeout(
-    port: u16,
-    req: &AgentRequest,
-    connect_timeout: Duration,
-) -> Result<AgentResponse> {
-    let name = pipe_name(port)?;
-    let mut client = PipeClient::connect(&name, connect_timeout).with_context(|| {
-        format!("Could not connect to vink agent on {name}. Is the session running (`vink up`)?")
-    })?;
-    let read_timeout = match req {
-        AgentRequest::Exec { timeout_ms, .. }
-        | AgentRequest::Launch { timeout_ms, .. }
-        | AgentRequest::WaitWindow { timeout_ms, .. } => {
-            Duration::from_millis(timeout_ms.saturating_add(15_000)).max(Duration::from_secs(60))
-        }
-        _ => Duration::from_secs(60),
-    };
-    // Actions get an id, so a lost response can be recovered from the
-    // receipt without acting twice. Queued requests give up after
-    // QUEUE_DEADLINE rather than run when nobody expects them.
-    let id = crate::dispatch::is_action(req).then(new_request_id);
-    let deadline_ms = (crate::dispatch::lane_of(req) != crate::dispatch::Lane::Free)
-        .then_some(QUEUE_DEADLINE.as_millis() as u64);
-    let payload = serde_json::to_string(&RequestEnvelopeRef {
-        v: PROTOCOL_VERSION,
-        id: id.as_deref(),
-        deadline_ms,
-        req,
-    })?;
-    client.write_line(&payload, Duration::from_secs(10))?;
-    let line = match client.read_line(read_timeout) {
-        Ok(line) => line,
-        Err(e) => {
-            if let Some(id) = &id
-                && let Some(resp) = recover_from_receipt(port, id, read_timeout)?
-            {
-                if let AgentResponse::Ok { data } = &resp {
-                    crate::recorder::record(port, req, data);
-                }
-                return Ok(resp);
-            }
-            return Err(e).context("Failed reading response from vink agent");
-        }
-    };
-
-    let resp: AgentResponse = serde_json::from_str(line.trim())
-        .with_context(|| format!("Invalid JSON response from agent: {line}"))?;
-    if let AgentResponse::Ok { data } = &resp {
-        crate::recorder::record(port, req, data);
-    }
-    Ok(resp)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Instant;
 
-    #[test]
-    fn decodes_versioned_requests() {
-        let req = decode_request(r#"{"v":2,"op":"ping"}"#).unwrap().req;
-        assert!(matches!(req, AgentRequest::Ping));
-    }
-
-    #[test]
-    fn rejects_unversioned_or_mismatched_requests() {
-        for line in [r#"{"op":"ping"}"#, r#"{"v":99,"op":"ping"}"#] {
-            match decode_request(line) {
-                Err(AgentResponse::Error { message, .. }) => {
-                    assert!(message.contains("Protocol mismatch"), "{message}")
-                }
-                other => panic!("expected a protocol error, got {other:?}"),
+    /// Serves `clients` connections on a test pipe, as the agent does.
+    fn serve(tag: &str, clients: usize) -> (String, std::thread::JoinHandle<()>) {
+        let name = format!(r"\\.\pipe\vink-test-agent-{tag}-{}", std::process::id());
+        let mut listener = PipeListener::bind(&name, PipeAccess::CurrentUser).unwrap();
+        let state = Arc::new(AgentState {
+            config: AgentConfig::resolve(1, false, false, ExecFlags::default(), false, false),
+            dispatcher: crate::dispatch::Dispatcher::default(),
+        });
+        let server = std::thread::spawn(move || {
+            for _ in 0..clients {
+                let pipe = listener.accept().unwrap();
+                handle_connection(pipe, Arc::clone(&state)).unwrap();
             }
-        }
+        });
+        (name, server)
     }
 
     #[test]
-    fn rejects_http_requests() {
-        assert!(decode_request("POST / HTTP/1.1").is_err());
+    fn answers_requests_on_one_connection_as_they_finish() {
+        let (name, server) = serve("order", 1);
+        let conn = crate::client::Connection::open(&name, Duration::from_secs(5)).unwrap();
+        assert!(conn.has("attachments"));
+        let slow = {
+            let conn = Arc::clone(&conn);
+            std::thread::spawn(move || {
+                let started = Instant::now();
+                let _ = conn.send(
+                    &AgentRequest::WaitWindow {
+                        process_name: Some("vink-no-such-process.exe".into()),
+                        title_contains: None,
+                        gone: false,
+                        timeout_ms: 800,
+                    },
+                    Duration::from_secs(10),
+                );
+                started.elapsed()
+            })
+        };
+        std::thread::sleep(Duration::from_millis(100));
+        // The ping overtakes the wait still running on the same connection.
+        let started = Instant::now();
+        let reply = conn
+            .send(&AgentRequest::Ping, Duration::from_secs(5))
+            .unwrap();
+        assert!(matches!(reply.resp, AgentResponse::Ok { .. }));
+        assert!(started.elapsed() < Duration::from_millis(500));
+        assert!(slow.join().unwrap() >= Duration::from_millis(700));
+        conn.close();
+        drop(conn);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn clients_of_an_older_vink_get_a_readable_error() {
+        let (name, server) = serve("old", 1);
+        let pipe = Pipe::connect(&name, Duration::from_secs(5)).unwrap();
+        pipe.write_all(b"{\"v\":2,\"op\":\"ping\"}\n", Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut line = Vec::new();
+        let mut byte = [0u8; 1];
+        while pipe
+            .read_exact(&mut byte, Some(Duration::from_secs(5)))
+            .is_ok()
+            && byte[0] != b'\n'
+        {
+            line.push(byte[0]);
+        }
+        let resp: AgentResponse = serde_json::from_slice(&line).unwrap();
+        match resp {
+            AgentResponse::Error { message, .. } => {
+                assert!(message.contains("Protocol mismatch"), "{message}")
+            }
+            other => panic!("expected an error, got {other:?}"),
+        }
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn another_protocol_is_refused_in_the_hello() {
+        let (name, server) = serve("proto", 1);
+        let pipe = Pipe::connect(&name, Duration::from_secs(5)).unwrap();
+        let mut first = wire::MAGIC.to_vec();
+        first.extend(
+            wire::encode(
+                &serde_json::json!({ "hello": { "protocol": 99, "vink_version": "9.9.9" } }),
+                &[],
+            )
+            .unwrap(),
+        );
+        pipe.write_all(&first, Some(Duration::from_secs(5)))
+            .unwrap();
+        let reply = wire::read_hello_reply(&pipe, Duration::from_secs(5)).unwrap();
+        let message = reply["error"]["message"].as_str().unwrap();
+        assert!(message.contains("Protocol mismatch"), "{message}");
+        server.join().unwrap();
     }
 }
 
@@ -950,36 +1048,6 @@ mod policy_tests {
             true,
         );
         assert!(c.allow_exec && c.restrict_launch);
-    }
-
-    #[test]
-    fn restricted_agent_never_writes_screenshot_files() {
-        let c = resolve(ExecFlags::default(), false, true);
-        let dir = std::env::temp_dir().join(format!("vink_no_write_{}", std::process::id()));
-        let out = dir.join("planted.png");
-        let res = handle_request(
-            AgentRequest::Screenshot {
-                out_path: out.display().to_string(),
-                inline: false,
-                hwnd: None,
-                process_name: None,
-                title_contains: None,
-                client_area: false,
-                max_width: Some(64),
-                method: crate::protocol::CaptureMethod::Gdi,
-                format: Default::default(),
-                quality: None,
-                since_frame: None,
-            },
-            &c,
-        );
-        match res {
-            AgentResponse::Error { message, .. } => {
-                assert!(message.contains("inline"), "{message}")
-            }
-            AgentResponse::Ok { .. } => panic!("restricted agent wrote a screenshot file"),
-        }
-        assert!(!out.exists());
     }
 
     #[test]

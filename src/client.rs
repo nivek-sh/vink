@@ -1,0 +1,314 @@
+//! The client side of protocol 3 (see `wire.rs`): one persistent
+//! connection per agent instance, shared by every thread of this process.
+//! Requests on it run concurrently; a reader thread hands each answer to
+//! the request with the same `seq`.
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use anyhow::{Context, Result, anyhow, bail};
+use serde_json::Value;
+
+use crate::protocol::{AgentRequest, AgentResponse, RequestEnvelopeRef};
+use crate::transport::{Pipe, pipe_name};
+use crate::wire::{self, Hello};
+
+/// An agent's answer, with the binary payload it carried (a screenshot's
+/// image, for example).
+pub struct Reply {
+    pub resp: AgentResponse,
+    pub attachment: Vec<u8>,
+}
+
+struct Incoming {
+    json: Value,
+    bin: Vec<u8>,
+}
+
+enum CallError {
+    /// The request did not reach the agent, so it can be sent again.
+    NotSent(anyhow::Error),
+    /// The request was sent but no answer came back.
+    NoAnswer(anyhow::Error),
+}
+
+pub struct Connection {
+    pipe: Pipe,
+    write: Mutex<()>,
+    next_seq: AtomicU64,
+    pending: Mutex<HashMap<u64, mpsc::Sender<Incoming>>>,
+    open: AtomicBool,
+    /// Features both this vink and the agent support.
+    pub features: Vec<String>,
+    pub agent_version: String,
+}
+
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+impl Connection {
+    /// Connects to the pipe `name` and exchanges hellos.
+    pub fn open(name: &str, timeout: Duration) -> Result<Arc<Self>> {
+        let pipe = Pipe::connect(name, timeout).with_context(|| {
+            format!(
+                "Could not connect to vink agent on {name}. Is the session running (`vink up`)?"
+            )
+        })?;
+        let hello_timeout = timeout.max(Duration::from_secs(2));
+        let mut first = wire::MAGIC.to_vec();
+        first.extend(wire::encode(
+            &serde_json::json!({ "hello": Hello::ours() }),
+            &[],
+        )?);
+        pipe.write_all(&first, Some(hello_timeout))
+            .context("Could not send the hello to vink-agent")?;
+        let reply = wire::read_hello_reply(&pipe, hello_timeout)?;
+        if let Some(message) = reply["error"]["message"].as_str() {
+            bail!("{message}");
+        }
+        let hello: Hello = serde_json::from_value(reply["hello"].clone())
+            .context("vink-agent sent an invalid hello")?;
+        let conn = Arc::new(Self {
+            pipe,
+            write: Mutex::new(()),
+            next_seq: AtomicU64::new(1),
+            pending: Mutex::new(HashMap::new()),
+            open: AtomicBool::new(true),
+            features: hello.shared_features(),
+            agent_version: hello.vink_version,
+        });
+        let reader = Arc::clone(&conn);
+        std::thread::Builder::new()
+            .name("vink-agent-reader".into())
+            .spawn(move || reader.read_loop())
+            .context("Could not start the agent reader thread")?;
+        Ok(conn)
+    }
+
+    /// Sends `req` without an id or deadline, for tests.
+    #[cfg(test)]
+    pub fn send(&self, req: &AgentRequest, timeout: Duration) -> Result<Reply> {
+        let envelope = serde_json::to_value(RequestEnvelopeRef {
+            seq: 0,
+            id: None,
+            deadline_ms: None,
+            req,
+        })?;
+        let incoming = self.call(envelope, timeout).map_err(|e| match e {
+            CallError::NotSent(e) | CallError::NoAnswer(e) => e,
+        })?;
+        Ok(Reply {
+            resp: serde_json::from_value(incoming.json)?,
+            attachment: incoming.bin,
+        })
+    }
+
+    pub fn has(&self, feature: &str) -> bool {
+        self.features.iter().any(|f| f == feature)
+    }
+
+    /// Stops the reader, so the pipe closes once the last handle to this
+    /// connection is dropped.
+    #[cfg(test)]
+    pub fn close(&self) {
+        self.open.store(false, Ordering::SeqCst);
+        self.pipe.cancel_io();
+    }
+
+    fn read_loop(&self) {
+        while self.open.load(Ordering::SeqCst)
+            && let Ok(Some(frame)) = wire::read_frame(&self.pipe, None)
+        {
+            let Some(seq) = frame.json.get("seq").and_then(Value::as_u64) else {
+                continue;
+            };
+            // A request that gave up waiting has no sender left.
+            if let Some(tx) = lock(&self.pending).remove(&seq) {
+                let _ = tx.send(Incoming {
+                    json: frame.json,
+                    bin: frame.bin,
+                });
+            }
+        }
+        self.open.store(false, Ordering::SeqCst);
+        // Dropping the senders wakes every waiting request.
+        lock(&self.pending).clear();
+    }
+
+    fn call(&self, mut envelope: Value, timeout: Duration) -> Result<Incoming, CallError> {
+        let seq = self.next_seq.fetch_add(1, Ordering::Relaxed);
+        envelope["seq"] = seq.into();
+        let (tx, rx) = mpsc::channel();
+        lock(&self.pending).insert(seq, tx);
+        let sent = {
+            let _turn = lock(&self.write);
+            wire::write_frame(&self.pipe, &envelope, &[], Some(Duration::from_secs(10)))
+        };
+        if let Err(e) = sent {
+            lock(&self.pending).remove(&seq);
+            self.open.store(false, Ordering::SeqCst);
+            return Err(CallError::NotSent(e));
+        }
+        match rx.recv_timeout(timeout) {
+            Ok(incoming) => Ok(incoming),
+            Err(RecvTimeoutError::Timeout) => {
+                lock(&self.pending).remove(&seq);
+                Err(CallError::NoAnswer(anyhow!(
+                    "Timed out after {} ms waiting for vink-agent",
+                    timeout.as_millis()
+                )))
+            }
+            Err(RecvTimeoutError::Disconnected) => Err(CallError::NoAnswer(anyhow!(
+                "vink-agent closed the connection before answering"
+            ))),
+        }
+    }
+}
+
+/// Open connections by agent instance.
+static CONNECTIONS: Mutex<Vec<(u16, Arc<Connection>)>> = Mutex::new(Vec::new());
+
+/// The open connection to agent `port`, or a new one. `true` when new.
+pub fn connection(port: u16, connect_timeout: Duration) -> Result<(Arc<Connection>, bool)> {
+    let mut conns = lock(&CONNECTIONS);
+    conns.retain(|(_, c)| c.open.load(Ordering::SeqCst));
+    if let Some((_, c)) = conns.iter().find(|(p, _)| *p == port) {
+        return Ok((Arc::clone(c), false));
+    }
+    let conn = Connection::open(&pipe_name(port)?, connect_timeout)?;
+    conns.push((port, Arc::clone(&conn)));
+    Ok((conn, true))
+}
+
+/// Fails with a clear message when the agent on `port` lacks `feature`:
+/// it runs an older vink of the same protocol.
+pub fn require(port: u16, feature: &str) -> Result<()> {
+    let (conn, _) = connection(port, Duration::from_secs(3))?;
+    if !conn.has(feature) {
+        bail!(
+            "The running vink-agent ({}) does not support {feature}. Restart the session with `vink shutdown` and `vink up` so it runs this vink ({}).",
+            conn.agent_version,
+            env!("CARGO_PKG_VERSION")
+        );
+    }
+    Ok(())
+}
+
+/// How long an input or exec request may wait for its lane before the agent
+/// drops it unrun.
+const QUEUE_DEADLINE: Duration = Duration::from_secs(15);
+
+fn new_request_id() -> String {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    let n = NEXT.fetch_add(1, Ordering::Relaxed);
+    let started = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    format!("c{}-{started}-{n}", std::process::id())
+}
+
+/// After a lost response: the result of request `id` from its receipt, or
+/// an error saying it is still running. `None` when the agent does not know
+/// the id (the request never arrived, or the agent restarted).
+fn recover_from_receipt(port: u16, id: &str, waited: Duration) -> Result<Option<AgentResponse>> {
+    let Ok(AgentResponse::Ok { data }) = send_request(
+        port,
+        &AgentRequest::Receipt {
+            request_id: id.to_string(),
+        },
+    ) else {
+        return Ok(None);
+    };
+    let state = data["receipt"]["state"].as_str().unwrap_or_default();
+    if matches!(state, "queued" | "started") {
+        bail!(
+            "No answer from the agent within {} s: it is still running {} (request {id}). It was not sent again.",
+            waited.as_secs(),
+            data["receipt"]["op"].as_str().unwrap_or("the request")
+        );
+    }
+    Ok(serde_json::from_value(data["response"].clone()).ok())
+}
+
+fn read_timeout(req: &AgentRequest) -> Duration {
+    match req {
+        AgentRequest::Exec { timeout_ms, .. }
+        | AgentRequest::Launch { timeout_ms, .. }
+        | AgentRequest::WaitWindow { timeout_ms, .. } => {
+            Duration::from_millis(timeout_ms.saturating_add(15_000)).max(Duration::from_secs(60))
+        }
+        _ => Duration::from_secs(60),
+    }
+}
+
+pub fn send_request(port: u16, req: &AgentRequest) -> Result<AgentResponse> {
+    Ok(request(port, req, Duration::from_secs(3))?.resp)
+}
+
+pub fn send_request_with_timeout(
+    port: u16,
+    req: &AgentRequest,
+    connect_timeout: Duration,
+) -> Result<AgentResponse> {
+    Ok(request(port, req, connect_timeout)?.resp)
+}
+
+/// Sends `req` to agent `port` and waits for its answer and payload.
+pub fn request(port: u16, req: &AgentRequest, connect_timeout: Duration) -> Result<Reply> {
+    let read_timeout = read_timeout(req);
+    // Actions get an id, so a lost response can be recovered from the
+    // receipt without acting twice. Queued requests give up after
+    // QUEUE_DEADLINE rather than run when nobody expects them.
+    let id = crate::dispatch::is_action(req).then(new_request_id);
+    let deadline_ms = (crate::dispatch::lane_of(req) != crate::dispatch::Lane::Free)
+        .then_some(QUEUE_DEADLINE.as_millis() as u64);
+    let envelope = serde_json::to_value(RequestEnvelopeRef {
+        seq: 0,
+        id: id.as_deref(),
+        deadline_ms,
+        req,
+    })?;
+
+    let mut retried = false;
+    let incoming = loop {
+        let (conn, fresh) = connection(port, connect_timeout)?;
+        match conn.call(envelope.clone(), read_timeout) {
+            Ok(incoming) => break incoming,
+            // The kept connection broke (the agent restarted, say) before
+            // the request reached it: send it once more on a new one.
+            Err(CallError::NotSent(_)) if !fresh && !retried => retried = true,
+            Err(CallError::NotSent(e)) => {
+                return Err(e.context("Failed sending the request to vink-agent"));
+            }
+            Err(CallError::NoAnswer(e)) => {
+                if let Some(id) = &id
+                    && let Some(resp) = recover_from_receipt(port, id, read_timeout)?
+                {
+                    if let AgentResponse::Ok { data } = &resp {
+                        crate::recorder::record(port, req, data);
+                    }
+                    return Ok(Reply {
+                        resp,
+                        attachment: Vec::new(),
+                    });
+                }
+                return Err(e.context("Failed reading response from vink agent"));
+            }
+        }
+    };
+
+    let resp: AgentResponse = serde_json::from_value(incoming.json.clone())
+        .with_context(|| format!("Invalid response from agent: {}", incoming.json))?;
+    if let AgentResponse::Ok { data } = &resp {
+        crate::recorder::record(port, req, data);
+    }
+    Ok(Reply {
+        resp,
+        attachment: incoming.bin,
+    })
+}

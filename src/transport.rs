@@ -6,16 +6,14 @@
 //! requests. Clients refuse to talk to a pipe served by another account, and
 //! connect at identification level so the server cannot impersonate them.
 
-use std::fs::File;
-use std::io::{BufRead, BufReader, Write};
-use std::os::windows::io::FromRawHandle;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use windows::Win32::Foundation::{
-    CloseHandle, ERROR_IO_PENDING, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED, ERROR_SUCCESS, HANDLE,
-    HLOCAL, LocalFree, WAIT_TIMEOUT,
+    CloseHandle, ERROR_BROKEN_PIPE, ERROR_IO_INCOMPLETE, ERROR_IO_PENDING, ERROR_NO_DATA,
+    ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED, ERROR_PIPE_NOT_CONNECTED, ERROR_SUCCESS, HANDLE, HLOCAL,
+    LocalFree, WAIT_TIMEOUT,
 };
 use windows::Win32::Security::Authorization::{
     ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, GetSecurityInfo,
@@ -40,7 +38,7 @@ use windows::Win32::System::Pipes::{
     WaitNamedPipeW,
 };
 use windows::Win32::System::Threading::{
-    CreateEventW, GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_NAME_WIN32,
+    CreateEventW, GetCurrentProcess, INFINITE, OpenProcess, OpenProcessToken, PROCESS_NAME_WIN32,
     PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
 };
 use windows::core::{HRESULT, HSTRING, PWSTR};
@@ -194,7 +192,9 @@ impl PipeListener {
             lpSecurityDescriptor: self.security.0.0,
             bInheritHandle: false.into(),
         };
-        let mut open_mode = PIPE_ACCESS_DUPLEX;
+        // Overlapped, so one thread can wait for a request while another
+        // writes an answer on the same connection.
+        let mut open_mode = PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED;
         if first {
             open_mode |= FILE_FLAG_FIRST_PIPE_INSTANCE;
         }
@@ -204,8 +204,8 @@ impl PipeListener {
                 open_mode,
                 PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
                 PIPE_UNLIMITED_INSTANCES,
-                64 * 1024,
-                64 * 1024,
+                256 * 1024,
+                256 * 1024,
                 0,
                 Some(&sa),
             )
@@ -222,62 +222,86 @@ impl PipeListener {
 
     /// Waits for the next client. A fresh instance is created before the
     /// connected one is handed out, so the pipe name is never left unowned.
-    pub fn accept(&mut self) -> Result<PipeConnection> {
+    pub fn accept(&mut self) -> Result<Pipe> {
         let current = match self.next.take() {
             Some(h) => h,
             None => self.create_instance(false)?,
         };
-        if let Err(e) = unsafe { ConnectNamedPipe(current.0, None) }
-            && e.code() != ERROR_PIPE_CONNECTED.to_hresult()
-        {
-            bail!("ConnectNamedPipe failed: {e}");
+        let event = new_event()?;
+        let mut ov = OVERLAPPED {
+            hEvent: event.0,
+            ..Default::default()
+        };
+        match unsafe { ConnectNamedPipe(current.0, Some(&mut ov)) } {
+            Ok(()) => {}
+            Err(e) if e.code() == ERROR_PIPE_CONNECTED.to_hresult() => {}
+            Err(e) if e.code() == ERROR_IO_PENDING.to_hresult() => {
+                let mut n = 0u32;
+                unsafe { GetOverlappedResult(current.0, &ov, &mut n, true) }
+                    .context("ConnectNamedPipe failed")?;
+            }
+            Err(e) => bail!("ConnectNamedPipe failed: {e}"),
         }
         self.next = Some(self.create_instance(false)?);
-        let handle = current.0;
-        std::mem::forget(current);
-        Ok(PipeConnection {
-            file: unsafe { File::from_raw_handle(handle.0 as _) },
-        })
+        Ok(Pipe { handle: current })
     }
 }
 
-/// Server side of one client connection.
-pub struct PipeConnection {
-    file: File,
+/// Why a read or write on a [`Pipe`] failed.
+#[derive(Debug)]
+pub enum PipeError {
+    /// The other end closed the connection.
+    Closed,
+    /// Nothing happened within the timeout; the operation was cancelled.
+    TimedOut,
+    Io(windows::core::Error),
 }
 
-impl PipeConnection {
-    pub fn read_line(&mut self) -> Result<String> {
-        let mut reader = BufReader::new(&self.file);
-        let mut line = String::new();
-        reader.read_line(&mut line)?;
-        Ok(line)
-    }
-
-    pub fn write_line(&mut self, line: &str) -> Result<()> {
-        self.file.write_all(line.as_bytes())?;
-        self.file.write_all(b"\n")?;
-        // Wait until the client has read the reply before the handle closes.
-        unsafe {
-            let _ = FlushFileBuffers(HANDLE(std::os::windows::io::AsRawHandle::as_raw_handle(
-                &self.file,
-            )));
+impl std::fmt::Display for PipeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Closed => f.write_str("The other end closed the connection"),
+            Self::TimedOut => f.write_str("Timed out waiting for the other end of the pipe"),
+            Self::Io(e) => write!(f, "Pipe I/O failed: {e}"),
         }
-        Ok(())
     }
 }
 
-/// Client side of a connection, using overlapped I/O so reads can time out.
-pub struct PipeClient {
-    handle: OwnedHandle,
-    event: OwnedHandle,
+impl std::error::Error for PipeError {}
+
+impl From<windows::core::Error> for PipeError {
+    fn from(e: windows::core::Error) -> Self {
+        let closed = [ERROR_BROKEN_PIPE, ERROR_PIPE_NOT_CONNECTED, ERROR_NO_DATA]
+            .iter()
+            .any(|c| e.code() == c.to_hresult());
+        if closed { Self::Closed } else { Self::Io(e) }
+    }
+}
+
+fn new_event() -> windows::core::Result<OwnedHandle> {
+    Ok(OwnedHandle(unsafe {
+        CreateEventW(None, true, false, None)?
+    }))
 }
 
 fn is_timeout(e: &windows::core::Error) -> bool {
-    e.code() == HRESULT::from_win32(WAIT_TIMEOUT.0)
+    e.code() == HRESULT::from_win32(WAIT_TIMEOUT.0) || e.code() == ERROR_IO_INCOMPLETE.to_hresult()
 }
 
-impl PipeClient {
+/// One end of a connection, client or agent. Reads and writes may run at
+/// the same time from different threads: each operation has its own
+/// OVERLAPPED and event.
+pub struct Pipe {
+    handle: OwnedHandle,
+}
+
+// SAFETY: overlapped operations on one handle from several threads are safe
+// when each uses its own OVERLAPPED, which `transfer` guarantees.
+unsafe impl Sync for Pipe {}
+
+impl Pipe {
+    /// Opens the agent's pipe `name`, waiting up to `timeout` while every
+    /// instance is busy, and checks who serves it.
     pub fn connect(name: &str, timeout: Duration) -> Result<Self> {
         let deadline = Instant::now() + timeout;
         let wide = HSTRING::from(name);
@@ -308,93 +332,97 @@ impl PipeClient {
             }
         };
         verify_server(handle.0)?;
-        let event = unsafe { CreateEventW(None, true, false, None)? };
-        Ok(Self {
-            handle,
-            event: OwnedHandle(event),
-        })
+        Ok(Self { handle })
     }
 
-    fn wait_io(
+    /// Runs one overlapped read or write started by `start` and returns the
+    /// bytes moved. `None` waits as long as it takes.
+    fn transfer(
         &self,
-        ov: &mut OVERLAPPED,
-        started: windows::core::Result<()>,
-        timeout: Duration,
-    ) -> Result<u32> {
-        let mut n = 0u32;
-        match started {
-            Ok(()) => unsafe {
-                GetOverlappedResult(self.handle.0, ov, &mut n, true)?;
-            },
-            Err(e) if e.code() == ERROR_IO_PENDING.to_hresult() => {
-                let ms = timeout.as_millis().min(u32::MAX as u128 - 1) as u32;
-                if let Err(e) =
-                    unsafe { GetOverlappedResultEx(self.handle.0, ov, &mut n, ms, false) }
-                {
-                    if is_timeout(&e) {
-                        unsafe {
-                            let _ = CancelIoEx(self.handle.0, Some(ov));
-                            let _ = GetOverlappedResult(self.handle.0, ov, &mut n, true);
-                        }
-                        bail!(
-                            "Timed out after {} ms waiting for vink-agent",
-                            timeout.as_millis()
-                        );
-                    }
-                    return Err(e.into());
-                }
-            }
+        timeout: Option<Duration>,
+        start: impl FnOnce(*mut OVERLAPPED) -> windows::core::Result<()>,
+    ) -> Result<u32, PipeError> {
+        let event = new_event()?;
+        let mut ov = OVERLAPPED {
+            hEvent: event.0,
+            ..Default::default()
+        };
+        match start(&mut ov) {
+            Ok(()) => {}
+            Err(e) if e.code() == ERROR_IO_PENDING.to_hresult() => {}
             Err(e) => return Err(e.into()),
         }
-        Ok(n)
-    }
-
-    fn overlapped(&self) -> OVERLAPPED {
-        OVERLAPPED {
-            hEvent: self.event.0,
-            ..Default::default()
+        let ms = timeout.map_or(INFINITE, |t| {
+            t.as_millis().clamp(1, u32::MAX as u128 - 1) as u32
+        });
+        let mut n = 0u32;
+        match unsafe { GetOverlappedResultEx(self.handle.0, &ov, &mut n, ms, false) } {
+            Ok(()) => Ok(n),
+            Err(e) if is_timeout(&e) => {
+                // Cancel, then wait for the cancel to land so `ov` is not
+                // used after it goes out of scope. The operation may have
+                // completed meanwhile; then its bytes count.
+                unsafe {
+                    let _ = CancelIoEx(self.handle.0, Some(&ov));
+                }
+                match unsafe { GetOverlappedResult(self.handle.0, &ov, &mut n, true) } {
+                    Ok(()) => Ok(n),
+                    Err(_) => Err(PipeError::TimedOut),
+                }
+            }
+            Err(e) => Err(e.into()),
         }
     }
 
-    pub fn write_line(&mut self, line: &str, timeout: Duration) -> Result<()> {
-        let mut data = line.as_bytes().to_vec();
-        data.push(b'\n');
-        let mut written = 0usize;
-        while written < data.len() {
-            let mut ov = self.overlapped();
-            let started =
-                unsafe { WriteFile(self.handle.0, Some(&data[written..]), None, Some(&mut ov)) };
-            let n = self.wait_io(&mut ov, started, timeout)?;
+    /// Fills `buf`, failing with [`PipeError::Closed`] when the other end
+    /// hangs up first.
+    pub fn read_exact(&self, buf: &mut [u8], timeout: Option<Duration>) -> Result<(), PipeError> {
+        let deadline = timeout.map(|t| Instant::now() + t);
+        let mut done = 0;
+        while done < buf.len() {
+            let left = deadline.map(|d| d.saturating_duration_since(Instant::now()));
+            let chunk = &mut buf[done..];
+            let n = self.transfer(left, |ov| unsafe {
+                ReadFile(self.handle.0, Some(chunk), None, Some(ov))
+            })?;
             if n == 0 {
-                bail!("vink-agent closed the pipe while receiving the request");
+                return Err(PipeError::Closed);
             }
-            written += n as usize;
+            done += n as usize;
         }
         Ok(())
     }
 
-    pub fn read_line(&mut self, timeout: Duration) -> Result<String> {
-        let deadline = Instant::now() + timeout;
-        let mut out = Vec::new();
-        let mut buf = vec![0u8; 64 * 1024];
-        loop {
-            let left = deadline.saturating_duration_since(Instant::now());
-            let mut ov = self.overlapped();
-            let started = unsafe { ReadFile(self.handle.0, Some(&mut buf), None, Some(&mut ov)) };
-            let n = match self.wait_io(&mut ov, started, left.max(Duration::from_millis(1))) {
-                Ok(n) => n as usize,
-                Err(e) if out.is_empty() => return Err(e),
-                Err(_) => break,
-            };
+    pub fn write_all(&self, data: &[u8], timeout: Option<Duration>) -> Result<(), PipeError> {
+        let deadline = timeout.map(|t| Instant::now() + t);
+        let mut done = 0;
+        while done < data.len() {
+            let left = deadline.map(|d| d.saturating_duration_since(Instant::now()));
+            let chunk = &data[done..];
+            let n = self.transfer(left, |ov| unsafe {
+                WriteFile(self.handle.0, Some(chunk), None, Some(ov))
+            })?;
             if n == 0 {
-                break;
+                return Err(PipeError::Closed);
             }
-            out.extend_from_slice(&buf[..n]);
-            if out.ends_with(b"\n") {
-                break;
-            }
+            done += n as usize;
         }
-        String::from_utf8(out).context("vink-agent sent invalid UTF-8")
+        Ok(())
+    }
+
+    /// Cancels every read and write in progress on this end.
+    #[cfg(test)]
+    pub fn cancel_io(&self) {
+        unsafe {
+            let _ = CancelIoEx(self.handle.0, None);
+        }
+    }
+
+    /// Waits until the other end has read everything written so far.
+    pub fn flush(&self) {
+        unsafe {
+            let _ = FlushFileBuffers(self.handle.0);
+        }
     }
 }
 
@@ -558,18 +586,34 @@ mod tests {
     }
 
     #[test]
-    fn round_trips_a_line_over_the_pipe() {
+    fn reads_and_writes_cross_on_one_connection() {
         let name = format!(r"\\.\pipe\vink-test-{}", std::process::id());
         let mut listener = PipeListener::bind(&name, PipeAccess::CurrentUser).unwrap();
         let server = std::thread::spawn(move || {
-            let mut conn = listener.accept().unwrap();
-            let line = conn.read_line().unwrap();
-            conn.write_line(&format!("echo:{}", line.trim())).unwrap();
+            let conn = std::sync::Arc::new(listener.accept().unwrap());
+            // One thread waits to read while another writes.
+            let reader = std::sync::Arc::clone(&conn);
+            let read = std::thread::spawn(move || {
+                let mut buf = [0u8; 5];
+                reader
+                    .read_exact(&mut buf, Some(Duration::from_secs(5)))
+                    .unwrap();
+                buf
+            });
+            std::thread::sleep(Duration::from_millis(50));
+            conn.write_all(b"ready", Some(Duration::from_secs(5)))
+                .unwrap();
+            assert_eq!(&read.join().unwrap(), b"hello");
         });
-        let mut client = PipeClient::connect(&name, Duration::from_secs(5)).unwrap();
-        client.write_line("hello", Duration::from_secs(5)).unwrap();
-        let reply = client.read_line(Duration::from_secs(5)).unwrap();
-        assert_eq!(reply.trim(), "echo:hello");
+        let client = Pipe::connect(&name, Duration::from_secs(5)).unwrap();
+        let mut buf = [0u8; 5];
+        client
+            .read_exact(&mut buf, Some(Duration::from_secs(5)))
+            .unwrap();
+        assert_eq!(&buf, b"ready");
+        client
+            .write_all(b"hello", Some(Duration::from_secs(5)))
+            .unwrap();
         server.join().unwrap();
     }
 
@@ -581,7 +625,7 @@ mod tests {
             // The client may hang up before the accept completes.
             let _ = listener.accept();
         });
-        let client = PipeClient::connect(&name, Duration::from_secs(5)).unwrap();
+        let client = Pipe::connect(&name, Duration::from_secs(5)).unwrap();
         // This user when the tests run unelevated, Administrators when elevated (as in CI).
         let owner = pipe_owner(client.handle.0).unwrap();
         let expected = if crate::setup::is_current_process_elevated() {
@@ -609,9 +653,12 @@ mod tests {
             let _conn = listener.accept().unwrap();
             std::thread::sleep(Duration::from_millis(800));
         });
-        let mut client = PipeClient::connect(&name, Duration::from_secs(5)).unwrap();
-        let err = client.read_line(Duration::from_millis(200)).unwrap_err();
-        assert!(err.to_string().contains("Timed out"), "{err:#}");
+        let client = Pipe::connect(&name, Duration::from_secs(5)).unwrap();
+        let mut buf = [0u8; 1];
+        let err = client
+            .read_exact(&mut buf, Some(Duration::from_millis(200)))
+            .unwrap_err();
+        assert!(matches!(err, PipeError::TimedOut), "{err}");
         server.join().unwrap();
     }
 }

@@ -5,6 +5,7 @@ mod autostart;
 mod base64;
 mod capture;
 mod cli;
+mod client;
 mod dispatch;
 mod doctor;
 mod elevate;
@@ -33,6 +34,7 @@ mod uia;
 mod update;
 mod wgc;
 mod wic;
+mod wire;
 
 fn main() -> anyhow::Result<()> {
     cli::run()

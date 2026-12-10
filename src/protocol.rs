@@ -4,11 +4,14 @@ use serde::{Deserialize, Serialize};
 /// `port` is kept from the TCP transport used before protocol 2.
 pub const DEFAULT_PORT: u16 = 47291;
 
-/// Version of the request/response format. Bump it on any incompatible change.
-/// Protocol 1 was the unversioned TCP format of vink 0.1.0-alpha.3 and earlier.
-pub const PROTOCOL_VERSION: u32 = 2;
+/// Version of the wire format (see `wire.rs`). Bump it on any incompatible
+/// change; compatible additions are features offered in the hello instead.
+/// Protocol 1 was the unversioned TCP format of vink 0.1.0-alpha.3 and
+/// earlier, protocol 2 one JSON line per connection.
+pub const PROTOCOL_VERSION: u32 = 3;
 
-/// A request as it travels on the wire: `{"v": 2, "op": "...", ...}`.
+/// A request as it travels in a frame: `{"seq": 7, "op": "...", ...}`. The
+/// answer carries the same `seq`.
 ///
 /// `id` asks the agent for a receipt: the same id again returns the first
 /// result instead of acting twice (see `dispatch.rs`). `deadline_ms` bounds
@@ -16,7 +19,7 @@ pub const PROTOCOL_VERSION: u32 = 2;
 #[derive(Debug, Deserialize)]
 pub struct RequestEnvelope {
     #[serde(default)]
-    pub v: u32,
+    pub seq: Option<u64>,
     #[serde(default)]
     pub id: Option<String>,
     #[serde(default)]
@@ -27,7 +30,7 @@ pub struct RequestEnvelope {
 
 #[derive(Debug, Serialize)]
 pub struct RequestEnvelopeRef<'a> {
-    pub v: u32,
+    pub seq: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub id: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -36,10 +39,11 @@ pub struct RequestEnvelopeRef<'a> {
     pub req: &'a AgentRequest,
 }
 
-/// A response as it travels on the wire: the response, plus the receipt
-/// when the request had an id.
+/// A response as it travels in a frame: the request's `seq`, the response,
+/// and the receipt when the request had an id.
 #[derive(Debug, Serialize)]
 pub struct ResponseEnvelope<'a> {
+    pub seq: Option<u64>,
     #[serde(flatten)]
     pub resp: &'a AgentResponse,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -110,16 +114,9 @@ pub enum AgentRequest {
         #[serde(default)]
         process_name: Option<String>,
     },
+    /// The image comes back as the answer's attachment; the client writes
+    /// any file.
     Screenshot {
-        /// Where the agent writes the PNG. Ignored with `inline`; kept so
-        /// agents older than `inline` still write the file.
-        #[serde(default)]
-        out_path: String,
-        /// Return the PNG in the response (`png_base64`) instead of writing
-        /// a file; the client writes it. Elevated agents that serve standard
-        /// clients only accept inline requests.
-        #[serde(default)]
-        inline: bool,
         #[serde(default)]
         hwnd: Option<isize>,
         #[serde(default)]
@@ -457,7 +454,6 @@ pub struct AgentStatus {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CaptureResult {
-    pub path: String,
     pub width: u32,
     pub height: u32,
     pub orig_width: u32,
@@ -470,12 +466,6 @@ pub struct CaptureResult {
     /// which is what failed captures look like.
     #[serde(default)]
     pub blank: bool,
-    /// The PNG, when the request asked for `inline`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub png_base64: Option<String>,
-    /// The JPEG, when the request asked for `inline` and `format: jpeg`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub jpeg_base64: Option<String>,
     /// Where the frame came from; pass `frame.id` to actions as `frame_id`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub frame: Option<FrameInfo>,
@@ -654,8 +644,6 @@ mod tests {
                 process_name: Some("a.exe".into()),
             },
             AgentRequest::Screenshot {
-                out_path: r"C:\Temp\f.png".into(),
-                inline: true,
                 hwnd: Some(1),
                 process_name: Some("a.exe".into()),
                 title_contains: Some("T".into()),
@@ -768,7 +756,7 @@ mod tests {
 
     fn wire(req: &AgentRequest) -> Value {
         serde_json::to_value(RequestEnvelopeRef {
-            v: PROTOCOL_VERSION,
+            seq: 7,
             id: None,
             deadline_ms: None,
             req,
@@ -780,7 +768,7 @@ mod tests {
     fn ids_and_deadlines_ride_along_with_any_request() {
         let req = AgentRequest::Ping;
         let sent = serde_json::to_value(RequestEnvelopeRef {
-            v: PROTOCOL_VERSION,
+            seq: 1,
             id: Some("c1-1"),
             deadline_ms: Some(500),
             req: &req,
@@ -788,7 +776,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             sent,
-            json!({"v": PROTOCOL_VERSION, "id": "c1-1", "deadline_ms": 500, "op": "ping"})
+            json!({"seq": 1, "id": "c1-1", "deadline_ms": 500, "op": "ping"})
         );
         let env: RequestEnvelope = serde_json::from_value(sent).unwrap();
         assert_eq!(env.id.as_deref(), Some("c1-1"));
@@ -809,10 +797,12 @@ mod tests {
             replayed: false,
         };
         let line = serde_json::to_value(ResponseEnvelope {
+            seq: Some(3),
             resp: &resp,
             receipt: Some(&receipt),
         })
         .unwrap();
+        assert_eq!(line["seq"], 3);
         assert_eq!(line["status"], "ok");
         assert_eq!(line["receipt"]["state"], "done");
         // Clients that do not know receipts still read the response.
@@ -826,10 +816,10 @@ mod tests {
         assert_eq!(reqs.len(), 23, "add new request kinds to all_requests()");
         for req in reqs {
             let sent = wire(&req);
-            assert_eq!(sent["v"], PROTOCOL_VERSION);
+            assert_eq!(sent["seq"], 7);
             assert!(sent["op"].is_string(), "{sent}");
             let env: RequestEnvelope = serde_json::from_value(sent.clone()).unwrap();
-            assert_eq!(env.v, PROTOCOL_VERSION);
+            assert_eq!(env.seq, Some(7));
             assert_eq!(wire(&env.req), sent);
         }
     }
@@ -873,7 +863,7 @@ mod tests {
     #[test]
     fn minimal_requests_fill_defaults() {
         let env: RequestEnvelope =
-            serde_json::from_value(json!({"v": 2, "op": "click", "x": 1, "y": 2})).unwrap();
+            serde_json::from_value(json!({"op": "click", "x": 1, "y": 2})).unwrap();
         match env.req {
             AgentRequest::Click {
                 button,
@@ -891,7 +881,7 @@ mod tests {
         }
 
         let env: RequestEnvelope =
-            serde_json::from_value(json!({"v": 2, "op": "exec", "command": "dir"})).unwrap();
+            serde_json::from_value(json!({"op": "exec", "command": "dir"})).unwrap();
         match env.req {
             AgentRequest::Exec {
                 shell, timeout_ms, ..
@@ -906,7 +896,7 @@ mod tests {
     #[test]
     fn launch_does_not_inject_the_shim_unless_asked() {
         let env: RequestEnvelope =
-            serde_json::from_value(json!({"v": 2, "op": "launch", "exe": "a.exe"})).unwrap();
+            serde_json::from_value(json!({"seq": 2, "op": "launch", "exe": "a.exe"})).unwrap();
         match env.req {
             AgentRequest::Launch { hide_rdp, .. } => assert!(!hide_rdp),
             other => panic!("unexpected {other:?}"),
@@ -914,15 +904,15 @@ mod tests {
     }
 
     #[test]
-    fn missing_version_decodes_as_zero() {
+    fn seq_is_optional() {
         let env: RequestEnvelope = serde_json::from_value(json!({"op": "ping"})).unwrap();
-        assert_eq!(env.v, 0);
+        assert_eq!(env.seq, None);
     }
 
     #[test]
     fn unknown_op_is_rejected() {
         assert!(
-            serde_json::from_value::<RequestEnvelope>(json!({"v": 2, "op": "format_c"})).is_err()
+            serde_json::from_value::<RequestEnvelope>(json!({"seq": 2, "op": "format_c"})).is_err()
         );
     }
 

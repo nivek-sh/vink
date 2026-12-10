@@ -602,7 +602,7 @@ fn check_agent(port: u16) -> Check {
                 .unwrap_or(false);
             running_agent_check(version, isolated, env!("CARGO_PKG_VERSION"))
         }
-        Ok(AgentResponse::Error { message, .. }) if message.contains("Protocol mismatch") => Check::new(
+        Err(e) if format!("{e:#}").contains("Protocol mismatch") => Check::new(
             "agent",
             CheckStatus::Fail,
             format!("The running agent speaks another protocol than this vink (protocol {PROTOCOL_VERSION})"),
