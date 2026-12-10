@@ -888,6 +888,7 @@ mod tests {
             run_as_invoker: false,
             hide_rdp: false,
             gamepad: false,
+            steam: false,
             capture_output: true,
             label: Some("dbg-clean-test".into()),
             crash_monitor: true,

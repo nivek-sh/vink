@@ -163,6 +163,7 @@ struct LaunchArgs {
     run_as_invoker: Option<bool>,
     hide_rdp: Option<bool>,
     gamepad: Option<bool>,
+    steam: Option<bool>,
     capture_output: Option<bool>,
     label: Option<String>,
     #[serde(default)]
@@ -673,6 +674,7 @@ fn launch(args: Value, ctx: &Ctx) -> Result<Value> {
             run_as_invoker: a.run_as_invoker.unwrap_or(false),
             hide_rdp: a.hide_rdp.unwrap_or(false),
             gamepad: a.gamepad.unwrap_or(false),
+            steam: a.steam.unwrap_or(false),
             capture_output: a.capture_output.unwrap_or(false),
             label: a.label,
             log_files: a.log_files,
@@ -1465,6 +1467,7 @@ pub static TOOLS: &[Tool] = &[
             "run_as_invoker": { "type": "boolean" },
             "hide_rdp": { "type": "boolean", "description": "Inject vink_shim.dll to hide SM_REMOTESESSION (default false). Only for apps that refuse to run in a remote session; avoid with anti-cheat games." },
             "gamepad": { "type": "boolean", "description": "Inject vink_shim.dll with virtual XInput gamepad hooks enabled at launch (default false). Avoid with anti-cheat games." },
+            "steam": { "type": "boolean", "description": "For a Steam game: let it use the Steam client open on the user's desktop, which stays there (default false). Use the game's own executable. Fails when Steam is not running." },
             "capture_output": { "type": "boolean", "description": "Keep stdout and stderr (read them with vink_logs run_id). The process gets no console window" },
             "label": { "type": "string", "description": "Label for the run, to find it later with vink_process_status label" },
             "log_files": { "type": "array", "items": { "type": "string" }, "description": "Log files the app writes: vink_logs run_id then returns only the lines this launch added" },

@@ -41,6 +41,7 @@ mod scaffold;
 mod scenario;
 mod setup;
 mod shim;
+mod steam;
 mod supervise;
 mod transport;
 mod uia;

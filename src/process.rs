@@ -550,6 +550,7 @@ fn spawn_run(
     capture_output: bool,
     label: Option<String>,
     crash_monitor: bool,
+    extra_env: &[(&str, String)],
 ) -> Result<Spawned> {
     let started_ft = crate::runs::launch_time();
     // Backslashes in the program's own name: cmd.exe reads switches anywhere
@@ -572,11 +573,14 @@ fn spawn_run(
             .collect()
     });
 
-    // RunAsInvoker goes into the child's environment block only. Setting it on
+    // These go into the child's environment block only. Setting it on
     // the agent's own environment would leak into launches running on other
     // request threads at the same time.
-    let env_block = run_as_invoker
-        .then(|| environment_block(std::env::vars_os(), &[("__COMPAT_LAYER", "RunAsInvoker")]));
+    let mut env: Vec<(&str, &str)> = extra_env.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    if run_as_invoker {
+        env.push(("__COMPAT_LAYER", "RunAsInvoker"));
+    }
+    let env_block = (!env.is_empty()).then(|| environment_block(std::env::vars_os(), &env));
 
     let pipes = if capture_output {
         let out = output_pipe()?;
@@ -838,6 +842,7 @@ pub struct LaunchSpec<'a> {
     pub run_as_invoker: bool,
     pub hide_rdp: bool,
     pub gamepad: bool,
+    pub steam: bool,
     pub capture_output: bool,
     pub label: Option<String>,
     pub crash_monitor: bool,
@@ -853,6 +858,7 @@ pub fn launch_app(spec: LaunchSpec) -> Result<LaunchResult> {
         run_as_invoker,
         hide_rdp,
         gamepad,
+        steam,
         capture_output,
         label,
         crash_monitor,
@@ -871,6 +877,12 @@ pub fn launch_app(spec: LaunchSpec) -> Result<LaunchResult> {
             .map(Path::to_path_buf)
     };
 
+    let steam = if steam {
+        crate::steam::connect(exe_path)?
+    } else {
+        Default::default()
+    };
+
     // What already ran before the launch, so the wait prefers what it started.
     let before = wait_process.map(|name| {
         let windows: Vec<isize> = matching_windows(name).iter().map(|w| w.hwnd).collect();
@@ -887,6 +899,7 @@ pub fn launch_app(spec: LaunchSpec) -> Result<LaunchResult> {
         capture_output,
         label,
         crash_monitor,
+        &steam.env,
     )?;
     let mut result = LaunchResult {
         launched_pid: spawned.pid,
@@ -896,7 +909,7 @@ pub fn launch_app(spec: LaunchSpec) -> Result<LaunchResult> {
         shim_note: spawned.shim_note,
         run_id: Some(spawned.run_id.clone()),
         target_ownership: None,
-        warnings: Vec::new(),
+        warnings: steam.warnings,
     };
 
     let Some(target_proc) = wait_process else {
@@ -948,7 +961,7 @@ pub fn launch_app(spec: LaunchSpec) -> Result<LaunchResult> {
         }
         result.target_ownership = crate::runs::adopt(&spawned.run_id, pid);
         if let Ok(info) = crate::runs::info(&spawned.run_id) {
-            result.warnings = info.warnings;
+            result.warnings.extend(info.warnings);
         }
     }
     if let Some(hwnd) = target_hwnd {

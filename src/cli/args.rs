@@ -330,6 +330,9 @@ pub enum Commands {
         /// Inject vink_shim.dll with virtual XInput gamepad hooks enabled at launch
         #[arg(long)]
         gamepad: bool,
+        /// Let a Steam game use the Steam client open on your desktop. Steam stays there
+        #[arg(long)]
+        steam: bool,
         /// Keep the process's stdout and stderr (read them with `vink logs --run`). The process gets no console window
         #[arg(long)]
         capture_output: bool,

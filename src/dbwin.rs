@@ -168,6 +168,7 @@ mod tests {
             run_as_invoker: false,
             hide_rdp: false,
             gamepad: false,
+            steam: false,
             capture_output: false,
             label: Some("dbwin-test".into()),
             crash_monitor: false,

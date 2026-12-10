@@ -40,6 +40,9 @@ pub struct AppSection {
     /// Inject `vink_shim.dll` with XInput virtual gamepad hooks at launch.
     #[serde(default)]
     pub gamepad: bool,
+    /// Connect the game to the Steam client on the user's desktop.
+    #[serde(default)]
+    pub steam: bool,
     #[serde(default)]
     pub run_as_invoker: bool,
     /// The app needs administrator rights, so only the elevated agent can
@@ -826,6 +829,7 @@ files = ["C:\\Games\\sider.log"]
                 wait_timeout_ms: 5000,
                 hide_rdp: true,
                 gamepad: false,
+                steam: false,
                 run_as_invoker: false,
                 elevated: false,
                 stop_processes: vec![],
@@ -1049,6 +1053,7 @@ files = ["C:\\Games\\sider.log"]
                 wait_timeout_ms: 5000,
                 hide_rdp: true,
                 gamepad: false,
+                steam: false,
                 run_as_invoker: false,
                 elevated: false,
                 stop_processes: vec![],
