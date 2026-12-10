@@ -58,6 +58,10 @@ pub fn find(name: &str) -> Option<&'static Tool> {
     TOOLS.iter().find(|t| t.name == name)
 }
 
+pub fn exists(name: &str) -> bool {
+    find(name).is_some()
+}
+
 pub fn call(name: &str, args: Value, default_port: u16) -> Result<Value> {
     let tool = find(name).with_context(|| format!("Unknown MCP tool '{name}'"))?;
     let started = std::time::Instant::now();
