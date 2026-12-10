@@ -327,6 +327,7 @@ fn dispatch(cli: Cli) -> Result<()> {
             force_deploy,
             restart,
             no_hide_rdp,
+            instance,
         } => print_json(&crate::ops::run_profile(
             port,
             &profile,
@@ -336,6 +337,7 @@ fn dispatch(cli: Cli) -> Result<()> {
                 force_deploy,
                 restart,
                 no_hide_rdp,
+                instance,
             },
         )?),
         C::Stop {

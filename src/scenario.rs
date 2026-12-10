@@ -411,6 +411,7 @@ impl Runner<'_> {
                         force_deploy: false,
                         restart: *restart,
                         no_hide_rdp: false,
+                        instance: None,
                     },
                 )?;
             }
@@ -432,6 +433,7 @@ impl Runner<'_> {
                         hide_rdp: false,
                         gamepad: false,
                         steam: false,
+                        instance: None,
                         capture_output: false,
                         label: None,
                         log_files: Vec::new(),

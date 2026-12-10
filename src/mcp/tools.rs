@@ -127,6 +127,7 @@ struct RunArgs {
     force_deploy: Option<bool>,
     restart: Option<bool>,
     no_hide_rdp: Option<bool>,
+    instance: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -164,6 +165,9 @@ struct LaunchArgs {
     hide_rdp: Option<bool>,
     gamepad: Option<bool>,
     steam: Option<bool>,
+    instance: Option<String>,
+    #[serde(default)]
+    instance_objects: Vec<String>,
     capture_output: Option<bool>,
     label: Option<String>,
     #[serde(default)]
@@ -613,6 +617,7 @@ fn run(args: Value, ctx: &Ctx) -> Result<Value> {
             force_deploy: a.force_deploy.unwrap_or(false),
             restart: a.restart.unwrap_or(false),
             no_hide_rdp: a.no_hide_rdp.unwrap_or(false),
+            instance: a.instance,
         },
     )?;
     Ok(text_result(res))
@@ -675,6 +680,10 @@ fn launch(args: Value, ctx: &Ctx) -> Result<Value> {
             hide_rdp: a.hide_rdp.unwrap_or(false),
             gamepad: a.gamepad.unwrap_or(false),
             steam: a.steam.unwrap_or(false),
+            instance: a.instance.map(|name| crate::protocol::Instance {
+                name,
+                objects: a.instance_objects,
+            }),
             capture_output: a.capture_output.unwrap_or(false),
             label: a.label,
             log_files: a.log_files,
@@ -1411,7 +1420,8 @@ pub static TOOLS: &[Tool] = &[
             "deploy": { "type": "boolean", "description": "Run the profile [[deploy]] steps (file copies and host commands such as build/install scripts) before launching; a failing command aborts the launch" },
             "force_deploy": { "type": "boolean", "description": "Like deploy, but copy files even if unchanged" },
             "restart": { "type": "boolean", "description": "Stop existing profile processes before launching" },
-            "no_hide_rdp": { "type": "boolean", "description": "Do not inject vink_shim.dll even if the profile sets hide_rdp = true" }
+            "no_hide_rdp": { "type": "boolean", "description": "Do not inject vink_shim.dll even if the profile sets hide_rdp = true" },
+            "instance": { "type": "string", "description": "Start another copy of the app as this instance (e.g. 'b'), next to the ones already running. restart then stops only this instance. Act on it with its run_id." }
         }
     ),
     tool!(
@@ -1468,6 +1478,8 @@ pub static TOOLS: &[Tool] = &[
             "hide_rdp": { "type": "boolean", "description": "Inject vink_shim.dll to hide SM_REMOTESESSION (default false). Only for apps that refuse to run in a remote session; avoid with anti-cheat games." },
             "gamepad": { "type": "boolean", "description": "Inject vink_shim.dll with virtual XInput gamepad hooks enabled at launch (default false). Avoid with anti-cheat games." },
             "steam": { "type": "boolean", "description": "For a Steam game: let it use the Steam client open on the user's desktop, which stays there (default false). Use the game's own executable. Fails when Steam is not running." },
+            "instance": { "type": "string", "description": "Start another copy of an app that allows only one, as this instance (e.g. 'b'). Injects vink_shim.dll; avoid with anti-cheat games." },
+            "instance_objects": { "type": "array", "items": { "type": "string" }, "description": "With instance: mutexes or other named objects the app uses to find its other copies; * matches any text" },
             "capture_output": { "type": "boolean", "description": "Keep stdout and stderr (read them with vink_logs run_id). The process gets no console window" },
             "label": { "type": "string", "description": "Label for the run, to find it later with vink_process_status label" },
             "log_files": { "type": "array", "items": { "type": "string" }, "description": "Log files the app writes: vink_logs run_id then returns only the lines this launch added" },

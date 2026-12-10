@@ -318,6 +318,19 @@ vink launch "C:\Program Files (x86)\Steam\steamapps\common\MyGame\game.exe" --st
 
 Point it at the game's own executable, not at Steam. The game runs with your account, so your profile shows it as being played. It needs no administrator rights and changes nothing in the game. The Steam overlay and Steam Input are untested. If the game is not in a Steam library folder (a copy, for example), put a `steam_appid.txt` with its app id next to the executable, or it may open on your desktop.
 
+### Two copies of the same app
+
+Many apps and games refuse to start twice. `--instance` starts another copy next to the one already running:
+
+```powershell
+vink launch "C:\Games\MyGame\game.exe"
+vink launch "C:\Games\MyGame\game.exe" --instance b --instance-object "MyGame Boot"
+```
+
+An app finds its other copies by a window or by a named object, usually a mutex. vink hides the windows of other copies by itself. The objects depend on the app, so name them with `--instance-object` (repeatable, `*` matches any text), or in the profile's `[instances]` section and then use `vink run --profile mygame --instance b`. Each copy is its own run: act on it with its `run_id`. `vink run --instance b --restart` restarts only that copy, and `vink stop --profile mygame` stops them all.
+
+**The copies share everything else:** install folder, settings and saved games. Do not save in two copies at once. Both must also fit in your GPU's memory. This uses `vink_shim.dll`, so do not use it with online games that have anti-cheat.
+
 ## Connect an MCP client
 
 Register `vink mcp` as a local server over `stdio`. Adjust the configuration for your client.

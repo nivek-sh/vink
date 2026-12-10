@@ -50,6 +50,31 @@ pub struct ResponseEnvelope<'a> {
     pub receipt: Option<&'a crate::dispatch::Receipt>,
 }
 
+/// Launches another copy of an app that normally allows only one, next to
+/// the copies already running.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Instance {
+    /// Letters, digits, `-` and `_`.
+    pub name: String,
+    /// Named objects (mutexes, events, semaphores, sections) that each
+    /// instance gets its own of, without `Local\\`; `*` matches any text.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub objects: Vec<String>,
+}
+
+impl Instance {
+    /// The instance's name becomes part of object names and run labels.
+    pub fn check(&self) -> anyhow::Result<()> {
+        let ok = |c: char| c.is_ascii_alphanumeric() || c == '-' || c == '_';
+        anyhow::ensure!(
+            (1..=32).contains(&self.name.len()) && self.name.chars().all(ok),
+            "Instance name {:?} is not valid: use 1 to 32 letters, digits, - or _",
+            self.name
+        );
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum AgentRequest {
@@ -79,6 +104,9 @@ pub enum AgentRequest {
         /// Connect the game to the Steam client on the user's desktop.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         steam: bool,
+        /// Run next to other copies of the app.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        instance: Option<Instance>,
         /// Keep the app's stdout and stderr (last 256 KB each) for
         /// `run_output`; console apps then get no console window.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -911,6 +939,10 @@ mod tests {
                 hide_rdp: false,
                 gamepad: true,
                 steam: true,
+                instance: Some(Instance {
+                    name: "b".into(),
+                    objects: vec!["Game Boot".into()],
+                }),
                 capture_output: true,
                 label: Some("np".into()),
                 log_files: vec![r"C:\Temp\np.log".into()],

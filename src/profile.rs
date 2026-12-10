@@ -17,6 +17,8 @@ pub struct Profile {
     pub capture: CaptureSection,
     #[serde(default)]
     pub logs: LogsSection,
+    #[serde(default, skip_serializing_if = "InstancesSection::is_empty")]
+    pub instances: InstancesSection,
     #[serde(default)]
     pub deploy: Vec<DeployEntry>,
 }
@@ -110,6 +112,21 @@ impl Default for CaptureSection {
 pub struct LogsSection {
     #[serde(default)]
     pub files: Vec<String>,
+}
+
+/// How to run several copies of the app at once (`vink run --instance`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct InstancesSection {
+    /// Named objects the app uses to find its other copies. Each instance
+    /// gets its own; `*` matches any text.
+    #[serde(default)]
+    pub objects: Vec<String>,
+}
+
+impl InstancesSection {
+    pub fn is_empty(&self) -> bool {
+        self.objects.is_empty()
+    }
 }
 
 /// One `[[deploy]]` step: either copy `from` -> `to`, or `run` a shell command
@@ -838,6 +855,7 @@ files = ["C:\\Games\\sider.log"]
             session: SessionSection::default(),
             capture: CaptureSection::default(),
             logs: LogsSection::default(),
+            instances: Default::default(),
             deploy: vec![DeployEntry {
                 from: Some(src_dir.display().to_string()),
                 to: Some(dst_dir.display().to_string()),
@@ -1061,6 +1079,7 @@ files = ["C:\\Games\\sider.log"]
             },
             session: SessionSection::default(),
             capture: CaptureSection::default(),
+            instances: Default::default(),
             logs: LogsSection {
                 files: vec![tmp.display().to_string(), r"C:\does\not\exist.log".into()],
             },

@@ -169,6 +169,7 @@ mod tests {
             hide_rdp: false,
             gamepad: false,
             steam: false,
+            instance: None,
             capture_output: false,
             label: Some("dbwin-test".into()),
             crash_monitor: false,
