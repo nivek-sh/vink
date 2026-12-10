@@ -129,12 +129,23 @@ Todo lo demás se apoya aquí. Hacerlo antes evita seguir construyendo sobre la 
     - El mismo id enviado tres veces (una de ellas mientras el primero corría) ejecutó el comando una sola vez. El reintento esperó al primero y devolvió `replayed`.
     - Un `mouse_move` con `deadline_ms: 500` detrás de un `type_text` largo quedó `expired` a los 512 ms sin ejecutarse.
     - Sin probar en vivo: la recuperación por recibo de una respuesta perdida en el cliente. Requiere que venza el timeout de lectura (60 s o más).
-- [ ] **2.3 Protocolo v3.**
+- [x] **2.3 Protocolo v3.**
   - Conexión persistente con framing por longitud (hoy: una petición por conexión, `src/agent.rs:219`).
   - Cargas binarias en banda (frames) para no depender de disco compartido.
   - Negociación de **capacidades** en vez de igualdad exacta de versión.
   - Suscripción a eventos: ventana creada/destruida/en primer plano (`SetWinEventHook`), proceso terminado (Job), línea de log nueva, pantalla estable.
   - **MCP 2026-07-28:** sin `initialize`; versión por petición en `_meta`, descubrimiento con `server/discover` y error `UnsupportedProtocolVersionError`. Mantener las versiones actuales (2025-11-25, 2025-06-18, 2025-03-26, 2024-11-05) mientras los clientes migran.
+  - **Hecho (2026-12-09):**
+    - **MCP** (`c42cd9e`): solo 2026-07-28, sin compatibilidad con las versiones con `initialize` (decisión: estamos en alfa). `server/discover`, `_meta` validado por petición (-32022 con las versiones soportadas, -32602 si falta), `resultType`, `ttlMs` y `cacheScope`; herramienta desconocida → -32602. `initialize` responde -32022.
+    - **Protocolo 3** (`b95814b`): `VNK3\n` + hello con features (`receipts`, `lanes`, `attachments`, `events`). Frames `[u32 json][u32 bin][json][bin]` con `seq`; respuestas fuera de orden. Pipe overlapped en ambos extremos. Un cliente v2 recibe un error legible en su formato. La captura viaja como adjunto binario: el agente ya no escribe archivos y `base64` sale del protocolo del agente.
+    - **Eventos** (`src/events.rs`): `subscribe`/`unsubscribe`, `window_shown`/`window_closed`/`foreground` (WinEvent), `process_exited`/`run_ended` (Job), `log_line`, `screen_stable`/`screen_changed` (huella de miniatura que no registra frames). Últimos 1024 eventos con `after_seq`. CLI `vink events`, MCP `vink_wait_event`.
+  - **Verificado en la Child Session:**
+    - Claude Code 2.1.339 conecta y llama herramientas con el servidor MCP solo-2026-07-28, incluida `vink_screenshot` con imagen.
+    - Seis peticiones a la vez en una conexión: `ping` 1 ms, `mouse_move` 1 ms, `status` 3 ms y captura JPEG 14 ms (35 KB binarios, sin base64), mientras `wait_window` (2 s) y `exec` (2,1 s) seguían.
+    - Un cliente v2 recibe `Protocol mismatch` como línea JSON; un feature desconocido (`warp`) queda fuera de la negociación.
+    - Notepad lanzado como run: `process_exited` del stub (código 0), `window_shown` y `foreground` de la ventana real, `window_closed` al pararlo.
+    - `--after 0` reproduce los cuatro eventos en 39 ms; `log_line` llega sin `\r`; `screen_stable` a los ~1,1 s con `--quiet-ms 800`; `screen_changed` al abrir Notepad.
+    - `vink_wait_event` por MCP: reproduce con `after_seq`, el cursor avanza evento a evento y el timeout indica el último seq.
 - [x] **2.4 Motor de captura persistente.**
   - `CaptureEngine` vivo en el agente: **Windows.Graphics.Capture** por HWND como vía principal; `IDXGIOutputDuplication` persistente como respaldo.
   - Usar `DirtyRects`, `MoveRects`, `LastPresentTime` y `AccumulatedFrames` (hoy se ignoran).
