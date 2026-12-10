@@ -513,7 +513,7 @@ pub fn handle_autostart(action: AutostartAction, opts: AutostartOptions, port: u
                 let cmd = install_standard_autostart(port)?;
                 remove_legacy_launcher();
                 println!(
-                    "Installed standard (non-elevated) Child Session autostart:\n  HKCU\\{RUN_SUBKEY}\\{RUN_VALUE} = {cmd}\n(Tip: for UAC/Admin apps like FL 2027, run `vink autostart install --elevated` once as Administrator.)"
+                    "Installed standard (non-elevated) Child Session autostart:\n  HKCU\\{RUN_SUBKEY}\\{RUN_VALUE} = {cmd}\n(For apps that need administrator rights, such as FL 2027: `vink autostart install --elevated`, then `vink allow add <profile or exe>`. Windows asks for approval.)"
                 );
             }
         }
