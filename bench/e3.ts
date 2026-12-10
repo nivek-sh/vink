@@ -12,8 +12,10 @@
 // never poll, although an agent cannot know when a frame is ready and often
 // has to look again. The reduction measured here is therefore a lower bound.
 //
-//   node bench/e3.ts [--exe <vink.exe>] [--runs 3] [--scenarios notepad,dx11,verify]
-//                    [--dx11-exe <dx11-spin.exe>]
+//   node bench/e3.ts [--exe <vink.exe>] [--runs 3] [--scenarios notepad,dx11,verify,fl27]
+//                    [--dx11-exe <dx11-spin.exe>] [--fl27-exe <FL 2027 start.exe>]
+//
+// fl27 needs the game installed (and allowed, with an elevated agent).
 //
 // Requires Node 22.6+ (runs TypeScript directly) and a running session (`vink up`).
 
@@ -29,7 +31,8 @@ function arg(name: string, fallback: string): string {
 
 const exe = arg("exe", "vink");
 const runs = Number(arg("runs", "3"));
-const scenarios = arg("scenarios", "notepad,dx11,verify").split(",");
+const scenarios = arg("scenarios", "notepad,dx11,verify,fl27").split(",");
+const fl27Exe = arg("fl27-exe", "C:\\Games\\SP Football Life 2027\\FL 2027 start.exe");
 const dx11Exe = arg(
   "dx11-exe",
   new URL("../target/release/dx11-spin.exe", import.meta.url).pathname.slice(1).replaceAll("/", "\\"),
@@ -251,13 +254,68 @@ const verify: Scenario = {
   },
 };
 
+// The game's own profile, pointed at --fl27-exe.
+let fl27Path = "";
+
+function fl27Profile(): string {
+  const dir = mkdtempSync(join(tmpdir(), "vink-e3-fl27-"));
+  const home = fl27Exe.replace(/[\\/][^\\/]+$/, "");
+  const profile = join(dir, "fl27.toml");
+  writeFileSync(
+    profile,
+    `[app]
+name = "fl27"
+launch_exe = '${fl27Exe}'
+working_dir = '${home}'
+target_process = "FL_2027.exe"
+wait_timeout_ms = 60000
+hide_rdp = true
+stop_processes = ["FL_2027.exe", "sider.exe", "FL 2027 start.exe"]
+
+[capture]
+client_area = true
+
+[logs]
+files = ['${home}\\SiderAddons\\sider.log']
+`,
+  );
+  cleanupDirs.push(dir);
+  return profile.replaceAll("\\", "/");
+}
+
+const cleanupDirs: string[] = [];
+
+const fl27: Scenario = {
+  task: "Restart the game after a mod change and check its first screen, logs and processes",
+  setup: async () => {
+    if (!fl27Path) fl27Path = fl27Profile();
+  },
+  before: async (m) => {
+    await m.call("vink_run", { profile: fl27Path, restart: true });
+    await m.call("vink_wait_window", { profile: fl27Path, timeout_ms: 60000 });
+    // Without a visual wait an agent sleeps blind; E0 used 15 s to reach
+    // the first screen.
+    await new Promise((r) => setTimeout(r, 15000));
+    await m.call("vink_screenshot", { profile: fl27Path });
+    await m.call("vink_logs", { profile: fl27Path, tail: 40 });
+    await m.call("vink_process_status", { profile: fl27Path });
+  },
+  after: async (m) => {
+    const r = await m.call("vink_verify_change", { profile: fl27Path, timeout_ms: 60000 });
+    if ((r.data as any)?.ok !== true) throw new Error(`vink_verify_change reported problems: ${r.text.slice(0, 300)}`);
+  },
+  cleanup: async (vink) => {
+    if (fl27Path) await vink.call("vink_stop", { profile: fl27Path }).catch(() => undefined);
+  },
+};
+
 async function main() {
   const vink = await Vink.start({ exe });
   const report: Record<string, unknown> = { date: new Date().toISOString(), runs };
   try {
     const status: any = (await vink.status()).data;
     report.agent = { elevated: status?.agent?.elevated, version: status?.agent?.version };
-    const all: Record<string, Scenario> = { notepad, dx11, verify };
+    const all: Record<string, Scenario> = { notepad, dx11, verify, fl27 };
     for (const name of scenarios) {
       const s = all[name];
       if (!s) throw new Error(`unknown scenario ${name}`);
@@ -295,6 +353,7 @@ async function main() {
   } finally {
     await vink.close();
     if (verifyDir) rmSync(verifyDir, { recursive: true, force: true });
+    for (const d of cleanupDirs) rmSync(d, { recursive: true, force: true });
   }
   console.log(JSON.stringify(report, null, 2));
 }
