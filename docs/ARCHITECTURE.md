@@ -31,7 +31,7 @@ flowchart LR
 | `vink host` | Desktop session | `src/host/` (`rdp.rs`: the RDP client; `window.rs`: preview window and tray) | Hosts the Remote Desktop ActiveX control (`MsTscAx`) in a hidden window and connects it to the Child Session with `ConnectToChildSession`. Shows the tray icon and the optional preview window. Starts the agent as the session's start program. |
 | `vink agent` | Child Session | `src/agent.rs`, `src/transport.rs` | Serves requests on a named pipe: launch apps, inject keyboard and mouse input, capture screenshots, list windows, run commands. Input only works inside the Child Session, so your own desktop never receives it. |
 | CLI and `vink mcp` | Desktop session | `src/cli/`, `src/mcp/` (tool registry in `tools.rs`), `src/ops.rs` | Turn commands and MCP tool calls into agent requests; logic both share (profile resolution, `up`, `run`, window targeting) lives in `ops.rs`. Profiles (`src/profile.rs`) supply defaults; `[[deploy]]` steps run here, before the app starts. |
-| `vink_shim.dll` | Inside the app | `crates/vink-shim` | Optional. Hooks `GetSystemMetrics` and `WTSQuerySessionInformation` so apps that refuse remote sessions run. Off for new profiles (`hide_rdp = false`). |
+| `vink_shim.dll` | Inside the app | `crates/vink-shim`, `src/shim.rs` | Optional x64 DLL injected while the target is suspended. Hooks `GetSystemMetrics`/`WTSQuerySessionInformation` (for `hide_rdp`) and `CreateProcessInternalW` (to propagate to children). Off by default. |
 | `vinkw.exe` | Anywhere | `src/bin/vinkw.rs` | Windowless launcher for scheduled tasks; starts the `vink.exe` next to it without a console. |
 
 ## Startup
@@ -72,6 +72,16 @@ Two optional request fields change how it runs:
 - `"id": "..."` asks for a receipt. The response then carries `"receipt": {"id", "op", "lane", "state", "queued_ms", "run_ms"}`, with `state` one of `queued`, `started`, `done`, `expired` or `indeterminate` (the agent failed while running it, so it may have partly happened). Sending the same id again returns the first result with `"replayed": true` instead of acting twice, and waits for it while it still runs. `{"op": "receipt", "request_id": "..."}` reads a receipt without waiting. Reusing an id for a different request returns `code: "id_reused"`.
 
 The CLI and MCP server give every action an id. When a response is lost, they read the receipt instead of sending the request again. The agent keeps the last 512 receipts in memory, so they do not survive an agent restart. `status` reports how busy the input and exec lanes are.
+
+## Shim
+
+`vink_shim.dll` is injected only when requested while the target process is created with `CREATE_SUSPENDED`:
+
+1. `CreateRemoteThread(LoadLibraryW, dll_path)` maps the DLL. `DllMain` only saves its module handle and calls `DisableThreadLibraryCalls` — no hooks, module loads, or memory-protection changes run under the Windows loader lock.
+2. `src/shim.rs` reads the RVA of `VinkShimInit` from the DLL's PE64 export table, finds the loaded 64-bit module base via `EnumProcessModulesEx`, and runs `CreateRemoteThread(remote_base + rva, flags)` before `ResumeThread`.
+3. Inline hooks (`crates/vink-shim/src/hook.rs`) decode and relocate prologues (including RIP-relative instructions and branches) with `iced-x86` (`Decoder` + `BlockEncoder`). Each trampoline/relay page is allocated `PAGE_READWRITE`, written, and flipped to `PAGE_EXECUTE_READ` (strict W^X, never RWX).
+
+**WoW64 (32-bit) decision:** `vink_shim.dll` is x64-only. Modern Windows games and vink's Windows 11 Pro x64 target are 64-bit, while supporting WoW64 would require shipping a second `vink_shim32.dll`, resolving 32-bit `LoadLibraryW` across architectures, and maintaining dual-ABI hooks. When a 32-bit target is launched with shim features enabled, `IsWow64Process` skips injection with a `shim_note` advising to launch the 64-bit game executable directly if a 32-bit launcher spawned it.
 
 ## Security boundaries
 

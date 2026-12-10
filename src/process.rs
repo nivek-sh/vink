@@ -13,13 +13,8 @@ use windows::Win32::Foundation::{
 };
 use windows::Win32::Graphics::Gdi::ClientToScreen;
 use windows::Win32::Security::SECURITY_ATTRIBUTES;
-use windows::Win32::System::Diagnostics::Debug::WriteProcessMemory;
 use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
-};
-use windows::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
-use windows::Win32::System::Memory::{
-    MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAllocEx, VirtualFreeEx,
 };
 use windows::Win32::System::Pipes::CreatePipe;
 use windows::Win32::System::RemoteDesktop::{
@@ -27,21 +22,20 @@ use windows::Win32::System::RemoteDesktop::{
     WTSFreeMemory,
 };
 use windows::Win32::System::Threading::{
-    AttachThreadInput, CREATE_SUSPENDED, CreateProcessW, CreateRemoteThread,
-    DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT, GetCurrentThreadId,
-    GetExitCodeProcess, GetExitCodeThread, InitializeProcThreadAttributeList, IsWow64Process,
-    LPPROC_THREAD_ATTRIBUTE_LIST, OpenProcess, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
-    PROCESS_CREATION_FLAGS, PROCESS_INFORMATION, PROCESS_NAME_WIN32,
-    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE, QueryFullProcessImageNameW, ResumeThread,
-    STARTF_USESTDHANDLES, STARTUPINFOEXW, STARTUPINFOW, TerminateProcess,
-    UpdateProcThreadAttribute, WaitForSingleObject,
+    AttachThreadInput, CREATE_SUSPENDED, CreateProcessW, DeleteProcThreadAttributeList,
+    EXTENDED_STARTUPINFO_PRESENT, GetCurrentThreadId, GetExitCodeProcess,
+    InitializeProcThreadAttributeList, IsWow64Process, LPPROC_THREAD_ATTRIBUTE_LIST, OpenProcess,
+    PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROCESS_CREATION_FLAGS, PROCESS_INFORMATION,
+    PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
+    QueryFullProcessImageNameW, ResumeThread, STARTF_USESTDHANDLES, STARTUPINFOEXW, STARTUPINFOW,
+    TerminateProcess, UpdateProcThreadAttribute,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     BringWindowToTop, EnumWindows, GetClientRect, GetForegroundWindow, GetWindowRect,
     GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
     SW_RESTORE, SetForegroundWindow, ShowWindow,
 };
-use windows::core::{BOOL, PCWSTR, PWSTR, s};
+use windows::core::{BOOL, PCWSTR, PWSTR};
 
 use crate::protocol::{ExecResult, ExecShell, LaunchResult, ProcessStatusResult, WindowInfo};
 
@@ -458,90 +452,6 @@ pub(crate) fn quote_win_arg(arg: &str) -> String {
     out
 }
 
-unsafe fn inject_dll_into_process(h_process: HANDLE, dll_path: &Path) -> Result<()> {
-    let dll_wide: Vec<u16> = dll_path
-        .to_string_lossy()
-        .encode_utf16()
-        .chain(std::iter::once(0))
-        .collect();
-    let bytes_len = dll_wide.len() * std::mem::size_of::<u16>();
-
-    let remote_mem = unsafe {
-        VirtualAllocEx(
-            h_process,
-            None,
-            bytes_len,
-            MEM_COMMIT | MEM_RESERVE,
-            PAGE_READWRITE,
-        )
-    };
-    if remote_mem.is_null() {
-        bail!(
-            "VirtualAllocEx failed: {}",
-            windows::core::Error::from_thread()
-        );
-    }
-
-    let write_res = unsafe {
-        WriteProcessMemory(
-            h_process,
-            remote_mem,
-            dll_wide.as_ptr().cast::<c_void>(),
-            bytes_len,
-            None,
-        )
-    };
-    if let Err(e) = write_res {
-        unsafe {
-            let _ = VirtualFreeEx(h_process, remote_mem, 0, MEM_RELEASE);
-        }
-        bail!("WriteProcessMemory failed: {e}");
-    }
-
-    let k32 = unsafe { GetModuleHandleA(s!("kernel32.dll")) }
-        .context("GetModuleHandleA(kernel32.dll) failed")?;
-    let load_lib = unsafe { GetProcAddress(k32, s!("LoadLibraryW")) }
-        .context("GetProcAddress(LoadLibraryW) failed")?;
-    let start_routine: unsafe extern "system" fn(*mut c_void) -> u32 =
-        unsafe { std::mem::transmute(load_lib) };
-
-    let h_thread = unsafe {
-        CreateRemoteThread(
-            h_process,
-            None,
-            0,
-            Some(start_routine),
-            Some(remote_mem),
-            0,
-            None,
-        )
-    };
-    let h_thread = match h_thread {
-        Ok(t) => t,
-        Err(e) => {
-            unsafe {
-                let _ = VirtualFreeEx(h_process, remote_mem, 0, MEM_RELEASE);
-            }
-            bail!("CreateRemoteThread(LoadLibraryW) failed: {e}");
-        }
-    };
-
-    unsafe {
-        WaitForSingleObject(h_thread, 5_000);
-        let mut exit_code = 0u32;
-        let _ = GetExitCodeThread(h_thread, &mut exit_code);
-        let _ = CloseHandle(h_thread);
-        let _ = VirtualFreeEx(h_process, remote_mem, 0, MEM_RELEASE);
-        if exit_code == 0 {
-            bail!(
-                "LoadLibraryW returned NULL in target process for {}",
-                dll_path.display()
-            );
-        }
-    }
-    Ok(())
-}
-
 const CREATE_UNICODE_ENVIRONMENT_FLAG: u32 = 0x0000_0400;
 
 /// A UTF-16 environment block for `CreateProcessW`: `vars` with `overrides`
@@ -790,7 +700,9 @@ fn spawn_run(
                 "Target executable is 32-bit (WoW64); x64 vink_shim.dll skipped. If it spawns a 64-bit game exe, try launching the 64-bit game exe directly.".into(),
             );
         } else if let Some(dll) = resolve_shim_dll_path() {
-            match unsafe { inject_dll_into_process(pi.hProcess, &dll) } {
+            match unsafe {
+                crate::shim::inject_into_process(pi.hProcess, &dll, crate::shim::FLAG_HIDE_RDP)
+            } {
                 Ok(()) => shim_injected = true,
                 Err(e) => shim_note = Some(format!("Failed to inject vink_shim.dll: {e:#}")),
             }

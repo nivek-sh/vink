@@ -31,6 +31,7 @@ mod runs;
 mod scaffold;
 mod scenario;
 mod setup;
+mod shim;
 mod supervise;
 mod transport;
 mod uia;
