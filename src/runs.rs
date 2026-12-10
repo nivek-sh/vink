@@ -392,15 +392,35 @@ fn read_job_events(port: HANDLE) {
         let Some(run) = reg.runs.iter_mut().find(|r| r.key == key) else {
             continue;
         };
-        match msg {
-            MSG_NEW_PROCESS => run.track(pid, Ownership::Job),
-            MSG_EXIT_PROCESS | MSG_ABNORMAL_EXIT_PROCESS => {
-                if let Some(p) = run.proc_mut(pid) {
-                    p.refresh();
-                }
+        let (run_id, label) = (run.id.clone(), run.label.clone());
+        let event = match msg {
+            MSG_NEW_PROCESS => {
+                run.track(pid, Ownership::Job);
+                None
             }
-            MSG_ACTIVE_PROCESS_ZERO => run.refresh(),
-            _ => {}
+            MSG_EXIT_PROCESS | MSG_ABNORMAL_EXIT_PROCESS => run.proc_mut(pid).map(|p| {
+                p.refresh();
+                let fields = serde_json::json!({
+                    "run_id": run_id, "label": label, "pid": pid,
+                    "process_name": p.name, "exit_code": p.exit_code,
+                });
+                ("process_exited", fields)
+            }),
+            MSG_ACTIVE_PROCESS_ZERO => {
+                run.refresh();
+                let first = run.procs.first();
+                let fields = serde_json::json!({
+                    "run_id": run_id, "label": label,
+                    "process_name": first.map(|p| p.name.clone()),
+                    "exit_code": first.and_then(|p| p.exit_code),
+                });
+                Some(("run_ended", fields))
+            }
+            _ => None,
+        };
+        drop(reg);
+        if let Some((kind, fields)) = event {
+            crate::events::publish(kind, fields);
         }
     }
 }

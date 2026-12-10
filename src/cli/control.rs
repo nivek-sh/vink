@@ -14,6 +14,46 @@ pub(crate) fn send(port: u16, req: AgentRequest) -> Result<()> {
     }
 }
 
+/// Prints events as JSON lines until `count` came or `timeout_ms` passed.
+fn stream_events(
+    port: u16,
+    filter: crate::protocol::EventFilter,
+    types: &[String],
+    count: Option<usize>,
+    timeout_ms: Option<u64>,
+) -> Result<()> {
+    use std::io::Write;
+    use std::time::{Duration, Instant};
+    let stream = crate::client::subscribe(port, filter)?;
+    let deadline = timeout_ms.map(|ms| Instant::now() + Duration::from_millis(ms));
+    let mut seen = 0;
+    while count.is_none_or(|c| seen < c) {
+        let wait = match deadline {
+            Some(d) if Instant::now() >= d => break,
+            Some(d) => d - Instant::now(),
+            None => Duration::from_secs(3600),
+        };
+        let Some(event) = stream.next(wait)? else {
+            continue;
+        };
+        if types.is_empty() || types.iter().any(|t| event["type"] == t.as_str()) {
+            let mut out = std::io::stdout().lock();
+            writeln!(out, "{event}")?;
+            out.flush()?;
+            seen += 1;
+        }
+    }
+    if let Some(c) = count
+        && seen < c
+    {
+        bail!(
+            "Timed out after {} ms with {seen} of {c} events",
+            timeout_ms.unwrap_or_default()
+        );
+    }
+    Ok(())
+}
+
 /// CLI flags are plain switches: `--client-area` forces it on, otherwise the
 /// profile decides.
 fn target(
@@ -111,6 +151,33 @@ pub fn run(port: u16, command: Commands) -> Result<()> {
                     timeout_ms,
                 },
             )
+        }
+        C::Events {
+            profile,
+            process,
+            title,
+            run,
+            kinds,
+            types,
+            logs,
+            contains,
+            quiet_ms,
+            after,
+            count,
+            timeout_ms,
+        } => {
+            let t = target(profile, process, title, None, false).resolve(port)?;
+            let filter = crate::protocol::EventFilter {
+                kinds,
+                process_name: t.process,
+                title_contains: t.title,
+                run_id: run,
+                log_paths: logs.into_iter().map(absolute).collect::<Result<_>>()?,
+                contains,
+                quiet_ms,
+                after_seq: after,
+            };
+            stream_events(t.port, filter, &types, count, timeout_ms)
         }
         C::ProcessStatus {
             profile,

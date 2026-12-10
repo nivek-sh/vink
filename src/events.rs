@@ -1,0 +1,512 @@
+//! Events the agent streams to subscribers (protocol feature `events`):
+//!
+//! - `window_shown`, `window_closed` and `foreground`, from WinEvent hooks
+//!   on top-level windows with a title;
+//! - `process_exited` and `run_ended`, from the Job of each run;
+//! - `log_line`, for new lines in files a subscriber follows;
+//! - `screen_stable` and `screen_changed`, when what a subscriber watches
+//!   stops or starts changing.
+//!
+//! Every event has a `seq` that grows across all kinds, the time it
+//! happened (`at_ms`, Unix milliseconds) and its `type`. The agent keeps the
+//! last [`KEEP`] window, foreground and process events, so a subscriber can
+//! ask for those after a `seq` it saw and miss nothing in between.
+
+use std::collections::{HashMap, VecDeque};
+use std::io::{Read, Seek, SeekFrom};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Mutex, Once};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use serde_json::{Value, json};
+use windows::Win32::Foundation::HWND;
+use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook};
+use windows::Win32::UI::WindowsAndMessaging::{
+    CHILDID_SELF, DispatchMessageW, EVENT_OBJECT_DESTROY, EVENT_OBJECT_SHOW,
+    EVENT_SYSTEM_FOREGROUND, GA_ROOT, GetAncestor, GetMessageW, MSG, OBJID_WINDOW,
+    TranslateMessage, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS,
+};
+
+use crate::protocol::{EventFilter, EventKind};
+
+/// Recent window, foreground and process events kept for replay.
+const KEEP: usize = 1024;
+
+struct Subscriber {
+    id: u64,
+    filter: EventFilter,
+    tx: Sender<Value>,
+}
+
+struct Hub {
+    next_seq: u64,
+    next_sub: u64,
+    recent: VecDeque<Value>,
+    subscribers: Vec<Subscriber>,
+}
+
+static HUB: Mutex<Hub> = Mutex::new(Hub {
+    next_seq: 1,
+    next_sub: 1,
+    recent: VecDeque::new(),
+    subscribers: Vec::new(),
+});
+
+fn hub() -> std::sync::MutexGuard<'static, Hub> {
+    HUB.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// An event of `kind` with `fields`, numbered.
+fn stamp(hub: &mut Hub, kind: &str, fields: Value) -> Value {
+    let mut ev = json!({ "seq": hub.next_seq, "at_ms": now_ms(), "type": kind });
+    hub.next_seq += 1;
+    if let (Some(ev), Value::Object(fields)) = (ev.as_object_mut(), fields) {
+        ev.extend(fields);
+    }
+    ev
+}
+
+/// The newest event's seq (0 before the first).
+pub fn last_seq() -> u64 {
+    hub().next_seq - 1
+}
+
+/// Records an event and sends it to every subscriber that wants it.
+pub fn publish(kind: &str, fields: Value) {
+    let mut hub = hub();
+    let ev = stamp(&mut hub, kind, fields);
+    hub.subscribers
+        .retain(|s| !wants(&s.filter, &ev) || s.tx.send(ev.clone()).is_ok());
+    if hub.recent.len() == KEEP {
+        hub.recent.pop_front();
+    }
+    hub.recent.push_back(ev);
+}
+
+/// The kinds a filter asks for: those listed, or by default window,
+/// foreground and process events plus log and screen events when it names
+/// files to follow or a quiet time.
+pub fn kinds(filter: &EventFilter) -> Vec<EventKind> {
+    if !filter.kinds.is_empty() {
+        return filter.kinds.clone();
+    }
+    let mut kinds = vec![EventKind::Window, EventKind::Foreground, EventKind::Process];
+    if !filter.log_paths.is_empty() {
+        kinds.push(EventKind::Log);
+    }
+    if filter.quiet_ms.is_some() {
+        kinds.push(EventKind::Screen);
+    }
+    kinds
+}
+
+fn kind_of(ev: &Value) -> Option<EventKind> {
+    Some(match ev["type"].as_str()? {
+        "window_shown" | "window_closed" => EventKind::Window,
+        "foreground" => EventKind::Foreground,
+        "process_exited" | "run_ended" => EventKind::Process,
+        "log_line" => EventKind::Log,
+        "screen_stable" | "screen_changed" => EventKind::Screen,
+        _ => return None,
+    })
+}
+
+fn contains_ci(text: &str, part: &str) -> bool {
+    text.to_lowercase().contains(&part.to_lowercase())
+}
+
+/// Whether a window, foreground or process event matches `filter`.
+fn wants(filter: &EventFilter, ev: &Value) -> bool {
+    let Some(kind) = kind_of(ev) else {
+        return false;
+    };
+    if !kinds(filter).contains(&kind) || matches!(kind, EventKind::Log | EventKind::Screen) {
+        return false;
+    }
+    if let Some(name) = &filter.process_name
+        && !ev["process_name"]
+            .as_str()
+            .is_some_and(|p| crate::process::process_name_matches(p, name))
+    {
+        return false;
+    }
+    if let Some(part) = &filter.title_contains
+        && kind != EventKind::Process
+        && !ev["title"].as_str().is_some_and(|t| contains_ci(t, part))
+    {
+        return false;
+    }
+    if let Some(run) = &filter.run_id
+        && (kind != EventKind::Process || ev["run_id"].as_str() != Some(run.as_str()))
+    {
+        return false;
+    }
+    true
+}
+
+/// A live subscription: events arrive on `events` until it is dropped.
+pub struct Subscription {
+    id: u64,
+    pub events: Receiver<Value>,
+    /// The newest event's seq when it started.
+    pub seq: u64,
+    stop: Arc<AtomicBool>,
+}
+
+impl Drop for Subscription {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        hub().subscribers.retain(|s| s.id != self.id);
+    }
+}
+
+/// Starts streaming the events `filter` asks for: first the kept ones after
+/// `after_seq`, then new ones, plus log lines and screen changes from
+/// workers that run until the subscription is dropped.
+pub fn subscribe(filter: EventFilter) -> Subscription {
+    let (tx, events) = mpsc::channel();
+    let stop = Arc::new(AtomicBool::new(false));
+    let kinds = kinds(&filter);
+    if kinds.contains(&EventKind::Log) {
+        for path in &filter.log_paths {
+            let (tx, stop) = (tx.clone(), Arc::clone(&stop));
+            let (path, contains) = (PathBuf::from(path), filter.contains.clone());
+            std::thread::spawn(move || follow_log(path, contains, tx, stop));
+        }
+    }
+    if kinds.contains(&EventKind::Screen) {
+        let (tx, stop) = (tx.clone(), Arc::clone(&stop));
+        let quiet = Duration::from_millis(filter.quiet_ms.unwrap_or(1000));
+        let target = (filter.process_name.clone(), filter.title_contains.clone());
+        std::thread::spawn(move || watch_screen(target, quiet, tx, stop));
+    }
+    let mut hub = hub();
+    if let Some(after) = filter.after_seq {
+        for ev in hub.recent.iter() {
+            if ev["seq"].as_u64().is_some_and(|s| s > after) && wants(&filter, ev) {
+                let _ = tx.send(ev.clone());
+            }
+        }
+    }
+    let id = hub.next_sub;
+    hub.next_sub += 1;
+    let seq = hub.next_seq - 1;
+    hub.subscribers.push(Subscriber { id, filter, tx });
+    Subscription {
+        id,
+        events,
+        seq,
+        stop,
+    }
+}
+
+/// Sends a worker's event to its own subscriber. `false` once nobody
+/// listens.
+fn deliver(tx: &Sender<Value>, kind: &str, fields: Value) -> bool {
+    let ev = stamp(&mut hub(), kind, fields);
+    tx.send(ev).is_ok()
+}
+
+/// How often workers look at their file or screen.
+const POLL: Duration = Duration::from_millis(200);
+
+/// Sends each new complete line of `path`, from its end when the
+/// subscription started. Starts over when the file shrinks (rotated or
+/// truncated).
+fn follow_log(path: PathBuf, contains: Option<String>, tx: Sender<Value>, stop: Arc<AtomicBool>) {
+    let shown = path.display().to_string();
+    let mut pos = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+    let mut partial = Vec::new();
+    while !stop.load(Ordering::SeqCst) {
+        std::thread::sleep(POLL);
+        let Ok(len) = std::fs::metadata(&path).map(|m| m.len()) else {
+            continue;
+        };
+        if len < pos {
+            pos = 0;
+            partial.clear();
+        }
+        if len == pos {
+            continue;
+        }
+        // Share everything, so the writer can keep writing and rotating.
+        let Ok(mut file) = open_shared(&path) else {
+            continue;
+        };
+        let mut chunk = Vec::new();
+        if file.seek(SeekFrom::Start(pos)).is_err()
+            || file.take(1 << 20).read_to_end(&mut chunk).is_err()
+        {
+            continue;
+        }
+        pos += chunk.len() as u64;
+        partial.extend_from_slice(&chunk);
+        while let Some(nl) = partial.iter().position(|&b| b == b'\n') {
+            let raw: Vec<u8> = partial.drain(..=nl).collect();
+            let line = String::from_utf8_lossy(&raw);
+            let line = line.trim_end_matches(['\r', '\n']);
+            if contains.as_deref().is_some_and(|c| !contains_ci(line, c)) {
+                continue;
+            }
+            if !deliver(&tx, "log_line", json!({ "path": shown, "line": line })) {
+                return;
+            }
+        }
+    }
+}
+
+fn open_shared(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    // FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE
+    std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0x1 | 0x2 | 0x4)
+        .open(path)
+}
+
+/// Sends `screen_stable` once what the target shows has not changed for
+/// `quiet`, and `screen_changed` when it changes after that. The target is
+/// the window that `process_name`/`title_contains` pick, or the screen.
+fn watch_screen(
+    target: (Option<String>, Option<String>),
+    quiet: Duration,
+    tx: Sender<Value>,
+    stop: Arc<AtomicBool>,
+) {
+    let (process, title) = target;
+    let mut last = None;
+    let mut since = Instant::now();
+    let mut stable = false;
+    while !stop.load(Ordering::SeqCst) {
+        let hwnd = if process.is_some() || title.is_some() {
+            match crate::process::find_window(None, process.as_deref(), title.as_deref()) {
+                Some(w) => Some(w.hwnd),
+                None => {
+                    std::thread::sleep(POLL);
+                    continue;
+                }
+            }
+        } else {
+            None
+        };
+        if let Ok(print) = crate::capture::fingerprint(hwnd) {
+            let fields = json!({ "hwnd": hwnd, "quiet_ms": quiet.as_millis() as u64 });
+            if last != Some(print) {
+                if stable && !deliver(&tx, "screen_changed", fields) {
+                    return;
+                }
+                last = Some(print);
+                since = Instant::now();
+                stable = false;
+            } else if !stable && since.elapsed() >= quiet {
+                if !deliver(&tx, "screen_stable", fields) {
+                    return;
+                }
+                stable = true;
+            }
+        }
+        std::thread::sleep(POLL);
+    }
+}
+
+/// Starts watching windows, once per agent.
+pub fn start() {
+    static STARTED: Once = Once::new();
+    STARTED.call_once(|| {
+        std::thread::Builder::new()
+            .name("vink-window-events".into())
+            .spawn(watch_windows)
+            .ok();
+    });
+}
+
+thread_local! {
+    /// Windows announced as shown, to announce when they close (a closed
+    /// window can no longer say what it was).
+    static SHOWN: std::cell::RefCell<HashMap<isize, Value>> = Default::default();
+}
+
+fn window_fields(hwnd: isize) -> Option<Value> {
+    let win = crate::process::window_info(hwnd)?;
+    Some(json!({
+        "hwnd": win.hwnd,
+        "pid": win.pid,
+        "process_name": win.process_name,
+        "title": win.title,
+    }))
+}
+
+unsafe extern "system" fn on_window_event(
+    _hook: HWINEVENTHOOK,
+    event: u32,
+    hwnd: HWND,
+    id_object: i32,
+    id_child: i32,
+    _thread: u32,
+    _time: u32,
+) {
+    if hwnd.is_invalid() || id_object != OBJID_WINDOW.0 || id_child != CHILDID_SELF as i32 {
+        return;
+    }
+    let raw = hwnd.0 as isize;
+    match event {
+        EVENT_OBJECT_SHOW => {
+            if unsafe { GetAncestor(hwnd, GA_ROOT) } != hwnd
+                || SHOWN.with(|s| s.borrow().contains_key(&raw))
+            {
+                return;
+            }
+            let Some(fields) = window_fields(raw) else {
+                return;
+            };
+            if fields["title"].as_str().is_none_or(|t| t.trim().is_empty()) {
+                return;
+            }
+            SHOWN.with(|s| s.borrow_mut().insert(raw, fields.clone()));
+            publish("window_shown", fields);
+        }
+        EVENT_OBJECT_DESTROY => {
+            if let Some(fields) = SHOWN.with(|s| s.borrow_mut().remove(&raw)) {
+                publish("window_closed", fields);
+            }
+        }
+        EVENT_SYSTEM_FOREGROUND => {
+            if let Some(fields) = window_fields(raw) {
+                publish("foreground", fields);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn watch_windows() {
+    let flags = WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS;
+    unsafe {
+        let objects = SetWinEventHook(
+            EVENT_OBJECT_DESTROY,
+            EVENT_OBJECT_SHOW,
+            None,
+            Some(on_window_event),
+            0,
+            0,
+            flags,
+        );
+        let foreground = SetWinEventHook(
+            EVENT_SYSTEM_FOREGROUND,
+            EVENT_SYSTEM_FOREGROUND,
+            None,
+            Some(on_window_event),
+            0,
+            0,
+            flags,
+        );
+        if objects.is_invalid() || foreground.is_invalid() {
+            eprintln!("[vink-agent] Could not watch windows: SetWinEventHook failed");
+            return;
+        }
+        // Out-of-context hooks call back through this thread's messages.
+        let mut msg = MSG::default();
+        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn filter(v: Value) -> EventFilter {
+        serde_json::from_value(v).unwrap()
+    }
+
+    #[test]
+    fn default_kinds_follow_what_the_filter_names() {
+        assert_eq!(
+            kinds(&filter(json!({}))),
+            [EventKind::Window, EventKind::Foreground, EventKind::Process]
+        );
+        let k = kinds(&filter(json!({ "log_paths": ["a.log"], "quiet_ms": 500 })));
+        assert!(k.contains(&EventKind::Log) && k.contains(&EventKind::Screen));
+        assert_eq!(
+            kinds(&filter(json!({ "kinds": ["log"] }))),
+            [EventKind::Log]
+        );
+    }
+
+    #[test]
+    fn filters_match_process_title_and_run() {
+        let shown = json!({ "type": "window_shown", "process_name": "notepad.exe", "title": "Untitled - Notepad" });
+        assert!(wants(&filter(json!({})), &shown));
+        assert!(wants(&filter(json!({ "process_name": "notepad" })), &shown));
+        assert!(!wants(
+            &filter(json!({ "process_name": "calc.exe" })),
+            &shown
+        ));
+        assert!(wants(
+            &filter(json!({ "title_contains": "notepad" })),
+            &shown
+        ));
+        assert!(!wants(&filter(json!({ "kinds": ["process"] })), &shown));
+        // A run filter keeps only that run's process events.
+        assert!(!wants(&filter(json!({ "run_id": "r1" })), &shown));
+        let ended = json!({ "type": "run_ended", "run_id": "r1", "process_name": "a.exe" });
+        assert!(wants(&filter(json!({ "run_id": "r1" })), &ended));
+        assert!(!wants(&filter(json!({ "run_id": "r2" })), &ended));
+    }
+
+    #[test]
+    fn subscribers_get_kept_events_after_their_seq_then_new_ones() {
+        let tag = format!("vink-test-{}.exe", std::process::id());
+        publish(
+            "window_shown",
+            json!({ "process_name": tag, "title": "one" }),
+        );
+        let first = last_seq();
+        publish(
+            "window_shown",
+            json!({ "process_name": tag, "title": "two" }),
+        );
+        let sub = subscribe(filter(json!({ "process_name": tag, "after_seq": first })));
+        publish(
+            "window_closed",
+            json!({ "process_name": tag, "title": "two" }),
+        );
+        let got: Vec<Value> = sub.events.try_iter().collect();
+        let titles: Vec<&str> = got.iter().map(|e| e["title"].as_str().unwrap()).collect();
+        assert_eq!(titles, ["two", "two"]);
+        assert_eq!(got[1]["type"], "window_closed");
+        assert!(got[0]["seq"].as_u64().unwrap() > first);
+    }
+
+    #[test]
+    fn follows_new_log_lines_only() {
+        let path = std::env::temp_dir().join(format!("vink-events-{}.log", std::process::id()));
+        std::fs::write(&path, "old line\n").unwrap();
+        let sub = subscribe(filter(json!({ "log_paths": [path], "contains": "ready" })));
+        std::thread::sleep(Duration::from_millis(300));
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap();
+        use std::io::Write;
+        f.write_all(b"loading\r\nserver READY on 8080\r\nhalf")
+            .unwrap();
+        let ev = sub.events.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert_eq!(ev["type"], "log_line");
+        assert_eq!(ev["line"], "server READY on 8080");
+        assert!(sub.events.recv_timeout(Duration::from_millis(500)).is_err());
+        drop(sub);
+        let _ = std::fs::remove_file(&path);
+    }
+}

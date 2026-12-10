@@ -29,7 +29,7 @@ const MAX_BIN: usize = 256 << 20;
 /// Optional parts of the protocol this vink implements. Each end offers
 /// its own; a connection uses those both offer, so a newer client can still
 /// talk to an older agent of the same protocol for what they share.
-pub const FEATURES: &[&str] = &["receipts", "lanes", "attachments"];
+pub const FEATURES: &[&str] = &["receipts", "lanes", "attachments", "events"];
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Hello {
