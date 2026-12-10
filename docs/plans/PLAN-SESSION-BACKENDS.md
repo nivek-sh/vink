@@ -104,7 +104,7 @@ deploy = [{ from = "C:/mods/my_mod/build-b", to = "SiderAddons/modules" }]
 
 `vink run fl27 --build a` y `vink run fl27 --build b` (y `vink_run` con `build`) lanzan cada instancia en su overlay y su run. `vink diff`/`vink_verify_change` comparan las dos lado a lado.
 
-- [x] **Spike de descubrimiento (3–4 días): ¿aporta valor real?** ✅ 10-dic-2026, [resultados](../research/instance-spike.md). **Se sigue.** 6 de 10 apps corren dos instancias solo con configuración. FL27, KCD y Little Nightmares se bloquean por un mutex con nombre ya identificado. Cambios al diseño: overlay híbrido (junctions más enlaces duros; FL27 pasa de 215 s a ~0,3 s), copy-on-write obligatorio desde el primer día, argumentos y entorno por instancia con plantillas, Steam dentro de la sesión y control de VRAM. Plan original del spike:
+- [x] **Spike de descubrimiento (3–4 días): ¿aporta valor real?** ✅ 10-dic-2026, [resultados](../research/instance-spike.md). **Se sigue.** 6 de 10 apps corren dos instancias solo con configuración. FL27, KCD y Little Nightmares se bloquean por un mutex con nombre ya identificado, y Skyrim por `FindWindow`. Cambios al diseño: overlay híbrido (junctions más enlaces duros; FL27 pasa de 215 s a ~0,3 s), copy-on-write obligatorio desde el primer día, argumentos y entorno por instancia con plantillas, Steam dentro de la sesión y control de VRAM. Plan original del spike:
   - **FL27** (juego con launcher y Sider): ¿abre una segunda instancia? ¿Qué mutex o comprobación usa? ¿Aguanta Sider dos instancias?
   - **Un juego Unity y uno de Unreal** (gratuitos o de muestra): instancia única, dónde escriben (`AppData/LocalLow`, `Saved/`), VRAM.
   - **Una app de escritorio** (por ejemplo, un editor con su propia carpeta de configuración) y **dx11-spin**.
@@ -112,9 +112,11 @@ deploy = [{ from = "C:/mods/my_mod/build-b", to = "SiderAddons/modules" }]
 
   **Criterio para seguir:** al menos 3 de 4 apps funcionan en dos instancias con solo configuración (sin código específico de la app), el overlay se crea en menos de 10 s, y dos instancias caben en la VRAM. Si no se cumple, se documenta por qué y el caso pasa a la VM (fase 3).
 - [ ] Overlay por instancia **híbrido**: junction para cada carpeta que la app no escribe, enlaces duros solo en el camino de lo que escribe, copias reales de `writable` y del `deploy` de la build. Limpieza al terminar el run (o conservarlo con `--keep`, para inspeccionar). Objetivo: < 1 s para FL27.
-- [ ] Hooks del shim, en este orden: (1) nombres de objetos por instancia (desbloquea FL27, KCD, Little Nightmares); (2) copy-on-write en `CreateFile`, también bajo junctions; (3) carpetas conocidas; (4) registro opcional. Comparten infraestructura con los hooks de E4.0.
+- [ ] Hooks del shim, en este orden: (1) nombres de objetos por instancia (FL27, KCD, Little Nightmares) y filtro de `FindWindow`/`EnumWindows` (Skyrim); (2) copy-on-write en `CreateFile`, también bajo junctions; (3) carpetas conocidas; (4) registro opcional. Comparten infraestructura con los hooks de E4.0.
 - [ ] Argumentos y entorno por instancia con plantillas (`args = ["-userpath", "{instance_dir}/user"]`, `env`). Es la vía preferida cuando la app tiene la opción (BeamNG `-userpath`, apps Chromium `--user-data-dir`).
 - [ ] `steam = "session"` en el perfil: arranca Steam dentro de la Child Session (avisa de que sale del escritorio del usuario) y escribe `steam_appid.txt` en el overlay. Sirve también sin instancias: los juegos de Steam no ven el Steam del escritorio.
+- [ ] **Fallo actual, arreglar antes**: el Job Object de los runs rechaza `CREATE_BREAKAWAY_FROM_JOB` y Mod Organizer 2 no puede lanzar nada. Permitirlo sin que el run pierda el proceso.
+- [ ] Comprobar que corre la instancia pedida: avisar si la app pasa la orden a otra instancia y sale (MO2 sin `--multiple`).
 - [ ] Control de VRAM antes de lanzar otra instancia (E5): aviso o rechazo por encima de un umbral configurable. Dos juegos AAA en partida no caben en 8 GB.
 - [ ] Perfiles con `[instances]` y `[builds.*]`; `vink run --build`, `vink_run { build }`; cada instancia es un run con su `run_id`, sus logs (E3.5) y su salud (E5).
 - [ ] `vink instances discover <perfil>`: el modo descubrimiento como comando, que propone el bloque `[instances]`.

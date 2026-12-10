@@ -2,7 +2,7 @@
 
 Spike de descubrimiento de la [fase 2c](../plans/PLAN-SESSION-BACKENDS.md#fase-2c--instancias-paralelas-de-la-misma-app-m-34-semanas-tras-la-fase-2-decide-un-spike). Pregunta: ¿se puede abrir la misma app o juego dos veces en la Child Session, cada una con sus archivos, solo con configuración y sin código específico de la app?
 
-**Respuesta: sí, en la mayoría de los casos.** De 10 apps (7 motores distintos), 6 corren dos instancias solo con configuración. Otras 3 se bloquean con un mutex con nombre que ya está identificado, que es lo que el hook genérico del shim renombraría por instancia. La creación del overlay, la VRAM y Steam marcan el diseño (ver [Decisiones](#decisiones-para-la-fase-2c)).
+**Respuesta: sí, en la mayoría de los casos.** De 10 apps, 6 corren dos instancias solo con configuración. Las otras 4 comprueban si ya están abiertas, y la comprobación está identificada: 3 con un mutex con nombre y 1 (Skyrim) con `FindWindow`. Los hooks genéricos del shim que las resolverían aún no existen, así que esas 4 no se han visto funcionar con dos instancias. La creación del overlay, la VRAM y Steam marcan el diseño (ver [Decisiones](#decisiones-para-la-fase-2c)).
 
 ## Método
 
@@ -28,8 +28,9 @@ Equipo: RTX 4060 Ti 8 GB, 424 GB libres, Windows 11 26300, agente vink 0.1.0-alp
 | BeamNG.drive (Torque + CEF, D3D12) | ✅ con `-userpath <carpeta>` | sin ella, la segunda instancia muere con `0xC0000409`: *"CefInitialize failed … already running … with the same user folder"* | `AppData\Local\BeamNG\BeamNG.drive\current\` (settings, mods db, caché CEF) |
 | **FL27** (PES + Sider) | ❌ | mutex `Local\Football Life 2027 Boot` (**comprobado**: crearlo a mano hace que FL27 diga *"already running"*) | logs, `handball.cfg`, `SiderAddons\` (cachés, `content\PESCustomCelebrationsReload\state.txt`, `modules\fl26match.stats`); nada relevante en el registro |
 | Kingdom Come: Deliverance (CryEngine) | ❌ | *"There is already an application instance running"*: mutex `Local\CrytekApplicationKingdomCome(0)` y `Local\WhKcdGameMutex` | `Bin\Win64\kcd_launcher.log` |
-| Little Nightmares (UE4) | ❌ la segunda sale sin mensaje | probable mutex `Local\TarsierStudios_Atlas_LittleNightmares_<hash>` (sin confirmar); necesita Steam y `--hide-rdp` | `HKCU\Software\Epic Games\Unreal Engine\Identifiers`, `AppData\Local\UnrealEngine\4.13\Saved\Config` |
-| Skyrim SE | sin resultado | rechaza el escritorio remoto (necesita `--hide-rdp`); la prueba se cortó por la detección de Defender (ver abajo) | `Documents\My Games\Skyrim Special Edition\` (ini); mutex `Local\SkyrimSELauncherMutex` |
+| Little Nightmares (UE4) | ❌ la segunda sale con código 42 | mutex `Local\TarsierStudios_Atlas_LittleNightmares_cb33f528f0fef0293ab5cfafef86d307` (**comprobado** con un mutex señuelo y otro de control). El hash no depende de la ruta: desde otra carpeta también se bloquea. Necesita Steam y `--hide-rdp` | `HKCU\Software\Epic Games\Unreal Engine\Identifiers`, `AppData\Local\UnrealEngine\4.13\Saved\Config` |
+| Skyrim SE | ❌ la segunda sale con código 0, sin mensaje | `FindWindow` por **clase** de ventana `Skyrim Special Edition` (**comprobado** con ventanas señuelo: la clase lo bloquea, el título no). No usa mutex propio. Necesita Steam y `--hide-rdp` | `Documents\My Games\Skyrim Special Edition\` (ini, partidas) |
+| Mod Organizer 2.5.2 (herramienta) | ✅ con `--multiple` | sin esa opción, la segunda copia pasa la orden a la primera y sale: **se ejecuta la instancia equivocada sin aviso**. Hace falta el arreglo del job (ver abajo) | su propia carpeta; `Skyrim.ini` en Documentos si el perfil no usa ini locales |
 
 **Rendimiento con dos instancias:**
 
@@ -64,29 +65,38 @@ Equipo: RTX 4060 Ti 8 GB, 424 GB libres, Windows 11 26300, agente vink 0.1.0-alp
 - **Argumentos por instancia.** BeamNG se resolvió con un argumento (`-userpath`), sin hooks. Muchas apps tienen algo así (`-userpath`, `--user-data-dir`, `-profile`, variables de entorno). El perfil debe poder pasar argumentos y variables con plantillas por instancia (`{instance_dir}`, `{instance}`), que es más barato y robusto que redirigir carpetas con el shim.
 - **Windows Defender** marcó como `Trojan:Win32/Bearfoos.A!ml` (heurística por comportamiento) el `vink.exe` sin firmar justo cuando inyectaba el shim en Skyrim (DRM de Steam), lo puso en cuarentena y mató el agente. Es un falso positivo. Para desarrollo se resolvió con exclusiones de Defender limitadas a `%LOCALAPPDATA%\vink-dev` y `target\`. Para usuarios hay que **firmar con Authenticode** antes de la versión estable y enviar el falso positivo a Microsoft. Las instancias paralelas usan el shim más que nunca, así que esto es un requisito.
 
+## Mod Organizer 2 y un fallo de vink
+
+Probado con copias portables de MO2 apuntando al overlay de Skyrim y un mod de prueba, sin tocar la instalación del usuario.
+
+- **vink impedía que MO2 lanzara nada.** MO2 falla con `ERROR_ACCESS_DENIED` y culpa al antivirus, con y sin shim. La causa es el Job Object de cada run (E2): no tiene `JOB_OBJECT_LIMIT_BREAKAWAY_OK`, y Windows rechaza a los procesos que piden `CREATE_BREAKAWAY_FROM_JOB`. Reproducido sin MO2: dentro de un run, un hijo normal arranca y uno con ese flag da error 5. Afecta a cualquier app que lo use.
+- **Con un agente experimental que permite salir del job, funciona**: la carpeta virtual (usvfs) muestra el mod, y Skyrim arranca desde MO2 con `vink_shim` y `usvfs_x64` cargados a la vez.
+- **Permitirlo sin más no basta como arreglo**: Skyrim sale del job y el run deja de seguirlo, así que `vink stop` y `vink health` no lo ven. El arreglo tiene que conservar el seguimiento, por ejemplo quitando el flag en el hook de `CreateProcessInternalW` cuando hay shim y vinculando el proceso al run cuando no lo hay.
+- **Dos MO2 a la vez, cada uno con su mod**: funciona con `--multiple`. Mientras el primero tenía Skyrim abierto, el segundo leyó su propia versión del archivo.
+
 ## Criterio del plan
 
 | Criterio | Resultado |
 |---|---|
-| ≥ 3 de 4 apps en dos instancias solo con configuración | ✅ 6 de 10 (Notepad, dx11-spin, Cyberpunk, Big Ambitions, The Executive, BeamNG). Otras 3 dependen del hook genérico de mutex, que no es código específico de la app. FL27 entra en este grupo |
+| ≥ 3 de 4 apps en dos instancias solo con configuración | ✅ 6 de 10 (Notepad, dx11-spin, Cyberpunk, Big Ambitions, The Executive, BeamNG). Las otras 4 dependen de hooks genéricos sin construir: 3 de mutex (FL27 entre ellas) y 1 de `FindWindow` |
 | Overlay en menos de 10 s | ✅ con el overlay híbrido (FL27 ~0,3 s estimado). ❌ con el árbol completo de enlaces duros en apps con muchos archivos (FL27 215 s, Cyberpunk 27 s) |
 | Dos instancias caben en la VRAM | ⚠️ en menús y apps ligeras sí; dos juegos AAA en partida no caben en 8 GB |
 
-**Decisión: seguir con la fase 2c**, con los cambios de abajo. El caso de FL27 (dos builds de un mod lado a lado) queda a un hook de mutex de distancia.
+**Decisión: seguir con la fase 2c**, con los cambios de abajo. En el caso de FL27 (dos builds de un mod lado a lado), el único bloqueo encontrado es el mutex. Falta comprobar que no haya otro detrás.
 
 ## Decisiones para la fase 2c
 
 1. **Overlay híbrido** (junctions más enlaces duros más copias) en lugar del árbol completo de enlaces duros. Las carpetas reales salen del descubrimiento y de `writable`.
 2. **Copy-on-write en el shim, desde el primer día**, que cubra también las rutas bajo junctions. Sin él, una instancia puede corromper la instalación o los mods del usuario.
-3. **Renombrar objetos con nombre por instancia** es el primer hook. Desbloquea FL27, KCD y probablemente Little Nightmares. El descubrimiento ya da la lista de nombres.
+3. **Ocultar las otras instancias** son los primeros hooks: renombrar objetos con nombre (FL27, KCD, Little Nightmares) y filtrar `FindWindow`/`EnumWindows` (Skyrim). El descubrimiento da la lista de mutex, pero no ve `FindWindow`: si una segunda instancia sale sola sin mutex propio, hay que sospechar de la ventana.
 4. **Argumentos y entorno por instancia** con plantillas (`{instance_dir}`) antes que redirigir carpetas con hooks. Redirigir carpetas conocidas y el registro quedan para las apps sin opción propia (Unity: LocalLow y HKCU).
 5. **Steam en la sesión**: opción de perfil `steam = "session"` que arranca Steam dentro de la Child Session (avisando de que sale del escritorio) y escribe `steam_appid.txt` en el overlay. Afecta también a vink sin instancias.
 6. **Control de VRAM**: antes de lanzar otra instancia, `vink run` mira la VRAM libre (E5) y avisa o se niega por encima de un umbral configurable.
-7. **`vink instances discover`** reutiliza el método de este spike (objetos, archivos, registro) y propone el bloque `[instances]`.
+7. **Comprobar que corre la instancia pedida.** Una app puede pasar la orden a otra instancia y salir con código 0 (MO2). `vink run` debe avisar si el proceso lanzado sale y la ventana es de otro run.
+8. **`vink instances discover`** reutiliza el método de este spike (objetos, archivos, registro) y propone el bloque `[instances]`.
 
 ## Pendiente (no bloquea la decisión)
 
-- Skyrim SE con `--hide-rdp` y Steam en la sesión, y Mod Organizer 2 (VFS por hooks: ¿convive con el shim?).
-- Confirmar el mutex de Little Nightmares.
+- Arreglar el job de los runs (`CREATE_BREAKAWAY_FROM_JOB`) sin perder el seguimiento. Es un fallo actual de vink, independiente de la fase 2c.
 - FPS de dos instancias en partida (no solo en menús).
 - Medir de verdad el overlay híbrido de FL27 (el 0,3 s es una estimación).
