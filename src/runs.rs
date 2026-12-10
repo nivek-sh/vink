@@ -8,6 +8,11 @@
 //! service) is linked to the run by session and start time, and reported as
 //! `inferred` because vink cannot prove it owns it.
 //!
+//! Inside the run's job there is a second one that lets processes leave it.
+//! Apps that start others with `CREATE_BREAKAWAY_FROM_JOB` (Mod Organizer 2)
+//! get access denied without it; with it they leave only the inner job and
+//! the run still owns them.
+//!
 //! One completion port receives the events of every job (new process,
 //! process exit, job empty). With `capture_output`, stdout and stderr go to
 //! ring buffers.
@@ -24,9 +29,10 @@ use windows::Win32::Foundation::{
 use windows::Win32::Storage::FileSystem::ReadFile;
 use windows::Win32::System::IO::{CreateIoCompletionPort, GetQueuedCompletionStatus, OVERLAPPED};
 use windows::Win32::System::JobObjects::{
-    AssignProcessToJobObject, CreateJobObjectW, IsProcessInJob,
-    JOBOBJECT_ASSOCIATE_COMPLETION_PORT, JobObjectAssociateCompletionPortInformation,
-    JobObjectBasicProcessIdList, QueryInformationJobObject, SetInformationJobObject,
+    AssignProcessToJobObject, CreateJobObjectW, IsProcessInJob, JOB_OBJECT_LIMIT_BREAKAWAY_OK,
+    JOBOBJECT_ASSOCIATE_COMPLETION_PORT, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+    JobObjectAssociateCompletionPortInformation, JobObjectBasicProcessIdList,
+    JobObjectExtendedLimitInformation, QueryInformationJobObject, SetInformationJobObject,
     TerminateJobObject,
 };
 use windows::Win32::System::Threading::{
@@ -584,6 +590,25 @@ pub fn launch_time() -> u64 {
     filetime_now()
 }
 
+/// Puts `process`, already in the run's job, in a nested job that allows
+/// `CREATE_BREAKAWAY_FROM_JOB`. A process that breaks away leaves the jobs
+/// that allow it, up to the first one that does not: the run's job. The
+/// nested job lives as long as its processes, so no handle is kept.
+fn nest_breakaway_job(process: HANDLE) -> windows::core::Result<()> {
+    unsafe {
+        let job = Handle(CreateJobObjectW(None, None)?);
+        let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_BREAKAWAY_OK;
+        SetInformationJobObject(
+            job.0,
+            JobObjectExtendedLimitInformation,
+            (&limits as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
+            std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+        )?;
+        AssignProcessToJobObject(job.0, process)
+    }
+}
+
 /// Puts a suspended process in a new job and remembers it as a run. Takes
 /// ownership of `process` and the output pipes. Returns the run id; a job
 /// that could not be set up is a warning on the run, not an error.
@@ -615,6 +640,10 @@ pub fn register(p: NewProcess) -> String {
             if let Err(e) = unsafe { AssignProcessToJobObject(job.0, p.process) } {
                 warnings.push(format!(
                     "Could not put the process in a job ({e}); only the launched process is tracked"
+                ));
+            } else if let Err(e) = nest_breakaway_job(p.process) {
+                warnings.push(format!(
+                    "Processes of this run cannot leave its job ({e}); apps that ask for that, such as Mod Organizer 2, will fail to start others"
                 ));
             }
         }
@@ -1105,6 +1134,74 @@ mod tests {
         r.push(&vec![b'x'; OUTPUT_CAP]);
         assert_eq!(r.bytes.len(), OUTPUT_CAP);
         assert!(r.dropped);
+    }
+
+    /// Set for the copy of this test binary that plays the launched app.
+    const BREAKAWAY_ROLE: &str = "VINK_TEST_BREAKAWAY";
+    const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
+
+    /// Not a test on its own: the app `breakaway_children_stay_in_the_run`
+    /// launches. Starts a long-lived child outside its job.
+    #[test]
+    fn breakaway_parent() {
+        use std::os::windows::process::CommandExt;
+        if std::env::var_os(BREAKAWAY_ROLE).is_none() {
+            return;
+        }
+        // The test closes stdin once this process is in the run's job.
+        let _ = std::io::read_to_string(std::io::stdin());
+        let child = std::process::Command::new("ping")
+            .args(["-n", "60", "127.0.0.1"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .creation_flags(CREATE_BREAKAWAY_FROM_JOB)
+            .spawn();
+        std::process::exit(if child.is_ok() { 0 } else { 5 });
+    }
+
+    #[test]
+    fn breakaway_children_stay_in_the_run() {
+        use std::os::windows::io::IntoRawHandle;
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "runs::tests::breakaway_parent"])
+            .env(BREAKAWAY_ROLE, "1")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        let in_job = child.stdin.take();
+        let id = register(NewProcess {
+            process: HANDLE(child.into_raw_handle()),
+            pid,
+            exe: "breakaway_parent",
+            args: &[],
+            label: None,
+            output: None,
+            started_ft: launch_time(),
+        });
+        drop(in_job);
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let parent_exit = loop {
+            if let Some(code) = info(&id).unwrap().exit_code {
+                break code;
+            }
+            assert!(Instant::now() < deadline, "the parent never exited");
+            std::thread::sleep(Duration::from_millis(50));
+        };
+        pids_of(&id); // reads the job's processes now, not at the next event
+        let run = info(&id).unwrap();
+        let stopped = stop(&id, Duration::ZERO).unwrap();
+
+        assert_eq!(parent_exit, 0, "the child was refused: {:?}", run.warnings);
+        let ping = run
+            .processes
+            .iter()
+            .find(|p| p.name.eq_ignore_ascii_case("ping.exe"))
+            .unwrap_or_else(|| panic!("the run lost its child: {:?}", run.processes));
+        assert!(ping.running);
+        assert_eq!(ping.ownership, Ownership::Job);
+        assert!(stopped.terminated.contains(&ping.pid));
     }
 
     #[test]
