@@ -293,6 +293,16 @@ For standard Windows apps, `vink_ui_tree` lists the window's controls through UI
 
 `vink_observe` combines these in one call and describes a window as text: its named controls as `[type, name, center_x, center_y]`, the text OCR reads as `[text, x, y, width, height]` (without repeating control names), and what changed since the last `vink_observe` of the same target. All positions are client-area pixels, so they go straight to `vink_click` or `vink_act` with `client_area: true`. It attaches an image only when needed (`image: "auto"`). It sends the changed region when that is small, or the whole frame when few controls or text describe the window, as in a game. In Notepad the description is about 1,700 characters and no image, where a screenshot costs about 700 image tokens.
 
+vink also offers MCP resources, which a client can read or watch instead of polling with tool calls:
+
+| Resource | Contents |
+|---|---|
+| `vink://session/status` | What `vink_status` returns: the session, the agent and its state |
+| `vink://windows` | The visible windows in the session |
+| `vink://run/{run_id}/logs` | What a run wrote: its log files' new lines and captured output |
+
+A client that opens `subscriptions/listen` with `resourceSubscriptions` gets `notifications/resources/updated` when one changes. Window changes come from the agent's events, a run's logs from new lines in its log files, and the status from runs ending or the session going down. Changes closer together than 250 ms are announced once.
+
 To cut tool calls, `vink_act` runs a plan of input and waits in one call, `vink_wait_visual` replaces fixed sleeps, `vink_clipboard` pastes long text, and `vink_verify_change` restarts, deploys, launches and checks an app in one call (see the sections above).
 
 ## Automated tests
