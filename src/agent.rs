@@ -450,6 +450,7 @@ fn handle_connection(pipe: Pipe, state: Arc<AgentState>) -> Result<()> {
     let served = serve_requests(&conn, &state);
     conn.closed.store(true, Ordering::SeqCst);
     crate::keys::release_for_connection(conn_id);
+    crate::gamepad::release_for_connection(conn_id);
     served
 }
 
@@ -503,6 +504,7 @@ fn serve_requests(conn: &Arc<Connection>, state: &Arc<AgentState>) -> Result<()>
             conn.in_flight.fetch_sub(1, Ordering::SeqCst);
             if shutdown {
                 crate::keys::release_all();
+                crate::gamepad::release_all();
                 conn.pipe.flush();
                 eprintln!("[vink-agent] Shutting down.");
                 std::process::exit(0);
@@ -584,6 +586,7 @@ fn batchable(req: &AgentRequest) -> bool {
             | R::KeyDown { .. }
             | R::KeyUp { .. }
             | R::MouseMoveRelative { .. }
+            | R::Gamepad { .. }
     )
 }
 
@@ -766,6 +769,7 @@ fn act(req: AgentRequest, config: &AgentConfig, conn_id: u64) -> AgentResponse {
             timeout_ms,
             run_as_invoker,
             hide_rdp,
+            gamepad,
             capture_output,
             label,
             log_files,
@@ -797,6 +801,7 @@ fn act(req: AgentRequest, config: &AgentConfig, conn_id: u64) -> AgentResponse {
                 timeout_ms,
                 run_as_invoker,
                 hide_rdp,
+                gamepad,
                 capture_output,
                 label,
             }) {
@@ -1219,6 +1224,40 @@ fn act(req: AgentRequest, config: &AgentConfig, conn_id: u64) -> AgentResponse {
                     "dy": dy,
                     "steps": steps.max(1),
                 })),
+                Err(e) => AgentResponse::err(format!("{e:#}")),
+            }
+        }
+        AgentRequest::Gamepad {
+            pid,
+            process_name,
+            title_contains,
+            hwnd,
+            slot,
+            steps,
+            hold,
+            lease_ms,
+            reset,
+            disconnect,
+            release_on_disconnect,
+        } => {
+            if let Err(e) = ensure_safe_for_input(allow_console_input) {
+                return AgentResponse::err(format!("{e:#}"));
+            }
+            let owner = release_on_disconnect.then_some(conn_id);
+            match crate::gamepad::execute(crate::gamepad::GamepadParams {
+                pid,
+                hwnd,
+                process_name: process_name.as_deref(),
+                title_contains: title_contains.as_deref(),
+                slot,
+                steps: &steps,
+                hold,
+                lease_ms,
+                reset,
+                disconnect,
+                disconnect_owner: owner,
+            }) {
+                Ok(data) => AgentResponse::ok(data),
                 Err(e) => AgentResponse::err(format!("{e:#}")),
             }
         }

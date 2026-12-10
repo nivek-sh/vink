@@ -1,3 +1,5 @@
+#![recursion_limit = "256"]
+
 mod agent;
 mod allow;
 mod auth;
@@ -12,6 +14,7 @@ mod doctor;
 mod elevate;
 mod events;
 mod frames;
+mod gamepad;
 mod host;
 mod imagediff;
 mod init;

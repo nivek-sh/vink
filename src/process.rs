@@ -364,7 +364,7 @@ pub fn find_pids_in_current_session(name: &str) -> Vec<u32> {
 }
 
 /// Fails unless `pid` runs in this process's session.
-fn ensure_in_current_session(pid: u32) -> Result<()> {
+pub(crate) fn ensure_in_current_session(pid: u32) -> Result<()> {
     let me = crate::setup::current_session_id();
     match process_session_id(pid) {
         Some(s) if s == me => Ok(()),
@@ -375,7 +375,7 @@ fn ensure_in_current_session(pid: u32) -> Result<()> {
     }
 }
 
-fn resolve_shim_dll_path() -> Option<PathBuf> {
+pub(crate) fn resolve_shim_dll_path() -> Option<PathBuf> {
     let exe = std::env::current_exe().ok()?;
     let candidate = exe.parent()?.join("vink_shim.dll");
     if !candidate.exists() {
@@ -543,6 +543,7 @@ fn spawn_run(
     cwd: Option<&Path>,
     run_as_invoker: bool,
     hide_rdp: bool,
+    gamepad: bool,
     capture_output: bool,
     label: Option<String>,
 ) -> Result<Spawned> {
@@ -688,9 +689,16 @@ fn spawn_run(
     close_pipes(false);
 
     let pid = pi.dwProcessId;
+    let mut shim_flags = 0usize;
+    if hide_rdp {
+        shim_flags |= crate::shim::FLAG_HIDE_RDP;
+    }
+    if gamepad {
+        shim_flags |= crate::shim::FLAG_XINPUT;
+    }
     let (mut shim_injected, mut shim_note) = (false, None);
-    if !hide_rdp {
-        shim_note = Some("hide-rdp shim not requested".into());
+    if shim_flags == 0 {
+        shim_note = Some("shim not requested".into());
     } else {
         let mut is_wow64 = BOOL(0);
         let target_is_32bit =
@@ -700,16 +708,21 @@ fn spawn_run(
                 "Target executable is 32-bit (WoW64); x64 vink_shim.dll skipped. If it spawns a 64-bit game exe, try launching the 64-bit game exe directly.".into(),
             );
         } else if let Some(dll) = resolve_shim_dll_path() {
-            match unsafe {
-                crate::shim::inject_into_process(pi.hProcess, &dll, crate::shim::FLAG_HIDE_RDP)
-            } {
-                Ok(()) => shim_injected = true,
+            if gamepad {
+                let _ = crate::gamepad::prepare_for_launch(pid, false);
+            }
+            match unsafe { crate::shim::inject_into_process(pi.hProcess, &dll, shim_flags) } {
+                Ok(()) => {
+                    shim_injected = true;
+                    if gamepad {
+                        let _ = crate::gamepad::prepare_for_launch(pid, true);
+                    }
+                }
                 Err(e) => shim_note = Some(format!("Failed to inject vink_shim.dll: {e:#}")),
             }
         } else {
-            shim_note = Some(
-                "vink_shim.dll not found next to vink.exe; launched without hide-rdp shim".into(),
-            );
+            shim_note =
+                Some("vink_shim.dll not found next to vink.exe; launched without shim".into());
         }
     }
 
@@ -744,6 +757,7 @@ pub struct LaunchSpec<'a> {
     pub timeout_ms: u64,
     pub run_as_invoker: bool,
     pub hide_rdp: bool,
+    pub gamepad: bool,
     pub capture_output: bool,
     pub label: Option<String>,
 }
@@ -757,6 +771,7 @@ pub fn launch_app(spec: LaunchSpec) -> Result<LaunchResult> {
         timeout_ms,
         run_as_invoker,
         hide_rdp,
+        gamepad,
         capture_output,
         label,
     } = spec;
@@ -786,6 +801,7 @@ pub fn launch_app(spec: LaunchSpec) -> Result<LaunchResult> {
         cwd_owned.as_deref(),
         run_as_invoker,
         hide_rdp,
+        gamepad,
         capture_output,
         label,
     )?;
@@ -844,6 +860,9 @@ pub fn launch_app(spec: LaunchSpec) -> Result<LaunchResult> {
     result.target_pid = target_pid;
     result.target_hwnd = target_hwnd;
     if let Some(pid) = target_pid {
+        if gamepad && pid != spawned.pid {
+            let _ = crate::gamepad::prepare_for_launch(pid, spawned.shim_injected);
+        }
         result.target_ownership = crate::runs::adopt(&spawned.run_id, pid);
         if let Ok(info) = crate::runs::info(&spawned.run_id) {
             result.warnings = info.warnings;

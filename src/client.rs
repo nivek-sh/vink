@@ -362,6 +362,13 @@ fn read_timeout(req: &AgentRequest) -> Duration {
         AgentRequest::MouseMoveRelative { duration_ms, .. } => {
             Duration::from_millis(duration_ms.saturating_add(15_000)).max(Duration::from_secs(60))
         }
+        AgentRequest::Gamepad { steps, .. } => {
+            let total_ms: u64 = steps
+                .iter()
+                .map(|s| s.hold_ms.saturating_add(s.delay_ms))
+                .fold(0u64, u64::saturating_add);
+            Duration::from_millis(total_ms.saturating_add(15_000)).max(Duration::from_secs(60))
+        }
         _ => Duration::from_secs(60),
     }
 }

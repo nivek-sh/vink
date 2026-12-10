@@ -1,6 +1,7 @@
 #![allow(non_snake_case, non_camel_case_types, clippy::upper_case_acronyms)]
 
 mod hook;
+mod xinput;
 
 use std::ffi::c_void;
 use std::fs::OpenOptions;
@@ -36,7 +37,6 @@ const WTS_CLIENT_PROTOCOL_TYPE: u32 = 16;
 /// Feature bitmask passed as `lpParameter` to `VinkShimInit`.
 /// Zero defaults to `SHIM_FLAG_HIDE_RDP` for direct callers.
 pub const SHIM_FLAG_HIDE_RDP: usize = 1 << 0;
-#[allow(dead_code)]
 pub const SHIM_FLAG_XINPUT: usize = 1 << 1;
 
 #[repr(C)]
@@ -555,9 +555,14 @@ pub unsafe extern "system" fn VinkShimInit(param: LPVOID) -> DWORD {
     } else {
         (false, false)
     };
+    let (xinput_dlls, xinput_watcher) = if (flags & SHIM_FLAG_XINPUT) != 0 {
+        unsafe { xinput::install_xinput_hooks() }
+    } else {
+        (0, false)
+    };
 
     shim_log(&format!(
-        "VinkShimInit(flags=0x{flags:x}): gsm={gsm_ok}, createproc={cpi_ok}, wts={wts_ok}"
+        "VinkShimInit(flags=0x{flags:x}): gsm={gsm_ok}, createproc={cpi_ok}, wts={wts_ok}, xinput_dlls={xinput_dlls}, xinput_watcher={xinput_watcher}"
     ));
     1
 }

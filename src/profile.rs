@@ -37,6 +37,9 @@ pub struct AppSection {
     pub wait_timeout_ms: u64,
     #[serde(default)]
     pub hide_rdp: bool,
+    /// Inject `vink_shim.dll` with XInput virtual gamepad hooks at launch.
+    #[serde(default)]
+    pub gamepad: bool,
     #[serde(default)]
     pub run_as_invoker: bool,
     /// The app needs administrator rights, so only the elevated agent can
@@ -815,6 +818,7 @@ files = ["C:\\Games\\sider.log"]
                 target_process: None,
                 wait_timeout_ms: 5000,
                 hide_rdp: true,
+                gamepad: false,
                 run_as_invoker: false,
                 elevated: false,
                 stop_processes: vec![],
@@ -1036,6 +1040,7 @@ files = ["C:\\Games\\sider.log"]
                 target_process: None,
                 wait_timeout_ms: 5000,
                 hide_rdp: true,
+                gamepad: false,
                 run_as_invoker: false,
                 elevated: false,
                 stop_processes: vec![],

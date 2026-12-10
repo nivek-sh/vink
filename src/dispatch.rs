@@ -63,7 +63,8 @@ pub fn lane_of(req: &AgentRequest) -> Lane {
         | R::Batch { .. }
         | R::KeyDown { .. }
         | R::KeyUp { .. }
-        | R::MouseMoveRelative { .. } => Lane::Input,
+        | R::MouseMoveRelative { .. }
+        | R::Gamepad { .. } => Lane::Input,
         R::Exec { .. } => Lane::Exec,
         R::Ping
         | R::Status

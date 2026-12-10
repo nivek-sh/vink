@@ -327,6 +327,9 @@ pub enum Commands {
         /// Inject vink_shim.dll so the app does not detect the remote session (SM_REMOTESESSION). Use only for apps that refuse to run otherwise
         #[arg(long)]
         hide_rdp: bool,
+        /// Inject vink_shim.dll with virtual XInput gamepad hooks enabled at launch
+        #[arg(long)]
+        gamepad: bool,
         /// Keep the process's stdout and stderr (read them with `vink logs --run`). The process gets no console window
         #[arg(long)]
         capture_output: bool,
@@ -885,6 +888,65 @@ pub enum Commands {
         #[arg(long = "frame", value_name = "ID")]
         frame: Option<String>,
     },
+
+    /// Drive a virtual XInput gamepad for a target app inside the Child Session (buttons, sticks, triggers, sequences)
+    Gamepad {
+        #[arg(short = 'P', long)]
+        profile: Option<String>,
+        #[arg(long)]
+        process: Option<String>,
+        #[arg(long)]
+        title: Option<String>,
+        #[arg(long)]
+        hwnd: Option<isize>,
+        #[arg(long)]
+        pid: Option<u32>,
+        /// Controller slot 0..=3 (default 0)
+        #[arg(long, default_value_t = 0, value_parser = clap::value_parser!(u8).range(0..=3))]
+        slot: u8,
+        /// Buttons to press (comma-separated or repeatable: a, b, x, y, lb, rb, ls, rs, start, back, guide, dpad_up/down/left/right)
+        #[arg(long, value_delimiter = ',')]
+        buttons: Vec<String>,
+        /// Left stick X axis (-1.0..=1.0)
+        #[arg(long, allow_hyphen_values = true)]
+        lx: Option<f32>,
+        /// Left stick Y axis (-1.0..=1.0)
+        #[arg(long, allow_hyphen_values = true)]
+        ly: Option<f32>,
+        /// Right stick X axis (-1.0..=1.0)
+        #[arg(long, allow_hyphen_values = true)]
+        rx: Option<f32>,
+        /// Right stick Y axis (-1.0..=1.0)
+        #[arg(long, allow_hyphen_values = true)]
+        ry: Option<f32>,
+        /// Left trigger (0.0..=1.0)
+        #[arg(long)]
+        lt: Option<f32>,
+        /// Right trigger (0.0..=1.0)
+        #[arg(long)]
+        rt: Option<f32>,
+        /// How long to hold the input in ms (default 100)
+        #[arg(long, default_value_t = 100)]
+        hold_ms: u64,
+        /// Neutral pause in ms between steps in a sequence (default 60)
+        #[arg(long, default_value_t = 60)]
+        delay_ms: u64,
+        /// JSON array of gamepad steps (or @file.json), e.g. '[{"buttons":["dpad_down"]},{"buttons":["a"],"hold_ms":120}]'
+        #[arg(long, value_name = "JSON")]
+        sequence: Option<String>,
+        /// Keep the final state held until --lease-ms expires (or until --reset / --disconnect)
+        #[arg(long)]
+        hold: bool,
+        /// Auto-reset lease in ms when --hold is used (100..=60000, default 5000)
+        #[arg(long, default_value_t = 5000)]
+        lease_ms: u64,
+        /// Reset the virtual slot to neutral (connected, zeroed buttons and axes)
+        #[arg(long, conflicts_with = "disconnect")]
+        reset: bool,
+        /// Disconnect the virtual controller in this slot
+        #[arg(long)]
+        disconnect: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -1033,6 +1095,27 @@ mod tests {
             "45",
             "--steps",
             "4"
+        ]));
+        assert!(parse(&[
+            "vink",
+            "gamepad",
+            "--process",
+            "game.exe",
+            "--buttons",
+            "a,rb",
+            "--lx",
+            "-0.75",
+            "--rt",
+            "1.0",
+            "--hold-ms",
+            "150"
+        ]));
+        assert!(parse(&[
+            "vink",
+            "gamepad",
+            "--process",
+            "game.exe",
+            "--reset"
         ]));
     }
 }

@@ -95,6 +95,7 @@ pub fn run(port: u16, command: Commands) -> Result<()> {
             timeout_ms,
             run_as_invoker,
             hide_rdp,
+            gamepad,
             capture_output,
             label,
             log_files,
@@ -108,6 +109,7 @@ pub fn run(port: u16, command: Commands) -> Result<()> {
                 timeout_ms,
                 run_as_invoker,
                 hide_rdp,
+                gamepad,
                 capture_output,
                 label,
                 log_files,
@@ -615,6 +617,70 @@ pub fn run(port: u16, command: Commands) -> Result<()> {
                     duration_ms,
                     focus_process: t.process,
                     frame_id: frame,
+                },
+            )
+        }
+        C::Gamepad {
+            profile,
+            process,
+            title,
+            hwnd,
+            pid,
+            slot,
+            buttons,
+            lx,
+            ly,
+            rx,
+            ry,
+            lt,
+            rt,
+            hold_ms,
+            delay_ms,
+            sequence,
+            hold,
+            lease_ms,
+            reset,
+            disconnect,
+        } => {
+            let t = target(profile, process, title, hwnd, false).resolve(port)?;
+            let steps = if reset || disconnect {
+                Vec::new()
+            } else if let Some(seq) = sequence {
+                let text = match seq.strip_prefix('@') {
+                    Some(path) => std::fs::read_to_string(path)
+                        .with_context(|| format!("Could not read {path}"))?,
+                    None => seq,
+                };
+                serde_json::from_str::<Vec<crate::protocol::GamepadStep>>(&text).context(
+                    "Invalid --sequence JSON (expected an array of gamepad step objects)",
+                )?
+            } else {
+                vec![crate::protocol::GamepadStep {
+                    buttons,
+                    lx,
+                    ly,
+                    rx,
+                    ry,
+                    lt,
+                    rt,
+                    hold_ms,
+                    delay_ms,
+                }]
+            };
+            send(
+                t.port,
+                AgentRequest::Gamepad {
+                    pid,
+                    process_name: t.process,
+                    title_contains: t.title,
+                    hwnd: t.hwnd,
+                    slot,
+                    steps,
+                    hold,
+                    lease_ms,
+                    reset,
+                    disconnect,
+                    release_on_disconnect: false,
                 },
             )
         }

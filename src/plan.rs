@@ -5,7 +5,7 @@ use anyhow::{Result, bail};
 use serde::Deserialize;
 
 use crate::ops::ResolvedTarget;
-use crate::protocol::{AgentRequest, MouseButton, VisualCondition};
+use crate::protocol::{AgentRequest, GamepadStep, MouseButton, VisualCondition};
 use crate::uia::UiAction;
 
 /// Which pixels x/y refer to.
@@ -110,6 +110,24 @@ pub enum Step {
         dy: i32,
         steps: Option<u32>,
         duration_ms: Option<u64>,
+    },
+    /// Virtual XInput gamepad state, tap, hold, reset, or disconnect.
+    Gamepad {
+        #[serde(default)]
+        buttons: Vec<String>,
+        lx: Option<f32>,
+        ly: Option<f32>,
+        rx: Option<f32>,
+        ry: Option<f32>,
+        lt: Option<f32>,
+        rt: Option<f32>,
+        hold_ms: Option<u64>,
+        delay_ms: Option<u64>,
+        slot: Option<u8>,
+        hold: Option<bool>,
+        lease_ms: Option<u64>,
+        reset: Option<bool>,
+        disconnect: Option<bool>,
     },
 }
 
@@ -295,6 +313,53 @@ pub fn requests(
                 focus_process: t.process.clone(),
                 frame_id: None,
             }),
+            Step::Gamepad {
+                buttons,
+                lx,
+                ly,
+                rx,
+                ry,
+                lt,
+                rt,
+                hold_ms,
+                delay_ms,
+                slot,
+                hold,
+                lease_ms,
+                reset,
+                disconnect,
+            } => {
+                let is_reset = reset.unwrap_or(false);
+                let is_disconnect = disconnect.unwrap_or(false);
+                let steps = if is_reset || is_disconnect {
+                    Vec::new()
+                } else {
+                    vec![GamepadStep {
+                        buttons,
+                        lx,
+                        ly,
+                        rx,
+                        ry,
+                        lt,
+                        rt,
+                        hold_ms: hold_ms.unwrap_or(100),
+                        delay_ms: delay_ms.unwrap_or(60),
+                    }]
+                };
+                push(AgentRequest::Gamepad {
+                    pid: None,
+                    process_name: t.process.clone(),
+                    title_contains: t.title.clone(),
+                    hwnd: t.hwnd,
+                    slot: slot.unwrap_or(0),
+                    steps,
+                    hold: hold.unwrap_or(false),
+                    lease_ms: lease_ms.unwrap_or(crate::keys::DEFAULT_LEASE_MS),
+                    reset: is_reset,
+                    disconnect: is_disconnect,
+                    release_on_disconnect: false,
+                })
+            }
         }
     }
     Ok((reqs, origin))
@@ -380,6 +445,7 @@ mod tests {
             { "do": "key_down", "keys": ["W"], "lease_ms": 1500 },
             { "do": "mouse_move_relative", "dx": -40, "dy": 15, "steps": 3, "duration_ms": 30 },
             { "do": "key_up", "keys": ["W"] },
+            { "do": "gamepad", "buttons": ["a"], "lx": 1.0, "rt": 0.5, "hold_ms": 120 },
         ]))
         .unwrap();
         let (reqs, origin) = requests(&target(), steps, &no_frame).unwrap();
@@ -395,10 +461,11 @@ mod tests {
                 "key",
                 "key_down",
                 "mouse_move_relative",
-                "key_up"
+                "key_up",
+                "gamepad"
             ]
         );
-        assert_eq!(origin, [0, 1, 2, 3, 3, 4, 5, 6, 7]);
+        assert_eq!(origin, [0, 1, 2, 3, 3, 4, 5, 6, 7, 8]);
         match &reqs[1] {
             AgentRequest::Click {
                 relative_to_process,

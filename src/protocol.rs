@@ -73,6 +73,9 @@ pub enum AgentRequest {
         run_as_invoker: bool,
         #[serde(default)]
         hide_rdp: bool,
+        /// Inject `vink_shim.dll` with XInput virtual gamepad hooks enabled at launch.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        gamepad: bool,
         /// Keep the app's stdout and stderr (last 256 KB each) for
         /// `run_output`; console apps then get no console window.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -403,6 +406,71 @@ pub enum AgentRequest {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         frame_id: Option<String>,
     },
+    /// Drive a virtual XInput controller (slot 0..=3) inside a target process
+    /// in the Child Session via shared memory (`Local\vink-xinput-<pid>`).
+    Gamepad {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pid: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        process_name: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        title_contains: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        hwnd: Option<isize>,
+        /// XInput user index 0..=3 (default 0).
+        #[serde(default)]
+        slot: u8,
+        /// Sequence of gamepad states to play in order.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        steps: Vec<GamepadStep>,
+        /// Keep the last step's state held up to `lease_ms` instead of releasing to neutral.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        hold: bool,
+        /// Auto-reset lease in ms when `hold` is true (100..=60000, default 5000).
+        #[serde(default = "default_key_lease_ms")]
+        lease_ms: u64,
+        /// Reset the virtual slot to neutral (connected, zeroed axes/buttons).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        reset: bool,
+        /// Disconnect the virtual slot (delegates to real XInput).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        disconnect: bool,
+        /// Also reset a held slot if this client's pipe disconnects.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        release_on_disconnect: bool,
+    },
+}
+
+/// One step of a virtual XInput gamepad input sequence.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct GamepadStep {
+    /// Buttons to press during this step (e.g. `["a"]`, `["rb", "dpad_right"]`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub buttons: Vec<String>,
+    /// Left stick X axis in `-1.0..=1.0`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lx: Option<f32>,
+    /// Left stick Y axis in `-1.0..=1.0`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ly: Option<f32>,
+    /// Right stick X axis in `-1.0..=1.0`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rx: Option<f32>,
+    /// Right stick Y axis in `-1.0..=1.0`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ry: Option<f32>,
+    /// Left trigger in `0.0..=1.0`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lt: Option<f32>,
+    /// Right trigger in `0.0..=1.0`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rt: Option<f32>,
+    /// How long to hold this state in ms (default 100).
+    #[serde(default = "default_gamepad_hold_ms")]
+    pub hold_ms: u64,
+    /// Neutral pause in ms before the next step (default 60).
+    #[serde(default = "default_gamepad_delay_ms")]
+    pub delay_ms: u64,
 }
 
 /// What `wait_visual` waits for.
@@ -528,6 +596,14 @@ fn default_key_lease_ms() -> u64 {
 
 fn default_rel_steps() -> u32 {
     1
+}
+
+fn default_gamepad_hold_ms() -> u64 {
+    100
+}
+
+fn default_gamepad_delay_ms() -> u64 {
+    60
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
@@ -789,6 +865,7 @@ mod tests {
                 timeout_ms: 1_000,
                 run_as_invoker: true,
                 hide_rdp: false,
+                gamepad: true,
                 capture_output: true,
                 label: Some("np".into()),
                 log_files: vec![r"C:\Temp\np.log".into()],
@@ -979,6 +1056,29 @@ mod tests {
                 focus_process: Some("a.exe".into()),
                 frame_id: Some("1-7".into()),
             },
+            AgentRequest::Gamepad {
+                pid: Some(42),
+                process_name: Some("game.exe".into()),
+                title_contains: Some("Game".into()),
+                hwnd: Some(9),
+                slot: 1,
+                steps: vec![GamepadStep {
+                    buttons: vec!["a".into(), "rb".into()],
+                    lx: Some(0.5),
+                    ly: Some(-0.25),
+                    rx: Some(0.0),
+                    ry: Some(1.0),
+                    lt: Some(0.25),
+                    rt: Some(1.0),
+                    hold_ms: 120,
+                    delay_ms: 40,
+                }],
+                hold: true,
+                lease_ms: 3_000,
+                reset: false,
+                disconnect: false,
+                release_on_disconnect: true,
+            },
         ]
     }
 
@@ -1041,7 +1141,7 @@ mod tests {
     #[test]
     fn every_request_round_trips_through_the_envelope() {
         let reqs = all_requests();
-        assert_eq!(reqs.len(), 32, "add new request kinds to all_requests()");
+        assert_eq!(reqs.len(), 33, "add new request kinds to all_requests()");
         for req in reqs {
             let sent = wire(&req);
             assert_eq!(sent["seq"], 7);
@@ -1092,7 +1192,8 @@ mod tests {
                 "unsubscribe",
                 "key_down",
                 "key_up",
-                "mouse_move_relative"
+                "mouse_move_relative",
+                "gamepad"
             ]
         );
     }

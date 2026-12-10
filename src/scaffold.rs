@@ -149,6 +149,7 @@ fn detect_target_process(port: u16, exe: &Path, timeout: Duration) -> Result<Str
             timeout_ms: 0,
             run_as_invoker: false,
             hide_rdp: false,
+            gamepad: false,
             capture_output: false,
             label: None,
             log_files: Vec::new(),

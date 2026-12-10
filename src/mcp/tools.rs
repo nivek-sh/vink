@@ -162,6 +162,7 @@ struct LaunchArgs {
     timeout_ms: Option<u64>,
     run_as_invoker: Option<bool>,
     hide_rdp: Option<bool>,
+    gamepad: Option<bool>,
     capture_output: Option<bool>,
     label: Option<String>,
     #[serde(default)]
@@ -510,6 +511,32 @@ struct MouseMoveRelativeArgs {
     observe: ObserveArgs,
 }
 
+#[derive(Deserialize)]
+struct GamepadArgs {
+    #[serde(flatten)]
+    target: Target,
+    pid: Option<u32>,
+    slot: Option<u8>,
+    #[serde(default)]
+    buttons: Vec<String>,
+    lx: Option<f32>,
+    ly: Option<f32>,
+    rx: Option<f32>,
+    ry: Option<f32>,
+    lt: Option<f32>,
+    rt: Option<f32>,
+    hold_ms: Option<u64>,
+    delay_ms: Option<u64>,
+    #[serde(default)]
+    steps: Vec<crate::protocol::GamepadStep>,
+    hold: Option<bool>,
+    lease_ms: Option<u64>,
+    reset: Option<bool>,
+    disconnect: Option<bool>,
+    #[serde(flatten)]
+    observe: ObserveArgs,
+}
+
 // ---------------------------------------------------------------------------
 // Handlers
 // ---------------------------------------------------------------------------
@@ -620,6 +647,7 @@ fn launch(args: Value, ctx: &Ctx) -> Result<Value> {
             timeout_ms: a.timeout_ms.unwrap_or(30_000),
             run_as_invoker: a.run_as_invoker.unwrap_or(false),
             hide_rdp: a.hide_rdp.unwrap_or(false),
+            gamepad: a.gamepad.unwrap_or(false),
             capture_output: a.capture_output.unwrap_or(false),
             label: a.label,
             log_files: a.log_files,
@@ -1201,6 +1229,44 @@ fn mouse_move_relative(args: Value, ctx: &Ctx) -> Result<Value> {
     input(t, &a.observe, req)
 }
 
+fn gamepad(args: Value, ctx: &Ctx) -> Result<Value> {
+    let a: GamepadArgs = parse(args)?;
+    let t = a.target.resolve(ctx.default_port)?;
+    let reset = a.reset.unwrap_or(false);
+    let disconnect = a.disconnect.unwrap_or(false);
+    let steps = if reset || disconnect {
+        Vec::new()
+    } else if !a.steps.is_empty() {
+        a.steps
+    } else {
+        vec![crate::protocol::GamepadStep {
+            buttons: a.buttons,
+            lx: a.lx,
+            ly: a.ly,
+            rx: a.rx,
+            ry: a.ry,
+            lt: a.lt,
+            rt: a.rt,
+            hold_ms: a.hold_ms.unwrap_or(100),
+            delay_ms: a.delay_ms.unwrap_or(60),
+        }]
+    };
+    let req = AgentRequest::Gamepad {
+        pid: a.pid,
+        process_name: t.process.clone(),
+        title_contains: t.title.clone(),
+        hwnd: t.hwnd,
+        slot: a.slot.unwrap_or(0),
+        steps,
+        hold: a.hold.unwrap_or(false),
+        lease_ms: a.lease_ms.unwrap_or(crate::keys::DEFAULT_LEASE_MS),
+        reset,
+        disconnect,
+        release_on_disconnect: true,
+    };
+    input(t, &a.observe, req)
+}
+
 // ---------------------------------------------------------------------------
 // Registry
 // ---------------------------------------------------------------------------
@@ -1327,6 +1393,7 @@ pub static TOOLS: &[Tool] = &[
             "timeout_ms": { "type": "integer", "description": "Wait timeout in ms (default 30000)" },
             "run_as_invoker": { "type": "boolean" },
             "hide_rdp": { "type": "boolean", "description": "Inject vink_shim.dll to hide SM_REMOTESESSION (default false). Only for apps that refuse to run in a remote session; avoid with anti-cheat games." },
+            "gamepad": { "type": "boolean", "description": "Inject vink_shim.dll with virtual XInput gamepad hooks enabled at launch (default false). Avoid with anti-cheat games." },
             "capture_output": { "type": "boolean", "description": "Keep stdout and stderr (read them with vink_logs run_id). The process gets no console window" },
             "label": { "type": "string", "description": "Label for the run, to find it later with vink_process_status label" },
             "log_files": { "type": "array", "items": { "type": "string" }, "description": "Log files the app writes: vink_logs run_id then returns only the lines this launch added" }
@@ -1427,7 +1494,7 @@ pub static TOOLS: &[Tool] = &[
         ["steps"],
         {
             "steps": { "type": "array", "items": { "type": "object", "required": ["do"], "properties": {
-                "do": { "type": "string", "enum": ["click", "move", "drag", "scroll", "key", "type", "paste", "focus", "ui", "wait", "wait_window", "key_down", "key_up", "mouse_move_relative"] },
+                "do": { "type": "string", "enum": ["click", "move", "drag", "scroll", "key", "type", "paste", "focus", "ui", "wait", "wait_window", "key_down", "key_up", "mouse_move_relative", "gamepad"] },
                 "x": { "type": "integer" },
                 "y": { "type": "integer" },
                 "x1": { "type": "integer" },
@@ -1456,7 +1523,20 @@ pub static TOOLS: &[Tool] = &[
                 "dx": { "type": "integer", "description": "mouse_move_relative: horizontal delta" },
                 "dy": { "type": "integer", "description": "mouse_move_relative: vertical delta" },
                 "steps": { "type": "integer", "description": "mouse_move_relative: split delta into steps (default 1)" },
-                "duration_ms": { "type": "integer", "description": "mouse_move_relative: duration across steps in ms" }
+                "duration_ms": { "type": "integer", "description": "mouse_move_relative: duration across steps in ms" },
+                "buttons": { "type": "array", "items": { "type": "string" }, "description": "gamepad: buttons (a, b, x, y, lb, rb, ls, rs, start, back, guide, dpad_up/down/left/right)" },
+                "lx": { "type": "number", "description": "gamepad: left stick X (-1.0..=1.0)" },
+                "ly": { "type": "number", "description": "gamepad: left stick Y (-1.0..=1.0)" },
+                "rx": { "type": "number", "description": "gamepad: right stick X (-1.0..=1.0)" },
+                "ry": { "type": "number", "description": "gamepad: right stick Y (-1.0..=1.0)" },
+                "lt": { "type": "number", "description": "gamepad: left trigger (0.0..=1.0)" },
+                "rt": { "type": "number", "description": "gamepad: right trigger (0.0..=1.0)" },
+                "hold_ms": { "type": "integer", "description": "gamepad: hold duration in ms (default 100)" },
+                "delay_ms": { "type": "integer", "description": "gamepad: neutral pause after step in ms (default 60)" },
+                "slot": { "type": "integer", "description": "gamepad: controller slot 0..=3 (default 0)" },
+                "hold": { "type": "boolean", "description": "gamepad: keep state held up to lease_ms" },
+                "reset": { "type": "boolean", "description": "gamepad: reset slot to neutral" },
+                "disconnect": { "type": "boolean", "description": "gamepad: disconnect virtual controller" }
             } } },
             "profile": { "type": "string", "description": "Optional profile name (applies target_process, client_area)" },
             "process": { "type": "string", "description": "The window every step acts on, e.g. notepad.exe" },
@@ -1824,6 +1904,47 @@ pub static TOOLS: &[Tool] = &[
             "profile": { "type": "string" },
             "process": { "type": "string", "description": "Optional process to focus before moving" },
             "frame_id": { "type": "string", "description": "capture.frame.id of a vink_screenshot to verify and focus before moving" },
+            "observe": { "type": "boolean" },
+            "observe_ms": { "type": "integer" }
+        }
+    ),
+    tool!(
+        "vink_gamepad",
+        GamepadArgs,
+        gamepad,
+        "Drive a virtual XInput gamepad (buttons, sticks, triggers, durations, sequences, or leased holds) for an x64 app inside the Child Session via vink_shim.dll + Local\\vink-xinput-<pid> (no kernel driver or admin required). Pass flat fields (buttons/lx/ly/rx/ry/lt/rt/hold_ms) for a single input, steps for a timed sequence, hold: true to keep holding up to lease_ms, or reset/disconnect: true.",
+        [],
+        {
+            "profile": { "type": "string", "description": "Optional profile name (applies target_process)" },
+            "process": { "type": "string", "description": "Target process name (e.g. FL_2027.exe or dx11-spin.exe)" },
+            "title": { "type": "string" },
+            "hwnd": { "type": "integer" },
+            "pid": { "type": "integer", "description": "Target PID inside the Child Session" },
+            "slot": { "type": "integer", "description": "XInput controller slot 0..=3 (default 0)" },
+            "buttons": { "type": "array", "items": { "type": "string" }, "description": "Single-step buttons: a, b, x, y, lb, rb, ls, rs, start, back, guide, dpad_up, dpad_down, dpad_left, dpad_right (or aliases up/down/left/right/l1/r1/l3/r3)" },
+            "lx": { "type": "number", "description": "Left stick X axis (-1.0..=1.0)" },
+            "ly": { "type": "number", "description": "Left stick Y axis (-1.0..=1.0)" },
+            "rx": { "type": "number", "description": "Right stick X axis (-1.0..=1.0)" },
+            "ry": { "type": "number", "description": "Right stick Y axis (-1.0..=1.0)" },
+            "lt": { "type": "number", "description": "Left trigger (0.0..=1.0)" },
+            "rt": { "type": "number", "description": "Right trigger (0.0..=1.0)" },
+            "hold_ms": { "type": "integer", "description": "Hold duration for a single input in ms (default 100)" },
+            "delay_ms": { "type": "integer", "description": "Neutral pause in ms (default 60)" },
+            "steps": { "type": "array", "items": { "type": "object", "properties": {
+                "buttons": { "type": "array", "items": { "type": "string" } },
+                "lx": { "type": "number" },
+                "ly": { "type": "number" },
+                "rx": { "type": "number" },
+                "ry": { "type": "number" },
+                "lt": { "type": "number" },
+                "rt": { "type": "number" },
+                "hold_ms": { "type": "integer" },
+                "delay_ms": { "type": "integer" }
+            } }, "description": "Timed sequence of gamepad states to execute in order" },
+            "hold": { "type": "boolean", "description": "Keep the final step held until lease_ms expires or reset/disconnect is called (default false)" },
+            "lease_ms": { "type": "integer", "description": "Auto-reset lease in ms when hold is true (100..=60000, default 5000)" },
+            "reset": { "type": "boolean", "description": "Reset slot to neutral (connected, zeroed axes/buttons)" },
+            "disconnect": { "type": "boolean", "description": "Disconnect virtual controller in this slot" },
             "observe": { "type": "boolean" },
             "observe_ms": { "type": "integer" }
         }

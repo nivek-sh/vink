@@ -255,6 +255,7 @@ pub fn run_profile(default_port: u16, spec: &str, opts: &RunOptions) -> Result<s
             timeout_ms: prof.app.wait_timeout_ms,
             run_as_invoker: prof.app.run_as_invoker,
             hide_rdp: !opts.no_hide_rdp && prof.app.hide_rdp,
+            gamepad: prof.app.gamepad,
             capture_output: false,
             label: Some(prof.app.name.clone()),
             log_files: prof.logs.files.clone(),
