@@ -501,7 +501,10 @@ mod tests {
     fn follows_new_log_lines_only() {
         let path = std::env::temp_dir().join(format!("vink-events-{}.log", std::process::id()));
         std::fs::write(&path, "old line\n").unwrap();
-        let sub = subscribe(filter(json!({ "log_paths": [path], "contains": "ready" })));
+        // Only log events: window events other tests publish go to the same hub.
+        let sub = subscribe(filter(
+            json!({ "kinds": ["log"], "log_paths": [path], "contains": "ready" }),
+        ));
         let mut f = std::fs::OpenOptions::new()
             .append(true)
             .open(&path)
