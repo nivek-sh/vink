@@ -60,7 +60,7 @@ The agent runs each request on its own thread, in a lane (`src/dispatch.rs`):
 
 | Lane | Requests | Runs |
 |---|---|---|
-| input | `key`, `type_text`, `mouse_move`, `click`, `drag`, `scroll`, `focus`, `ui_act`, `clipboard_set` | One at a time, so two clients never interleave their input |
+| input | `key`, `type_text`, `mouse_move`, `click`, `drag`, `scroll`, `focus`, `ui_act`, `clipboard_set`, `batch` (its steps run in order inside the lane, waits included) | One at a time, so two clients never interleave their input |
 | exec | `exec` | Up to four at a time |
 | free | everything else: captures, queries, `wait_window`, `wait_visual`, `launch`, `kill`, `stop` | Right away |
 

@@ -1,0 +1,390 @@
+//! A short plan of input and waits (`vink act`, `vink_act`), sent to the
+//! agent as one `batch` request.
+
+use anyhow::{Result, bail};
+use serde::Deserialize;
+
+use crate::ops::ResolvedTarget;
+use crate::protocol::{AgentRequest, MouseButton, VisualCondition};
+use crate::uia::UiAction;
+
+/// Which pixels x/y refer to.
+#[derive(Deserialize, Default, Clone, Copy, PartialEq, Debug)]
+#[serde(rename_all = "snake_case")]
+pub enum CoordSpace {
+    /// The target's window (client area with client_area), in real pixels.
+    #[default]
+    Window,
+    /// The last vink_screenshot of the same target, which may be downscaled.
+    Image,
+}
+
+/// Where x/y of a step point: a frame or the window.
+#[derive(Deserialize, Default, Clone, Debug)]
+pub struct Coords {
+    #[serde(default)]
+    pub coord_space: CoordSpace,
+    pub frame_id: Option<String>,
+}
+
+/// One step of a plan. Every step acts on the plan's target window.
+#[derive(Deserialize, Clone, Debug)]
+#[serde(tag = "do", rename_all = "snake_case")]
+pub enum Step {
+    Click {
+        x: i32,
+        y: i32,
+        #[serde(default)]
+        button: MouseButton,
+        double: Option<bool>,
+        #[serde(flatten)]
+        coords: Coords,
+    },
+    Move {
+        x: i32,
+        y: i32,
+        #[serde(flatten)]
+        coords: Coords,
+    },
+    Drag {
+        x1: i32,
+        y1: i32,
+        x2: i32,
+        y2: i32,
+        #[serde(flatten)]
+        coords: Coords,
+    },
+    Scroll {
+        delta: i32,
+        x: Option<i32>,
+        y: Option<i32>,
+        horizontal: Option<bool>,
+        #[serde(flatten)]
+        coords: Coords,
+    },
+    Key {
+        keys: Vec<String>,
+    },
+    Type {
+        text: String,
+    },
+    /// Copies the text and presses Ctrl+V: long text in one step.
+    Paste {
+        text: String,
+    },
+    Focus,
+    /// Acts on a UI Automation control by name or type.
+    Ui {
+        name: Option<String>,
+        control_type: Option<String>,
+        #[serde(default)]
+        action: UiAction,
+        value: Option<String>,
+        exact: Option<bool>,
+    },
+    /// Waits until the window settles, changes or shows something.
+    Wait {
+        until: VisualCondition,
+        quiet_ms: Option<u64>,
+        threshold: Option<f64>,
+        timeout_ms: Option<u64>,
+    },
+    /// Waits until the target window appears, or is gone.
+    WaitWindow {
+        gone: Option<bool>,
+        timeout_ms: Option<u64>,
+    },
+}
+
+/// The agent requests for `steps` on target `t`, and for each request the
+/// index of the step it came from (a paste is two requests).
+/// `frame` turns a step's coordinates into the frame id they refer to.
+pub fn requests(
+    t: &ResolvedTarget,
+    steps: Vec<Step>,
+    frame: &dyn Fn(&Coords) -> Result<Option<String>>,
+) -> Result<(Vec<AgentRequest>, Vec<usize>)> {
+    if steps.is_empty() {
+        bail!("The plan has no steps");
+    }
+    let (mut reqs, mut origin) = (Vec::new(), Vec::new());
+    for (i, step) in steps.into_iter().enumerate() {
+        let mut push = |r: AgentRequest| {
+            reqs.push(r);
+            origin.push(i);
+        };
+        match step {
+            Step::Click {
+                x,
+                y,
+                button,
+                double,
+                coords,
+            } => push(AgentRequest::Click {
+                x,
+                y,
+                button,
+                double: double.unwrap_or(false),
+                relative_to_process: t.process.clone(),
+                relative_to_hwnd: t.hwnd,
+                client_area: t.client_area,
+                hold_ms: 60,
+                frame_id: frame(&coords)?,
+            }),
+            Step::Move { x, y, coords } => push(AgentRequest::MouseMove {
+                x,
+                y,
+                relative_to_process: t.process.clone(),
+                relative_to_hwnd: t.hwnd,
+                client_area: t.client_area,
+                frame_id: frame(&coords)?,
+            }),
+            Step::Drag {
+                x1,
+                y1,
+                x2,
+                y2,
+                coords,
+            } => push(AgentRequest::Drag {
+                x1,
+                y1,
+                x2,
+                y2,
+                button: MouseButton::Left,
+                steps: 15,
+                duration_ms: 250,
+                relative_to_process: t.process.clone(),
+                relative_to_hwnd: t.hwnd,
+                client_area: t.client_area,
+                frame_id: frame(&coords)?,
+            }),
+            Step::Scroll {
+                delta,
+                x,
+                y,
+                horizontal,
+                coords,
+            } => push(AgentRequest::Scroll {
+                delta,
+                horizontal: horizontal.unwrap_or(false),
+                x,
+                y,
+                relative_to_process: t.process.clone(),
+                relative_to_hwnd: t.hwnd,
+                client_area: t.client_area,
+                frame_id: frame(&coords)?,
+            }),
+            Step::Key { keys } => {
+                if keys.is_empty() {
+                    bail!("Step {i}: key needs at least one key name");
+                }
+                push(AgentRequest::Key {
+                    keys,
+                    hold_ms: 80,
+                    delay_ms: 80,
+                    focus_process: t.process.clone(),
+                    frame_id: None,
+                })
+            }
+            Step::Type { text } => push(AgentRequest::TypeText {
+                text,
+                hold_ms: 20,
+                delay_ms: 25,
+                focus_process: t.process.clone(),
+                frame_id: None,
+            }),
+            Step::Paste { text } => {
+                push(AgentRequest::ClipboardSet {
+                    text: Some(text),
+                    image: false,
+                });
+                push(AgentRequest::Key {
+                    keys: vec!["Ctrl+V".into()],
+                    hold_ms: 60,
+                    delay_ms: 60,
+                    focus_process: t.process.clone(),
+                    frame_id: None,
+                })
+            }
+            Step::Focus => push(AgentRequest::Focus {
+                hwnd: t.hwnd,
+                process_name: t.process.clone(),
+                title_contains: t.title.clone(),
+            }),
+            Step::Ui {
+                name,
+                control_type,
+                action,
+                value,
+                exact,
+            } => push(AgentRequest::UiAct {
+                hwnd: t.hwnd,
+                process_name: t.process.clone(),
+                title_contains: t.title.clone(),
+                name,
+                control_type,
+                exact: exact.unwrap_or(false),
+                action,
+                value,
+            }),
+            Step::Wait {
+                until,
+                quiet_ms,
+                threshold,
+                timeout_ms,
+            } => push(AgentRequest::WaitVisual {
+                hwnd: t.hwnd,
+                process_name: t.process.clone(),
+                title_contains: t.title.clone(),
+                condition: until,
+                quiet_ms: quiet_ms.unwrap_or(500),
+                threshold,
+                timeout_ms: timeout_ms.unwrap_or(10_000),
+            }),
+            Step::WaitWindow { gone, timeout_ms } => {
+                if t.process.is_none() && t.title.is_none() {
+                    bail!("Step {i}: wait_window needs a target process or title");
+                }
+                push(AgentRequest::WaitWindow {
+                    process_name: t.process.clone(),
+                    title_contains: t.title.clone(),
+                    gone: gone.unwrap_or(false),
+                    timeout_ms: timeout_ms.unwrap_or(15_000),
+                })
+            }
+        }
+    }
+    Ok((reqs, origin))
+}
+
+/// Runs `steps` as one batch and reports each step in the plan's numbering.
+pub fn run(
+    t: &ResolvedTarget,
+    steps: Vec<Step>,
+    stop_on_error: bool,
+    frame: &dyn Fn(&Coords) -> Result<Option<String>>,
+) -> Result<serde_json::Value> {
+    let (steps, origin) = requests(t, steps, frame)?;
+    let req = AgentRequest::Batch {
+        steps,
+        stop_on_error,
+    };
+    let mut data = match crate::agent::send_request(t.port, &req)? {
+        crate::protocol::AgentResponse::Ok { data } => data,
+        crate::protocol::AgentResponse::Error { message, .. } => bail!("Agent error: {message}"),
+    };
+    if let Some(results) = data["steps"].as_array_mut() {
+        for (r, i) in results.iter_mut().zip(&origin) {
+            r["step"] = (*i).into();
+        }
+    }
+    if let Some(failed) = data["failed_step"].as_u64() {
+        data["failed_step"] = origin.get(failed as usize).copied().into();
+    }
+    data["completed"] = data["steps"]
+        .as_array()
+        .map(|r| completed_steps(r, &origin))
+        .into();
+    Ok(data)
+}
+
+/// Plan steps whose requests all succeeded.
+fn completed_steps(results: &[serde_json::Value], origin: &[usize]) -> usize {
+    let mut done = std::collections::BTreeMap::<usize, bool>::new();
+    for (r, &i) in results.iter().zip(origin) {
+        let ok = r["ok"].as_bool() == Some(true);
+        done.entry(i).and_modify(|d| *d &= ok).or_insert(ok);
+    }
+    // A step whose second request never ran is not complete.
+    let ran = results.len();
+    done.retain(|&i, _| {
+        origin
+            .iter()
+            .rposition(|&o| o == i)
+            .is_some_and(|last| last < ran)
+    });
+    done.values().filter(|&&d| d).count()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn target() -> ResolvedTarget {
+        ResolvedTarget {
+            port: 1,
+            process: Some("notepad.exe".into()),
+            title: None,
+            hwnd: None,
+            client_area: true,
+            profile: None,
+        }
+    }
+
+    fn no_frame(c: &Coords) -> Result<Option<String>> {
+        Ok(c.frame_id.clone())
+    }
+
+    #[test]
+    fn steps_become_requests_on_the_target() {
+        let steps: Vec<Step> = serde_json::from_value(json!([
+            { "do": "focus" },
+            { "do": "click", "x": 10, "y": 20, "frame_id": "1-2" },
+            { "do": "wait", "until": "changed" },
+            { "do": "paste", "text": "hola" },
+            { "do": "key", "keys": ["Return"] },
+        ]))
+        .unwrap();
+        let (reqs, origin) = requests(&target(), steps, &no_frame).unwrap();
+        let ops: Vec<String> = reqs.iter().map(crate::dispatch::op_name).collect();
+        assert_eq!(
+            ops,
+            [
+                "focus",
+                "click",
+                "wait_visual",
+                "clipboard_set",
+                "key",
+                "key"
+            ]
+        );
+        assert_eq!(origin, [0, 1, 2, 3, 3, 4]);
+        match &reqs[1] {
+            AgentRequest::Click {
+                relative_to_process,
+                client_area,
+                frame_id,
+                ..
+            } => {
+                assert_eq!(relative_to_process.as_deref(), Some("notepad.exe"));
+                assert!(*client_area);
+                assert_eq!(frame_id.as_deref(), Some("1-2"));
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn empty_and_bad_plans_are_refused() {
+        assert!(requests(&target(), vec![], &no_frame).is_err());
+        let steps = vec![Step::Key { keys: vec![] }];
+        assert!(requests(&target(), steps, &no_frame).is_err());
+        assert!(serde_json::from_value::<Step>(json!({ "do": "fly" })).is_err());
+    }
+
+    #[test]
+    fn completed_counts_plan_steps() {
+        let ok = json!({ "ok": true });
+        let bad = json!({ "ok": false });
+        // Step 1 (a paste) failed at its key press.
+        let results = [ok.clone(), ok.clone(), bad.clone()];
+        assert_eq!(completed_steps(&results, &[0, 1, 1, 2]), 1);
+        // Step 1 stopped after its first request.
+        assert_eq!(completed_steps(&[ok.clone(), bad], &[0, 1, 1]), 1);
+        assert_eq!(
+            completed_steps(&[ok.clone(), ok.clone(), ok], &[0, 1, 1]),
+            2
+        );
+    }
+}

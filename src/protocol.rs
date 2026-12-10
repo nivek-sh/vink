@@ -164,6 +164,16 @@ pub enum AgentRequest {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         since_frame: Option<String>,
     },
+    /// Steps run in order as one request, holding the input lane the whole
+    /// time, so no other client's input lands between them. Steps are input
+    /// requests, waits and `clipboard_set` with text.
+    Batch {
+        steps: Vec<AgentRequest>,
+        /// Stop at the first step that fails (a wait that did not hold
+        /// counts). Default true.
+        #[serde(default = "default_true")]
+        stop_on_error: bool,
+    },
     /// What the clipboard holds: its text and, with `image`, its image as
     /// the answer's PNG attachment.
     ClipboardGet {
@@ -451,6 +461,10 @@ fn default_drag_steps() -> u32 {
 
 fn default_drag_duration_ms() -> u64 {
     250
+}
+
+fn default_true() -> bool {
+    true
 }
 
 fn default_quiet_ms() -> u64 {
@@ -777,6 +791,23 @@ mod tests {
                 threshold: Some(0.01),
                 timeout_ms: 2_000,
             },
+            AgentRequest::Batch {
+                steps: vec![
+                    AgentRequest::Focus {
+                        hwnd: None,
+                        process_name: Some("a.exe".into()),
+                        title_contains: None,
+                    },
+                    AgentRequest::Key {
+                        keys: vec!["Return".into()],
+                        hold_ms: 80,
+                        delay_ms: 60,
+                        focus_process: None,
+                        frame_id: None,
+                    },
+                ],
+                stop_on_error: false,
+            },
             AgentRequest::ClipboardGet { image: true },
             AgentRequest::ClipboardSet {
                 text: Some("hola".into()),
@@ -949,7 +980,7 @@ mod tests {
     #[test]
     fn every_request_round_trips_through_the_envelope() {
         let reqs = all_requests();
-        assert_eq!(reqs.len(), 28, "add new request kinds to all_requests()");
+        assert_eq!(reqs.len(), 29, "add new request kinds to all_requests()");
         for req in reqs {
             let sent = wire(&req);
             assert_eq!(sent["seq"], 7);
@@ -979,6 +1010,7 @@ mod tests {
                 "process_status",
                 "screenshot",
                 "wait_visual",
+                "batch",
                 "clipboard_get",
                 "clipboard_set",
                 "key",

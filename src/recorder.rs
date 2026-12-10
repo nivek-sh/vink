@@ -203,6 +203,18 @@ fn replayable(req: &AgentRequest, data: &serde_json::Value) -> AgentRequest {
 /// Called for every request an agent carried out, with its response data.
 /// Never fails the request.
 pub fn record(port: u16, req: &AgentRequest, data: &serde_json::Value) {
+    // A batch is recorded as the steps that succeeded.
+    if let AgentRequest::Batch { steps, .. } = req {
+        for (step, result) in steps
+            .iter()
+            .zip(data["steps"].as_array().into_iter().flatten())
+        {
+            if result["ok"].as_bool() == Some(true) {
+                record(port, step, &result["data"]);
+            }
+        }
+        return;
+    }
     if !is_recordable(req) {
         return;
     }

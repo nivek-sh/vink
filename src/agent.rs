@@ -555,6 +555,76 @@ fn receipt_response(dispatcher: &crate::dispatch::Dispatcher, id: &str) -> Agent
 }
 
 /// Handles a request: its answer and the binary payload that goes with it.
+/// Whether `req` can be a step of a batch: input, waits and copying text.
+fn batchable(req: &AgentRequest) -> bool {
+    use AgentRequest as R;
+    matches!(
+        req,
+        R::Focus { .. }
+            | R::Key { .. }
+            | R::TypeText { .. }
+            | R::MouseMove { .. }
+            | R::Click { .. }
+            | R::Drag { .. }
+            | R::Scroll { .. }
+            | R::UiAct { .. }
+            | R::WaitWindow { .. }
+            | R::WaitVisual { .. }
+            | R::ClipboardSet { image: false, .. }
+    )
+}
+
+/// Runs the steps of a batch in order, reporting each one.
+fn run_batch(steps: Vec<AgentRequest>, stop_on_error: bool, config: &AgentConfig) -> AgentResponse {
+    if steps.is_empty() {
+        return AgentResponse::err("A batch needs at least one step");
+    }
+    if let Some((i, step)) = steps.iter().enumerate().find(|(_, s)| !batchable(s)) {
+        return AgentResponse::err(format!(
+            "Step {i} ({}) cannot run in a batch: steps are input, waits and clipboard_set with text",
+            crate::dispatch::op_name(step)
+        ));
+    }
+    let started = std::time::Instant::now();
+    let mut results = Vec::with_capacity(steps.len());
+    let mut failed_step = None;
+    for (i, step) in steps.into_iter().enumerate() {
+        let op = crate::dispatch::op_name(&step);
+        let t = std::time::Instant::now();
+        let (resp, _) = handle_request(step, Vec::new(), config);
+        let ms = t.elapsed().as_millis() as u64;
+        let (ok, result) = match resp {
+            // A wait that timed out did not do what the plan needs.
+            AgentResponse::Ok { data } if data["met"].as_bool() == Some(false) => (
+                false,
+                serde_json::json!({ "op": op, "ok": false, "ms": ms, "data": data,
+                    "error": data["note"].as_str().unwrap_or("The wait timed out") }),
+            ),
+            AgentResponse::Ok { data } => (
+                true,
+                serde_json::json!({ "op": op, "ok": true, "ms": ms, "data": data }),
+            ),
+            AgentResponse::Error { message, code } => (
+                false,
+                serde_json::json!({ "op": op, "ok": false, "ms": ms, "error": message, "code": code }),
+            ),
+        };
+        results.push(result);
+        if !ok {
+            failed_step.get_or_insert(i);
+            if stop_on_error {
+                break;
+            }
+        }
+    }
+    AgentResponse::ok(serde_json::json!({
+        "completed": results.iter().filter(|r| r["ok"] == true).count(),
+        "failed_step": failed_step,
+        "elapsed_ms": started.elapsed().as_millis() as u64,
+        "steps": results,
+    }))
+}
+
 /// Runs `req`; `input` is the binary data that came with it. Returns the
 /// answer and its binary payload.
 fn handle_request(
@@ -604,6 +674,10 @@ fn handle_request(
                 Err(e) => (AgentResponse::err(format!("{e:#}")), Vec::new()),
             }
         }
+        AgentRequest::Batch {
+            steps,
+            stop_on_error,
+        } => (run_batch(steps, stop_on_error, config), Vec::new()),
         AgentRequest::ClipboardGet { image } => match crate::clipboard::get(image) {
             Ok((contents, img)) => {
                 let png = match img.map(|i| crate::imagediff::encode_png(&i)).transpose() {
@@ -794,6 +868,7 @@ fn act(req: AgentRequest, config: &AgentConfig) -> AgentResponse {
             }
         }
         AgentRequest::Screenshot { .. }
+        | AgentRequest::Batch { .. }
         | AgentRequest::ClipboardGet { .. }
         | AgentRequest::ClipboardSet { .. } => {
             AgentResponse::err("this request is answered by handle_request")

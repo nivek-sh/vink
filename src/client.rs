@@ -349,6 +349,10 @@ fn recover_from_receipt(port: u16, id: &str, waited: Duration) -> Result<Option<
 
 fn read_timeout(req: &AgentRequest) -> Duration {
     match req {
+        AgentRequest::Batch { steps, .. } => {
+            let waits: Duration = steps.iter().map(read_timeout).sum();
+            waits.max(Duration::from_secs(60))
+        }
         AgentRequest::Exec { timeout_ms, .. }
         | AgentRequest::Launch { timeout_ms, .. }
         | AgentRequest::WaitWindow { timeout_ms, .. }

@@ -197,6 +197,18 @@ struct WaitWindowArgs {
 }
 
 #[derive(Deserialize)]
+struct ActArgs {
+    #[serde(flatten)]
+    target: Target,
+    steps: Vec<crate::plan::Step>,
+    stop_on_error: Option<bool>,
+    screenshot: Option<bool>,
+    max_width: Option<u32>,
+    #[serde(default)]
+    format: ImageFormat,
+}
+
+#[derive(Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum ClipboardAction {
     Get,
@@ -299,16 +311,7 @@ struct TypeArgs {
     delay_ms: Option<u64>,
 }
 
-/// Which pixels x/y refer to.
-#[derive(Deserialize, Default, Clone, Copy, PartialEq, Debug)]
-#[serde(rename_all = "snake_case")]
-enum CoordSpace {
-    /// The target's window (client area with client_area), in real pixels.
-    #[default]
-    Window,
-    /// The last vink_screenshot of the same target, which may be downscaled.
-    Image,
-}
+use crate::plan::CoordSpace;
 
 #[derive(Deserialize)]
 struct MouseMoveArgs {
@@ -611,6 +614,39 @@ fn wait_window(args: Value, ctx: &Ctx) -> Result<Value> {
             timeout_ms: a.timeout_ms.unwrap_or(15_000),
         },
     )
+}
+
+fn act(args: Value, ctx: &Ctx) -> Result<Value> {
+    let a: ActArgs = parse(args)?;
+    let t = a.target.resolve(ctx.default_port)?;
+    let data = crate::plan::run(&t, a.steps, a.stop_on_error.unwrap_or(true), &|c| {
+        frame_for(&t, c.coord_space, c.frame_id.clone())
+    })?;
+    let failed = !data["failed_step"].is_null();
+    // Only what the caller acts on: what the waits saw, and why a step failed.
+    let mut data = data;
+    for step in data["steps"].as_array_mut().into_iter().flatten() {
+        if step["ok"] == true
+            && step["op"] != "wait_visual"
+            && let Some(s) = step.as_object_mut()
+        {
+            s.remove("data");
+        }
+    }
+    let mut result = text_result(data);
+    result["isError"] = failed.into();
+    if a.screenshot.unwrap_or(false) {
+        // What the plan left on screen, in the same call.
+        let shot = Shot::new(&t, a.max_width, CaptureMethod::Auto);
+        let frame = observe::screenshot(&shot, None, false, a.format, None)?;
+        if let (Some(content), Some(image)) = (
+            result["content"].as_array_mut(),
+            frame["content"].as_array(),
+        ) {
+            content.extend(image.iter().cloned());
+        }
+    }
+    Ok(result)
 }
 
 fn clipboard(args: Value, ctx: &Ctx) -> Result<Value> {
@@ -1197,6 +1233,51 @@ pub static TOOLS: &[Tool] = &[
         }
     ),
     tool!(
+        "vink_act",
+        ActArgs,
+        act,
+        "Run a short plan of input and waits on one window in a single call, instead of one tool call per action: e.g. focus, click, wait until it changed, paste text, press Return, wait until stable. Steps run in order with no other client's input in between, and stop at the first failure (stop_on_error, default true; a wait that timed out counts). Returns each step's result; screenshot: true also returns the final frame. Steps: click/move (x, y), drag (x1, y1, x2, y2), scroll (delta), key (keys), type (text), paste (text: copied and pasted with Ctrl+V, fast for long text), focus, ui (name/control_type, action, value), wait (until: stable | changed | non_black), wait_window (gone). x/y are window pixels, or pixels of a frame with frame_id or coord_space: image.",
+        ["steps"],
+        {
+            "steps": { "type": "array", "items": { "type": "object", "required": ["do"], "properties": {
+                "do": { "type": "string", "enum": ["click", "move", "drag", "scroll", "key", "type", "paste", "focus", "ui", "wait", "wait_window"] },
+                "x": { "type": "integer" },
+                "y": { "type": "integer" },
+                "x1": { "type": "integer" },
+                "y1": { "type": "integer" },
+                "x2": { "type": "integer" },
+                "y2": { "type": "integer" },
+                "button": { "type": "string", "enum": ["left", "right", "middle"] },
+                "double": { "type": "boolean" },
+                "delta": { "type": "integer", "description": "scroll: wheel notches, positive up" },
+                "horizontal": { "type": "boolean" },
+                "keys": { "type": "array", "items": { "type": "string" }, "description": "key: names such as Return, Ctrl+S, Alt+F4" },
+                "text": { "type": "string" },
+                "name": { "type": "string", "description": "ui: control name" },
+                "control_type": { "type": "string", "description": "ui: control type such as button or edit" },
+                "action": { "type": "string", "enum": ["invoke", "click", "focus", "set_value"] },
+                "value": { "type": "string", "description": "ui: value for set_value" },
+                "exact": { "type": "boolean" },
+                "until": { "type": "string", "enum": ["stable", "changed", "non_black"], "description": "wait: what to wait for" },
+                "quiet_ms": { "type": "integer", "description": "wait stable: how long nothing may change (default 500)" },
+                "threshold": { "type": "number" },
+                "timeout_ms": { "type": "integer", "description": "wait: default 10000; wait_window: default 15000" },
+                "gone": { "type": "boolean" },
+                "frame_id": { "type": "string" },
+                "coord_space": { "type": "string", "enum": ["window", "image"] }
+            } } },
+            "profile": { "type": "string", "description": "Optional profile name (applies target_process, client_area)" },
+            "process": { "type": "string", "description": "The window every step acts on, e.g. notepad.exe" },
+            "title": { "type": "string" },
+            "hwnd": { "type": "integer" },
+            "client_area": { "type": "boolean" },
+            "stop_on_error": { "type": "boolean", "description": "Stop at the first failed step (default true)" },
+            "screenshot": { "type": "boolean", "description": "Also return the frame after the plan (default false)" },
+            "max_width": { "type": "integer", "description": "With screenshot: downscale width (default 1024)" },
+            "format": { "type": "string", "enum": ["png", "jpeg"], "description": "With screenshot: png (default) or jpeg" }
+        }
+    ),
+    tool!(
         "vink_clipboard",
         ClipboardArgs,
         clipboard,
@@ -1524,6 +1605,12 @@ mod tests {
             "boolean" => json!(true),
             "array" => json!([sample(&prop["items"])]),
             "number" => json!(0.5),
+            "object" => Value::Object(
+                prop["properties"]
+                    .as_object()
+                    .map(|p| p.iter().map(|(k, v)| (k.clone(), sample(v))).collect())
+                    .unwrap_or_default(),
+            ),
             other => panic!("unexpected schema type {other}"),
         }
     }
