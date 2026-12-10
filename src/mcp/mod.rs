@@ -8,99 +8,151 @@ use std::io::{self, BufRead, Write};
 use anyhow::{Context, Result};
 use serde_json::{Value, json};
 
-/// MCP revisions this server implements with the `initialize` handshake,
-/// newest first. vink only serves tools (text and image content) and ping
-/// over stdio, which these revisions define the same way.
-const SUPPORTED_PROTOCOL_VERSIONS: &[&str] =
-    &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
+/// MCP revisions this server speaks. They are stateless: every request
+/// names its version and the client's capabilities in `_meta`, with no
+/// `initialize` handshake.
+const PROTOCOL_VERSIONS: &[&str] = &["2026-07-28"];
 
-/// The version to answer `initialize` with: the client's when supported,
-/// otherwise the newest this server supports, so the client can decide
-/// whether to continue (MCP lifecycle, version negotiation).
-fn negotiate_protocol_version(requested: Option<&str>) -> &'static str {
-    requested
-        .and_then(|r| SUPPORTED_PROTOCOL_VERSIONS.iter().find(|&&v| v == r))
-        .copied()
-        .unwrap_or(SUPPORTED_PROTOCOL_VERSIONS[0])
-}
+const META_PROTOCOL_VERSION: &str = "io.modelcontextprotocol/protocolVersion";
+const META_CLIENT_CAPABILITIES: &str = "io.modelcontextprotocol/clientCapabilities";
+const META_SERVER_INFO: &str = "io.modelcontextprotocol/serverInfo";
+
+/// JSON-RPC error codes.
+const METHOD_NOT_FOUND: i64 = -32601;
+const INVALID_PARAMS: i64 = -32602;
+const UNSUPPORTED_PROTOCOL_VERSION: i64 = -32022;
+
+/// How long clients may cache `server/discover` and `tools/list`: they only
+/// change with a new vink, which restarts the server.
+const CACHE_TTL_MS: u64 = 3_600_000;
+
+const INSTRUCTIONS: &str = "Use vink_up or vink_run to start and automate Windows GPU apps/games inside an isolated Child Session without disturbing the user's primary desktop. Call vink_screenshot to inspect rendered frames inline.";
 
 use crate::base64::encode as base64_encode;
 
-fn list_tools_payload() -> Value {
-    json!({ "tools": tools::TOOLS.iter().map(|t| t.definition()).collect::<Vec<_>>() })
+fn server_info() -> Value {
+    json!({ "name": "vink", "version": env!("CARGO_PKG_VERSION") })
+}
+
+fn result(id: Value, mut result: Value) -> Value {
+    // Every result is final: vink never asks the client for input mid-call.
+    result["resultType"] = json!("complete");
+    json!({ "jsonrpc": "2.0", "id": id, "result": result })
+}
+
+fn error(id: Value, code: i64, message: impl Into<String>, data: Option<Value>) -> Value {
+    let mut err = json!({ "code": code, "message": message.into() });
+    if let Some(data) = data {
+        err["data"] = data;
+    }
+    json!({ "jsonrpc": "2.0", "id": id, "error": err })
+}
+
+fn unsupported_version(id: &Value, requested: &Value) -> Value {
+    error(
+        id.clone(),
+        UNSUPPORTED_PROTOCOL_VERSION,
+        "Unsupported protocol version",
+        Some(json!({ "supported": PROTOCOL_VERSIONS, "requested": requested })),
+    )
+}
+
+/// Checks the `_meta` every request carries: a supported version and the
+/// client's capabilities.
+fn check_meta(id: &Value, meta: &Value) -> Result<(), Value> {
+    let Some(version) = meta.get(META_PROTOCOL_VERSION) else {
+        return Err(error(
+            id.clone(),
+            INVALID_PARAMS,
+            format!("_meta lacks {META_PROTOCOL_VERSION}"),
+            Some(json!({ "supported": PROTOCOL_VERSIONS })),
+        ));
+    };
+    if !PROTOCOL_VERSIONS.contains(&version.as_str().unwrap_or_default()) {
+        return Err(unsupported_version(id, version));
+    }
+    if !meta
+        .get(META_CLIENT_CAPABILITIES)
+        .is_some_and(Value::is_object)
+    {
+        return Err(error(
+            id.clone(),
+            INVALID_PARAMS,
+            format!("_meta lacks {META_CLIENT_CAPABILITIES}"),
+            None,
+        ));
+    }
+    Ok(())
+}
+
+fn call_tool(id: Value, params: &Value, default_port: u16) -> Value {
+    let name = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
+    if !tools::exists(name) {
+        return error(id, INVALID_PARAMS, format!("Unknown tool: {name}"), None);
+    }
+    let args = params
+        .get("arguments")
+        .cloned()
+        .unwrap_or_else(|| json!({}));
+    let value = match tools::call(name, args, default_port) {
+        Ok(value) => value,
+        Err(e) => json!({
+            "content": [{ "type": "text", "text": format!("{e:#}") }],
+            "isError": true,
+        }),
+    };
+    result(id, value)
 }
 
 pub fn handle_jsonrpc_message(msg: &Value, default_port: u16) -> Option<Value> {
-    let id = msg.get("id").cloned();
     let method = msg.get("method").and_then(|v| v.as_str()).unwrap_or("");
     let params = msg.get("params").cloned().unwrap_or_else(|| json!({}));
 
-    // Notifications (no `id`) do not receive a JSON-RPC response.
-    let req_id = id?;
+    // Notifications (no `id`), such as notifications/cancelled, do not
+    // receive a JSON-RPC response.
+    let id = msg.get("id").cloned()?;
+
+    // A client still on the handshake revisions learns which one to use.
+    if method == "initialize" {
+        let requested = params
+            .get("protocolVersion")
+            .cloned()
+            .unwrap_or(Value::Null);
+        return Some(unsupported_version(&id, &requested));
+    }
+
+    let meta = params.get("_meta").cloned().unwrap_or(Value::Null);
+    if let Err(e) = check_meta(&id, &meta) {
+        return Some(e);
+    }
 
     let response = match method {
-        "initialize" => {
-            let version =
-                negotiate_protocol_version(params.get("protocolVersion").and_then(|v| v.as_str()));
+        "server/discover" => result(
+            id,
             json!({
-                "jsonrpc": "2.0",
-                "id": req_id,
-                "result": {
-                    "protocolVersion": version,
-                    "capabilities": {
-                        "tools": { "listChanged": false }
-                    },
-                    "serverInfo": {
-                        "name": "vink",
-                        "version": env!("CARGO_PKG_VERSION"),
-                    },
-                    "instructions": "Use vink_up or vink_run to start and automate Windows GPU apps/games inside an isolated Child Session without disturbing the user's primary desktop. Call vink_screenshot to inspect rendered frames inline."
-                }
-            })
-        }
-        "ping" => json!({
-            "jsonrpc": "2.0",
-            "id": req_id,
-            "result": {}
-        }),
-        "tools/list" => json!({
-            "jsonrpc": "2.0",
-            "id": req_id,
-            "result": list_tools_payload()
-        }),
-        "tools/call" => {
-            let tool_name = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
-            let tool_args = params
-                .get("arguments")
-                .cloned()
-                .unwrap_or_else(|| json!({}));
-            match tools::call(tool_name, tool_args, default_port) {
-                Ok(result) => json!({
-                    "jsonrpc": "2.0",
-                    "id": req_id,
-                    "result": result,
-                }),
-                Err(e) => json!({
-                    "jsonrpc": "2.0",
-                    "id": req_id,
-                    "result": {
-                        "content": [{
-                            "type": "text",
-                            "text": format!("{e:#}"),
-                        }],
-                        "isError": true,
-                    }
-                }),
-            }
-        }
-        _ => json!({
-            "jsonrpc": "2.0",
-            "id": req_id,
-            "error": {
-                "code": -32601,
-                "message": format!("Method not found: {method}"),
-            }
-        }),
+                "supportedVersions": PROTOCOL_VERSIONS,
+                "capabilities": { "tools": {} },
+                "instructions": INSTRUCTIONS,
+                "ttlMs": CACHE_TTL_MS,
+                "cacheScope": "public",
+                "_meta": { META_SERVER_INFO: server_info() },
+            }),
+        ),
+        "tools/list" => result(
+            id,
+            json!({
+                "tools": tools::TOOLS.iter().map(|t| t.definition()).collect::<Vec<_>>(),
+                "ttlMs": CACHE_TTL_MS,
+                "cacheScope": "public",
+            }),
+        ),
+        "tools/call" => call_tool(id, &params, default_port),
+        _ => error(
+            id,
+            METHOD_NOT_FOUND,
+            format!("Method not found: {method}"),
+            None,
+        ),
     };
 
     Some(response)
@@ -143,39 +195,74 @@ pub fn run_mcp_stdio_server(default_port: u16) -> Result<()> {
 mod tests {
     use super::*;
 
-    #[test]
-    fn initialize_negotiates_only_supported_versions() {
-        let init = |v: Value| {
-            let req = json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": { "protocolVersion": v } });
-            handle_jsonrpc_message(&req, 47291).unwrap()["result"]["protocolVersion"].clone()
-        };
-        assert_eq!(init(json!("2024-11-05")), "2024-11-05");
-        assert_eq!(init(json!("2025-06-18")), "2025-06-18");
-        // Unknown, future or missing versions get the newest supported one.
-        assert_eq!(init(json!("2099-01-01")), SUPPORTED_PROTOCOL_VERSIONS[0]);
-        assert_eq!(init(json!("garbage")), SUPPORTED_PROTOCOL_VERSIONS[0]);
-        assert_eq!(init(Value::Null), SUPPORTED_PROTOCOL_VERSIONS[0]);
+    fn request(id: u64, method: &str, mut params: Value) -> Value {
+        params["_meta"] = json!({
+            "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+            "io.modelcontextprotocol/clientCapabilities": {},
+        });
+        let req = json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params });
+        handle_jsonrpc_message(&req, 47291).unwrap()
     }
 
     #[test]
-    fn mcp_initialize_and_tools_list_work() {
-        let init_req = json!({
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": "initialize",
-            "params": { "protocolVersion": "2024-11-05" }
-        });
-        let init_resp = handle_jsonrpc_message(&init_req, 47291).unwrap();
-        assert_eq!(init_resp["id"], 1);
-        assert_eq!(init_resp["result"]["serverInfo"]["name"], "vink");
+    fn discover_describes_the_server() {
+        let resp = request(1, "server/discover", json!({}));
+        let r = &resp["result"];
+        assert_eq!(r["resultType"], "complete");
+        assert_eq!(r["supportedVersions"], json!(["2026-07-28"]));
+        assert_eq!(
+            r["_meta"]["io.modelcontextprotocol/serverInfo"]["name"],
+            "vink"
+        );
+        assert!(r["ttlMs"].as_u64().is_some());
+        assert_eq!(r["cacheScope"], "public");
+        assert!(r["capabilities"]["tools"].is_object());
+    }
 
-        // Notifications must not emit a response.
-        let notif = json!({ "jsonrpc": "2.0", "method": "notifications/initialized" });
+    #[test]
+    fn requests_need_a_supported_version_and_capabilities() {
+        let req = json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": { "_meta": {
+            "io.modelcontextprotocol/protocolVersion": "2099-01-01",
+            "io.modelcontextprotocol/clientCapabilities": {},
+        }}});
+        let resp = handle_jsonrpc_message(&req, 47291).unwrap();
+        assert_eq!(resp["error"]["code"], -32022);
+        assert_eq!(resp["error"]["data"]["requested"], "2099-01-01");
+        assert_eq!(resp["error"]["data"]["supported"], json!(["2026-07-28"]));
+
+        let req = json!({ "jsonrpc": "2.0", "id": 3, "method": "tools/list", "params": { "_meta": {
+            "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+        }}});
+        let resp = handle_jsonrpc_message(&req, 47291).unwrap();
+        assert_eq!(resp["error"]["code"], -32602);
+
+        let req = json!({ "jsonrpc": "2.0", "id": 4, "method": "tools/list" });
+        let resp = handle_jsonrpc_message(&req, 47291).unwrap();
+        assert_eq!(resp["error"]["code"], -32602);
+    }
+
+    #[test]
+    fn initialize_is_answered_with_the_supported_versions() {
+        let req = json!({ "jsonrpc": "2.0", "id": 5, "method": "initialize", "params": { "protocolVersion": "2025-06-18" } });
+        let resp = handle_jsonrpc_message(&req, 47291).unwrap();
+        assert_eq!(resp["error"]["code"], -32022);
+        assert_eq!(resp["error"]["data"]["requested"], "2025-06-18");
+        assert_eq!(resp["error"]["data"]["supported"], json!(["2026-07-28"]));
+    }
+
+    #[test]
+    fn notifications_get_no_response() {
+        let notif = json!({ "jsonrpc": "2.0", "method": "notifications/cancelled" });
         assert!(handle_jsonrpc_message(&notif, 47291).is_none());
+    }
 
-        let list_req = json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" });
-        let list_resp = handle_jsonrpc_message(&list_req, 47291).unwrap();
-        let tools = list_resp["result"]["tools"].as_array().unwrap();
+    #[test]
+    fn tools_list_is_complete_and_cacheable() {
+        let resp = request(6, "tools/list", json!({}));
+        let r = &resp["result"];
+        assert_eq!(r["resultType"], "complete");
+        assert_eq!(r["cacheScope"], "public");
+        let tools = r["tools"].as_array().unwrap();
         assert!(tools.len() >= 20);
         assert!(tools.iter().any(|t| t["name"] == "vink_screenshot"));
         assert!(tools.iter().any(|t| t["name"] == "vink_exec"));
@@ -183,40 +270,36 @@ mod tests {
     }
 
     #[test]
-    fn mcp_calls_vink_profiles_successfully() {
-        let req = json!({
-            "jsonrpc": "2.0",
-            "id": 3,
-            "method": "tools/call",
-            "params": {
-                "name": "vink_profiles",
-                "arguments": {}
-            }
-        });
-        let resp = handle_jsonrpc_message(&req, 47291).unwrap();
+    fn calls_vink_profiles_successfully() {
+        let resp = request(
+            7,
+            "tools/call",
+            json!({ "name": "vink_profiles", "arguments": {} }),
+        );
+        assert_eq!(resp["result"]["resultType"], "complete");
         assert_eq!(resp["result"]["isError"], false);
         let text = resp["result"]["content"][0]["text"].as_str().unwrap();
         assert!(text.contains("fl27"));
     }
 
     #[test]
-    fn mcp_reports_invalid_arguments_as_tool_errors() {
-        let req = json!({
-            "jsonrpc": "2.0",
-            "id": 4,
-            "method": "tools/call",
-            "params": { "name": "vink_click", "arguments": { "x": "left", "y": 1 } }
-        });
-        let resp = handle_jsonrpc_message(&req, 47291).unwrap();
+    fn bad_arguments_are_tool_errors_and_unknown_tools_protocol_errors() {
+        let resp = request(
+            8,
+            "tools/call",
+            json!({ "name": "vink_click", "arguments": { "x": "left", "y": 1 } }),
+        );
         assert_eq!(resp["result"]["isError"], true);
         let text = resp["result"]["content"][0]["text"].as_str().unwrap();
         assert!(text.contains("Invalid arguments"), "{text}");
+
+        let resp = request(9, "tools/call", json!({ "name": "vink_nope" }));
+        assert_eq!(resp["error"]["code"], -32602);
     }
 
     #[test]
-    fn mcp_unknown_method_is_a_jsonrpc_error() {
-        let req = json!({ "jsonrpc": "2.0", "id": 5, "method": "resources/list" });
-        let resp = handle_jsonrpc_message(&req, 47291).unwrap();
+    fn unknown_methods_are_jsonrpc_errors() {
+        let resp = request(10, "resources/list", json!({}));
         assert_eq!(resp["error"]["code"], -32601);
     }
 }

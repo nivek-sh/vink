@@ -191,6 +191,8 @@ Register `vink mcp` as a local server over `stdio`. Adjust the configuration for
 
 A client started before you installed vink does not see the new `PATH` until you restart it. You can also set `command` to the full path, such as `C:\\Users\\<you>\\AppData\\Local\\Programs\\vink\\vink.exe`.
 
+vink speaks MCP revision 2026-07-28, where each request carries its protocol version and there is no `initialize` handshake. Claude Code 2.1.339 and later support it. A client that only knows older revisions gets an "Unsupported protocol version" error that lists the supported one.
+
 The client can start apps, capture screenshots, send keyboard and mouse input, run commands, and read logs. `vink_screenshot` returns the image directly to the MCP client, as PNG or, with `format: "jpeg"`, as a smaller JPEG.
 
 Every screenshot has a frame id (`capture.frame.id`). Pass it as `frame_id` to `vink_click`, `vink_drag`, `vink_scroll` or `vink_mouse_move` and give x/y in that image's pixels, even when it was downscaled; `coord_space: "image"` does the same with the last screenshot of the target. Before sending input, vink checks that the window is still the one in the frame: same process, same place and size, in front, and not covered at that point. If anything changed it sends nothing and returns a `stale_frame` error, so the agent looks again instead of clicking blind. `vink_key` and `vink_type` take `frame_id` too, to type only into that window. On the CLI the option is `--frame <id>`.
