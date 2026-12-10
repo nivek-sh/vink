@@ -39,6 +39,35 @@ La vía propia de vink: varias apps con GPU real en paralelo, sin admin ni licen
 - [ ] Modo **sin Child Session** para Windows Home: escritorio oculto en la sesión del usuario.
 - [ ] Fuera de alcance: anti-cheat de kernel, procesos protegidos, GameInput y Windows.Gaming.Input (posponer).
 
+## Fase 2b — Ver una app o un escritorio desde el tray (M, 2–3 semanas; tras la fase 2)
+
+Hoy el tray solo tiene «Mostrar»/«Ocultar»: la ventana del host es un cliente RDP (MsTscAx) y enseña el escritorio entero de la Child Session. La idea es que el tray liste lo que corre en cada escritorio y deje abrir solo una app o solo un escritorio:
+
+```
+Desktop 1        ← abre una vista con FL27 y Notepad
+   FL27          ← abre una ventana que muestra solo FL27
+   Notepad
+Desktop 2
+   OtroJuego
+   Notepad
+──────────
+Escritorio completo (vista RDP actual)
+Apagar
+```
+
+- [ ] **Menú por escritorio**: el host pide las ventanas al agente (`windows`) y se actualiza con los eventos de ventana de E2. Hasta que existan los escritorios por agente, una sola lista con las apps de la sesión. Unos 2–3 días.
+- [ ] **Vista de una app (espejo de ventana)**: el agente captura la ventana con WGC/`PrintWindow` y envía los frames al host, que los pinta en una ventana propia con el título y el tamaño de la app. Es la vía principal porque funciona con cualquier app y es la única que llega a escritorios ocultos, que RDP no puede mostrar.
+  - Primero solo lectura (~1 semana): solo regiones cambiadas (`changed_region`); 30 FPS por defecto y 60 si da el ancho de banda (720p sin comprimir ≈ 220 MB/s por el pipe local).
+  - Después con input (~1 semana): el host traduce el ratón y el teclado a coordenadas de la ventana y los envía al agente, por el shim de la fase 2 si el perfil lo usa o por `SendInput`. Hay que capturar el puntero (pointer lock) para juegos con ratón relativo.
+  - Sin audio. Latencia esperada: 1–2 frames.
+- [ ] **Vista de un escritorio**: al pulsar «Desktop 2», una ventana muestra todas las apps de ese escritorio. Dos modos:
+  - *Composición*: vink pinta cada ventana capturada en su posición y orden Z, como se vería ese escritorio. Un escritorio oculto no lo compone DWM, así que lo compone vink.
+  - *Mosaico*: una cuadrícula con una celda por app, cada una con su espejo. Más claro cuando las ventanas se solapan o están maximizadas.
+
+  El clic en una celda o ventana va a esa app (mismo input que la vista de una app). Para el escritorio de la Child Session, la vista RDP actual sigue siendo la opción de mayor calidad.
+- [ ] *Spike RemoteApp (RAIL), 1–2 días*: MsTscAx puede mostrar cada ventana remota como una ventana nativa del escritorio del usuario (modo RemoteProgram), con calidad RDP. Hay que comprobar si la Child Session lo soporta (en Windows cliente RemoteApp no es oficial). Aun así, solo cubre el escritorio activo de la sesión, no los ocultos: sería una mejora para «Desktop 1», no un sustituto del espejo.
+- [ ] Ventanas del host por app: hoy la clase de ventana del host es singleton (ver la fase 1), así que hace falta permitir varias ventanas de vista a la vez.
+
 ## Fase 3 — Backend de VM con GPU-PV (L, 4–6 semanas; tras medir)
 
 - [ ] **Medir antes de escribir código** (admin): `docs/research/scripts/new-gpupv-vm.ps1` y `measure-gpupv-vm.ps1`. Arranque, FPS de dx11-spin, APIs en el invitado y dos VMs a la vez. Probar también App Sandbox.
