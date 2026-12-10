@@ -1413,7 +1413,7 @@ pub static TOOLS: &[Tool] = &[
         "vink_wait_visual",
         WaitVisualArgs,
         wait_visual,
-        "Wait until a window (or the screen) settles, changes or stops being black, instead of sleeping: stable = nothing changed for quiet_ms (after a click, a load or an animation); changed = it differs from when the wait began (returns where, in window pixels); non_black = it shows something (a game's first frame). Returns met: false with a note when the timeout passes first. screenshot: true also returns the frame it ended on, saving a vink_screenshot call.",
+        "Wait until a window (or the screen) settles, changes or stops being black, instead of sleeping: stable = nothing changed for quiet_ms (after a click, a load or an animation); changed = it differs from when the wait began (returns where, in window pixels); non_black = it shows something, not just one flat color (a game's first frame; a blank black or white window does not count). Returns met: false with a note when the timeout passes first. screenshot: true also returns the frame it ended on, saving a vink_screenshot call.",
         ["condition"],
         {
             "condition": { "type": "string", "enum": ["stable", "changed", "non_black"] },
@@ -1422,7 +1422,7 @@ pub static TOOLS: &[Tool] = &[
             "title": { "type": "string" },
             "hwnd": { "type": "integer" },
             "quiet_ms": { "type": "integer", "description": "For stable: how long nothing may change (default 500)" },
-            "threshold": { "type": "number", "description": "Share of pixels (0-1) that must differ to count as a change (default 0.001 for stable, 0.0002 for changed)" },
+            "threshold": { "type": "number", "description": "Share of pixels (0-1) that must differ to count as a change (default 0.005 for stable, 0.0002 for changed)" },
             "timeout_ms": { "type": "integer", "description": "Timeout in ms (default 15000)" },
             "screenshot": { "type": "boolean", "description": "Also return the frame the wait ended on (default false)" },
             "max_width": { "type": "integer", "description": "With screenshot: downscale width in pixels (default 1024)" },

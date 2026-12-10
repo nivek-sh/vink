@@ -113,7 +113,7 @@ pub enum AgentRequest {
         timeout_ms: u64,
     },
     /// Wait until what a window (or the screen) shows settles, changes or
-    /// stops being black; the answer says whether it did before the timeout.
+    /// shows something; the answer says whether it did before the timeout.
     WaitVisual {
         #[serde(default)]
         hwnd: Option<isize>,
@@ -126,7 +126,7 @@ pub enum AgentRequest {
         #[serde(default = "default_quiet_ms")]
         quiet_ms: u64,
         /// Share of pixels that must differ to count as a change (0-1).
-        /// Defaults: 0.001 for `stable`, 0.0002 for `changed`.
+        /// Defaults: 0.005 for `stable`, 0.0002 for `changed`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         threshold: Option<f64>,
         #[serde(default = "default_timeout_ms")]
@@ -379,7 +379,8 @@ pub enum VisualCondition {
     Stable,
     /// It differs from when the wait began by more than the threshold.
     Changed,
-    /// It shows something other than black.
+    /// It shows something, not just one flat color: black, or the white
+    /// of a window that has not painted its first frame.
     NonBlack,
 }
 
