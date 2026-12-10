@@ -13,8 +13,9 @@ use windows::Win32::System::Console::{
 use crate::agent::{send_request, send_request_with_timeout};
 use crate::host::{find_running_host_hwnd, stop_running_host};
 use crate::profile::{Profile, load_profile};
-use crate::protocol::{AgentRequest, AgentResponse};
+use crate::protocol::{AgentRequest, AgentResponse, VisualCondition};
 use crate::setup::{find_user_child_sessions, logoff_child_session_safe};
+use serde_json::json;
 
 const DETACHED_PROCESS_FLAG: u32 = 0x0000_0008;
 const CREATE_NEW_PROCESS_GROUP_FLAG: u32 = 0x0000_0200;
@@ -352,6 +353,238 @@ pub fn stop_profile_runs(port: u16, prof: &Profile, grace: Duration) -> serde_js
 }
 
 /// Trailing lines of a profile's log files.
+/// `vink verify` / `vink_verify_change` options.
+#[derive(Debug)]
+pub struct VerifyOptions {
+    pub up: bool,
+    pub deploy: bool,
+    pub force_deploy: bool,
+    /// Wait for the window to show something and then settle.
+    pub wait: bool,
+    pub quiet_ms: u64,
+    pub timeout_ms: u64,
+    /// New lines kept per log file and stream.
+    pub tail: usize,
+}
+
+#[cfg(test)]
+mod verify_tests {
+    use super::*;
+
+    #[test]
+    fn finds_error_lines_in_logs_and_stderr() {
+        let out = json!({
+            "stderr": ["Traceback (most recent call last):", "fine"],
+            "logs": [{ "lines": ["loading", "ERROR: no texture", "Unhandled Exception: x"] }],
+        });
+        assert_eq!(
+            error_lines(&out),
+            [
+                "Traceback (most recent call last):",
+                "ERROR: no texture",
+                "Unhandled Exception: x"
+            ]
+        );
+        assert!(error_lines(&json!(null)).is_empty());
+    }
+
+    #[test]
+    fn drops_null_fields_at_every_depth() {
+        let mut v = json!({ "a": null, "b": [{ "c": null, "d": 1 }], "e": { "f": null } });
+        drop_nulls(&mut v);
+        assert_eq!(v, json!({ "b": [{ "d": 1 }], "e": {} }));
+    }
+}
+
+/// Log lines that look like a failure.
+fn error_lines(output: &serde_json::Value) -> Vec<String> {
+    let looks_bad = |l: &str| {
+        let l = l.to_lowercase();
+        [
+            "error",
+            "exception",
+            "fatal",
+            "panic",
+            "traceback",
+            "assert",
+        ]
+        .iter()
+        .any(|w| l.contains(w))
+    };
+    let mut found: Vec<String> = output["stderr"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .chain(
+            output["logs"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .flat_map(|f| f["lines"].as_array().into_iter().flatten()),
+        )
+        .filter_map(|l| l.as_str())
+        .filter(|l| looks_bad(l))
+        .map(str::to_string)
+        .collect();
+    found.truncate(20);
+    found
+}
+
+/// The loop of checking a change in one call: restarts the profile's app
+/// (stopping it, deploying, launching), waits for its window to settle, and
+/// reports what it shows, what it logged since the launch, whether it still
+/// runs, and how long each phase took.
+pub fn verify_change(
+    default_port: u16,
+    spec: &str,
+    opts: &VerifyOptions,
+) -> Result<(serde_json::Value, ResolvedTarget)> {
+    let started = Instant::now();
+    let (_, prof) = load_profile(spec)?;
+    let run = run_profile(
+        default_port,
+        spec,
+        &RunOptions {
+            up: opts.up,
+            deploy: opts.deploy,
+            force_deploy: opts.force_deploy,
+            restart: true,
+            no_hide_rdp: false,
+        },
+    )?;
+    let run_ms = started.elapsed().as_millis() as u64;
+    let t = WindowTarget {
+        profile: Some(spec.to_string()),
+        process: None,
+        title: None,
+        hwnd: None,
+        client_area: None,
+    }
+    .resolve(default_port)?;
+    let run_id = run["launch"]["run_id"].as_str().map(str::to_string);
+    let mut problems = Vec::new();
+
+    let waited = Instant::now();
+    let mut wait = serde_json::Value::Null;
+    if opts.wait {
+        let deadline = Instant::now() + Duration::from_millis(opts.timeout_ms);
+        for condition in [VisualCondition::NonBlack, VisualCondition::Stable] {
+            let left = deadline.saturating_duration_since(Instant::now());
+            let req = AgentRequest::WaitVisual {
+                hwnd: t.hwnd,
+                process_name: t.process.clone(),
+                title_contains: t.title.clone(),
+                condition,
+                quiet_ms: opts.quiet_ms,
+                threshold: None,
+                timeout_ms: left.as_millis() as u64,
+            };
+            wait = match send_request(t.port, &req)? {
+                AgentResponse::Ok { data } => data,
+                AgentResponse::Error { message, .. } => json!({ "met": false, "note": message }),
+            };
+            if wait["met"] != true {
+                problems.push(format!(
+                    "The window did not {} within {} ms: {}",
+                    if condition == VisualCondition::NonBlack {
+                        "show anything"
+                    } else {
+                        "settle"
+                    },
+                    opts.timeout_ms,
+                    wait["note"].as_str().unwrap_or("timed out")
+                ));
+                break;
+            }
+        }
+    }
+    let wait_ms = waited.elapsed().as_millis() as u64;
+
+    let agent_data = |req: AgentRequest| match send_request(t.port, &req) {
+        Ok(AgentResponse::Ok { data }) => data,
+        Ok(AgentResponse::Error { message, .. }) => json!({ "error": message }),
+        Err(e) => json!({ "error": format!("{e:#}") }),
+    };
+    let (status, output) = match &run_id {
+        Some(id) => (
+            agent_data(AgentRequest::Runs {
+                run_id: Some(id.clone()),
+                label: None,
+            }),
+            agent_data(AgentRequest::RunOutput {
+                run_id: id.clone(),
+                tail_lines: opts.tail,
+            }),
+        ),
+        None => (json!(null), json!(null)),
+    };
+    if status["running"] == false {
+        problems.push(format!(
+            "The app is no longer running (exit code {})",
+            status["exit_code"]
+        ));
+    }
+    let log_errors = error_lines(&output);
+    if !log_errors.is_empty() {
+        problems.push(format!("{} log lines look like errors", log_errors.len()));
+    }
+
+    let deploy = run["deploy"].as_object().map(|d| {
+        json!({
+            "copied": d.get("copied").and_then(|c| c.as_array()).map_or(0, Vec::len),
+            "skipped": d.get("skipped").and_then(|c| c.as_array()).map_or(0, Vec::len),
+            "bytes_copied": d.get("bytes_copied"),
+            "commands": d.get("commands").and_then(|c| c.as_array()).map(|cmds| {
+                cmds.iter()
+                    .map(|c| json!({ "run": c["run"], "exit_code": c["exit_code"], "duration_ms": c["duration_ms"] }))
+                    .collect::<Vec<_>>()
+            }),
+        })
+    });
+    // Only what tells whether the change works, to keep the answer short.
+    let launch = &run["launch"];
+    let processes: Vec<_> = status["processes"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|p| {
+            json!({ "pid": p["pid"], "name": p["name"], "running": p["running"],
+                "exit_code": p["exit_code"], "memory_mb": p["memory_mb"], "cpu_ms": p["cpu_ms"] })
+        })
+        .collect();
+    let mut logs = output;
+    if let Some(l) = logs.as_object_mut() {
+        l.remove("run_id");
+    }
+    let mut report = json!({
+        "profile": prof.app.name,
+        "ok": problems.is_empty(),
+        "problems": problems,
+        "run_id": run_id,
+        "phases_ms": { "stop_deploy_launch": run_ms, "wait": wait_ms, "total": started.elapsed().as_millis() as u64 },
+        "deploy": deploy,
+        "launch": { "target_pid": launch["target_pid"], "target_hwnd": launch["target_hwnd"], "warnings": launch["warnings"] },
+        "wait": wait,
+        "status": { "running": status["running"], "exit_code": status["exit_code"], "processes": processes, "error": status["error"] },
+        "logs": logs,
+        "log_errors": log_errors,
+    });
+    drop_nulls(&mut report);
+    Ok((report, t))
+}
+
+/// Removes the fields that are null, at every depth.
+fn drop_nulls(v: &mut serde_json::Value) {
+    match v {
+        serde_json::Value::Object(map) => {
+            map.retain(|_, x| !x.is_null());
+            map.values_mut().for_each(drop_nulls);
+        }
+        serde_json::Value::Array(items) => items.iter_mut().for_each(drop_nulls),
+        _ => {}
+    }
+}
+
 /// Replaces what the session's clipboard holds with `text`, a PNG image,
 /// or both; with `paste`, then presses Ctrl+V in the target window.
 pub fn clipboard_set(

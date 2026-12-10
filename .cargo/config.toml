@@ -1,0 +1,5 @@
+# clap's derived parser for the large `Commands` enum needs more stack than
+# the 2 MB of a test thread in unoptimized builds; the binary links an 8 MB
+# main-thread stack (build.rs) for the same reason.
+[env]
+RUST_MIN_STACK = "8388608"

@@ -154,6 +154,46 @@ pub fn run(port: u16, command: Commands) -> Result<()> {
                 },
             )
         }
+        C::Verify {
+            profile,
+            no_deploy,
+            force_deploy,
+            no_wait,
+            quiet_ms,
+            timeout_ms,
+            tail,
+            out,
+        } => {
+            let (mut report, t) = crate::ops::verify_change(
+                port,
+                &profile,
+                &crate::ops::VerifyOptions {
+                    up: true,
+                    deploy: !no_deploy,
+                    force_deploy,
+                    wait: !no_wait,
+                    quiet_ms,
+                    timeout_ms,
+                    tail,
+                },
+            )?;
+            if let Some(out) = out {
+                let out = absolute(out)?;
+                let shot = crate::frames::Shot::new(&t, None, crate::protocol::CaptureMethod::Auto);
+                let format = crate::frames::format_for_path(&out);
+                match crate::frames::request(&shot, Some(out), format, None, None) {
+                    Ok(captured) => report["screenshot"] = captured.meta,
+                    Err(e) => {
+                        report["screenshot"] = serde_json::json!({ "error": format!("{e:#}") })
+                    }
+                }
+            }
+            super::print_json(&report)?;
+            if report["ok"] != true {
+                bail!("{}", report["problems"]);
+            }
+            Ok(())
+        }
         C::Act {
             steps,
             profile,
