@@ -211,6 +211,32 @@ vink wait-visual changed --process notepad.exe                     # it differs 
 
 The answer says whether the condition held (`met`), how long it took, and for `changed` how much changed and where, in window pixels. When the timeout passes first, the command prints the answer and exits with an error. vink compares a 384-pixel-wide grayscale copy every 50 ms and skips frames the window did not redraw. `--threshold` sets the share of pixels that must differ to count as a change. The default is 0.001 for `stable`, which ignores a blinking caret, and 0.0002 for `changed`, which is enough for a few typed characters. MCP clients call `vink_wait_visual`. With `screenshot: true` it also returns the frame the wait ended on.
 
+### Plans: several actions in one request
+
+`vink act` runs a list of steps on one window as a single request. No other client's input lands between the steps, and the plan stops at the first step that fails. A wait that times out counts as a failure.
+
+```powershell
+vink act --process notepad.exe '[
+  {"do": "focus"},
+  {"do": "key", "keys": ["Ctrl+A", "Delete"]},
+  {"do": "paste", "text": "a long block of text"},
+  {"do": "key", "keys": ["Return"]},
+  {"do": "wait", "until": "stable", "quiet_ms": 400}
+]'
+vink act --profile fl27 @plan.json --continue-on-error
+```
+
+| Step | Fields |
+|---|---|
+| `click`, `move` | `x`, `y` (window pixels, or pixels of `frame_id`), `button`, `double` |
+| `drag` | `x1`, `y1`, `x2`, `y2` |
+| `scroll` | `delta`, optional `x`, `y`, `horizontal` |
+| `key`, `type`, `paste` | `keys`; `text` (`paste` copies it and presses Ctrl+V) |
+| `focus`, `ui` | `ui` acts on a control by `name`/`control_type` with `action` and `value` |
+| `wait`, `wait_window` | `until`: `stable`, `changed` or `non_black` (with `quiet_ms`, `threshold`, `timeout_ms`); `gone` |
+
+The answer lists each step with how long it took, `completed` and `failed_step`. MCP clients call `vink_act`, which reports only what the waits saw and why a step failed, and with `screenshot: true` also returns the final frame. A plan that used to take one tool call per action takes one.
+
 ### Clipboard
 
 `vink clipboard` reads and replaces the Child Session's clipboard. To enter long text, copy it and paste it, which is much faster than `vink type`:

@@ -171,6 +171,25 @@ pub enum Commands {
         action: PreviewAction,
     },
 
+    /// Run a plan of input and waits on one window as one request, e.g.
+    /// '[{"do":"click","x":40,"y":60},{"do":"wait","until":"changed"},{"do":"paste","text":"hi"}]'.
+    /// Exits with an error when a step fails
+    Act {
+        /// The steps as JSON, or @file.json to read them from a file
+        steps: String,
+        #[arg(short = 'P', long)]
+        profile: Option<String>,
+        #[arg(long)]
+        process: Option<String>,
+        #[arg(long)]
+        title: Option<String>,
+        #[arg(long)]
+        hwnd: Option<isize>,
+        /// Run the remaining steps after one fails
+        #[arg(long)]
+        continue_on_error: bool,
+    },
+
     /// Read or replace the Child Session's clipboard: paste long text or an image
     /// instead of typing it
     Clipboard {

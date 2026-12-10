@@ -154,6 +154,34 @@ pub fn run(port: u16, command: Commands) -> Result<()> {
                 },
             )
         }
+        C::Act {
+            steps,
+            profile,
+            process,
+            title,
+            hwnd,
+            continue_on_error,
+        } => {
+            let text = match steps.strip_prefix('@') {
+                Some(path) => std::fs::read_to_string(path)
+                    .with_context(|| format!("Could not read {path}"))?,
+                None => steps,
+            };
+            let steps: Vec<crate::plan::Step> =
+                serde_json::from_str(&text).context("The steps are not a valid plan")?;
+            let t = target(profile, process, title, hwnd, false).resolve(port)?;
+            let data = crate::plan::run(&t, steps, !continue_on_error, &|c| {
+                if c.coord_space == crate::plan::CoordSpace::Image && c.frame_id.is_none() {
+                    bail!("coord_space \"image\" needs a frame_id on the command line");
+                }
+                Ok(c.frame_id.clone())
+            })?;
+            super::print_json(&data)?;
+            if let Some(step) = data["failed_step"].as_u64() {
+                bail!("Step {step} failed");
+            }
+            Ok(())
+        }
         C::Clipboard { action } => match action {
             crate::cli::args::ClipboardCommand::Get { image } => {
                 let (mut data, png) = crate::ops::clipboard_get(port, image.is_some())?;

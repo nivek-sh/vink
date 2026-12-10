@@ -59,7 +59,8 @@ pub fn lane_of(req: &AgentRequest) -> Lane {
         | R::Scroll { .. }
         | R::Focus { .. }
         | R::UiAct { .. }
-        | R::ClipboardSet { .. } => Lane::Input,
+        | R::ClipboardSet { .. }
+        | R::Batch { .. } => Lane::Input,
         R::Exec { .. } => Lane::Exec,
         R::Ping
         | R::Status
@@ -89,7 +90,7 @@ pub fn is_action(req: &AgentRequest) -> bool {
     lane_of(req) != Lane::Free || matches!(req, R::Launch { .. } | R::Kill { .. } | R::Stop { .. })
 }
 
-fn op_name(req: &AgentRequest) -> String {
+pub fn op_name(req: &AgentRequest) -> String {
     serde_json::to_value(req)
         .ok()
         .and_then(|v| v["op"].as_str().map(str::to_string))
