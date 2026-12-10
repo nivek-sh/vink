@@ -22,6 +22,7 @@ mod mcp;
 mod metrics;
 mod ocr;
 mod ops;
+mod perf;
 mod plan;
 mod policy;
 mod process;

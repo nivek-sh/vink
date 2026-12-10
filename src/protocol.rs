@@ -374,6 +374,21 @@ pub enum AgentRequest {
     Unsubscribe {
         sub: u64,
     },
+    /// Performance snapshot of a run: FPS, 1% low, frametime percentiles,
+    /// stalls, GPU/VRAM (PDH), and present-vs-capture correlation.
+    RunPerf {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        run_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        label: Option<String>,
+        /// Only include frame samples from the last N ms (default: all kept).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        window_ms: Option<u64>,
+        /// Clear collected frame timing samples before returning (used at the
+        /// start of a benchmark measurement window).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        reset: bool,
+    },
 }
 
 /// What `wait_visual` waits for.
@@ -929,6 +944,12 @@ mod tests {
                 ..Default::default()
             }),
             AgentRequest::Unsubscribe { sub: 9 },
+            AgentRequest::RunPerf {
+                run_id: Some("r1-2".into()),
+                label: Some("dx11".into()),
+                window_ms: Some(10_000),
+                reset: true,
+            },
         ]
     }
 
@@ -991,7 +1012,7 @@ mod tests {
     #[test]
     fn every_request_round_trips_through_the_envelope() {
         let reqs = all_requests();
-        assert_eq!(reqs.len(), 29, "add new request kinds to all_requests()");
+        assert_eq!(reqs.len(), 30, "add new request kinds to all_requests()");
         for req in reqs {
             let sent = wire(&req);
             assert_eq!(sent["seq"], 7);
@@ -1039,7 +1060,8 @@ mod tests {
                 "receipt",
                 "shutdown",
                 "subscribe",
-                "unsubscribe"
+                "unsubscribe",
+                "run_perf"
             ]
         );
     }

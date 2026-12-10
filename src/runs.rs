@@ -749,6 +749,16 @@ pub fn list(label: Option<&str>) -> Vec<RunInfo> {
     infos
 }
 
+/// Newest run id matching `label` (or newest overall when `label` is `None`).
+pub fn newest_run_id(label: Option<&str>) -> Option<String> {
+    registry()
+        .runs
+        .iter()
+        .rev()
+        .find(|r| label.is_none_or(|l| r.label.as_deref() == Some(l)))
+        .map(|r| r.id.clone())
+}
+
 /// All PIDs ever associated with `run_id` (launched, job descendants, inferred).
 pub fn pids_of(run_id: &str) -> Vec<u32> {
     let mut reg = registry();
