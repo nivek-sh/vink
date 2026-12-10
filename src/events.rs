@@ -180,7 +180,10 @@ pub fn subscribe(filter: EventFilter) -> Subscription {
         for path in &filter.log_paths {
             let (tx, stop) = (tx.clone(), Arc::clone(&stop));
             let (path, contains) = (PathBuf::from(path), filter.contains.clone());
-            std::thread::spawn(move || follow_log(path, contains, tx, stop));
+            // Taken now, not when the thread starts, so lines written right
+            // after subscribing are not skipped.
+            let start = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+            std::thread::spawn(move || follow_log(path, start, contains, tx, stop));
         }
     }
     if kinds.contains(&EventKind::Screen) {
@@ -222,9 +225,14 @@ const POLL: Duration = Duration::from_millis(200);
 /// Sends each new complete line of `path`, from its end when the
 /// subscription started. Starts over when the file shrinks (rotated or
 /// truncated).
-fn follow_log(path: PathBuf, contains: Option<String>, tx: Sender<Value>, stop: Arc<AtomicBool>) {
+fn follow_log(
+    path: PathBuf,
+    mut pos: u64,
+    contains: Option<String>,
+    tx: Sender<Value>,
+    stop: Arc<AtomicBool>,
+) {
     let shown = path.display().to_string();
-    let mut pos = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
     let mut partial = Vec::new();
     while !stop.load(Ordering::SeqCst) {
         std::thread::sleep(POLL);
@@ -494,7 +502,6 @@ mod tests {
         let path = std::env::temp_dir().join(format!("vink-events-{}.log", std::process::id()));
         std::fs::write(&path, "old line\n").unwrap();
         let sub = subscribe(filter(json!({ "log_paths": [path], "contains": "ready" })));
-        std::thread::sleep(Duration::from_millis(300));
         let mut f = std::fs::OpenOptions::new()
             .append(true)
             .open(&path)
