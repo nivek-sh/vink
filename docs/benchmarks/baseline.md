@@ -1,6 +1,6 @@
 # Línea base (Roadmap v2, E0)
 
-Punto de partida para medir cada etapa del [roadmap v2](../plans/ROADMAP-V2.md). Se repite con `node bench/baseline.ts` y se compara con los JSON de [`raw/`](raw/).
+Punto de partida para medir cada etapa del [roadmap v2](../plans/ROADMAP-V2.md). Se repite con `node bench/baseline.ts` (E3: `node bench/e3.ts`) y se compara con los JSON de [`raw/`](raw/).
 
 ## Entorno
 
@@ -187,3 +187,40 @@ Reinstalado en Program Files (`vink autostart install --elevated`), sesión nuev
 - Las imágenes son correctas, sin borde amarillo.
 - El clic y la escritura con `frame_id` funcionan como con el agente estándar.
 - **Corrección de un hallazgo anterior:** esta vez DXGI tampoco salió negro con el agente elevado (0,996 de píxeles no negros en el escritorio). El negro de las mediciones anteriores no se debe a estar elevado. Puede depender de cómo arranca la sesión, pero no se ha podido reproducir. WGC es la vía principal en ambos casos.
+
+## E3: bucle de agente (2026-12-10)
+
+`node bench/e3.ts` hace cada tarea por MCP de dos maneras:
+- **Antes:** herramientas de E0, una acción por llamada y una captura para comprobar cada paso.
+- **Después:** herramientas de E3: `vink_act`, `vink_wait_visual`, `vink_observe`, `vink_clipboard` y `vink_verify_change`.
+
+Se midió con el agente **estándar** de desarrollo (alpha.11 + rama E3), con 6 repeticiones por flujo, y la tabla da la mediana. Datos en [`raw/2026-12-10-e3-agent-loop.json`](raw/2026-12-10-e3-agent-loop.json). Los tokens de imagen se calculan como ancho × alto / 750.
+
+| Tarea | Llamadas MCP | Tokens de imagen | Texto devuelto | Tiempo |
+|---|---|---|---|---|
+| `notepad`: abrir, sustituir el texto por 4 líneas con acentos y comprobarlo | 6 → **3** (−50 %) | 1384 → **0** (−100 %) | 2,8 K → 2,5 K car. | 6,5 s → **1,3 s** |
+| `dx11`: lanzar, esperar el primer frame, tecla, clic y comprobar cada reacción | 7 → **2** (−71 %) | 2397 → **799** (−67 %) | 3,9 K → 2,7 K car. | 0,76 s → 0,86 s |
+| `verify`: deploy, reinicio, ventana, captura, logs y estado tras un cambio | 6 → **1** (−83 %) | 692 → 692 (0 %) | 3,7 K → 2,6 K car. | 0,95 s → 2,2 s |
+| **Total** | **19 → 6 (−68 %)** | **4473 → 1491 (−67 %)** | | |
+
+El flujo «antes» es optimista: hace una sola captura por comprobación y nunca vuelve a sondear, aunque un agente no sabe cuándo está listo un frame y a menudo tiene que mirar otra vez. Por eso la reducción medida es un mínimo.
+
+- **Notepad:**
+  - Pegar en vez de teclear quita 5 s.
+  - `vink_observe` confirma el texto por UIA/OCR sin imagen. El benchmark falla si no aparece «pingüino».
+- **dx11:** sin estructura UIA, así que la imagen sigue haciendo falta, pero una sola al final del plan basta. El plan tarda 0,1 s más porque espera de verdad al primer frame y a cada cambio en vez de capturar a ciegas.
+- **verify:**
+  - La captura se mantiene porque es la prueba de que la app arrancó bien.
+  - Tarda más porque espera a que la ventana esté estable (`quiet_ms` 1000), mientras que el flujo antiguo capturaba en cuanto aparecía la ventana, aunque estuviera a medio pintar.
+  - El informe trae solo las líneas de log de este run y marca la línea `ERROR`; el benchmark lo comprueba.
+- **`fl27` sin medir:** necesita el agente elevado con lista de permitidos, y E3 se desarrolló con el estándar.
+
+### Hallazgo: el agente caía dentro de GraphicsCapture.dll
+
+En la primera pasada del benchmark, el agente murió durante un `vink_act`. El registro de Windows mostraba una violación de acceso en `GraphicsCapture.dll_unloaded`.
+
+Causa: los hilos de cada petición entran en el MTA de COM (WIC, UIA, OCR) y terminan. Cuando terminaba el último, COM desmontaba el apartamento y descargaba `GraphicsCapture.dll` mientras las capturas WGC cacheadas seguían vivas.
+
+Arreglo: el agente mantiene una referencia al MTA mientras vive (`CoIncrementMTAUsage`). Después, 21 pasadas del benchmark sin caídas, con el mismo PID de agente.
+
+**Resultado:** el objetivo de E3 (−50 % de llamadas MCP y de tokens de imagen) se cumple en el total y en llamadas en cada escenario. En tokens de imagen, `verify` queda igual porque su única captura es la prueba de que la app arrancó bien.

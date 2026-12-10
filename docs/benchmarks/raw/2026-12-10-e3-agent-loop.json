@@ -1,0 +1,73 @@
+{
+  "date": "2026-12-10T03:03:13.277Z",
+  "runs": 6,
+  "agent": {
+    "elevated": false
+  },
+  "notepad": {
+    "task": "Open Notepad, replace its text with four lines and check they are shown",
+    "before": {
+      "calls": 6,
+      "images": 2,
+      "image_tokens": 1384,
+      "text_chars": 2773,
+      "ms": 6539
+    },
+    "after": {
+      "calls": 3,
+      "images": 0,
+      "image_tokens": 0,
+      "text_chars": 2510,
+      "ms": 1276
+    },
+    "reduction_pct": {
+      "calls": 50,
+      "image_tokens": 100,
+      "ms": 80
+    }
+  },
+  "dx11": {
+    "task": "Launch a D3D11 app, wait for its first frame, press a key, click, and check each reaction",
+    "before": {
+      "calls": 7,
+      "images": 3,
+      "image_tokens": 2397,
+      "text_chars": 3854,
+      "ms": 762
+    },
+    "after": {
+      "calls": 2,
+      "images": 1,
+      "image_tokens": 799,
+      "text_chars": 2657,
+      "ms": 857
+    },
+    "reduction_pct": {
+      "calls": 71,
+      "image_tokens": 67,
+      "ms": -12
+    }
+  },
+  "verify": {
+    "task": "After a code change: deploy, restart, wait for the window, check the screen, logs and process",
+    "before": {
+      "calls": 6,
+      "images": 1,
+      "image_tokens": 692,
+      "text_chars": 3700,
+      "ms": 947
+    },
+    "after": {
+      "calls": 1,
+      "images": 1,
+      "image_tokens": 692,
+      "text_chars": 2589,
+      "ms": 2163
+    },
+    "reduction_pct": {
+      "calls": 83,
+      "image_tokens": 0,
+      "ms": -128
+    }
+  }
+}
