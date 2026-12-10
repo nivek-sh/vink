@@ -431,6 +431,7 @@ impl Runner<'_> {
                         run_as_invoker: false,
                         hide_rdp: false,
                         gamepad: false,
+                        steam: false,
                         capture_output: false,
                         label: None,
                         log_files: Vec::new(),

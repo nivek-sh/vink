@@ -76,6 +76,9 @@ pub enum AgentRequest {
         /// Inject `vink_shim.dll` with XInput virtual gamepad hooks enabled at launch.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         gamepad: bool,
+        /// Connect the game to the Steam client on the user's desktop.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        steam: bool,
         /// Keep the app's stdout and stderr (last 256 KB each) for
         /// `run_output`; console apps then get no console window.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -907,6 +910,7 @@ mod tests {
                 run_as_invoker: true,
                 hide_rdp: false,
                 gamepad: true,
+                steam: true,
                 capture_output: true,
                 label: Some("np".into()),
                 log_files: vec![r"C:\Temp\np.log".into()],

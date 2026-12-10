@@ -25,6 +25,8 @@ Start with `vink doctor`. It checks the setup and prints the command that fixes 
 | An input tool returns `stale_frame` | The window in the frame moved, was resized, closed or restarted, another window is in front of it, or covers the point. | Take a new screenshot and use its frame id. The message says what changed. |
 | The app runs slowly or renders in software | The RDP GPU policy is off, or Windows has not restarted since `vink setup`. | `vink setup` (Windows asks for administrator approval), then restart Windows. `vink doctor` checks both. |
 | The app exits at start or says remote sessions are not supported | The app checks for Remote Desktop. | Set `hide_rdp = true` in the profile to inject `vink_shim.dll`. Do not do this for online games with anti-cheat. |
+| A Steam game exits at start, says Steam is not running, or opens Steam in the Child Session | Steam games look for the client in their own Windows session. | Open Steam on your desktop and launch the game's executable with `--steam` (`steam = true` in a profile). |
+| `Could not connect this session to Steam` | Steam ran in the Child Session before, and its objects are in the way. | `vink shutdown`, then `vink up`. |
 | Antivirus flags `vink_shim.dll` or `vink.exe` | DLL injection and API hooking look like malware techniques. | Use signed releases, keep `hide_rdp = false` where possible, or add an exclusion for the vink folder. |
 | `This vink was installed with Scoop` (or winget) from `vink update` | The package manager owns the files. | `scoop update vink` or `winget upgrade nivek-sh.vink`. |
 | `Release ... has no SHA256SUMS.txt.minisig` | Your build verifies release signatures and the release was published before signing started. | Install that release with `install.ps1 -Version <tag>`. |
@@ -39,7 +41,7 @@ Start with `vink doctor`. It checks the setup and prints the command that fixes 
 - Some DirectX full-screen exclusive modes do not capture; use windowed or borderless mode.
 - Audio is muted unless the profile or `vink up --audio` enables it.
 - UI Automation and OCR are only as good as the app's accessibility data and the rendered text.
-- Games started through Steam, Epic, or another launcher that is already running on your main desktop open there, in the launcher's session, not in the Child Session. Point the profile at the game's own executable. If the game insists on its launcher, the launcher has to run inside the Child Session too.
+- Games started through Steam, Epic, or another launcher that is already running on your main desktop open there, in the launcher's session, not in the Child Session. Point the profile at the game's own executable, and set `steam = true` for Steam games. If the game insists on another launcher, that launcher has to run inside the Child Session too.
 - Microsoft Store and Game Pass apps cannot be launched by path: their executables sit in the protected `WindowsApps` folder. vink does not launch packaged apps yet.
 - vink signs in to the Child Session with your Windows password. Accounts without one (PIN-only Windows Hello, passwordless Microsoft Entra ID) are untested and will probably not sign in automatically.
 - Sessions render at about 30 FPS unless `DWMFRAMEINTERVAL` is set. `vink init` sets it to 15 ms (about 60 FPS); otherwise run `vink setup --frame-interval-ms 15` as administrator. `vink doctor` warns when it is missing.

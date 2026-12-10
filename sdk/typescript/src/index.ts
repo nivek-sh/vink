@@ -164,7 +164,7 @@ export class Vink {
   stop(profile: string) {
     return this.call("vink_stop", { profile });
   }
-  launch(exe: string, args: { args?: string[]; wait_process?: string; hide_rdp?: boolean } = {}) {
+  launch(exe: string, args: { args?: string[]; wait_process?: string; hide_rdp?: boolean; steam?: boolean } = {}) {
     return this.call("vink_launch", { exe, ...args });
   }
   exec(command: string, args: { shell?: "auto" | "pwsh" | "powershell" | "cmd"; cwd?: string } = {}) {

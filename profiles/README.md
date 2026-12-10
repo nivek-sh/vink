@@ -34,6 +34,7 @@ working_dir = "C:\\Games\\MyGame"   # optional; defaults to the folder of launch
 target_process = "MyGame.exe"   # process that owns the window to wait for
 wait_timeout_ms = 30000         # how long `vink run` waits for that window
 hide_rdp = false                # inject vink_shim.dll for apps that refuse remote sessions
+steam = false                   # Steam game: use the Steam client open on your desktop
 run_as_invoker = false          # skip an unneeded UAC prompt (sets __COMPAT_LAYER=RunAsInvoker)
 elevated = false                # the app really needs administrator rights: use the elevated agent (see below)
 stop_processes = ["MyGame.exe", "launcher.exe"]   # what `vink stop` ends

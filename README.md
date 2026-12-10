@@ -308,6 +308,16 @@ The virtual gamepad works without administrator rights or a kernel driver by hoo
 
 MCP clients have `vink_key_down`, `vink_key_up`, `vink_mouse_move_relative`, and `vink_gamepad` (all four are also available as steps in `vink_act`). Keys and gamepad holds created over MCP are also released automatically if the MCP client disconnects.
 
+### Steam games
+
+A Steam game started in the Child Session does not see the Steam client on your desktop, and fails with "Steam is not running" or opens a second client. With `--steam` (or `steam = true` in a profile), the game uses the client you already have open, which stays on your desktop:
+
+```powershell
+vink launch "C:\Program Files (x86)\Steam\steamapps\common\MyGame\game.exe" --steam
+```
+
+Point it at the game's own executable, not at Steam. The game runs with your account, so your profile shows it as being played. It needs no administrator rights and changes nothing in the game. The Steam overlay and Steam Input are untested. If the game is not in a Steam library folder (a copy, for example), put a `steam_appid.txt` with its app id next to the executable, or it may open on your desktop.
+
 ## Connect an MCP client
 
 Register `vink mcp` as a local server over `stdio`. Adjust the configuration for your client.
