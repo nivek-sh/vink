@@ -24,7 +24,7 @@ class ToolResult:
     data: Any = None
     """The text parsed as JSON, when it is JSON."""
     images: List[bytes] = field(default_factory=list)
-    """PNG images returned by the tool."""
+    """Images returned by the tool (PNG or JPEG)."""
 
 
 def _drop_none(args: Dict[str, Any]) -> Dict[str, Any]:
@@ -32,6 +32,11 @@ def _drop_none(args: Dict[str, Any]) -> Dict[str, Any]:
 
 
 _EOF = object()
+
+_META = {
+    "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+    "io.modelcontextprotocol/clientCapabilities": {},
+}
 
 
 class Vink:
@@ -53,15 +58,9 @@ class Vink:
         self._next_id = 1
         self._replies: "queue.Queue[Any]" = queue.Queue()
         threading.Thread(target=self._read_loop, daemon=True).start()
-        self._request(
-            "initialize",
-            {
-                "protocolVersion": "2024-11-05",
-                "capabilities": {},
-                "clientInfo": {"name": "vink-sdk-python", "version": "0.1.0"},
-            },
-        )
-        self._send({"jsonrpc": "2.0", "method": "notifications/initialized"})
+        # MCP 2026-07-28 has no handshake: discovery only checks that the
+        # server speaks this revision.
+        self._request("server/discover")
 
     def __enter__(self) -> "Vink":
         return self
@@ -107,9 +106,13 @@ class Vink:
         with self._lock:
             id = self._next_id
             self._next_id += 1
-            msg: Dict[str, Any] = {"jsonrpc": "2.0", "id": id, "method": method}
-            if params is not None:
-                msg["params"] = params
+            # Stateless MCP: every request names its protocol revision.
+            msg: Dict[str, Any] = {
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": method,
+                "params": {**(params or {}), "_meta": _META},
+            }
             self._send(msg)
             reply = self._wait_for(id)
         if "error" in reply:

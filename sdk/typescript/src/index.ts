@@ -35,7 +35,7 @@ export interface ToolResult {
   text: string;
   /** The text parsed as JSON, when it is JSON. */
   data: unknown;
-  /** PNG images returned by the tool. */
+  /** Images returned by the tool (PNG or JPEG). */
   images: Buffer[];
 }
 
@@ -49,6 +49,11 @@ export class VinkError extends Error {
 }
 
 type Pending = { resolve: (v: any) => void; reject: (e: Error) => void };
+
+const META = {
+  "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+  "io.modelcontextprotocol/clientCapabilities": {},
+};
 
 export class Vink {
   private readonly child: ChildProcessWithoutNullStreams;
@@ -67,7 +72,7 @@ export class Vink {
     });
   }
 
-  /** Starts `vink mcp` and completes the MCP handshake. */
+  /** Starts `vink mcp` and checks that it speaks MCP 2026-07-28. */
   static async start(opts: StartOptions = {}): Promise<Vink> {
     const args = opts.port ? ["--port", String(opts.port), "mcp"] : ["mcp"];
     const child = spawn(opts.exe ?? "vink", args, { stdio: ["pipe", "pipe", "pipe"] });
@@ -76,12 +81,9 @@ export class Vink {
       child.once("spawn", () => resolve());
       child.once("error", reject);
     });
-    await vink.request("initialize", {
-      protocolVersion: "2024-11-05",
-      capabilities: {},
-      clientInfo: { name: "vink-sdk-ts", version: "0.1.0" },
-    });
-    vink.notify("notifications/initialized");
+    // MCP 2026-07-28 has no handshake: discovery only checks that the
+    // server speaks this revision.
+    await vink.request("server/discover");
     return vink;
   }
 
@@ -105,16 +107,15 @@ export class Vink {
     this.child.stdin.write(JSON.stringify(msg) + "\n");
   }
 
-  private notify(method: string, params?: object): void {
-    this.send({ jsonrpc: "2.0", method, ...(params ? { params } : {}) });
-  }
 
-  private request(method: string, params?: object): Promise<any> {
+  private request(method: string, params: object = {}): Promise<any> {
     const id = this.nextId++;
+    // Stateless MCP: every request names its protocol revision.
+    const withMeta = { ...params, _meta: META };
     return new Promise((resolve, reject) => {
       this.pending.set(id, { resolve, reject });
       try {
-        this.send({ jsonrpc: "2.0", id, method, ...(params ? { params } : {}) });
+        this.send({ jsonrpc: "2.0", id, method, params: withMeta });
       } catch (e) {
         this.pending.delete(id);
         reject(e as Error);
