@@ -25,7 +25,7 @@ inputs:
     description: Write new baselines instead of comparing.
     default: "false"
   version:
-    description: vink release to install (for example v0.1.0-alpha.10). Empty uses the vink already on PATH.
+    description: vink release to install (for example v0.1.0-alpha.11). Empty uses the vink already on PATH.
     default: ""
 
 outputs:
