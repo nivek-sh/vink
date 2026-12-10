@@ -1,6 +1,7 @@
 //! MCP stdio server (JSON-RPC 2.0). Tools live in [`tools`].
 
 mod observe;
+mod resources;
 mod tools;
 
 use std::io::{self, BufRead, Write};
@@ -20,6 +21,7 @@ const META_SERVER_INFO: &str = "io.modelcontextprotocol/serverInfo";
 /// JSON-RPC error codes.
 const METHOD_NOT_FOUND: i64 = -32601;
 const INVALID_PARAMS: i64 = -32602;
+const INTERNAL_ERROR: i64 = -32603;
 const UNSUPPORTED_PROTOCOL_VERSION: i64 = -32022;
 
 /// How long clients may cache `server/discover` and `tools/list`: they only
@@ -104,10 +106,39 @@ fn call_tool(id: Value, params: &Value, default_port: u16) -> Value {
     result(id, value)
 }
 
+/// Writes one JSON-RPC message to stdout; subscriptions write from their
+/// own threads, so messages never interleave.
+fn emit(msg: &Value) {
+    static OUT: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _turn = OUT.lock().unwrap_or_else(|e| e.into_inner());
+    let mut stdout = io::stdout().lock();
+    let _ = writeln!(stdout, "{msg}");
+    let _ = stdout.flush();
+}
+
+fn read_resource(id: Value, params: &Value, default_port: u16) -> Value {
+    let uri = params.get("uri").and_then(Value::as_str).unwrap_or("");
+    match resources::read(uri, default_port) {
+        Ok(contents) => result(
+            id,
+            json!({ "contents": contents, "ttlMs": resources::TTL_MS, "cacheScope": "private" }),
+        ),
+        Err(None) => error(
+            id,
+            INVALID_PARAMS,
+            "Resource not found",
+            Some(json!({ "uri": uri })),
+        ),
+        Err(Some(message)) => error(id, INTERNAL_ERROR, message, Some(json!({ "uri": uri }))),
+    }
+}
+
 pub fn handle_jsonrpc_message(msg: &Value, default_port: u16) -> Option<Value> {
     let method = msg.get("method").and_then(|v| v.as_str()).unwrap_or("");
     let params = msg.get("params").cloned().unwrap_or_else(|| json!({}));
-
+    if method == "notifications/cancelled" {
+        resources::cancel(&params["requestId"]);
+    }
     // Notifications (no `id`), such as notifications/cancelled, do not
     // receive a JSON-RPC response.
     let id = msg.get("id").cloned()?;
@@ -131,7 +162,7 @@ pub fn handle_jsonrpc_message(msg: &Value, default_port: u16) -> Option<Value> {
             id,
             json!({
                 "supportedVersions": PROTOCOL_VERSIONS,
-                "capabilities": { "tools": {} },
+                "capabilities": { "tools": {}, "resources": { "subscribe": true } },
                 "instructions": INSTRUCTIONS,
                 "ttlMs": CACHE_TTL_MS,
                 "cacheScope": "public",
@@ -147,6 +178,20 @@ pub fn handle_jsonrpc_message(msg: &Value, default_port: u16) -> Option<Value> {
             }),
         ),
         "tools/call" => call_tool(id, &params, default_port),
+        "resources/list" => result(
+            id,
+            json!({ "resources": resources::list(), "ttlMs": CACHE_TTL_MS, "cacheScope": "public" }),
+        ),
+        "resources/templates/list" => result(
+            id,
+            json!({ "resourceTemplates": resources::templates(), "ttlMs": CACHE_TTL_MS, "cacheScope": "public" }),
+        ),
+        "resources/read" => read_resource(id, &params, default_port),
+        // Answered when the client cancels it; notifications come before.
+        "subscriptions/listen" => {
+            resources::listen(id, &params, default_port, std::sync::Arc::new(emit));
+            return None;
+        }
         _ => error(
             id,
             METHOD_NOT_FOUND,
@@ -160,7 +205,6 @@ pub fn handle_jsonrpc_message(msg: &Value, default_port: u16) -> Option<Value> {
 
 pub fn run_mcp_stdio_server(default_port: u16) -> Result<()> {
     let stdin = io::stdin();
-    let mut stdout = io::stdout().lock();
 
     for line in stdin.lock().lines() {
         let line = line.context("Failed reading JSON-RPC line from stdin")?;
@@ -182,9 +226,7 @@ pub fn run_mcp_stdio_server(default_port: u16) -> Result<()> {
         };
 
         if let Some(reply) = resp {
-            let serialized = serde_json::to_string(&reply)?;
-            writeln!(stdout, "{serialized}")?;
-            stdout.flush()?;
+            emit(&reply);
         }
     }
 
@@ -299,7 +341,28 @@ mod tests {
 
     #[test]
     fn unknown_methods_are_jsonrpc_errors() {
-        let resp = request(10, "resources/list", json!({}));
+        let resp = request(10, "prompts/list", json!({}));
         assert_eq!(resp["error"]["code"], -32601);
+    }
+
+    #[test]
+    fn resources_are_listed_and_unknown_ones_not_found() {
+        let list = request(11, "resources/list", json!({}));
+        let uris: Vec<&str> = list["result"]["resources"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|r| r["uri"].as_str())
+            .collect();
+        assert_eq!(uris, ["vink://session/status", "vink://windows"]);
+        assert_eq!(list["result"]["resultType"], "complete");
+        let templates = request(12, "resources/templates/list", json!({}));
+        assert_eq!(
+            templates["result"]["resourceTemplates"][0]["uriTemplate"],
+            "vink://run/{run_id}/logs"
+        );
+        let missing = request(13, "resources/read", json!({ "uri": "vink://nope" }));
+        assert_eq!(missing["error"]["code"], -32602);
+        assert_eq!(missing["error"]["data"]["uri"], "vink://nope");
     }
 }
