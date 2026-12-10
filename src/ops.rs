@@ -352,6 +352,61 @@ pub fn stop_profile_runs(port: u16, prof: &Profile, grace: Duration) -> serde_js
 }
 
 /// Trailing lines of a profile's log files.
+/// Replaces what the session's clipboard holds with `text`, a PNG image,
+/// or both; with `paste`, then presses Ctrl+V in the target window.
+pub fn clipboard_set(
+    t: &ResolvedTarget,
+    text: Option<String>,
+    png: Option<Vec<u8>>,
+    paste: bool,
+) -> Result<serde_json::Value> {
+    if text.is_none() && png.is_none() {
+        bail!("Give text or an image to put on the clipboard");
+    }
+    crate::client::require(t.port, "attachments")?;
+    let req = AgentRequest::ClipboardSet {
+        text,
+        image: png.is_some(),
+    };
+    let reply = crate::client::request_with(
+        t.port,
+        &req,
+        png.as_deref().unwrap_or_default(),
+        Duration::from_secs(3),
+    )?;
+    let mut data = match reply.resp {
+        AgentResponse::Ok { data } => data,
+        AgentResponse::Error { message, .. } => bail!("Agent error: {message}"),
+    };
+    if paste {
+        let key = AgentRequest::Key {
+            keys: vec!["Ctrl+V".into()],
+            hold_ms: 60,
+            delay_ms: 60,
+            focus_process: t.process.clone(),
+            frame_id: None,
+        };
+        data["pasted"] = match send_request(t.port, &key)? {
+            AgentResponse::Ok { data } => data,
+            AgentResponse::Error { message, .. } => bail!("Copied, but pasting failed: {message}"),
+        };
+    }
+    Ok(data)
+}
+
+/// What the session's clipboard holds, and its image as PNG when `image`.
+pub fn clipboard_get(port: u16, image: bool) -> Result<(serde_json::Value, Vec<u8>)> {
+    let reply = crate::client::request(
+        port,
+        &AgentRequest::ClipboardGet { image },
+        Duration::from_secs(3),
+    )?;
+    match reply.resp {
+        AgentResponse::Ok { data } => Ok((data, reply.attachment)),
+        AgentResponse::Error { message, .. } => bail!("Agent error: {message}"),
+    }
+}
+
 /// What `vink logs` reads. With a run id, what that run wrote. With a
 /// profile, what its newest run wrote since it was launched, or the tail of
 /// the profile's log files when the agent knows no such run or `history` is

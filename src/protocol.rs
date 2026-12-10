@@ -164,6 +164,20 @@ pub enum AgentRequest {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         since_frame: Option<String>,
     },
+    /// What the clipboard holds: its text and, with `image`, its image as
+    /// the answer's PNG attachment.
+    ClipboardGet {
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        image: bool,
+    },
+    /// Replaces what the clipboard holds. With `image`, the request's
+    /// attachment is a PNG to copy.
+    ClipboardSet {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        text: Option<String>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        image: bool,
+    },
     Key {
         keys: Vec<String>,
         #[serde(default = "default_hold_ms")]
@@ -763,6 +777,11 @@ mod tests {
                 threshold: Some(0.01),
                 timeout_ms: 2_000,
             },
+            AgentRequest::ClipboardGet { image: true },
+            AgentRequest::ClipboardSet {
+                text: Some("hola".into()),
+                image: true,
+            },
             AgentRequest::Key {
                 keys: vec!["Alt+Return".into(), "0x1C".into()],
                 hold_ms: 1,
@@ -930,7 +949,7 @@ mod tests {
     #[test]
     fn every_request_round_trips_through_the_envelope() {
         let reqs = all_requests();
-        assert_eq!(reqs.len(), 26, "add new request kinds to all_requests()");
+        assert_eq!(reqs.len(), 28, "add new request kinds to all_requests()");
         for req in reqs {
             let sent = wire(&req);
             assert_eq!(sent["seq"], 7);
@@ -960,6 +979,8 @@ mod tests {
                 "process_status",
                 "screenshot",
                 "wait_visual",
+                "clipboard_get",
+                "clipboard_set",
                 "key",
                 "type_text",
                 "mouse_move",

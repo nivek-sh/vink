@@ -101,7 +101,7 @@ impl Connection {
             deadline_ms: None,
             req,
         })?;
-        let incoming = self.call(envelope, timeout).map_err(|e| match e {
+        let incoming = self.call(envelope, &[], timeout).map_err(|e| match e {
             CallError::NotSent(e) | CallError::NoAnswer(e) => e,
         })?;
         Ok(Reply {
@@ -154,15 +154,21 @@ impl Connection {
         lock(&self.streams).clear();
     }
 
-    fn call(&self, envelope: Value, timeout: Duration) -> Result<Incoming, CallError> {
+    fn call(
+        &self,
+        envelope: Value,
+        attachment: &[u8],
+        timeout: Duration,
+    ) -> Result<Incoming, CallError> {
         let seq = self.next_seq.fetch_add(1, Ordering::Relaxed);
-        self.call_as(seq, envelope, timeout)
+        self.call_as(seq, envelope, attachment, timeout)
     }
 
     fn call_as(
         &self,
         seq: u64,
         mut envelope: Value,
+        attachment: &[u8],
         timeout: Duration,
     ) -> Result<Incoming, CallError> {
         envelope["seq"] = seq.into();
@@ -170,7 +176,12 @@ impl Connection {
         lock(&self.pending).insert(seq, tx);
         let sent = {
             let _turn = lock(&self.write);
-            wire::write_frame(&self.pipe, &envelope, &[], Some(Duration::from_secs(10)))
+            wire::write_frame(
+                &self.pipe,
+                &envelope,
+                attachment,
+                Some(Duration::from_secs(10)),
+            )
         };
         if let Err(e) = sent {
             lock(&self.pending).remove(&seq);
@@ -226,7 +237,7 @@ impl Drop for EventStream {
                 req: &AgentRequest::Unsubscribe { sub: self.sub },
             })
         {
-            let _ = self.conn.call(envelope, Duration::from_secs(2));
+            let _ = self.conn.call(envelope, &[], Duration::from_secs(2));
         }
     }
 }
@@ -247,7 +258,7 @@ pub fn subscribe(port: u16, filter: crate::protocol::EventFilter) -> Result<Even
         req: &AgentRequest::Subscribe(filter),
     })?;
     let answer = conn
-        .call_as(sub, envelope, Duration::from_secs(10))
+        .call_as(sub, envelope, &[], Duration::from_secs(10))
         .map_err(|e| match e {
             CallError::NotSent(e) | CallError::NoAnswer(e) => e,
         });
@@ -362,6 +373,16 @@ pub fn send_request_with_timeout(
 
 /// Sends `req` to agent `port` and waits for its answer and payload.
 pub fn request(port: u16, req: &AgentRequest, connect_timeout: Duration) -> Result<Reply> {
+    request_with(port, req, &[], connect_timeout)
+}
+
+/// `request` with binary data for the agent, such as an image to copy.
+pub fn request_with(
+    port: u16,
+    req: &AgentRequest,
+    attachment: &[u8],
+    connect_timeout: Duration,
+) -> Result<Reply> {
     let read_timeout = read_timeout(req);
     // Actions get an id, so a lost response can be recovered from the
     // receipt without acting twice. Queued requests give up after
@@ -379,7 +400,7 @@ pub fn request(port: u16, req: &AgentRequest, connect_timeout: Duration) -> Resu
     let mut retried = false;
     let incoming = loop {
         let (conn, fresh) = connection(port, connect_timeout)?;
-        match conn.call(envelope.clone(), read_timeout) {
+        match conn.call(envelope.clone(), attachment, read_timeout) {
             Ok(incoming) => break incoming,
             // The kept connection broke (the agent restarted, say) before
             // the request reached it: send it once more on a new one.

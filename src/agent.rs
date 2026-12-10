@@ -447,9 +447,9 @@ fn handle_connection(pipe: Pipe, state: Arc<AgentState>) -> Result<()> {
 }
 
 fn serve_requests(conn: &Arc<Connection>, state: &Arc<AgentState>) -> Result<()> {
-    while let Some(frame) = wire::read_frame(&conn.pipe, None)? {
-        let seq = frame.json.get("seq").and_then(serde_json::Value::as_u64);
-        let env = match serde_json::from_value::<RequestEnvelope>(frame.json) {
+    while let Some(wire::Frame { json, bin }) = wire::read_frame(&conn.pipe, None)? {
+        let seq = json.get("seq").and_then(serde_json::Value::as_u64);
+        let env = match serde_json::from_value::<RequestEnvelope>(json) {
             Ok(env) => env,
             Err(e) => {
                 conn.reply(
@@ -491,7 +491,7 @@ fn serve_requests(conn: &Arc<Connection>, state: &Arc<AgentState>) -> Result<()>
                 req => RequestEnvelope { req, ..env },
             };
             let shutdown = matches!(env.req, AgentRequest::Shutdown);
-            let (resp, receipt, attachment) = serve(&state, env);
+            let (resp, receipt, attachment) = serve(&state, env, bin);
             let sent = conn.reply(seq, &resp, receipt.as_ref(), &attachment);
             conn.in_flight.fetch_sub(1, Ordering::SeqCst);
             if shutdown {
@@ -511,6 +511,7 @@ fn serve_requests(conn: &Arc<Connection>, state: &Arc<AgentState>) -> Result<()>
 fn serve(
     state: &AgentState,
     env: RequestEnvelope,
+    input: Vec<u8>,
 ) -> (AgentResponse, Option<crate::dispatch::Receipt>, Vec<u8>) {
     match env.req {
         AgentRequest::Receipt { request_id } => (
@@ -519,7 +520,7 @@ fn serve(
             Vec::new(),
         ),
         AgentRequest::Status => {
-            let (mut resp, _) = handle_request(AgentRequest::Status, &state.config);
+            let (mut resp, _) = handle_request(AgentRequest::Status, Vec::new(), &state.config);
             if let AgentResponse::Ok { data } = &mut resp {
                 data["lanes"] = state.dispatcher.lanes();
                 data["event_seq"] = crate::events::last_seq().into();
@@ -529,7 +530,7 @@ fn serve(
         req => {
             let mut attachment = Vec::new();
             let (resp, receipt) = state.dispatcher.run(env.id, env.deadline_ms, req, |r| {
-                let (resp, bin) = handle_request(r, &state.config);
+                let (resp, bin) = handle_request(r, input, &state.config);
                 attachment = bin;
                 resp
             });
@@ -554,7 +555,13 @@ fn receipt_response(dispatcher: &crate::dispatch::Dispatcher, id: &str) -> Agent
 }
 
 /// Handles a request: its answer and the binary payload that goes with it.
-fn handle_request(req: AgentRequest, config: &AgentConfig) -> (AgentResponse, Vec<u8>) {
+/// Runs `req`; `input` is the binary data that came with it. Returns the
+/// answer and its binary payload.
+fn handle_request(
+    req: AgentRequest,
+    input: Vec<u8>,
+    config: &AgentConfig,
+) -> (AgentResponse, Vec<u8>) {
     match req {
         AgentRequest::Screenshot {
             hwnd,
@@ -596,6 +603,48 @@ fn handle_request(req: AgentRequest, config: &AgentConfig) -> (AgentResponse, Ve
                 Ok((res, image)) => (AgentResponse::ok(res), image),
                 Err(e) => (AgentResponse::err(format!("{e:#}")), Vec::new()),
             }
+        }
+        AgentRequest::ClipboardGet { image } => match crate::clipboard::get(image) {
+            Ok((contents, img)) => {
+                let png = match img.map(|i| crate::imagediff::encode_png(&i)).transpose() {
+                    Ok(png) => png.unwrap_or_default(),
+                    Err(e) => return (AgentResponse::err(format!("{e:#}")), Vec::new()),
+                };
+                (AgentResponse::ok(contents), png)
+            }
+            Err(e) => (AgentResponse::err(format!("{e:#}")), Vec::new()),
+        },
+        AgentRequest::ClipboardSet { text, image } => {
+            let img = if image {
+                if input.is_empty() {
+                    return (
+                        AgentResponse::err(
+                            "clipboard_set with image needs the PNG as the request's attachment",
+                        ),
+                        Vec::new(),
+                    );
+                }
+                match crate::imagediff::decode_png(&input) {
+                    Ok(img) => Some(img),
+                    Err(e) => {
+                        return (
+                            AgentResponse::err(format!("Not a PNG image: {e:#}")),
+                            Vec::new(),
+                        );
+                    }
+                }
+            } else {
+                None
+            };
+            let resp = match crate::clipboard::set(text.as_deref(), img.as_ref()) {
+                Ok(sequence) => AgentResponse::ok(serde_json::json!({
+                    "text_chars": text.as_ref().map(|t| t.chars().count()),
+                    "image": img.as_ref().map(|i| [i.width, i.height]),
+                    "sequence": sequence,
+                })),
+                Err(e) => AgentResponse::err(format!("{e:#}")),
+            };
+            (resp, Vec::new())
         }
         req => (act(req, config), Vec::new()),
     }
@@ -744,8 +793,10 @@ fn act(req: AgentRequest, config: &AgentConfig) -> AgentResponse {
                 Err(e) => AgentResponse::err(format!("{e:#}")),
             }
         }
-        AgentRequest::Screenshot { .. } => {
-            AgentResponse::err("screenshot is answered by handle_request")
+        AgentRequest::Screenshot { .. }
+        | AgentRequest::ClipboardGet { .. }
+        | AgentRequest::ClipboardSet { .. } => {
+            AgentResponse::err("this request is answered by handle_request")
         }
         AgentRequest::Key {
             keys,

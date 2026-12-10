@@ -63,6 +63,9 @@ pub fn is_recordable(req: &AgentRequest) -> bool {
             | AgentRequest::Runs { .. }
             | AgentRequest::RunOutput { .. }
             | AgentRequest::UiTree { .. }
+            | AgentRequest::ClipboardGet { .. }
+            // The image travels as an attachment, which is not recorded.
+            | AgentRequest::ClipboardSet { image: true, .. }
             | AgentRequest::Receipt { .. }
             | AgentRequest::Subscribe(_)
             | AgentRequest::Unsubscribe { .. }
