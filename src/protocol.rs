@@ -60,6 +60,10 @@ pub struct Instance {
     /// instance gets its own of, without `Local\\`; `*` matches any text.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub objects: Vec<String>,
+    /// Folders it has its own version of; it shares the others. Full paths,
+    /// or starting with a variable such as `{app_dir}` (see `instances.rs`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub folders: Vec<String>,
 }
 
 impl Instance {
@@ -840,6 +844,9 @@ pub struct LaunchResult {
     /// handed it off outside the run's job).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target_ownership: Option<crate::runs::Ownership>,
+    /// Where the instance keeps its version of the separated folders.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instance_files: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
 }
@@ -942,6 +949,7 @@ mod tests {
                 instance: Some(Instance {
                     name: "b".into(),
                     objects: vec!["Game Boot".into()],
+                    folders: vec!["{app_dir}".into()],
                 }),
                 capture_output: true,
                 label: Some("np".into()),

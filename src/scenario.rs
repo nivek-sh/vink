@@ -412,6 +412,7 @@ impl Runner<'_> {
                         restart: *restart,
                         no_hide_rdp: false,
                         instance: None,
+                        fresh: false,
                     },
                 )?;
             }

@@ -811,10 +811,32 @@ fn act(req: AgentRequest, config: &AgentConfig, conn_id: u64) -> AgentResponse {
                 None
             };
             let exe = guard.as_ref().map_or(exe.as_str(), |g| g.path.as_str());
+            let files = match &instance {
+                Some(i) => crate::instances::Files::of(std::path::Path::new(exe), i),
+                None => Ok(None),
+            };
+            let files = files.and_then(|files| {
+                if config.restrict_launch
+                    && let Some(files) = &files
+                {
+                    files.check_standard_user_can_write()?;
+                }
+                Ok(files)
+            });
+            let files = match files {
+                Ok(f) => f,
+                Err(e) => return AgentResponse::err(format!("{e:#}")),
+            };
             // Marked before the app starts, so its first lines count.
             let marks: Vec<_> = log_files
                 .iter()
-                .map(|f| crate::profile::LogMark::now(f))
+                .map(|f| {
+                    let own = files
+                        .as_ref()
+                        .and_then(|i| i.stored(std::path::Path::new(f)));
+                    let own = own.map(|p| p.display().to_string());
+                    crate::profile::LogMark::now(own.as_ref().unwrap_or(f))
+                })
                 .collect();
             match launch_app(LaunchSpec {
                 exe,

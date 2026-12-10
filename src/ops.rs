@@ -205,6 +205,8 @@ pub struct RunOptions {
     pub no_hide_rdp: bool,
     /// Start another copy of the app under this name.
     pub instance: Option<String>,
+    /// Delete the instance's own files first, after stopping it.
+    pub fresh: bool,
 }
 
 /// Launch a profile's app: optionally bring the session up, stop running
@@ -233,13 +235,17 @@ pub fn run_profile(default_port: u16, spec: &str, opts: &RunOptions) -> Result<s
     };
     check_elevation(port, &prof)?;
 
-    let instance = opts
-        .instance
-        .as_ref()
-        .map(|name| crate::protocol::Instance {
-            name: name.clone(),
-            objects: prof.instances.objects.clone(),
-        });
+    let instance = opts.instance.as_deref().map(|name| prof.instance(name));
+    let deploy_instance = match &opts.instance {
+        Some(name) => Some(prof.deploy_instance(name)?),
+        None => None,
+    };
+    let own_files = deploy_instance.as_ref().and_then(|i| i.files.as_ref());
+    if opts.fresh && own_files.is_none() {
+        bail!(
+            "--fresh deletes an instance's own files: pass --instance, and list its folders in [instances] folders of the profile."
+        );
+    }
     let label = match &instance {
         Some(i) => {
             i.check()?;
@@ -247,7 +253,7 @@ pub fn run_profile(default_port: u16, spec: &str, opts: &RunOptions) -> Result<s
         }
         None => prof.app.name.clone(),
     };
-    let stopped = if opts.restart {
+    let stopped = if opts.restart || opts.fresh {
         let s = stop_profile_runs(port, &prof, Some(&label), Duration::ZERO);
         std::thread::sleep(Duration::from_millis(500));
         Some(s)
@@ -255,8 +261,19 @@ pub fn run_profile(default_port: u16, spec: &str, opts: &RunOptions) -> Result<s
         None
     };
 
+    if opts.fresh
+        && let Some(files) = own_files
+    {
+        files.forget()?;
+    }
+
     let deploy_report = if opts.deploy || opts.force_deploy {
-        Some(crate::profile::run_deploy(&prof, opts.force_deploy, false)?)
+        Some(crate::profile::run_deploy(
+            &prof,
+            opts.force_deploy,
+            false,
+            deploy_instance.as_ref(),
+        )?)
     } else {
         None
     };
@@ -335,18 +352,22 @@ pub fn stop_profile(default_port: u16, spec: &str, grace: Duration) -> Result<se
     Ok(out)
 }
 
-/// Labels of the runs `name` launched: its own, and `<name>@<instance>` for
-/// each instance.
+/// Whether `label` is of a run of profile `name`: its own, or
+/// `<name>@<instance>`.
+fn is_label_of(name: &str, label: &str) -> bool {
+    label
+        .strip_prefix(name)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with('@'))
+}
+
+/// Labels of the runs `name` launched, instances included.
 fn profile_labels(runs: &serde_json::Value, name: &str) -> Vec<String> {
     let mut labels: Vec<String> = runs
         .as_array()
         .into_iter()
         .flatten()
         .filter_map(|r| r["label"].as_str())
-        .filter(|l| {
-            l.strip_prefix(name)
-                .is_some_and(|r| r.is_empty() || r.starts_with('@'))
-        })
+        .filter(|l| is_label_of(name, l))
         .map(str::to_string)
         .collect();
     labels.sort();
@@ -517,6 +538,7 @@ pub fn verify_change(
             restart: true,
             no_hide_rdp: false,
             instance: None,
+            fresh: false,
         },
     )?;
     let run_ms = started.elapsed().as_millis() as u64;
@@ -776,11 +798,12 @@ pub fn logs(
     }))
 }
 
-/// The newest run labelled `label` that knows where its log files started.
-fn newest_run_with_logs(port: u16, label: &str) -> Option<String> {
+/// The newest run of profile `name`, instances included, that knows where its
+/// log files started.
+fn newest_run_with_logs(port: u16, name: &str) -> Option<String> {
     let req = AgentRequest::Runs {
         run_id: None,
-        label: Some(label.to_string()),
+        label: None,
     };
     let Ok(AgentResponse::Ok { data }) = send_request(port, &req) else {
         return None;
@@ -789,6 +812,7 @@ fn newest_run_with_logs(port: u16, label: &str) -> Option<String> {
         .as_array()?
         .iter()
         .rev()
+        .filter(|r| r["label"].as_str().is_some_and(|l| is_label_of(name, l)))
         .find(|r| r["log_files"].as_array().is_some_and(|a| !a.is_empty()))
         .and_then(|r| r["run_id"].as_str())
         .map(str::to_string)

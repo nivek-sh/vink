@@ -22,6 +22,10 @@ clipboard = false
 client_area = true
 max_width = 1280
 
+[instances]
+objects = ["Football Life 2027 Boot"]
+folders = ["{app_dir}", "{documents}/SPGAME"]
+
 [logs]
 files = [
   "C:\\Games\\SP Football Life 2027\\SiderAddons\\sider.log",
@@ -30,8 +34,8 @@ files = [
 # Uncomment to build and install your mod with `vink run --profile fl27 --deploy --restart`.
 # A step either runs a command on your desktop session or copies files:
 # [[deploy]]
-# run = '& "C:\path\to\your-mod\install.ps1"'
+# run = '& "C:\path\to\your-mod\install.ps1" -GameDir "{app_dir}"'
 #
 # [[deploy]]
 # from = "C:\\path\\to\\your-mod\\build\\my_mod.dll"
-# to = "C:\\Games\\SP Football Life 2027\\SiderAddons\\modules\\my_mod.dll"
+# to = "{app_dir}\\SiderAddons\\modules\\my_mod.dll"

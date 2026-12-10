@@ -158,7 +158,7 @@ export class Vink {
   up(args: { profile?: string; width?: number; height?: number; repair?: boolean } = {}) {
     return this.call("vink_up", args);
   }
-  run(profile: string, args: { restart?: boolean; deploy?: boolean } = {}) {
+  run(profile: string, args: { restart?: boolean; deploy?: boolean; instance?: string; fresh?: boolean } = {}) {
     return this.call("vink_run", { profile, ...args });
   }
   stop(profile: string) {

@@ -14,6 +14,8 @@ mod crash;
 mod dbwin;
 mod dispatch;
 mod doctor;
+#[path = "../crates/vink-shim/src/early.rs"]
+mod early;
 mod elevate;
 mod events;
 mod frames;
@@ -23,6 +25,7 @@ mod host;
 mod imagediff;
 mod init;
 mod input;
+mod instances;
 mod keys;
 mod mcp;
 mod metrics;

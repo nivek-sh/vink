@@ -116,9 +116,27 @@ Probado con copias portables de MO2 apuntando al overlay de Skyrim y un mod de p
 7. **Comprobar que corre la instancia pedida.** Una app puede pasar la orden a otra instancia y salir con código 0 (MO2). `vink run` debe avisar si el proceso lanzado sale y la ventana es de otro run.
 8. **`vink instances discover`** reutiliza el método de este spike (objetos, archivos, registro) y propone el bloque `[instances]`.
 
+## Después del spike: dos FL27 a la vez (10-dic-2026)
+
+Con el agente elevado y `--instance b --instance-object "Football Life 2027 Boot"`, dos copias de FL27 llegan a su menú principal a la vez: 66 fps cada una y 2,3 GB de VRAM en total. Sin `--instance`, la segunda muestra *"already running"*. Detrás del mutex no hay otro bloqueo. Esta prueba usó una segunda carpeta completa del juego (`fl27-b`).
+
+- **Sider aguanta dos copias.** Inyecta con un gancho global de Windows, así que cada juego recibe las dos `sider.dll`. Gana la suya, y la otra se retira (*"another sider.dll already loaded"*). Comprobado con un módulo Lua marcador en una sola copia.
+- **Las partidas se comparten**: `Documentos\SPGAME`.
+- **Un árbol de enlaces duros no sirve sin más**: los logs, los cachés y `handball.cfg` de la segunda copia eran los mismos archivos que los del original. Hubo que separarlos antes de la prueba.
+- **El mod se carga antes que el shim.** `FL_2027.exe` importa `dinput8.dll`, que carga `fl27_hook.dll` al arrancar, y `sider.exe` importa `sider.dll`.
+
+**Cambio de diseño:** en lugar del overlay híbrido en disco (decisión 1), el shim separa las carpetas al vuelo y se carga antes que las DLL de la app. No prepara nada antes de lanzar, no puede escribir en el original, y el ejecutable conserva su ruta: no pide otra vez permiso del Firewall ni del agente elevado.
+
+**Resultado con el shim** (`folders = ["{app_dir}", "{documents}/SPGAME"]`, una sola instalación de 396.876 archivos):
+
+- Dos copias en el menú principal a la vez, a 66 fps cada una y 2,2 GB de VRAM en total. La instancia arranca en 14 s, deploy incluido, y sus archivos ocupan unos 4 MB.
+- Con `b` abierta, sola o junto a `a`, la instalación y las partidas originales no cambian.
+- Cada copia carga su build (módulo Lua marcador distinto y `sider.ini` propio) y tiene su Sider.
+- Al cambiar un ajuste en `b`, `SYSTEM00000000` se guarda en la instancia. El original no cambia.
+- **Hueco encontrado:** una copia sin `--instance` abierta después de `b` encontraba la ventana de su Sider y no abría el suyo. Ahora las ventanas de las instancias también se ocultan a las copias sin nombre (prueba automática; falta repetirlo en FL27).
+
 ## Pendiente (no bloquea la decisión)
 
 - Probar lo que falta del puente a Steam (overlay, Steam Input, reinicio de Steam).
-- Arreglar el job de los runs (`CREATE_BREAKAWAY_FROM_JOB`) sin perder el seguimiento. Es un fallo actual de vink, independiente de la fase 2c.
 - FPS de dos instancias en partida (no solo en menús).
-- Medir de verdad el overlay híbrido de FL27 (el 0,3 s es una estimación).
+- Carpetas separadas en otros juegos, y en FL27 durante un partido.

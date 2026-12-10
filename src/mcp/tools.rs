@@ -128,6 +128,7 @@ struct RunArgs {
     restart: Option<bool>,
     no_hide_rdp: Option<bool>,
     instance: Option<String>,
+    fresh: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -135,6 +136,7 @@ struct DeployArgs {
     profile: String,
     force: Option<bool>,
     dry_run: Option<bool>,
+    instance: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -168,6 +170,8 @@ struct LaunchArgs {
     instance: Option<String>,
     #[serde(default)]
     instance_objects: Vec<String>,
+    #[serde(default)]
+    instance_folders: Vec<String>,
     capture_output: Option<bool>,
     label: Option<String>,
     #[serde(default)]
@@ -618,6 +622,7 @@ fn run(args: Value, ctx: &Ctx) -> Result<Value> {
             restart: a.restart.unwrap_or(false),
             no_hide_rdp: a.no_hide_rdp.unwrap_or(false),
             instance: a.instance,
+            fresh: a.fresh.unwrap_or(false),
         },
     )?;
     Ok(text_result(res))
@@ -647,7 +652,13 @@ fn stop(args: Value, ctx: &Ctx) -> Result<Value> {
 fn deploy(args: Value, _ctx: &Ctx) -> Result<Value> {
     let a: DeployArgs = parse(args)?;
     let (_, prof) = load_profile(&a.profile)?;
-    let report = run_deploy(&prof, a.force.unwrap_or(false), a.dry_run.unwrap_or(false))?;
+    let instance = a.instance.map(|i| prof.deploy_instance(&i)).transpose()?;
+    let report = run_deploy(
+        &prof,
+        a.force.unwrap_or(false),
+        a.dry_run.unwrap_or(false),
+        instance.as_ref(),
+    )?;
     Ok(text_result(serde_json::to_value(report)?))
 }
 
@@ -683,6 +694,7 @@ fn launch(args: Value, ctx: &Ctx) -> Result<Value> {
             instance: a.instance.map(|name| crate::protocol::Instance {
                 name,
                 objects: a.instance_objects,
+                folders: a.instance_folders,
             }),
             capture_output: a.capture_output.unwrap_or(false),
             label: a.label,
@@ -1421,7 +1433,8 @@ pub static TOOLS: &[Tool] = &[
             "force_deploy": { "type": "boolean", "description": "Like deploy, but copy files even if unchanged" },
             "restart": { "type": "boolean", "description": "Stop existing profile processes before launching" },
             "no_hide_rdp": { "type": "boolean", "description": "Do not inject vink_shim.dll even if the profile sets hide_rdp = true" },
-            "instance": { "type": "string", "description": "Start another copy of the app as this instance (e.g. 'b'), next to the ones already running. restart then stops only this instance. Act on it with its run_id." }
+            "instance": { "type": "string", "description": "Start another copy of the app as this instance (e.g. 'b'), next to the ones already running. restart then stops only this instance, and deploy only changes its own folders ([instances] folders in the profile). Act on it with its run_id." },
+            "fresh": { "type": "boolean", "description": "With instance: stop it and delete its own version of those folders, so it starts from the originals (default false)" }
         }
     ),
     tool!(
@@ -1445,7 +1458,8 @@ pub static TOOLS: &[Tool] = &[
         {
             "profile": { "type": "string", "description": "Profile name or path to .toml" },
             "force": { "type": "boolean", "description": "Overwrite unchanged files" },
-            "dry_run": { "type": "boolean", "description": "Preview what would be copied or run without changing anything" }
+            "dry_run": { "type": "boolean", "description": "Preview what would be copied or run without changing anything" },
+            "instance": { "type": "string", "description": "Deploy to this instance's own folders ([instances] folders in the profile); the original files stay as they are" }
         }
     ),
     tool!(
@@ -1480,6 +1494,7 @@ pub static TOOLS: &[Tool] = &[
             "steam": { "type": "boolean", "description": "For a Steam game: let it use the Steam client open on the user's desktop, which stays there (default false). Use the game's own executable. Fails when Steam is not running." },
             "instance": { "type": "string", "description": "Start another copy of an app that allows only one, as this instance (e.g. 'b'). Injects vink_shim.dll; avoid with anti-cheat games." },
             "instance_objects": { "type": "array", "items": { "type": "string" }, "description": "With instance: mutexes or other named objects the app uses to find its other copies; * matches any text" },
+            "instance_folders": { "type": "array", "items": { "type": "string" }, "description": "With instance: folders it gets its own version of, e.g. '{app_dir}' or '{documents}/My Game'. It reads the originals, and what it changes or deletes is kept apart, in the returned instance_files. Also {appdata}, {localappdata}, {locallow}, {saved_games}, {user}, or full paths" },
             "capture_output": { "type": "boolean", "description": "Keep stdout and stderr (read them with vink_logs run_id). The process gets no console window" },
             "label": { "type": "string", "description": "Label for the run, to find it later with vink_process_status label" },
             "log_files": { "type": "array", "items": { "type": "string" }, "description": "Log files the app writes: vink_logs run_id then returns only the lines this launch added" },

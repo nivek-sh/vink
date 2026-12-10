@@ -29,6 +29,9 @@ pub const FLAG_HIDE_RDP: usize = 1 << 0;
 pub const FLAG_XINPUT: usize = 1 << 1;
 pub const FLAG_INSTANCE: usize = 1 << 2;
 
+/// Finds the instance's own version of a DLL the app imports, by its name.
+pub type OwnVersion<'a> = &'a dyn Fn(&str) -> Option<String>;
+
 /// Read the RVA of an exported symbol from a 64-bit PE DLL on disk without
 /// loading it into the current process.
 pub(crate) fn pe64_export_rva(bytes: &[u8], symbol: &str) -> Result<usize> {
@@ -143,7 +146,16 @@ unsafe fn find_remote_module_base(h_process: HANDLE, file_name: &str) -> Result<
 
 /// Inject `dll_path` into `h_process` and call its exported `VinkShimInit(flags)`
 /// on a separate remote thread outside the loader lock.
-pub unsafe fn inject_into_process(h_process: HANDLE, dll_path: &Path, flags: usize) -> Result<()> {
+///
+/// With `own_version`, for an instance with its own folders, the process loads
+/// the shim before the DLLs it imports. Returns a note when that was not
+/// possible: those DLLs then use the original folders while they start.
+pub unsafe fn inject_into_process(
+    h_process: HANDLE,
+    dll_path: &Path,
+    flags: usize,
+    own_version: Option<OwnVersion>,
+) -> Result<Option<String>> {
     let dll_bytes = std::fs::read(dll_path)
         .with_context(|| format!("Failed reading shim DLL {}", dll_path.display()))?;
     let init_rva = pe64_export_rva(&dll_bytes, "VinkShimInit").with_context(|| {
@@ -156,6 +168,11 @@ pub unsafe fn inject_into_process(h_process: HANDLE, dll_path: &Path, flags: usi
         .file_name()
         .map(|s| s.to_string_lossy().into_owned())
         .context("Shim DLL path has no file name")?;
+
+    let first = own_version.map(|own| unsafe {
+        let dll = dll_path.to_string_lossy();
+        crate::early::load_first(h_process.0, &dll, "VinkShimInit", own)
+    });
 
     // 1) Load the DLL via LoadLibraryW (DllMain does minimal loader-safe work).
     let dll_wide: Vec<u16> = dll_path
@@ -239,6 +256,18 @@ pub unsafe fn inject_into_process(h_process: HANDLE, dll_path: &Path, flags: usi
         }
     }
 
+    // The process has loaded its imports by now.
+    let note = match first {
+        Some(Ok(changed)) => {
+            changed.restore();
+            None
+        }
+        Some(Err(e)) => Some(format!(
+            "The DLLs the app imports start in the original folders, not in the instance's: {e}"
+        )),
+        None => None,
+    };
+
     // 2) Locate the 64-bit module base and run VinkShimInit(flags) outside DllMain.
     let remote_base = unsafe { find_remote_module_base(h_process, &file_name) }?;
     let remote_init: unsafe extern "system" fn(*mut c_void) -> u32 =
@@ -265,7 +294,7 @@ pub unsafe fn inject_into_process(h_process: HANDLE, dll_path: &Path, flags: usi
             bail!("VinkShimInit returned 0 in target process");
         }
     }
-    Ok(())
+    Ok(note)
 }
 
 #[cfg(test)]

@@ -1,5 +1,7 @@
 #![allow(non_snake_case, non_camel_case_types, clippy::upper_case_acronyms)]
 
+mod early;
+mod files;
 mod hook;
 mod instance;
 mod xinput;
@@ -39,7 +41,8 @@ const WTS_CLIENT_PROTOCOL_TYPE: u32 = 16;
 /// Zero defaults to `SHIM_FLAG_HIDE_RDP` for direct callers.
 pub const SHIM_FLAG_HIDE_RDP: usize = 1 << 0;
 pub const SHIM_FLAG_XINPUT: usize = 1 << 1;
-/// Apply the instance in `VINK_INSTANCE` (see `instance.rs`).
+/// Apply the instance in `VINK_INSTANCE`, or hide the instances from a copy
+/// without one (see `instance.rs`).
 pub const SHIM_FLAG_INSTANCE: usize = 1 << 2;
 
 #[repr(C)]
@@ -307,6 +310,19 @@ unsafe fn inject_self_into_child(h_process: HANDLE, child_pid: DWORD) {
     let full_path = String::from_utf16_lossy(&path_buf[..len as usize]);
     let file_name = full_path.rsplit('\\').next().unwrap_or(&full_path);
 
+    let first = if files::active() {
+        // What it imports comes from the instance as well.
+        let folder = instance::exe_path(child_pid)
+            .and_then(|exe| exe.rsplit_once('\\').map(|(folder, _)| folder.to_string()));
+        let own = |dll: &str| files::own_version(&format!("{}\\{dll}", folder.as_ref()?));
+        // SAFETY: the child was just created, suspended.
+        unsafe { early::load_first(h_process, &full_path, "VinkShimInit", own) }
+            .inspect_err(|e| shim_log(&format!("child pid={child_pid} loads its DLLs first: {e}")))
+            .ok()
+    } else {
+        None
+    };
+
     let bytes_len = ((len as usize) + 1) * std::mem::size_of::<u16>();
     let remote_mem = unsafe {
         VirtualAllocEx(
@@ -365,6 +381,9 @@ unsafe fn inject_self_into_child(h_process: HANDLE, child_pid: DWORD) {
 
     unsafe {
         VirtualFreeEx(h_process, remote_mem, 0, MEM_RELEASE);
+    }
+    if let Some(first) = first {
+        first.restore();
     }
 
     if !loaded {
@@ -578,8 +597,10 @@ pub unsafe extern "system" fn VinkShimInit(param: LPVOID) -> DWORD {
 
 /// Minimal DLL entry point called by the Windows loader.
 ///
-/// Does no hooking, memory protection changes, module loading, or I/O while
-/// holding the loader lock; all hook installation happens in [`VinkShimInit`].
+/// Hooks are installed in [`VinkShimInit`], outside the loader lock, except
+/// those that separate an instance's folders: the DLLs the app imports start
+/// right after this one and already use files (see `early.rs`). Those hooks
+/// only touch `ntdll.dll`, which is always loaded.
 ///
 /// # Safety
 ///
@@ -595,6 +616,7 @@ pub unsafe extern "system" fn DllMain(
         SELF_MODULE.store(hinst_dll, Ordering::Release);
         unsafe {
             DisableThreadLibraryCalls(hinst_dll);
+            files::install();
         }
     }
     1

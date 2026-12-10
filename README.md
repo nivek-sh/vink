@@ -327,9 +327,34 @@ vink launch "C:\Games\MyGame\game.exe"
 vink launch "C:\Games\MyGame\game.exe" --instance b --instance-object "MyGame Boot"
 ```
 
-An app finds its other copies by a window or by a named object, usually a mutex. vink hides the windows of other copies by itself. The objects depend on the app, so name them with `--instance-object` (repeatable, `*` matches any text), or in the profile's `[instances]` section and then use `vink run --profile mygame --instance b`. Each copy is its own run: act on it with its `run_id`. `vink run --instance b --restart` restarts only that copy, and `vink stop --profile mygame` stops them all.
+An app finds its other copies by a window or by a named object, usually a mutex. vink hides the windows of other copies by itself. A copy launched without `--instance` only gets this when `hide_rdp` is on; otherwise start it before the others, or give every copy a name. The objects depend on the app, so name them with `--instance-object` (repeatable, `*` matches any text), or in the profile's `[instances]` section and then use `vink run --profile mygame --instance b`. Each copy is its own run: act on it with its `run_id`. `vink run --instance b --restart` restarts only that copy, and `vink stop --profile mygame` stops them all.
 
-**The copies share everything else:** install folder, settings and saved games. Do not save in two copies at once. Both must also fit in your GPU's memory. This uses `vink_shim.dll`, so do not use it with online games that have anti-cheat.
+**By default the copies share their files:** install folder, settings and saved games, so do not save in two of them at once. To keep them apart, list the folders each instance gets its own version of. This runs two builds of a mod side by side, from one installation:
+
+```toml
+[instances]
+objects = ["MyGame Boot"]
+folders = ["{app_dir}", "{documents}/My Game"]
+
+[[deploy]]
+from = "C:/mods/my_mod/build-{instance}"   # build-b for --instance b
+to = "{app_dir}/mods"
+```
+
+```powershell
+vink run --profile mygame                        # the installed build
+vink run --profile mygame --instance b --deploy  # build b, next to it
+```
+
+Nothing is copied up front, whatever the size of the game. The instance reads the original files, and those it changes, creates or deletes are kept in `%LOCALAPPDATA%\vink\instances` (`instance_files` in the output). The originals never change. An instance keeps its files between runs; `--fresh` starts it from the originals again. Without a profile, use `--instance-folder` (repeatable). Folders can start with `{app_dir}`, `{documents}`, `{appdata}`, `{localappdata}`, `{locallow}`, `{saved_games}` or `{user}`.
+
+Some limits:
+
+- Instances share the registry, and the programs (`.exe`) of the original folder.
+- 32-bit programs always use the original folders.
+- A `[[deploy]]` command only changes the instance if it installs to `{app_dir}`. A path written in the script is the original one. Pass the folder to the script: `run = '& "C:/mods/my_mod/install.ps1" -GameDir "{app_dir}"'`. vink warns about commands that do not use `{app_dir}`.
+- Both copies must fit in your GPU's memory.
+- This uses `vink_shim.dll`, so do not use it with online games that have anti-cheat.
 
 ## Connect an MCP client
 

@@ -253,9 +253,12 @@ pub enum Commands {
         /// Do not inject vink_shim.dll even if the profile sets hide_rdp = true
         #[arg(long)]
         no_hide_rdp: bool,
-        /// Start another copy of the app as this instance (e.g. b), next to the ones already running. --restart then stops only this instance
+        /// Start another copy of the app as this instance (e.g. b), next to the ones already running. --restart then stops only this instance, and --deploy only changes its own folders
         #[arg(long, value_name = "NAME")]
         instance: Option<String>,
+        /// With --instance: stop it and delete its own version of the profile's [instances] folders, so it starts from the originals
+        #[arg(long, requires = "instance")]
+        fresh: bool,
     },
 
     /// Stop a run, or the runs a profile launched, without closing the session
@@ -286,6 +289,9 @@ pub enum Commands {
         /// Show what would be copied or run without changing anything
         #[arg(long)]
         dry_run: bool,
+        /// Deploy to this instance's own folders (see [instances] in the profile)
+        #[arg(long, value_name = "NAME")]
+        instance: Option<String>,
     },
 
     /// Tail log files configured in a profile's `[logs]` section, or the stdout/stderr of a run launched with --capture-output
@@ -342,6 +348,9 @@ pub enum Commands {
         /// With --instance: a mutex or other named object the app uses to find its other copies; * matches any text (repeatable)
         #[arg(long = "instance-object", value_name = "OBJECT", requires = "instance")]
         instance_objects: Vec<String>,
+        /// With --instance: a folder it gets its own version of, such as {app_dir} or "{documents}/My Game". It reads the originals, and what it changes is kept apart (repeatable)
+        #[arg(long = "instance-folder", value_name = "FOLDER", requires = "instance")]
+        instance_folders: Vec<String>,
         /// Keep the process's stdout and stderr (read them with `vink logs --run`). The process gets no console window
         #[arg(long)]
         capture_output: bool,
