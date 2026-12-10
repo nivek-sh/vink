@@ -310,6 +310,64 @@ pub enum AgentRequest {
         request_id: String,
     },
     Shutdown,
+    /// Streams events on this connection (feature `events`, see
+    /// `events.rs`). The answer comes first, `{"sub": <this request's seq>,
+    /// "seq": <newest event so far>}`; then each event arrives as a frame
+    /// `{"sub": ..., "event": {...}}` until `unsubscribe` or the connection
+    /// closes.
+    Subscribe(EventFilter),
+    /// Ends the stream of the `subscribe` request with seq `sub`.
+    Unsubscribe {
+        sub: u64,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
+#[serde(rename_all = "snake_case")]
+pub enum EventKind {
+    /// Windows shown and closed.
+    Window,
+    /// The window in front changed.
+    Foreground,
+    /// Processes of runs exited, and runs ended.
+    Process,
+    /// New lines in followed log files.
+    Log,
+    /// The screen or a window settled or changed.
+    Screen,
+}
+
+/// What a subscription streams.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct EventFilter {
+    /// Kinds to stream. Empty: window, foreground and process events, plus
+    /// log and screen events when `log_paths` or `quiet_ms` is given.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub kinds: Vec<EventKind>,
+    /// Only windows and processes of this process; for screen events, the
+    /// window to watch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub process_name: Option<String>,
+    /// Only windows whose title contains this (any case).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title_contains: Option<String>,
+    /// Only process events of this run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<String>,
+    /// Files whose new lines to stream, from their end when subscribing.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub log_paths: Vec<String>,
+    /// Only log lines containing this (any case).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub contains: Option<String>,
+    /// How long the screen (or window) must stay unchanged to be stable.
+    /// Default 1000 ms.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quiet_ms: Option<u64>,
+    /// First replay the kept window, foreground and process events newer
+    /// than this event seq.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after_seq: Option<u64>,
 }
 
 fn default_ui_depth() -> u32 {
@@ -751,6 +809,14 @@ mod tests {
                 request_id: "c1-2".into(),
             },
             AgentRequest::Shutdown,
+            AgentRequest::Subscribe(EventFilter {
+                kinds: vec![EventKind::Window, EventKind::Log],
+                process_name: Some("a.exe".into()),
+                log_paths: vec![r"C:\Temp\a.log".into()],
+                after_seq: Some(3),
+                ..Default::default()
+            }),
+            AgentRequest::Unsubscribe { sub: 9 },
         ]
     }
 
@@ -813,7 +879,7 @@ mod tests {
     #[test]
     fn every_request_round_trips_through_the_envelope() {
         let reqs = all_requests();
-        assert_eq!(reqs.len(), 23, "add new request kinds to all_requests()");
+        assert_eq!(reqs.len(), 25, "add new request kinds to all_requests()");
         for req in reqs {
             let sent = wire(&req);
             assert_eq!(sent["seq"], 7);
@@ -855,7 +921,9 @@ mod tests {
                 "ui_tree",
                 "ui_act",
                 "receipt",
-                "shutdown"
+                "shutdown",
+                "subscribe",
+                "unsubscribe"
             ]
         );
     }

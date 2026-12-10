@@ -73,6 +73,8 @@ pub fn lane_of(req: &AgentRequest) -> Lane {
         | R::Runs { .. }
         | R::RunOutput { .. }
         | R::UiTree { .. }
+        | R::Subscribe(_)
+        | R::Unsubscribe { .. }
         | R::Shutdown => Lane::Free,
     }
 }

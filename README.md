@@ -174,6 +174,29 @@ Launchers that hand off to another process, such as a game launcher that starts 
 
 `--capture-output` gives the process no console window, and its stdin reads as empty. The agent keeps the last 256 KB of each stream. The agent remembers the last 64 runs until it restarts. MCP clients pass `run_id` to `vink_stop`, `vink_kill`, `vink_logs` and `vink_process_status` (with no arguments, it lists the runs).
 
+### Events
+
+`vink events` streams what happens in the Child Session as JSON lines, so a script can wait for something instead of polling:
+
+```powershell
+vink events --process notepad.exe                          # windows shown, closed, brought to the front; run processes exiting
+vink events --run r1234-1 --type run_ended --count 1       # wait until a run ends
+vink events --log C:\Game\game.log --contains ready --count 1 --timeout-ms 60000
+vink events --process game.exe --quiet-ms 1500 --type screen_stable --count 1   # wait until the window stops changing
+```
+
+| Type | When |
+|---|---|
+| `window_shown`, `window_closed` | A top-level window with a title appears or goes away |
+| `foreground` | Another window comes to the front |
+| `process_exited`, `run_ended` | A process of a run exits (with its exit code), or the last one does |
+| `log_line` | A new line in a file given with `--log`, from the file's end when you start |
+| `screen_stable`, `screen_changed` | The screen, or the `--process`/`--title` window, stayed unchanged for `--quiet-ms`, or changed after that |
+
+Every event has a `seq`. The agent keeps the last 1024 window, foreground and process events, and `--after <seq>` replays the ones after it first, so a script that starts listening after it launched an app still sees the window appear. MCP clients call `vink_wait_event` with the same filters. It returns the first matching event and an `after_seq` to pass to the next call.
+
+Watching the screen captures a small thumbnail five times a second while the subscription lasts. It does not register frames, so frame ids from `vink_screenshot` stay valid.
+
 ## Connect an MCP client
 
 Register `vink mcp` as a local server over `stdio`. Adjust the configuration for your client.

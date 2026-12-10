@@ -40,6 +40,8 @@ pub struct Connection {
     write: Mutex<()>,
     next_seq: AtomicU64,
     pending: Mutex<HashMap<u64, mpsc::Sender<Incoming>>>,
+    /// Event streams by their subscribe request's seq.
+    streams: Mutex<HashMap<u64, mpsc::Sender<Value>>>,
     open: AtomicBool,
     /// Features both this vink and the agent support.
     pub features: Vec<String>,
@@ -77,6 +79,7 @@ impl Connection {
             write: Mutex::new(()),
             next_seq: AtomicU64::new(1),
             pending: Mutex::new(HashMap::new()),
+            streams: Mutex::new(HashMap::new()),
             open: AtomicBool::new(true),
             features: hello.shared_features(),
             agent_version: hello.vink_version,
@@ -123,6 +126,17 @@ impl Connection {
         while self.open.load(Ordering::SeqCst)
             && let Ok(Some(frame)) = wire::read_frame(&self.pipe, None)
         {
+            if let Some(sub) = frame.json.get("sub").and_then(Value::as_u64)
+                && frame.json.get("event").is_some()
+            {
+                let mut streams = lock(&self.streams);
+                if let Some(tx) = streams.get(&sub)
+                    && tx.send(frame.json["event"].clone()).is_err()
+                {
+                    streams.remove(&sub);
+                }
+                continue;
+            }
             let Some(seq) = frame.json.get("seq").and_then(Value::as_u64) else {
                 continue;
             };
@@ -135,12 +149,22 @@ impl Connection {
             }
         }
         self.open.store(false, Ordering::SeqCst);
-        // Dropping the senders wakes every waiting request.
+        // Dropping the senders wakes every waiting request and stream.
         lock(&self.pending).clear();
+        lock(&self.streams).clear();
     }
 
-    fn call(&self, mut envelope: Value, timeout: Duration) -> Result<Incoming, CallError> {
+    fn call(&self, envelope: Value, timeout: Duration) -> Result<Incoming, CallError> {
         let seq = self.next_seq.fetch_add(1, Ordering::Relaxed);
+        self.call_as(seq, envelope, timeout)
+    }
+
+    fn call_as(
+        &self,
+        seq: u64,
+        mut envelope: Value,
+        timeout: Duration,
+    ) -> Result<Incoming, CallError> {
         envelope["seq"] = seq.into();
         let (tx, rx) = mpsc::channel();
         lock(&self.pending).insert(seq, tx);
@@ -165,6 +189,83 @@ impl Connection {
             Err(RecvTimeoutError::Disconnected) => Err(CallError::NoAnswer(anyhow!(
                 "vink-agent closed the connection before answering"
             ))),
+        }
+    }
+}
+
+/// Events a `subscribe` streams, until dropped.
+pub struct EventStream {
+    conn: Arc<Connection>,
+    sub: u64,
+    events: mpsc::Receiver<Value>,
+    /// The newest event's seq when the stream started.
+    pub seq: u64,
+}
+
+impl EventStream {
+    /// The next event, or `None` when none came within `timeout`.
+    pub fn next(&self, timeout: Duration) -> Result<Option<Value>> {
+        match self.events.recv_timeout(timeout) {
+            Ok(event) => Ok(Some(event)),
+            Err(RecvTimeoutError::Timeout) => Ok(None),
+            Err(RecvTimeoutError::Disconnected) => {
+                bail!("vink-agent closed the connection; the event stream ended")
+            }
+        }
+    }
+}
+
+impl Drop for EventStream {
+    fn drop(&mut self) {
+        lock(&self.conn.streams).remove(&self.sub);
+        if self.conn.open.load(Ordering::SeqCst)
+            && let Ok(envelope) = serde_json::to_value(RequestEnvelopeRef {
+                seq: 0,
+                id: None,
+                deadline_ms: None,
+                req: &AgentRequest::Unsubscribe { sub: self.sub },
+            })
+        {
+            let _ = self.conn.call(envelope, Duration::from_secs(2));
+        }
+    }
+}
+
+/// Starts streaming the events `filter` asks for from agent `port`.
+pub fn subscribe(port: u16, filter: crate::protocol::EventFilter) -> Result<EventStream> {
+    require(port, "events")?;
+    let (conn, _) = connection(port, Duration::from_secs(3))?;
+    // The stream is keyed by the request's seq, and registered before the
+    // request goes out, so no event can arrive before it.
+    let sub = conn.next_seq.fetch_add(1, Ordering::Relaxed);
+    let (tx, events) = mpsc::channel();
+    lock(&conn.streams).insert(sub, tx);
+    let envelope = serde_json::to_value(RequestEnvelopeRef {
+        seq: sub,
+        id: None,
+        deadline_ms: None,
+        req: &AgentRequest::Subscribe(filter),
+    })?;
+    let answer = conn
+        .call_as(sub, envelope, Duration::from_secs(10))
+        .map_err(|e| match e {
+            CallError::NotSent(e) | CallError::NoAnswer(e) => e,
+        });
+    let resp = answer.and_then(|i| Ok(serde_json::from_value::<AgentResponse>(i.json)?));
+    match resp {
+        Ok(AgentResponse::Ok { data }) => Ok(EventStream {
+            seq: data["seq"].as_u64().unwrap_or(0),
+            conn,
+            sub,
+            events,
+        }),
+        Ok(AgentResponse::Error { message, .. }) => {
+            lock(&conn.streams).remove(&sub);
+            bail!("Agent error: {message}")
+        }
+        Err(e) => {
+            lock(&conn.streams).remove(&sub);
+            Err(e.context("Could not subscribe to vink-agent events"))
         }
     }
 }

@@ -118,6 +118,41 @@ pub fn process_name_for_pid(pid: u32) -> String {
     }
 }
 
+/// What a window is: its process, title and place. `None` when it is gone.
+pub fn window_info(hwnd: isize) -> Option<WindowInfo> {
+    let h = HWND(hwnd as *mut _);
+    unsafe {
+        let mut rect = RECT::default();
+        GetWindowRect(h, &mut rect).ok()?;
+        let text_len = GetWindowTextLengthW(h);
+        let title = if text_len > 0 {
+            let mut buf = vec![0u16; (text_len + 1) as usize];
+            let copied = GetWindowTextW(h, &mut buf);
+            String::from_utf16_lossy(&buf[..copied as usize])
+        } else {
+            String::new()
+        };
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(h, Some(&mut pid));
+        let client_rect = window_client_screen_rect(hwnd).unwrap_or(rect);
+        Some(WindowInfo {
+            hwnd,
+            pid,
+            process_name: process_name_for_pid(pid),
+            title,
+            visible: IsWindowVisible(h).as_bool(),
+            left: rect.left,
+            top: rect.top,
+            width: rect.right - rect.left,
+            height: rect.bottom - rect.top,
+            client_left: client_rect.left,
+            client_top: client_rect.top,
+            client_width: (client_rect.right - client_rect.left).max(0),
+            client_height: (client_rect.bottom - client_rect.top).max(0),
+        })
+    }
+}
+
 pub fn list_windows(only_visible: bool) -> Vec<WindowInfo> {
     struct Ctx {
         only_visible: bool,
@@ -125,59 +160,14 @@ pub fn list_windows(only_visible: bool) -> Vec<WindowInfo> {
     }
 
     unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
-        unsafe {
-            let ctx = &mut *(lparam.0 as *mut Ctx);
-            let visible = IsWindowVisible(hwnd).as_bool();
-            if ctx.only_visible && !visible {
-                return BOOL(1);
-            }
-
-            let mut rect = RECT::default();
-            if GetWindowRect(hwnd, &mut rect).is_err() {
-                return BOOL(1);
-            }
-            let width = rect.right - rect.left;
-            let height = rect.bottom - rect.top;
-            if ctx.only_visible && (width <= 0 || height <= 0) {
-                return BOOL(1);
-            }
-
-            let text_len = GetWindowTextLengthW(hwnd);
-            let title = if text_len > 0 {
-                let mut buf = vec![0u16; (text_len + 1) as usize];
-                let copied = GetWindowTextW(hwnd, &mut buf);
-                String::from_utf16_lossy(&buf[..copied as usize])
-            } else {
-                String::new()
-            };
-
-            if ctx.only_visible && title.trim().is_empty() {
-                return BOOL(1);
-            }
-
-            let mut pid = 0u32;
-            GetWindowThreadProcessId(hwnd, Some(&mut pid));
-            let process_name = process_name_for_pid(pid);
-
-            let client_rect = window_client_screen_rect(hwnd.0 as isize).unwrap_or(rect);
-
-            ctx.windows.push(WindowInfo {
-                hwnd: hwnd.0 as isize,
-                pid,
-                process_name,
-                title,
-                visible,
-                left: rect.left,
-                top: rect.top,
-                width,
-                height,
-                client_left: client_rect.left,
-                client_top: client_rect.top,
-                client_width: (client_rect.right - client_rect.left).max(0),
-                client_height: (client_rect.bottom - client_rect.top).max(0),
-            });
-            BOOL(1)
+        let ctx = unsafe { &mut *(lparam.0 as *mut Ctx) };
+        if let Some(win) = window_info(hwnd.0 as isize)
+            && (!ctx.only_visible
+                || (win.visible && win.width > 0 && win.height > 0 && !win.title.trim().is_empty()))
+        {
+            ctx.windows.push(win);
         }
+        BOOL(1)
     }
 
     let mut ctx = Ctx {

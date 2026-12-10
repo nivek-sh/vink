@@ -1,4 +1,4 @@
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -256,6 +256,7 @@ pub fn run_agent_server(config: AgentConfig) -> Result<()> {
         PipeAccess::CurrentUser
     };
     let mut listener = PipeListener::bind(&name, access)?;
+    crate::events::start();
 
     let status = build_agent_status();
     eprintln!(
@@ -308,9 +309,63 @@ struct Connection {
     pipe: Pipe,
     write: Mutex<()>,
     in_flight: AtomicUsize,
+    /// Running subscriptions by their request's seq, to stop them.
+    subs: Mutex<std::collections::HashMap<u64, Arc<AtomicBool>>>,
+    /// The client hung up.
+    closed: AtomicBool,
 }
 
 impl Connection {
+    fn send_event(&self, sub: u64, event: &serde_json::Value) -> Result<()> {
+        let json = serde_json::json!({ "sub": sub, "event": event });
+        let _turn = self.write.lock().unwrap_or_else(|e| e.into_inner());
+        wire::write_frame(&self.pipe, &json, &[], Some(Duration::from_secs(30)))
+    }
+
+    fn subs(&self) -> std::sync::MutexGuard<'_, std::collections::HashMap<u64, Arc<AtomicBool>>> {
+        self.subs.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Answers a `subscribe`, then forwards its events until it is
+    /// unsubscribed, the client hangs up, or a write fails.
+    fn stream_events(&self, seq: Option<u64>, filter: crate::protocol::EventFilter) {
+        let Some(sub) = seq else {
+            let _ = self.reply(
+                None,
+                &AgentResponse::err("subscribe needs a seq"),
+                None,
+                &[],
+            );
+            return;
+        };
+        let stop = Arc::new(AtomicBool::new(false));
+        self.subs().insert(sub, Arc::clone(&stop));
+        let subscription = crate::events::subscribe(filter);
+        let answer = AgentResponse::ok(serde_json::json!({ "sub": sub, "seq": subscription.seq }));
+        let mut open = self.reply(seq, &answer, None, &[]).is_ok();
+        while open && !stop.load(Ordering::SeqCst) && !self.closed.load(Ordering::SeqCst) {
+            match subscription.events.recv_timeout(Duration::from_millis(500)) {
+                Ok(event) => open = self.send_event(sub, &event).is_ok(),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => open = false,
+            }
+        }
+        self.subs().remove(&sub);
+    }
+
+    fn unsubscribe(&self, sub: u64) -> AgentResponse {
+        match self.subs().remove(&sub) {
+            Some(stop) => {
+                stop.store(true, Ordering::SeqCst);
+                AgentResponse::ok(serde_json::json!({ "unsubscribed": sub }))
+            }
+            None => AgentResponse::err_code(
+                "unknown_sub",
+                format!("This connection has no subscription {sub}."),
+            ),
+        }
+    }
+
     fn reply(
         &self,
         seq: Option<u64>,
@@ -383,7 +438,15 @@ fn handle_connection(pipe: Pipe, state: Arc<AgentState>) -> Result<()> {
         pipe,
         write: Mutex::new(()),
         in_flight: AtomicUsize::new(0),
+        subs: Mutex::new(Default::default()),
+        closed: AtomicBool::new(false),
     });
+    let served = serve_requests(&conn, &state);
+    conn.closed.store(true, Ordering::SeqCst);
+    served
+}
+
+fn serve_requests(conn: &Arc<Connection>, state: &Arc<AgentState>) -> Result<()> {
     while let Some(frame) = wire::read_frame(&conn.pipe, None)? {
         let seq = frame.json.get("seq").and_then(serde_json::Value::as_u64);
         let env = match serde_json::from_value::<RequestEnvelope>(frame.json) {
@@ -411,9 +474,22 @@ fn handle_connection(pipe: Pipe, state: Arc<AgentState>) -> Result<()> {
             )?;
             continue;
         }
-        let (conn, state) = (Arc::clone(&conn), Arc::clone(&state));
+        let (conn, state) = (Arc::clone(conn), Arc::clone(state));
         std::thread::spawn(move || {
             let seq = env.seq;
+            let env = match env.req {
+                AgentRequest::Subscribe(filter) => {
+                    conn.stream_events(seq, filter);
+                    conn.in_flight.fetch_sub(1, Ordering::SeqCst);
+                    return;
+                }
+                AgentRequest::Unsubscribe { sub } => {
+                    let _ = conn.reply(seq, &conn.unsubscribe(sub), None, &[]);
+                    conn.in_flight.fetch_sub(1, Ordering::SeqCst);
+                    return;
+                }
+                req => RequestEnvelope { req, ..env },
+            };
             let shutdown = matches!(env.req, AgentRequest::Shutdown);
             let (resp, receipt, attachment) = serve(&state, env);
             let sent = conn.reply(seq, &resp, receipt.as_ref(), &attachment);
@@ -446,6 +522,7 @@ fn serve(
             let (mut resp, _) = handle_request(AgentRequest::Status, &state.config);
             if let AgentResponse::Ok { data } = &mut resp {
                 data["lanes"] = state.dispatcher.lanes();
+                data["event_seq"] = crate::events::last_seq().into();
             }
             (resp, None, Vec::new())
         }
@@ -906,6 +983,9 @@ fn act(req: AgentRequest, config: &AgentConfig) -> AgentResponse {
             }
         }
         AgentRequest::Shutdown => AgentResponse::ok(serde_json::json!({ "shutting_down": true })),
+        AgentRequest::Subscribe(_) | AgentRequest::Unsubscribe { .. } => {
+            AgentResponse::err("subscriptions are served by their connection")
+        }
     }
 }
 

@@ -343,6 +343,47 @@ pub enum Commands {
         timeout_ms: u64,
     },
 
+    /// Stream events from the Child Session as JSON lines: windows shown, closed and
+    /// focused, run processes exiting, new log lines, the screen settling
+    Events {
+        #[arg(short = 'P', long)]
+        profile: Option<String>,
+        /// Only windows and processes of this process (and the window --quiet-ms watches)
+        #[arg(long)]
+        process: Option<String>,
+        /// Only windows whose title contains this
+        #[arg(long)]
+        title: Option<String>,
+        /// Only processes of this run
+        #[arg(long)]
+        run: Option<String>,
+        /// Kinds to stream; default window, foreground and process, plus log and screen
+        /// when --log or --quiet-ms is given
+        #[arg(long = "kind", value_enum)]
+        kinds: Vec<crate::protocol::EventKind>,
+        /// Only events of this type, such as window_shown or screen_stable (repeatable)
+        #[arg(long = "type")]
+        types: Vec<String>,
+        /// Stream new lines of this file (repeatable)
+        #[arg(long = "log")]
+        logs: Vec<String>,
+        /// Only log lines containing this
+        #[arg(long)]
+        contains: Option<String>,
+        /// Report the screen (or the --process/--title window) stable after this long unchanged
+        #[arg(long)]
+        quiet_ms: Option<u64>,
+        /// First replay the kept window and process events after this event seq
+        #[arg(long)]
+        after: Option<u64>,
+        /// Stop after this many events
+        #[arg(long)]
+        count: Option<usize>,
+        /// Stop after this long; with --count, fail when fewer events came
+        #[arg(long)]
+        timeout_ms: Option<u64>,
+    },
+
     /// Focus a window inside the Child Session
     Focus {
         #[arg(short = 'P', long)]

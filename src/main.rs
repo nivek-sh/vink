@@ -9,6 +9,7 @@ mod client;
 mod dispatch;
 mod doctor;
 mod elevate;
+mod events;
 mod frames;
 mod host;
 mod imagediff;

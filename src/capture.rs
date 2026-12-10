@@ -648,6 +648,33 @@ fn unchanged_result(rec: provenance::Record) -> CaptureResult {
     }
 }
 
+/// A cheap fingerprint of what `hwnd` (or the screen) shows now, to notice
+/// when it stops changing. Registers no frame, so frame ids stay valid.
+pub fn fingerprint(hwnd: Option<isize>) -> Result<u64> {
+    use std::hash::{Hash, Hasher};
+    let crop_rect = match hwnd {
+        Some(h) => unsafe {
+            let mut r = RECT::default();
+            GetWindowRect(HWND(h as *mut _), &mut r).context("GetWindowRect failed")?;
+            Some(r)
+        },
+        None => None,
+    };
+    let img = match crate::wgc::capture(hwnd, false, None) {
+        Ok(img) => img,
+        Err(_) => capture_fallback(hwnd, false, crop_rect)?,
+    };
+    // Small enough to be cheap, big enough to see a cursor blink or a
+    // progress bar move.
+    let w = img.width.min(320);
+    let h = ((img.height as u64 * w as u64) / img.width.max(1) as u64).max(1) as u32;
+    let small = resize_rgba_bilinear(&img.rgba, img.width, img.height, w, h);
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    (w, h).hash(&mut hasher);
+    small.hash(&mut hasher);
+    Ok(hasher.finish())
+}
+
 /// `changed` (source pixels) scaled to the output image.
 fn scale_region(r: RECT, from: (u32, u32), to: (u32, u32)) -> crate::imagediff::Rect {
     let sx = to.0 as f64 / from.0.max(1) as f64;
@@ -665,10 +692,9 @@ fn scale_region(r: RECT, from: (u32, u32), to: (u32, u32)) -> crate::imagediff::
 }
 
 /// Captures the request's target, encodes it and registers the frame's
-/// provenance. With `since_frame`, a target that drew nothing new since that
-/// frame is answered `unchanged`, without capturing or encoding.
-/// Captures a frame: its description and the encoded image, which is empty
-/// when the target drew nothing new since `since_frame`.
+/// provenance: its description and the encoded image. With `since_frame`, a
+/// target that drew nothing new since that frame is answered `unchanged`,
+/// with no image, without capturing or encoding.
 pub fn capture_frame(req: &CaptureRequest) -> Result<(CaptureResult, Vec<u8>)> {
     let key = req.key();
     let since = req.since_frame.and_then(provenance::lookup);

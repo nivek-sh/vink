@@ -194,6 +194,23 @@ struct WaitWindowArgs {
 }
 
 #[derive(Deserialize)]
+struct WaitEventArgs {
+    #[serde(flatten)]
+    target: Target,
+    run_id: Option<String>,
+    #[serde(default)]
+    kinds: Vec<crate::protocol::EventKind>,
+    #[serde(default)]
+    types: Vec<String>,
+    #[serde(default)]
+    log_paths: Vec<String>,
+    contains: Option<String>,
+    quiet_ms: Option<u64>,
+    after_seq: Option<u64>,
+    timeout_ms: Option<u64>,
+}
+
+#[derive(Deserialize)]
 struct ProcessStatusArgs {
     #[serde(flatten)]
     target: Target,
@@ -563,6 +580,47 @@ fn wait_window(args: Value, ctx: &Ctx) -> Result<Value> {
             timeout_ms: a.timeout_ms.unwrap_or(15_000),
         },
     )
+}
+
+fn wait_event(args: Value, ctx: &Ctx) -> Result<Value> {
+    use std::time::Instant;
+    let a: WaitEventArgs = parse(args)?;
+    let t = a.target.resolve(ctx.default_port)?;
+    let stream = crate::client::subscribe(
+        t.port,
+        crate::protocol::EventFilter {
+            kinds: a.kinds,
+            process_name: t.process,
+            title_contains: t.title,
+            run_id: a.run_id,
+            log_paths: a.log_paths,
+            contains: a.contains,
+            quiet_ms: a.quiet_ms,
+            after_seq: a.after_seq,
+        },
+    )?;
+    let timeout = Duration::from_millis(a.timeout_ms.unwrap_or(30_000));
+    let deadline = Instant::now() + timeout;
+    let mut newest = stream.seq.max(a.after_seq.unwrap_or(0));
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            bail!(
+                "No matching event within {} ms. The newest event seq is {newest}: pass it as after_seq to keep watching from there.",
+                timeout.as_millis()
+            );
+        }
+        let Some(event) = stream.next(left)? else {
+            continue;
+        };
+        let seq = event["seq"].as_u64().unwrap_or(0);
+        newest = newest.max(seq);
+        if a.types.is_empty() || a.types.iter().any(|t| event["type"] == t.as_str()) {
+            // Continue right after this event, so the next call misses
+            // nothing that came after it.
+            return Ok(text_result(json!({ "event": event, "after_seq": seq })));
+        }
+    }
 }
 
 fn process_status(args: Value, ctx: &Ctx) -> Result<Value> {
@@ -1034,6 +1092,26 @@ pub static TOOLS: &[Tool] = &[
         }
     ),
     tool!(
+        "vink_wait_event",
+        WaitEventArgs,
+        wait_event,
+        "Wait for the next event in the Child Session and return it: a window shown, closed or brought to the front (window, foreground), a run's process exiting or the run ending (process), a new line in a log file (log, with log_paths), or the screen or a window staying unchanged for quiet_ms (screen). Filter by profile/process/title, run_id and types such as window_shown, run_ended, log_line or screen_stable. To miss nothing between calls, pass the after_seq of the previous result: kept window and process events after it are replayed first.",
+        [],
+        {
+            "profile": { "type": "string" },
+            "process": { "type": "string", "description": "Only windows and processes of this process; for screen events, the window to watch" },
+            "title": { "type": "string", "description": "Only windows whose title contains this" },
+            "run_id": { "type": "string", "description": "Only process events of this run" },
+            "kinds": { "type": "array", "items": { "type": "string", "enum": ["window", "foreground", "process", "log", "screen"] }, "description": "Default: window, foreground and process, plus log and screen when log_paths or quiet_ms is given" },
+            "types": { "type": "array", "items": { "type": "string" }, "description": "Only these event types: window_shown, window_closed, foreground, process_exited, run_ended, log_line, screen_stable, screen_changed" },
+            "log_paths": { "type": "array", "items": { "type": "string" }, "description": "Absolute paths of files whose new lines to watch" },
+            "contains": { "type": "string", "description": "Only log lines containing this (any case)" },
+            "quiet_ms": { "type": "integer", "description": "How long the screen or window must stay unchanged to count as stable (default 1000)" },
+            "after_seq": { "type": "integer", "description": "Replay kept window and process events newer than this seq first" },
+            "timeout_ms": { "type": "integer", "description": "Timeout in ms (default 30000)" }
+        }
+    ),
+    tool!(
         "vink_process_status",
         ProcessStatusArgs,
         process_status,
@@ -1303,7 +1381,7 @@ mod tests {
             "string" => json!("x"),
             "integer" => json!(1),
             "boolean" => json!(true),
-            "array" => json!(["x"]),
+            "array" => json!([sample(&prop["items"])]),
             "number" => json!(0.5),
             other => panic!("unexpected schema type {other}"),
         }
