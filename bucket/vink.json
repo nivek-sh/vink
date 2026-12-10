@@ -1,5 +1,5 @@
 {
-  "version": "0.1.0-alpha.10",
+  "version": "0.1.0-alpha.11",
   "description": "Run and automate GPU-accelerated Windows apps and games in an isolated Child Session, for testing and AI agents.",
   "homepage": "https://github.com/nivek-sh/vink",
   "license": "AGPL-3.0-or-later",
@@ -9,8 +9,8 @@
   ],
   "architecture": {
     "64bit": {
-      "url": "https://github.com/nivek-sh/vink/releases/download/v0.1.0-alpha.10/vink-v0.1.0-alpha.10-windows-x64.zip",
-      "hash": "6de68561df8b54dd35ffb28b4588146969a8033357a9aec68e889e7cd89e5dac"
+      "url": "https://github.com/nivek-sh/vink/releases/download/v0.1.0-alpha.11/vink-v0.1.0-alpha.11-windows-x64.zip",
+      "hash": "116601d32202d874cf91a6c3054cfc7904458abb9e34653a0cc5b1c79be84e42"
     }
   },
   "bin": [
