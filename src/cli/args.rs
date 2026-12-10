@@ -405,11 +405,11 @@ pub enum Commands {
         timeout_ms: u64,
     },
 
-    /// Wait until a window (or the screen) settles, changes or stops being black.
+    /// Wait until a window (or the screen) settles, changes or shows something.
     /// Exits with an error when the timeout passes first
     WaitVisual {
         /// stable: nothing changes for --quiet-ms; changed: it differs from the start;
-        /// non-black: it shows something
+        /// non-black: it shows something, not just one flat color (black or an unpainted white)
         condition: crate::protocol::VisualCondition,
         #[arg(short = 'P', long)]
         profile: Option<String>,
@@ -423,7 +423,7 @@ pub enum Commands {
         #[arg(long, default_value_t = 500)]
         quiet_ms: u64,
         /// Share of pixels (0-1) that must differ to count as a change
-        /// (default 0.001 for stable, 0.0002 for changed)
+        /// (default 0.005 for stable, 0.0002 for changed)
         #[arg(long)]
         threshold: Option<f64>,
         #[arg(long, default_value_t = 15000)]

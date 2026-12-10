@@ -17,12 +17,11 @@ const POLL: Duration = Duration::from_millis(50);
 const THUMB_WIDTH: u32 = 384;
 /// Brightness difference (0-255) that counts a pixel as changed.
 const PIXEL_DELTA: u8 = 24;
-/// Brightness (0-255) above which a pixel is not black.
-const DARK: u8 = 24;
-/// Share of pixels that must not be black for `non_black`.
-const MIN_LIT: f64 = 0.01;
+/// Share of pixels that must differ from the frame's main color for
+/// `non_black`.
+const MIN_CONTENT: f64 = 0.01;
 
-const DEFAULT_STABLE_THRESHOLD: f64 = 0.001;
+const DEFAULT_STABLE_THRESHOLD: f64 = 0.005;
 const DEFAULT_CHANGED_THRESHOLD: f64 = 0.0002;
 
 /// How two copies differ.
@@ -69,9 +68,20 @@ pub fn diff(before: &Thumb, after: &Thumb) -> Diff {
     }
 }
 
-/// Share of pixels that are not black.
-pub fn lit(t: &Thumb) -> f64 {
-    let n = t.luma.iter().filter(|&&l| l > DARK).count();
+/// Share of pixels whose brightness differs from the frame's most common
+/// one. A frame of one flat color scores 0, whatever the color: black from
+/// a failed capture, or the white a window shows before its first frame.
+pub fn content(t: &Thumb) -> f64 {
+    let mut histogram = [0usize; 256];
+    for &l in &t.luma {
+        histogram[l as usize] += 1;
+    }
+    let main = (0..256).max_by_key(|&i| histogram[i]).unwrap_or(0) as i32;
+    let n = t
+        .luma
+        .iter()
+        .filter(|&&l| (l as i32 - main).abs() > PIXEL_DELTA as i32)
+        .count();
     n as f64 / t.luma.len().max(1) as f64
 }
 
@@ -110,9 +120,9 @@ pub struct WaitVisualResult {
     /// `stable`: how long it had not changed when the wait ended.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub quiet_for_ms: Option<u64>,
-    /// `non_black`: share of pixels that were not black.
+    /// `non_black`: share of pixels that differ from the frame's main color.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub lit: Option<f64>,
+    pub content: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
 }
@@ -159,7 +169,7 @@ pub fn wait(
         change: None,
         region: None,
         quiet_for_ms: None,
-        lit: None,
+        content: None,
         note: None,
     };
     // `changed` compares with the first copy, `stable` with the copy taken
@@ -186,9 +196,9 @@ pub fn wait(
                         last_error = None;
                         match condition {
                             VisualCondition::NonBlack => {
-                                let l = lit(&t);
-                                res.lit = Some(round(l));
-                                res.met = l >= MIN_LIT;
+                                let c = content(&t);
+                                res.content = Some(round(c));
+                                res.met = c >= MIN_CONTENT;
                                 anchor = Some(t);
                             }
                             VisualCondition::Changed => match &anchor {
@@ -243,7 +253,9 @@ pub fn wait(
             match condition {
                 VisualCondition::Stable => "It kept changing until the timeout".into(),
                 VisualCondition::Changed => "It did not change enough before the timeout".into(),
-                VisualCondition::NonBlack => "It stayed black until the timeout".into(),
+                VisualCondition::NonBlack => {
+                    "It showed only one flat color (black, or a window not painted yet) until the timeout".into()
+                }
             }
         });
     }
@@ -300,10 +312,15 @@ mod tests {
     }
 
     #[test]
-    fn lit_counts_pixels_brighter_than_black() {
-        let mut t = thumb(10, 10, 5);
-        assert_eq!(lit(&t), 0.0);
-        t.luma[..3].fill(200);
-        assert_eq!(lit(&t), 0.03);
+    fn content_ignores_frames_of_one_flat_color() {
+        let mut black = thumb(10, 10, 5);
+        assert_eq!(content(&black), 0.0);
+        black.luma[..3].fill(200);
+        assert_eq!(content(&black), 0.03);
+        // A window that has not painted yet is often plain white.
+        let mut white = thumb(10, 10, 255);
+        assert_eq!(content(&white), 0.0);
+        white.luma[..20].fill(40);
+        assert_eq!(content(&white), 0.2);
     }
 }

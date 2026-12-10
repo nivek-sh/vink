@@ -354,6 +354,10 @@ pub fn stop_profile_runs(port: u16, prof: &Profile, grace: Duration) -> serde_js
 
 /// Trailing lines of a profile's log files.
 /// `vink verify` / `vink_verify_change` options.
+/// The longest `verify` waits for a window that already shows something
+/// to settle (at least four times `quiet_ms`).
+const STABLE_BUDGET_MS: u64 = 10_000;
+
 #[derive(Debug)]
 pub struct VerifyOptions {
     pub up: bool,
@@ -463,13 +467,21 @@ pub fn verify_change(
     .resolve(default_port)?;
     let run_id = run["launch"]["run_id"].as_str().map(str::to_string);
     let mut problems = Vec::new();
+    let mut notes = Vec::new();
 
     let waited = Instant::now();
     let mut wait = serde_json::Value::Null;
     if opts.wait {
         let deadline = Instant::now() + Duration::from_millis(opts.timeout_ms);
         for condition in [VisualCondition::NonBlack, VisualCondition::Stable] {
-            let left = deadline.saturating_duration_since(Instant::now());
+            let mut left = deadline.saturating_duration_since(Instant::now());
+            if condition == VisualCondition::Stable {
+                // Games keep animating: once something is shown, waiting for
+                // it to settle is worth a few seconds, not the whole timeout.
+                left = left.min(Duration::from_millis(
+                    STABLE_BUDGET_MS.max(opts.quiet_ms * 4),
+                ));
+            }
             let req = AgentRequest::WaitVisual {
                 hwnd: t.hwnd,
                 process_name: t.process.clone(),
@@ -483,14 +495,14 @@ pub fn verify_change(
                 AgentResponse::Ok { data } => data,
                 AgentResponse::Error { message, .. } => json!({ "met": false, "note": message }),
             };
-            if wait["met"] != true {
+            if wait["met"] != true && condition == VisualCondition::Stable {
+                notes.push(format!(
+                    "The window was still changing after {} ms (an animation?); the report shows it as it was",
+                    left.as_millis()
+                ));
+            } else if wait["met"] != true {
                 problems.push(format!(
-                    "The window did not {} within {} ms: {}",
-                    if condition == VisualCondition::NonBlack {
-                        "show anything"
-                    } else {
-                        "settle"
-                    },
+                    "The window did not show anything within {} ms: {}",
                     opts.timeout_ms,
                     wait["note"].as_str().unwrap_or("timed out")
                 ));
@@ -560,6 +572,7 @@ pub fn verify_change(
         "profile": prof.app.name,
         "ok": problems.is_empty(),
         "problems": problems,
+        "notes": (!notes.is_empty()).then_some(notes),
         "run_id": run_id,
         "phases_ms": { "stop_deploy_launch": run_ms, "wait": wait_ms, "total": started.elapsed().as_millis() as u64 },
         "deploy": deploy,

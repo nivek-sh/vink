@@ -166,7 +166,7 @@ vink verify --profile fl27 --out fl27.png
 vink verify --profile fl27 --no-deploy --quiet-ms 2000 --timeout-ms 60000
 ```
 
-The report holds the time each phase took, the deploy summary, the lines the profile's log files gained during this run (not earlier ones), and lines that look like errors. It also says whether the app still runs, with the memory and processor time of each of its processes. `ok` is false, and the command exits with an error, when the window never settled, the app exited, or the logs show errors. `problems` says which. MCP clients call `vink_verify_change`, which also returns the settled frame.
+The report holds the time each phase took, the deploy summary, the lines the profile's log files gained during this run (not earlier ones), and lines that look like errors. It also says whether the app still runs, with the memory and processor time of each of its processes. `ok` is false, and the command exits with an error, when the window never showed anything, the app exited, or the logs show errors. `problems` says which. A window that keeps animating (a game's title screen) is waited on for up to 10 seconds and then reported as it is, with a line in `notes`. MCP clients call `vink_verify_change`, which also returns the settled frame.
 
 ### Runs
 
@@ -215,12 +215,12 @@ Watching the screen captures a small thumbnail five times a second while the sub
 `vink wait-visual` waits on what a window (or the whole screen) shows, instead of a fixed `sleep`:
 
 ```powershell
-vink wait-visual non-black --process game.exe --timeout-ms 60000   # the first frame that is not black
+vink wait-visual non-black --process game.exe --timeout-ms 60000   # the first real frame (not black, not a blank window)
 vink wait-visual stable --profile fl27 --quiet-ms 800              # nothing changed for 800 ms (a menu finished animating)
 vink wait-visual changed --process notepad.exe                     # it differs from when the wait began
 ```
 
-The answer says whether the condition held (`met`), how long it took, and for `changed` how much changed and where, in window pixels. When the timeout passes first, the command prints the answer and exits with an error. vink compares a 384-pixel-wide grayscale copy every 50 ms and skips frames the window did not redraw. `--threshold` sets the share of pixels that must differ to count as a change. The default is 0.001 for `stable`, which ignores a blinking caret, and 0.0002 for `changed`, which is enough for a few typed characters. MCP clients call `vink_wait_visual`. With `screenshot: true` it also returns the frame the wait ended on.
+The answer says whether the condition held (`met`), how long it took, and for `changed` how much changed and where, in window pixels. When the timeout passes first, the command prints the answer and exits with an error. vink compares a 384-pixel-wide grayscale copy every 50 ms and skips frames the window did not redraw. `--threshold` sets the share of pixels that must differ to count as a change. The default is 0.005 for `stable`, which ignores a blinking caret or a blinking "Press Enter", and 0.0002 for `changed`, which is enough for a few typed characters. MCP clients call `vink_wait_visual`. With `screenshot: true` it also returns the frame the wait ended on.
 
 ### Plans: several actions in one request
 
