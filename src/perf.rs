@@ -28,8 +28,8 @@ use windows::Win32::System::Diagnostics::Etw::{
     CONTROLTRACE_HANDLE, CloseTrace, ControlTraceW, EVENT_CONTROL_CODE_ENABLE_PROVIDER,
     EVENT_RECORD, EVENT_TRACE_CONTROL_STOP, EVENT_TRACE_LOGFILEW, EVENT_TRACE_PROPERTIES,
     EVENT_TRACE_REAL_TIME_MODE, EnableTraceEx2, OpenTraceW, PROCESS_TRACE_MODE_EVENT_RECORD,
-    PROCESS_TRACE_MODE_REAL_TIME, ProcessTrace, StartTraceW, TRACE_LEVEL_INFORMATION,
-    WNODE_FLAG_TRACED_GUID,
+    PROCESS_TRACE_MODE_REAL_TIME, ProcessTrace, QueryAllTracesW, StartTraceW,
+    TRACE_LEVEL_INFORMATION, WNODE_FLAG_TRACED_GUID,
 };
 use windows::Win32::System::Performance::{
     PDH_CSTATUS_NEW_DATA, PDH_CSTATUS_VALID_DATA, PDH_FMT_COUNTERVALUE_ITEM_W, PDH_FMT_DOUBLE,
@@ -46,6 +46,10 @@ const INVALID_PROCESSTRACE_HANDLE_VAL: u64 = u64::MAX;
 const DXGI_PROVIDER_GUID: GUID = GUID::from_u128(0xca11c036_0102_4a2d_a6ad_f03cfed5d3c9);
 /// DXGI ETW event IDs for Present start (Present_Start = 42, PresentMultiplaneOverlay_Start = 55).
 const DXGI_PRESENT_START_IDS: [u16; 2] = [42, 55];
+/// Name of the agent's real-time DXGI session. It is fixed so a restarted
+/// agent reclaims the session a killed one left running: ETW sessions outlive
+/// their process, and a leaked one keeps its provider enabled with no consumer.
+const ETW_SESSION_NAME: &str = "vink-dxgi-etw";
 /// Default stall threshold in milliseconds.
 pub const DEFAULT_STALL_MS: f64 = 100.0;
 /// Maximum ETW timestamps kept per PID.
@@ -192,6 +196,10 @@ struct EtwState {
     presents: HashMap<u32, VecDeque<(i64, Instant)>>,
     totals: HashMap<u32, u64>,
     last_present: HashMap<u32, Instant>,
+    /// Every event the session delivered, of any provider.
+    events_seen: u64,
+    /// DXGI Present events from any process.
+    presents_seen: u64,
 }
 
 static ETW_STATE: Mutex<Option<EtwState>> = Mutex::new(None);
@@ -213,6 +221,11 @@ unsafe extern "system" fn on_etw_event(record: *mut EVENT_RECORD) {
         return;
     }
     let rec = unsafe { &*record };
+    let mut guard = etw_state();
+    let Some(state) = guard.as_mut() else {
+        return;
+    };
+    state.events_seen += 1;
     if rec.EventHeader.ProviderId != DXGI_PROVIDER_GUID {
         return;
     }
@@ -220,13 +233,10 @@ unsafe extern "system" fn on_etw_event(record: *mut EVENT_RECORD) {
     if !DXGI_PRESENT_START_IDS.contains(&id) {
         return;
     }
+    state.presents_seen += 1;
     let pid = rec.EventHeader.ProcessId;
     let qpc = rec.EventHeader.TimeStamp;
     let now = Instant::now();
-    let mut guard = etw_state();
-    let Some(state) = guard.as_mut() else {
-        return;
-    };
     if !state.presents.contains_key(&pid) && state.presents.len() >= ETW_MAX_PIDS {
         // Evict the stalest PID entry.
         if let Some(oldest_pid) = state
@@ -264,9 +274,76 @@ fn etw_properties_buf(name_utf16_len: usize) -> Vec<u8> {
     buf
 }
 
+/// Stops the per-PID `vink-dxgi-etw-<pid>` sessions earlier agents started.
+/// Nothing stopped them when their agent was killed, so they kept the DXGI
+/// provider enabled with no consumer until the next reboot.
+fn stop_legacy_sessions() {
+    const MAX_SESSIONS: usize = 64;
+    const NAME_CHARS: usize = 1024;
+    let mut bufs: Vec<Vec<u8>> = (0..MAX_SESSIONS)
+        .map(|_| {
+            let mut b = etw_properties_buf(NAME_CHARS);
+            let base = std::mem::size_of::<EVENT_TRACE_PROPERTIES>();
+            let props = unsafe { &mut *(b.as_mut_ptr() as *mut EVENT_TRACE_PROPERTIES) };
+            props.LogFileMode = Default::default();
+            props.Wnode.Flags = Default::default();
+            props.Wnode.ClientContext = 0;
+            // Room for two names of NAME_CHARS / 2 UTF-16 units: logger, then log file.
+            props.LoggerNameOffset = base as u32;
+            props.LogFileNameOffset = (base + NAME_CHARS) as u32;
+            b
+        })
+        .collect();
+    let mut ptrs: Vec<*mut EVENT_TRACE_PROPERTIES> = bufs
+        .iter_mut()
+        .map(|b| b.as_mut_ptr() as *mut EVENT_TRACE_PROPERTIES)
+        .collect();
+    let mut count = 0u32;
+    if unsafe { QueryAllTracesW(&mut ptrs, &mut count) } != ERROR_SUCCESS {
+        return;
+    }
+    let prefix = format!("{ETW_SESSION_NAME}-");
+    for buf in bufs.iter().take(count as usize) {
+        let props = unsafe { &*(buf.as_ptr() as *const EVENT_TRACE_PROPERTIES) };
+        let offset = props.LoggerNameOffset as usize;
+        if offset == 0 || offset >= buf.len() {
+            continue;
+        }
+        let units: Vec<u16> = buf[offset..]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| u16::from_le_bytes(*c))
+            .take_while(|&u| u != 0)
+            .collect();
+        let name = String::from_utf16_lossy(&units);
+        if !is_legacy_session_name(&name, &prefix) {
+            continue;
+        }
+        let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+        let mut stop_buf = etw_properties_buf(wide.len());
+        let err = unsafe {
+            ControlTraceW(
+                CONTROLTRACE_HANDLE::default(),
+                PCWSTR(wide.as_ptr()),
+                stop_buf.as_mut_ptr() as *mut EVENT_TRACE_PROPERTIES,
+                EVENT_TRACE_CONTROL_STOP,
+            )
+        };
+        eprintln!("[vink-agent] stopped leaked ETW session {name} ({})", err.0);
+    }
+}
+
+/// `vink-dxgi-etw-<digits>`: the per-PID name agents used before the session
+/// name became fixed.
+fn is_legacy_session_name(name: &str, prefix: &str) -> bool {
+    name.strip_prefix(prefix)
+        .is_some_and(|pid| !pid.is_empty() && pid.bytes().all(|b| b.is_ascii_digit()))
+}
+
 fn start_etw_thread() {
-    let session_name_str = format!("vink-dxgi-etw-{}", std::process::id());
-    let mut name_wide: Vec<u16> = session_name_str
+    stop_legacy_sessions();
+    let mut name_wide: Vec<u16> = ETW_SESSION_NAME
         .encode_utf16()
         .chain(std::iter::once(0))
         .collect();
@@ -373,8 +450,17 @@ fn start_etw_thread() {
         s.status = EtwStatus::Active;
     }
     eprintln!("[vink-agent] DXGI ETW present monitoring active");
-    let _ = unsafe { ProcessTrace(&[trace_handle], None, None) };
+    let err = unsafe { ProcessTrace(&[trace_handle], None, None) };
     let _ = unsafe { CloseTrace(trace_handle) };
+    // Real-time processing only returns when the session stops (or fails).
+    let msg = format!(
+        "DXGI ETW session ended (ProcessTrace returned {}); using WGC frame timing",
+        err.0
+    );
+    eprintln!("[vink-agent] {msg}");
+    if let Some(s) = etw_state().as_mut() {
+        s.status = EtwStatus::Unavailable(msg);
+    }
 }
 
 /// Starts background performance telemetry (ETW probe + PDH priming) once per
@@ -390,6 +476,8 @@ pub fn start() {
                 presents: HashMap::new(),
                 totals: HashMap::new(),
                 last_present: HashMap::new(),
+                events_seen: 0,
+                presents_seen: 0,
             });
         }
         let _ = std::thread::Builder::new()
@@ -447,7 +535,12 @@ fn etw_deltas_for_pids(
                 .map(|t| now.saturating_duration_since(*t).as_millis() as u64);
 
             let Some(pid) = best_pid else {
-                return (true, None, Vec::new(), total, last_ago);
+                let note = format!(
+                    "DXGI ETW active but saw no Present events from this run's processes \
+                     (session events {}, presents from any process {}); using WGC frame timing",
+                    state.events_seen, state.presents_seen
+                );
+                return (true, Some(note), Vec::new(), total, last_ago);
             };
             let samples: Vec<i64> = state
                 .presents
@@ -1044,6 +1137,16 @@ mod tests {
         assert_eq!(ft.max, 160.0);
         assert_eq!(stalls.count, 1);
         assert_eq!(stalls.longest_ms, 160.0);
+    }
+
+    #[test]
+    fn only_per_pid_session_names_are_legacy() {
+        let prefix = format!("{ETW_SESSION_NAME}-");
+        assert!(is_legacy_session_name("vink-dxgi-etw-16536", &prefix));
+        assert!(!is_legacy_session_name("vink-dxgi-etw", &prefix));
+        assert!(!is_legacy_session_name("vink-dxgi-etw-", &prefix));
+        assert!(!is_legacy_session_name("vink-dxgi-etw-x1", &prefix));
+        assert!(!is_legacy_session_name("PresentMon-1234", &prefix));
     }
 
     #[test]
