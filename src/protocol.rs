@@ -73,6 +73,9 @@ pub enum AgentRequest {
         run_as_invoker: bool,
         #[serde(default)]
         hide_rdp: bool,
+        /// Inject `vink_shim.dll` with XInput virtual gamepad hooks enabled at launch.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        gamepad: bool,
         /// Keep the app's stdout and stderr (last 256 KB each) for
         /// `run_output`; console apps then get no console window.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -84,6 +87,11 @@ pub enum AgentRequest {
         /// gain from the launch on.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         log_files: Vec<String>,
+        /// Run under vink's in-agent mini-debugger for crash forensics
+        /// (minidump, `<module>+0x<offset>`, last frame). Off by default:
+        /// a debugger changes how some apps behave.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        crash_monitor: bool,
     },
     Exec {
         command: String,
@@ -369,6 +377,137 @@ pub enum AgentRequest {
     Unsubscribe {
         sub: u64,
     },
+    /// Press and hold keys with an automatic release lease.
+    KeyDown {
+        keys: Vec<String>,
+        /// Auto-release lease in ms (clamped to 100..=60000; default 5000).
+        #[serde(default = "default_key_lease_ms")]
+        lease_ms: u64,
+        #[serde(default)]
+        focus_process: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        frame_id: Option<String>,
+        /// Also release the keys immediately if this client's pipe disconnects
+        /// (set by persistent clients like `vink mcp`).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        release_on_disconnect: bool,
+    },
+    /// Release held keys (or all held keys when `keys` is empty).
+    KeyUp {
+        #[serde(default)]
+        keys: Vec<String>,
+    },
+    /// Send relative mouse motion (`MOUSEEVENTF_MOVE` without `ABSOLUTE`),
+    /// for 3D game cameras and raw mouse input.
+    MouseMoveRelative {
+        dx: i32,
+        dy: i32,
+        #[serde(default = "default_rel_steps")]
+        steps: u32,
+        #[serde(default)]
+        duration_ms: u64,
+        #[serde(default)]
+        focus_process: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        frame_id: Option<String>,
+    },
+    /// Drive a virtual XInput controller (slot 0..=3) inside a target process
+    /// in the Child Session via shared memory (`Local\vink-xinput-<pid>`).
+    Gamepad {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pid: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        process_name: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        title_contains: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        hwnd: Option<isize>,
+        /// XInput user index 0..=3 (default 0).
+        #[serde(default)]
+        slot: u8,
+        /// Sequence of gamepad states to play in order.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        steps: Vec<GamepadStep>,
+        /// Keep the last step's state held up to `lease_ms` instead of releasing to neutral.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        hold: bool,
+        /// Auto-reset lease in ms when `hold` is true (100..=60000, default 5000).
+        #[serde(default = "default_key_lease_ms")]
+        lease_ms: u64,
+        /// Reset the virtual slot to neutral (connected, zeroed axes/buttons).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        reset: bool,
+        /// Disconnect the virtual slot (delegates to real XInput).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        disconnect: bool,
+        /// Also reset a held slot if this client's pipe disconnects.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        release_on_disconnect: bool,
+    },
+    /// Performance snapshot of a run: FPS, 1% low, frametime percentiles,
+    /// stalls, GPU/VRAM (PDH), and present-vs-capture correlation.
+    RunPerf {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        run_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        label: Option<String>,
+        /// Only include frame samples from the last N ms (default: all kept).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        window_ms: Option<u64>,
+        /// Clear collected frame timing samples before returning (used at the
+        /// start of a benchmark measurement window).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        reset: bool,
+    },
+    /// Full health summary of a run: alive, hung, crashed (minidump +
+    /// module+offset), FPS/VRAM, present-vs-capture correlation, recent output
+    /// lines, and optionally the last frame as a binary attachment.
+    RunHealth {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        run_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        label: Option<String>,
+        #[serde(default = "default_health_tail_lines")]
+        tail_lines: usize,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        include_frame: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_width: Option<u32>,
+        #[serde(default)]
+        format: ImageFormat,
+    },
+}
+
+/// One step of a virtual XInput gamepad input sequence.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct GamepadStep {
+    /// Buttons to press during this step (e.g. `["a"]`, `["rb", "dpad_right"]`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub buttons: Vec<String>,
+    /// Left stick X axis in `-1.0..=1.0`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lx: Option<f32>,
+    /// Left stick Y axis in `-1.0..=1.0`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ly: Option<f32>,
+    /// Right stick X axis in `-1.0..=1.0`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rx: Option<f32>,
+    /// Right stick Y axis in `-1.0..=1.0`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ry: Option<f32>,
+    /// Left trigger in `0.0..=1.0`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lt: Option<f32>,
+    /// Right trigger in `0.0..=1.0`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rt: Option<f32>,
+    /// How long to hold this state in ms (default 100).
+    #[serde(default = "default_gamepad_hold_ms")]
+    pub hold_ms: u64,
+    /// Neutral pause in ms before the next step (default 60).
+    #[serde(default = "default_gamepad_delay_ms")]
+    pub delay_ms: u64,
 }
 
 /// What `wait_visual` waits for.
@@ -486,6 +625,26 @@ fn default_grace_ms() -> u64 {
 
 fn default_tail_lines() -> usize {
     200
+}
+
+fn default_key_lease_ms() -> u64 {
+    5_000
+}
+
+fn default_rel_steps() -> u32 {
+    1
+}
+
+fn default_gamepad_hold_ms() -> u64 {
+    100
+}
+
+fn default_gamepad_delay_ms() -> u64 {
+    60
+}
+
+fn default_health_tail_lines() -> usize {
+    20
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
@@ -747,9 +906,11 @@ mod tests {
                 timeout_ms: 1_000,
                 run_as_invoker: true,
                 hide_rdp: false,
+                gamepad: true,
                 capture_output: true,
                 label: Some("np".into()),
                 log_files: vec![r"C:\Temp\np.log".into()],
+                crash_monitor: false,
             },
             AgentRequest::Exec {
                 command: "echo hi".into(),
@@ -919,6 +1080,61 @@ mod tests {
                 ..Default::default()
             }),
             AgentRequest::Unsubscribe { sub: 9 },
+            AgentRequest::KeyDown {
+                keys: vec!["W".into(), "Shift".into()],
+                lease_ms: 4_000,
+                focus_process: Some("a.exe".into()),
+                frame_id: Some("1-6".into()),
+                release_on_disconnect: true,
+            },
+            AgentRequest::KeyUp {
+                keys: vec!["W".into()],
+            },
+            AgentRequest::MouseMoveRelative {
+                dx: -120,
+                dy: 45,
+                steps: 4,
+                duration_ms: 80,
+                focus_process: Some("a.exe".into()),
+                frame_id: Some("1-7".into()),
+            },
+            AgentRequest::Gamepad {
+                pid: Some(42),
+                process_name: Some("game.exe".into()),
+                title_contains: Some("Game".into()),
+                hwnd: Some(9),
+                slot: 1,
+                steps: vec![GamepadStep {
+                    buttons: vec!["a".into(), "rb".into()],
+                    lx: Some(0.5),
+                    ly: Some(-0.25),
+                    rx: Some(0.0),
+                    ry: Some(1.0),
+                    lt: Some(0.25),
+                    rt: Some(1.0),
+                    hold_ms: 120,
+                    delay_ms: 40,
+                }],
+                hold: true,
+                lease_ms: 3_000,
+                reset: false,
+                disconnect: false,
+                release_on_disconnect: true,
+            },
+            AgentRequest::RunPerf {
+                run_id: Some("r1-2".into()),
+                label: Some("dx11".into()),
+                window_ms: Some(10_000),
+                reset: true,
+            },
+            AgentRequest::RunHealth {
+                run_id: Some("r1-2".into()),
+                label: Some("dx11".into()),
+                tail_lines: 25,
+                include_frame: true,
+                max_width: Some(1024),
+                format: ImageFormat::Jpeg,
+            },
         ]
     }
 
@@ -981,7 +1197,7 @@ mod tests {
     #[test]
     fn every_request_round_trips_through_the_envelope() {
         let reqs = all_requests();
-        assert_eq!(reqs.len(), 29, "add new request kinds to all_requests()");
+        assert_eq!(reqs.len(), 35, "add new request kinds to all_requests()");
         for req in reqs {
             let sent = wire(&req);
             assert_eq!(sent["seq"], 7);
@@ -1029,7 +1245,13 @@ mod tests {
                 "receipt",
                 "shutdown",
                 "subscribe",
-                "unsubscribe"
+                "unsubscribe",
+                "key_down",
+                "key_up",
+                "mouse_move_relative",
+                "gamepad",
+                "run_perf",
+                "run_health"
             ]
         );
     }

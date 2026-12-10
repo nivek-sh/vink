@@ -113,7 +113,7 @@ fn kind_of(ev: &Value) -> Option<EventKind> {
     Some(match ev["type"].as_str()? {
         "window_shown" | "window_closed" => EventKind::Window,
         "foreground" => EventKind::Foreground,
-        "process_exited" | "run_ended" => EventKind::Process,
+        "process_exited" | "process_crashed" | "run_ended" => EventKind::Process,
         "log_line" => EventKind::Log,
         "screen_stable" | "screen_changed" => EventKind::Screen,
         _ => return None,
@@ -380,6 +380,16 @@ unsafe extern "system" fn on_window_event(
                 return;
             }
             SHOWN.with(|s| s.borrow_mut().insert(raw, fields.clone()));
+            if let Some(pid) = fields["pid"].as_u64().map(|p| p as u32)
+                && let Some(run_id) = crate::runs::run_id_for_pid(pid)
+            {
+                // Arm WGC capture off the WinEvent callback thread after a brief
+                // pause so D3D/DXGI apps finish creating their swap chain first.
+                std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_millis(300));
+                    crate::wgc::arm_window(raw, Some(&run_id));
+                });
+            }
             publish("window_shown", fields);
         }
         EVENT_OBJECT_DESTROY => {

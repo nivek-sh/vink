@@ -38,7 +38,7 @@ use windows::Win32::System::WinRT::Direct3D11::{
     CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess,
 };
 use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
-use windows::Win32::UI::WindowsAndMessaging::IsWindow;
+use windows::Win32::UI::WindowsAndMessaging::{GetWindowThreadProcessId, IsWindow};
 use windows::core::Interface;
 
 use crate::capture::{RawImage, crop_bgra_to_rgba};
@@ -58,6 +58,10 @@ const PIXEL_FORMAT: DirectXPixelFormat = DirectXPixelFormat::B8G8R8A8UIntNormali
 const BUFFERS: i32 = 2;
 /// Frames whose redrawn region is remembered, for `changed since`.
 const HISTORY: usize = 512;
+/// Frame arrival timestamps kept per capture for FPS/frametime stats.
+const TIMING_HISTORY: usize = 4096;
+/// Grace period to keep a closed window's last GPU frame available for crash forensics.
+const DEAD_WINDOW_GRACE: Duration = Duration::from_secs(5);
 
 /// Numbers every frame of every capture, so a number never names two
 /// frames, even across captures that were closed and started again.
@@ -151,6 +155,26 @@ fn same_size(a: &D3D11_TEXTURE2D_DESC, b: &D3D11_TEXTURE2D_DESC) -> bool {
     a.Width == b.Width && a.Height == b.Height
 }
 
+/// Timestamp of one frame delivered by WGC.
+#[derive(Clone, Copy, Debug)]
+pub struct FrameSample {
+    /// `Direct3D11CaptureFrame::SystemRelativeTime` in 100 ns ticks (DWM clock).
+    pub sys_rel_100ns: Option<i64>,
+    /// Wall monotonic instant when `FrameArrived` fired.
+    pub arrived: Instant,
+}
+
+/// Snapshot of WGC frame timing and session health for a captured window.
+#[derive(Clone, Debug)]
+pub struct WgcTimingSnapshot {
+    pub hwnd: isize,
+    pub total_frames: u64,
+    pub samples: Vec<FrameSample>,
+    pub last_frame_ago_ms: Option<u64>,
+    pub last_read_ago_ms: Option<u64>,
+    pub capture_error: Option<String>,
+}
+
 /// The newest frame of one capture, kept on the GPU.
 #[derive(Default)]
 struct Latest {
@@ -166,6 +190,9 @@ struct Latest {
     /// Region each recent frame redrew (texture pixels), by frame number;
     /// `None` when unknown.
     history: VecDeque<(u64, Option<RECT>)>,
+    /// Recent frame arrival timestamps for FPS / frametime calculations.
+    frame_times: VecDeque<FrameSample>,
+    last_frame_at: Option<Instant>,
     error: Option<String>,
 }
 
@@ -297,6 +324,16 @@ impl Shared {
         latest.frames += 1;
         let n = FRAME_SEQ.fetch_add(1, Ordering::Relaxed);
         latest.seq = n;
+        let arrived = Instant::now();
+        let sys_rel_100ns = frame.SystemRelativeTime().ok().map(|t| t.Duration);
+        latest.last_frame_at = Some(arrived);
+        if latest.frame_times.len() >= TIMING_HISTORY {
+            latest.frame_times.pop_front();
+        }
+        latest.frame_times.push_back(FrameSample {
+            sys_rel_100ns,
+            arrived,
+        });
         let dirty = if resized { None } else { dirty_region(frame) };
         if latest.history.len() >= HISTORY {
             latest.history.pop_front();
@@ -323,11 +360,24 @@ struct Capture {
     session: GraphicsCaptureSession,
     shared: Arc<Shared>,
     staging: Option<(ID3D11Texture2D, D3D11_TEXTURE2D_DESC)>,
+    created: Instant,
     last_used: Instant,
+    last_read_at: Option<Instant>,
+    pid: Option<u32>,
+    pinned_run: Option<String>,
+    dead_since: Option<Instant>,
 }
 
 impl Capture {
     fn start(gpu: &Arc<Gpu>, target: Target) -> Result<Self> {
+        let pid = match target {
+            Target::Window(h) => {
+                let mut pid = 0u32;
+                unsafe { GetWindowThreadProcessId(HWND(h as *mut _), Some(&mut pid)) };
+                (pid != 0).then_some(pid)
+            }
+            Target::Monitor => None,
+        };
         let item = item_for(target)?;
         let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(
             &gpu.winrt,
@@ -355,12 +405,72 @@ impl Capture {
         let _ = session.SetIsCursorCaptureEnabled(false);
         let _ = session.SetIsBorderRequired(false);
         session.StartCapture().context("StartCapture failed")?;
+        let now = Instant::now();
         Ok(Self {
             pool,
             session,
             shared,
             staging: None,
-            last_used: Instant::now(),
+            created: now,
+            last_used: now,
+            last_read_at: None,
+            pid,
+            pinned_run: None,
+            dead_since: None,
+        })
+    }
+
+    /// Copies whatever frame is already cached on the GPU to CPU without
+    /// waiting. Works even after the target window has closed.
+    fn read_cached(&mut self) -> Result<RawImage> {
+        let latest = self.shared.latest();
+        if latest.frames == 0 {
+            bail!("No cached WGC frame yet");
+        }
+        let texture = latest.texture.clone().context("No frame texture")?;
+        let desc = latest.desc;
+        let (width, height, seq) = (latest.width, latest.height, latest.seq);
+
+        let gpu = &self.shared.gpu;
+        let staging = match &self.staging {
+            Some((t, d)) if same_size(d, &desc) => t.clone(),
+            _ => {
+                let t = gpu.texture(&desc, true)?;
+                self.staging = Some((t.clone(), desc));
+                t
+            }
+        };
+        let context = gpu.context();
+        unsafe { context.CopyResource(&staging, &texture) };
+        drop(latest);
+
+        let crop = RECT {
+            left: 0,
+            top: 0,
+            right: width as i32,
+            bottom: height as i32,
+        };
+        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+        unsafe { context.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped)) }
+            .context("Mapping the staging texture failed")?;
+        let bytes = unsafe {
+            std::slice::from_raw_parts(
+                mapped.pData as *const u8,
+                mapped.RowPitch as usize * desc.Height as usize,
+            )
+        };
+        let cropped = crop_bgra_to_rgba(bytes, mapped.RowPitch as usize, width, height, Some(crop));
+        unsafe { context.Unmap(&staging, 0) };
+        let (width, height, rgba) = cropped?;
+        self.last_read_at = Some(Instant::now());
+        Ok(RawImage {
+            width,
+            height,
+            rgba,
+            method: "wgc",
+            area: Some(Area::FrameBounds),
+            content_seq: Some(seq),
+            changed: None,
         })
     }
 
@@ -420,6 +530,7 @@ impl Capture {
         let cropped = crop_bgra_to_rgba(bytes, mapped.RowPitch as usize, width, height, Some(crop));
         unsafe { context.Unmap(&staging, 0) };
         let (width, height, rgba) = cropped?;
+        self.last_read_at = Some(Instant::now());
         Ok(RawImage {
             width,
             height,
@@ -499,13 +610,20 @@ impl Engine {
                 Target::Window(h) => unsafe { IsWindow(Some(HWND(*h as *mut _))).as_bool() },
                 Target::Monitor => true,
             };
-            alive && now.duration_since(capture.last_used) < IDLE_TIMEOUT
+            if !alive {
+                let dead_since = *capture.dead_since.get_or_insert(now);
+                return now.duration_since(dead_since) < DEAD_WINDOW_GRACE;
+            }
+            capture.dead_since = None;
+            capture.pinned_run.is_some() || now.duration_since(capture.last_used) < IDLE_TIMEOUT
         });
         while self.captures.len() >= MAX_CAPTURES {
             let Some(oldest) = self
                 .captures
                 .iter()
+                .filter(|(_, c)| c.pinned_run.is_none())
                 .min_by_key(|(_, c)| c.last_used)
+                .or_else(|| self.captures.iter().min_by_key(|(_, c)| c.last_used))
                 .map(|(t, _)| *t)
             else {
                 break;
@@ -608,6 +726,132 @@ pub fn content_seq(hwnd: Option<isize>) -> Option<u64> {
     capture.last_used = Instant::now();
     let latest = capture.shared.latest();
     (latest.frames > 0 && latest.error.is_none()).then_some(latest.seq)
+}
+
+/// Starts (or pins) a persistent WGC session for `hwnd` without waiting for
+/// the first frame, so its latest GPU frame and frame arrival timestamps are
+/// tracked continuously in the background for crash forensics and FPS stats.
+pub fn arm_window(hwnd: isize, run_id: Option<&str>) -> bool {
+    if !is_supported() {
+        return false;
+    }
+    keep_mta_alive();
+    let target = Target::Window(hwnd);
+    let mut guard = ENGINE.lock().unwrap_or_else(|e| e.into_inner());
+    let engine = guard.get_or_insert_with(Engine::default);
+    let now = Instant::now();
+    if let Some(cap) = engine.captures.get_mut(&target) {
+        let stuck_empty = cap.shared.latest().frames == 0
+            && now.duration_since(cap.created) > Duration::from_secs(2);
+        if !stuck_empty {
+            cap.last_used = now;
+            if let Some(id) = run_id {
+                cap.pinned_run = Some(id.to_string());
+            }
+            return true;
+        }
+        // Session armed before the window created its swap chain / painted: recreate it.
+        engine.captures.remove(&target);
+    }
+    engine.prune(now);
+    let Ok(gpu) = engine.gpu() else {
+        return false;
+    };
+    let Ok(mut cap) = Capture::start(&gpu, target) else {
+        return false;
+    };
+    if let Some(id) = run_id {
+        cap.pinned_run = Some(id.to_string());
+    }
+    engine.captures.insert(target, cap);
+    true
+}
+
+/// Releases any WGC capture pinned to `run_id` so idle pruning can reclaim it.
+pub fn unpin_run(run_id: &str) {
+    let mut guard = ENGINE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(engine) = guard.as_mut() {
+        for cap in engine.captures.values_mut() {
+            if cap.pinned_run.as_deref() == Some(run_id) {
+                cap.pinned_run = None;
+            }
+        }
+    }
+}
+
+/// Reads the newest GPU-cached frame belonging to any PID in `pids`, even if
+/// the window has already closed. Prefers the capture with the most frames.
+pub fn snapshot_last_frame_for_pids(pids: &[u32]) -> Option<RawImage> {
+    if pids.is_empty() {
+        return None;
+    }
+    let mut guard = ENGINE.lock().unwrap_or_else(|e| e.into_inner());
+    let engine = guard.as_mut()?;
+    let best_target = engine
+        .captures
+        .iter()
+        .filter(|(_, c)| c.pid.is_some_and(|p| pids.contains(&p)))
+        .max_by_key(|(_, c)| c.shared.latest().frames)
+        .map(|(t, _)| *t)?;
+    let cap = engine.captures.get_mut(&best_target)?;
+    cap.read_cached().ok()
+}
+
+/// Frame timing snapshot from WGC for the most active window of `pids`.
+pub fn timing_stats_for_pids(pids: &[u32], window: Option<Duration>) -> Option<WgcTimingSnapshot> {
+    if pids.is_empty() {
+        return None;
+    }
+    let mut guard = ENGINE.lock().unwrap_or_else(|e| e.into_inner());
+    let engine = guard.as_mut()?;
+    let (target, cap) = engine
+        .captures
+        .iter_mut()
+        .filter(|(_, c)| c.pid.is_some_and(|p| pids.contains(&p)))
+        .max_by_key(|(_, c)| c.shared.latest().frames)?;
+    let Target::Window(hwnd) = *target else {
+        return None;
+    };
+    let now = Instant::now();
+    cap.last_used = now;
+    let latest = cap.shared.latest();
+    let samples: Vec<FrameSample> = match window {
+        Some(w) => latest
+            .frame_times
+            .iter()
+            .copied()
+            .filter(|s| now.saturating_duration_since(s.arrived) <= w)
+            .collect(),
+        None => latest.frame_times.iter().copied().collect(),
+    };
+    Some(WgcTimingSnapshot {
+        hwnd,
+        total_frames: latest.frames,
+        samples,
+        last_frame_ago_ms: latest
+            .last_frame_at
+            .map(|t| now.saturating_duration_since(t).as_millis() as u64),
+        last_read_ago_ms: cap
+            .last_read_at
+            .map(|t| now.saturating_duration_since(t).as_millis() as u64),
+        capture_error: latest.error.clone(),
+    })
+}
+
+/// Clears collected WGC frame timestamps for all captures of `pids` (used at
+/// the start of a benchmark measurement window).
+pub fn reset_timing_for_pids(pids: &[u32]) {
+    if pids.is_empty() {
+        return;
+    }
+    let mut guard = ENGINE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(engine) = guard.as_mut() {
+        for cap in engine.captures.values_mut() {
+            if cap.pid.is_some_and(|p| pids.contains(&p)) {
+                cap.shared.latest().frame_times.clear();
+            }
+        }
+    }
 }
 
 #[cfg(test)]

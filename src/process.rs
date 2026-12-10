@@ -13,13 +13,9 @@ use windows::Win32::Foundation::{
 };
 use windows::Win32::Graphics::Gdi::ClientToScreen;
 use windows::Win32::Security::SECURITY_ATTRIBUTES;
-use windows::Win32::System::Diagnostics::Debug::WriteProcessMemory;
+use windows::Win32::System::Diagnostics::Debug::DebugSetProcessKillOnExit;
 use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
-};
-use windows::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
-use windows::Win32::System::Memory::{
-    MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAllocEx, VirtualFreeEx,
 };
 use windows::Win32::System::Pipes::CreatePipe;
 use windows::Win32::System::RemoteDesktop::{
@@ -27,21 +23,21 @@ use windows::Win32::System::RemoteDesktop::{
     WTSFreeMemory,
 };
 use windows::Win32::System::Threading::{
-    AttachThreadInput, CREATE_SUSPENDED, CreateProcessW, CreateRemoteThread,
+    AttachThreadInput, CREATE_SUSPENDED, CreateProcessW, DEBUG_PROCESS,
     DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT, GetCurrentThreadId,
-    GetExitCodeProcess, GetExitCodeThread, InitializeProcThreadAttributeList, IsWow64Process,
+    GetExitCodeProcess, InitializeProcThreadAttributeList, IsWow64Process,
     LPPROC_THREAD_ATTRIBUTE_LIST, OpenProcess, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
     PROCESS_CREATION_FLAGS, PROCESS_INFORMATION, PROCESS_NAME_WIN32,
     PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE, QueryFullProcessImageNameW, ResumeThread,
     STARTF_USESTDHANDLES, STARTUPINFOEXW, STARTUPINFOW, TerminateProcess,
-    UpdateProcThreadAttribute, WaitForSingleObject,
+    UpdateProcThreadAttribute,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     BringWindowToTop, EnumWindows, GetClientRect, GetForegroundWindow, GetWindowRect,
     GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
     SW_RESTORE, SetForegroundWindow, ShowWindow,
 };
-use windows::core::{BOOL, PCWSTR, PWSTR, s};
+use windows::core::{BOOL, PCWSTR, PWSTR};
 
 use crate::protocol::{ExecResult, ExecShell, LaunchResult, ProcessStatusResult, WindowInfo};
 
@@ -370,7 +366,7 @@ pub fn find_pids_in_current_session(name: &str) -> Vec<u32> {
 }
 
 /// Fails unless `pid` runs in this process's session.
-fn ensure_in_current_session(pid: u32) -> Result<()> {
+pub(crate) fn ensure_in_current_session(pid: u32) -> Result<()> {
     let me = crate::setup::current_session_id();
     match process_session_id(pid) {
         Some(s) if s == me => Ok(()),
@@ -381,7 +377,7 @@ fn ensure_in_current_session(pid: u32) -> Result<()> {
     }
 }
 
-fn resolve_shim_dll_path() -> Option<PathBuf> {
+pub(crate) fn resolve_shim_dll_path() -> Option<PathBuf> {
     let exe = std::env::current_exe().ok()?;
     let candidate = exe.parent()?.join("vink_shim.dll");
     if !candidate.exists() {
@@ -456,90 +452,6 @@ pub(crate) fn quote_win_arg(arg: &str) -> String {
     }
     out.push('"');
     out
-}
-
-unsafe fn inject_dll_into_process(h_process: HANDLE, dll_path: &Path) -> Result<()> {
-    let dll_wide: Vec<u16> = dll_path
-        .to_string_lossy()
-        .encode_utf16()
-        .chain(std::iter::once(0))
-        .collect();
-    let bytes_len = dll_wide.len() * std::mem::size_of::<u16>();
-
-    let remote_mem = unsafe {
-        VirtualAllocEx(
-            h_process,
-            None,
-            bytes_len,
-            MEM_COMMIT | MEM_RESERVE,
-            PAGE_READWRITE,
-        )
-    };
-    if remote_mem.is_null() {
-        bail!(
-            "VirtualAllocEx failed: {}",
-            windows::core::Error::from_thread()
-        );
-    }
-
-    let write_res = unsafe {
-        WriteProcessMemory(
-            h_process,
-            remote_mem,
-            dll_wide.as_ptr().cast::<c_void>(),
-            bytes_len,
-            None,
-        )
-    };
-    if let Err(e) = write_res {
-        unsafe {
-            let _ = VirtualFreeEx(h_process, remote_mem, 0, MEM_RELEASE);
-        }
-        bail!("WriteProcessMemory failed: {e}");
-    }
-
-    let k32 = unsafe { GetModuleHandleA(s!("kernel32.dll")) }
-        .context("GetModuleHandleA(kernel32.dll) failed")?;
-    let load_lib = unsafe { GetProcAddress(k32, s!("LoadLibraryW")) }
-        .context("GetProcAddress(LoadLibraryW) failed")?;
-    let start_routine: unsafe extern "system" fn(*mut c_void) -> u32 =
-        unsafe { std::mem::transmute(load_lib) };
-
-    let h_thread = unsafe {
-        CreateRemoteThread(
-            h_process,
-            None,
-            0,
-            Some(start_routine),
-            Some(remote_mem),
-            0,
-            None,
-        )
-    };
-    let h_thread = match h_thread {
-        Ok(t) => t,
-        Err(e) => {
-            unsafe {
-                let _ = VirtualFreeEx(h_process, remote_mem, 0, MEM_RELEASE);
-            }
-            bail!("CreateRemoteThread(LoadLibraryW) failed: {e}");
-        }
-    };
-
-    unsafe {
-        WaitForSingleObject(h_thread, 5_000);
-        let mut exit_code = 0u32;
-        let _ = GetExitCodeThread(h_thread, &mut exit_code);
-        let _ = CloseHandle(h_thread);
-        let _ = VirtualFreeEx(h_process, remote_mem, 0, MEM_RELEASE);
-        if exit_code == 0 {
-            bail!(
-                "LoadLibraryW returned NULL in target process for {}",
-                dll_path.display()
-            );
-        }
-    }
-    Ok(())
 }
 
 const CREATE_UNICODE_ENVIRONMENT_FLAG: u32 = 0x0000_0400;
@@ -624,8 +536,9 @@ fn null_input() -> Result<HANDLE> {
 }
 
 /// Starts `exe_path` suspended, puts it in a new run (Job Object), injects
-/// the shim when asked, and lets it run. With `capture_output`, stdout and
-/// stderr go to the run's buffers; only those two pipe ends are inherited.
+/// the shim when asked, optionally attaches the in-agent crash mini-debugger,
+/// and lets it run. With `capture_output`, stdout and stderr go to the run's
+/// buffers; only those two pipe ends are inherited.
 #[allow(clippy::too_many_arguments)]
 fn spawn_run(
     exe_path: &Path,
@@ -633,8 +546,10 @@ fn spawn_run(
     cwd: Option<&Path>,
     run_as_invoker: bool,
     hide_rdp: bool,
+    gamepad: bool,
     capture_output: bool,
     label: Option<String>,
+    crash_monitor: bool,
 ) -> Result<Spawned> {
     let started_ft = crate::runs::launch_time();
     // Backslashes in the program's own name: cmd.exe reads switches anywhere
@@ -644,7 +559,7 @@ fn spawn_run(
         cmdline.push(' ');
         cmdline.push_str(&quote_win_arg(a));
     }
-    let mut cmd_wide: Vec<u16> = cmdline.encode_utf16().chain(std::iter::once(0)).collect();
+    let cmd_wide: Vec<u16> = cmdline.encode_utf16().chain(std::iter::once(0)).collect();
     let app_wide: Vec<u16> = exe_path
         .to_string_lossy()
         .encode_utf16()
@@ -662,10 +577,6 @@ fn spawn_run(
     // request threads at the same time.
     let env_block = run_as_invoker
         .then(|| environment_block(std::env::vars_os(), &[("__COMPAT_LAYER", "RunAsInvoker")]));
-    let mut flags = CREATE_SUSPENDED.0;
-    if env_block.is_some() {
-        flags |= CREATE_UNICODE_ENVIRONMENT_FLAG;
-    }
 
     let pipes = if capture_output {
         let out = output_pipe()?;
@@ -680,130 +591,214 @@ fn spawn_run(
     } else {
         None
     };
-    let close_pipes = |reads_too: bool| {
-        if let Some(((r1, w1), (r2, w2), input)) = pipes {
+
+    // Convert raw handles to usize for sending to the debugger thread when
+    // spawning with DEBUG_PROCESS (WaitForDebugEventEx must run on the thread
+    // that called CreateProcessW).
+    let child_pipes: Option<[usize; 3]> = pipes.map(|((_, out_w), (_, err_w), input)| {
+        [input.0 as usize, out_w.0 as usize, err_w.0 as usize]
+    });
+    let close_read_pipes = || {
+        if let Some(((r1, _), (r2, _), _)) = pipes {
             unsafe {
-                let _ = CloseHandle(w1);
-                let _ = CloseHandle(w2);
-                let _ = CloseHandle(input);
-                if reads_too {
-                    let _ = CloseHandle(r1);
-                    let _ = CloseHandle(r2);
-                }
+                let _ = CloseHandle(r1);
+                let _ = CloseHandle(r2);
             }
         }
     };
 
-    let mut si = STARTUPINFOEXW {
-        StartupInfo: STARTUPINFOW {
-            cb: std::mem::size_of::<STARTUPINFOEXW>() as u32,
+    let exe_display = exe_path.display().to_string();
+    // The shim is injected while the process is suspended, which a debugger
+    // created with it would block: attach the debugger after resuming instead.
+    let use_debug_create = crash_monitor && !hide_rdp && !gamepad;
+
+    let spawn_suspended = move |extra_flags: u32| -> Result<(usize, usize, u32)> {
+        let mut cmd_wide = cmd_wide;
+        let mut flags = CREATE_SUSPENDED.0 | extra_flags;
+        if env_block.is_some() {
+            flags |= CREATE_UNICODE_ENVIRONMENT_FLAG;
+        }
+        let mut si = STARTUPINFOEXW {
+            StartupInfo: STARTUPINFOW {
+                cb: std::mem::size_of::<STARTUPINFOEXW>() as u32,
+                ..Default::default()
+            },
             ..Default::default()
-        },
-        ..Default::default()
-    };
-    let mut attr_buf: Vec<u8> = Vec::new();
-    // The attribute list points at this array, so it lives until CreateProcessW.
-    let inherit: [HANDLE; 3] = match pipes {
-        Some(((_, out_w), (_, err_w), input)) => [input, out_w, err_w],
-        None => [HANDLE::default(); 3],
-    };
-    if let Some(((_, out_w), (_, err_w), input)) = pipes {
-        si.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
-        si.StartupInfo.hStdInput = input;
-        si.StartupInfo.hStdOutput = out_w;
-        si.StartupInfo.hStdError = err_w;
-        let mut size = 0usize;
-        unsafe {
-            let _ = InitializeProcThreadAttributeList(None, 1, None, &mut size);
-        }
-        attr_buf = vec![0u8; size];
-        let list = LPPROC_THREAD_ATTRIBUTE_LIST(attr_buf.as_mut_ptr().cast());
-        let ready = unsafe {
-            InitializeProcThreadAttributeList(Some(list), 1, None, &mut size).and_then(|_| {
-                UpdateProcThreadAttribute(
-                    list,
-                    0,
-                    PROC_THREAD_ATTRIBUTE_HANDLE_LIST as usize,
-                    Some(inherit.as_ptr().cast()),
-                    std::mem::size_of_val(&inherit),
-                    None,
-                    None,
-                )
-            })
         };
-        if let Err(e) = ready {
-            close_pipes(true);
-            return Err(e).context("Preparing the output pipes failed");
+        let mut attr_buf: Vec<u8> = Vec::new();
+        let inherit: [HANDLE; 3] = match child_pipes {
+            Some([i, o, e]) => [
+                HANDLE(i as *mut _),
+                HANDLE(o as *mut _),
+                HANDLE(e as *mut _),
+            ],
+            None => [HANDLE::default(); 3],
+        };
+        let close_child_ends = || {
+            if child_pipes.is_some() {
+                unsafe {
+                    for h in inherit {
+                        let _ = CloseHandle(h);
+                    }
+                }
+            }
+        };
+        if child_pipes.is_some() {
+            si.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+            si.StartupInfo.hStdInput = inherit[0];
+            si.StartupInfo.hStdOutput = inherit[1];
+            si.StartupInfo.hStdError = inherit[2];
+            let mut size = 0usize;
+            unsafe {
+                let _ = InitializeProcThreadAttributeList(None, 1, None, &mut size);
+            }
+            attr_buf = vec![0u8; size];
+            let list = LPPROC_THREAD_ATTRIBUTE_LIST(attr_buf.as_mut_ptr().cast());
+            let ready = unsafe {
+                InitializeProcThreadAttributeList(Some(list), 1, None, &mut size).and_then(|_| {
+                    UpdateProcThreadAttribute(
+                        list,
+                        0,
+                        PROC_THREAD_ATTRIBUTE_HANDLE_LIST as usize,
+                        Some(inherit.as_ptr().cast()),
+                        std::mem::size_of_val(&inherit),
+                        None,
+                        None,
+                    )
+                })
+            };
+            if let Err(e) = ready {
+                close_child_ends();
+                return Err(e).context("Preparing the output pipes failed");
+            }
+            si.lpAttributeList = list;
+            // Console apps get no console window: their output is captured.
+            flags |= EXTENDED_STARTUPINFO_PRESENT.0 | CREATE_NO_WINDOW_FLAG;
+        } else {
+            si.StartupInfo.cb = std::mem::size_of::<STARTUPINFOW>() as u32;
         }
-        si.lpAttributeList = list;
-        // Console apps get no console window: their output is captured.
-        flags |= EXTENDED_STARTUPINFO_PRESENT.0 | CREATE_NO_WINDOW_FLAG;
-    } else {
-        si.StartupInfo.cb = std::mem::size_of::<STARTUPINFOW>() as u32;
-    }
 
-    let mut pi = PROCESS_INFORMATION::default();
-    let create_res = unsafe {
-        CreateProcessW(
-            PCWSTR(app_wide.as_ptr()),
-            Some(PWSTR(cmd_wide.as_mut_ptr())),
-            None,
-            None,
-            pipes.is_some(),
-            PROCESS_CREATION_FLAGS(flags),
-            env_block.as_ref().map(|b| b.as_ptr() as *const c_void),
-            cwd_wide
-                .as_ref()
-                .map(|w| PCWSTR(w.as_ptr()))
-                .unwrap_or(PCWSTR::null()),
-            &si.StartupInfo,
-            &mut pi,
-        )
+        let mut pi = PROCESS_INFORMATION::default();
+        let create_res = unsafe {
+            CreateProcessW(
+                PCWSTR(app_wide.as_ptr()),
+                Some(PWSTR(cmd_wide.as_mut_ptr())),
+                None,
+                None,
+                child_pipes.is_some(),
+                PROCESS_CREATION_FLAGS(flags),
+                env_block.as_ref().map(|b| b.as_ptr() as *const c_void),
+                cwd_wide
+                    .as_ref()
+                    .map(|w| PCWSTR(w.as_ptr()))
+                    .unwrap_or(PCWSTR::null()),
+                &si.StartupInfo,
+                &mut pi,
+            )
+        };
+        if !si.lpAttributeList.0.is_null() {
+            unsafe { DeleteProcThreadAttributeList(si.lpAttributeList) };
+        }
+        drop(attr_buf);
+        // The child now has its own copies of the write/input ends (or failed).
+        close_child_ends();
+        if let Err(e) = create_res {
+            if e.code() == ERROR_ELEVATION_REQUIRED.to_hresult() {
+                bail!(
+                    "{exe_display} asks to run as administrator, and this agent runs without administrator rights. If the app does not really need them, set run_as_invoker = true in its profile (or pass --run-as-invoker). Otherwise use the elevated agent: run `vink autostart install --elevated` and `vink allow add <profile or exe>`, set elevated = true in the profile, then restart the session with `vink shutdown` and `vink up`."
+                );
+            }
+            return Err(e).with_context(|| format!("Failed to spawn process: {exe_display}"));
+        }
+        if extra_flags & DEBUG_PROCESS.0 != 0 {
+            let _ = unsafe { DebugSetProcessKillOnExit(false) };
+        }
+        Ok((
+            pi.hProcess.0 as usize,
+            pi.hThread.0 as usize,
+            pi.dwProcessId,
+        ))
     };
-    if !si.lpAttributeList.0.is_null() {
-        unsafe { DeleteProcThreadAttributeList(si.lpAttributeList) };
-    }
-    drop(attr_buf);
-    if let Err(e) = create_res {
-        close_pipes(true);
-        if e.code() == ERROR_ELEVATION_REQUIRED.to_hresult() {
-            bail!(
-                "{} asks to run as administrator, and this agent runs without administrator rights. If the app does not really need them, set run_as_invoker = true in its profile (or pass --run-as-invoker). Otherwise use the elevated agent: run `vink autostart install --elevated` and `vink allow add <profile or exe>`, set elevated = true in the profile, then restart the session with `vink shutdown` and `vink up`.",
-                exe_path.display()
-            );
-        }
-        return Err(e).with_context(|| format!("Failed to spawn process: {}", exe_path.display()));
-    }
-    // The child has its own copies of the write ends.
-    close_pipes(false);
 
-    let pid = pi.dwProcessId;
+    let (pi_proc, pi_thread, pid, dbg_start_tx) = if use_debug_create {
+        let (tx_pi, rx_pi) = std::sync::mpsc::channel();
+        let (tx_run, rx_run) = std::sync::mpsc::channel::<String>();
+        std::thread::Builder::new()
+            .name("vink-dbg".into())
+            .spawn(move || {
+                let created = spawn_suspended(DEBUG_PROCESS.0);
+                let ok = created.is_ok();
+                let _ = tx_pi.send(created);
+                if ok && let Ok(run_id) = rx_run.recv() {
+                    crate::crash::run_debug_loop(run_id);
+                }
+            })
+            .context("Spawning crash monitor thread failed")?;
+        let created = rx_pi
+            .recv()
+            .context("Crash monitor thread exited before CreateProcessW")?;
+        match created {
+            Ok((hp, ht, pid)) => (
+                HANDLE(hp as *mut _),
+                HANDLE(ht as *mut _),
+                pid,
+                Some(tx_run),
+            ),
+            Err(e) => {
+                close_read_pipes();
+                return Err(e);
+            }
+        }
+    } else {
+        match spawn_suspended(0) {
+            Ok((hp, ht, pid)) => (HANDLE(hp as *mut _), HANDLE(ht as *mut _), pid, None),
+            Err(e) => {
+                close_read_pipes();
+                return Err(e);
+            }
+        }
+    };
+
+    let mut shim_flags = 0usize;
+    if hide_rdp {
+        shim_flags |= crate::shim::FLAG_HIDE_RDP;
+    }
+    if gamepad {
+        shim_flags |= crate::shim::FLAG_XINPUT;
+    }
     let (mut shim_injected, mut shim_note) = (false, None);
-    if !hide_rdp {
-        shim_note = Some("hide-rdp shim not requested".into());
+    if shim_flags == 0 {
+        shim_note = Some("shim not requested".into());
     } else {
         let mut is_wow64 = BOOL(0);
         let target_is_32bit =
-            unsafe { IsWow64Process(pi.hProcess, &mut is_wow64).is_ok() } && is_wow64.as_bool();
+            unsafe { IsWow64Process(pi_proc, &mut is_wow64).is_ok() } && is_wow64.as_bool();
         if target_is_32bit {
             shim_note = Some(
                 "Target executable is 32-bit (WoW64); x64 vink_shim.dll skipped. If it spawns a 64-bit game exe, try launching the 64-bit game exe directly.".into(),
             );
         } else if let Some(dll) = resolve_shim_dll_path() {
-            match unsafe { inject_dll_into_process(pi.hProcess, &dll) } {
-                Ok(()) => shim_injected = true,
+            if gamepad {
+                let _ = crate::gamepad::prepare_for_launch(pid, false);
+            }
+            match unsafe { crate::shim::inject_into_process(pi_proc, &dll, shim_flags) } {
+                Ok(()) => {
+                    shim_injected = true;
+                    if gamepad {
+                        let _ = crate::gamepad::prepare_for_launch(pid, true);
+                    }
+                }
                 Err(e) => shim_note = Some(format!("Failed to inject vink_shim.dll: {e:#}")),
             }
         } else {
-            shim_note = Some(
-                "vink_shim.dll not found next to vink.exe; launched without hide-rdp shim".into(),
-            );
+            shim_note =
+                Some("vink_shim.dll not found next to vink.exe; launched without shim".into());
         }
     }
 
     // In the job before it runs, so every child it starts joins too.
     let run_id = crate::runs::register(crate::runs::NewProcess {
-        process: pi.hProcess,
+        process: pi_proc,
         pid,
         exe: &exe_path.to_string_lossy(),
         args,
@@ -811,9 +806,19 @@ fn spawn_run(
         output: pipes.map(|((out_r, _), (err_r, _), _)| (out_r, err_r)),
         started_ft,
     });
+    if let Some(tx) = dbg_start_tx {
+        let _ = tx.send(run_id.clone());
+    }
+    if crash_monitor && !use_debug_create {
+        // Before it runs, so the processes it starts are watched as well.
+        let _ = crate::runs::debug_children(&run_id);
+    }
     unsafe {
-        let _ = ResumeThread(pi.hThread);
-        let _ = CloseHandle(pi.hThread);
+        let _ = ResumeThread(pi_thread);
+        let _ = CloseHandle(pi_thread);
+    }
+    if crash_monitor && !use_debug_create {
+        crate::crash::attach_debugger(run_id.clone(), pid);
     }
     Ok(Spawned {
         pid,
@@ -832,8 +837,10 @@ pub struct LaunchSpec<'a> {
     pub timeout_ms: u64,
     pub run_as_invoker: bool,
     pub hide_rdp: bool,
+    pub gamepad: bool,
     pub capture_output: bool,
     pub label: Option<String>,
+    pub crash_monitor: bool,
 }
 
 pub fn launch_app(spec: LaunchSpec) -> Result<LaunchResult> {
@@ -845,8 +852,10 @@ pub fn launch_app(spec: LaunchSpec) -> Result<LaunchResult> {
         timeout_ms,
         run_as_invoker,
         hide_rdp,
+        gamepad,
         capture_output,
         label,
+        crash_monitor,
     } = spec;
     let exe_path = Path::new(exe);
     if !exe_path.exists() {
@@ -874,8 +883,10 @@ pub fn launch_app(spec: LaunchSpec) -> Result<LaunchResult> {
         cwd_owned.as_deref(),
         run_as_invoker,
         hide_rdp,
+        gamepad,
         capture_output,
         label,
+        crash_monitor,
     )?;
     let mut result = LaunchResult {
         launched_pid: spawned.pid,
@@ -932,10 +943,16 @@ pub fn launch_app(spec: LaunchSpec) -> Result<LaunchResult> {
     result.target_pid = target_pid;
     result.target_hwnd = target_hwnd;
     if let Some(pid) = target_pid {
+        if gamepad && pid != spawned.pid {
+            let _ = crate::gamepad::prepare_for_launch(pid, spawned.shim_injected);
+        }
         result.target_ownership = crate::runs::adopt(&spawned.run_id, pid);
         if let Ok(info) = crate::runs::info(&spawned.run_id) {
             result.warnings = info.warnings;
         }
+    }
+    if let Some(hwnd) = target_hwnd {
+        crate::wgc::arm_window(hwnd, Some(&spawned.run_id));
     }
     Ok(result)
 }

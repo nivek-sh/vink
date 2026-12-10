@@ -9,3 +9,6 @@ description = "Lightweight Win64 shim DLL that hides SM_REMOTESESSION in Windows
 [lib]
 name = "vink_shim"
 crate-type = ["cdylib"]
+
+[dependencies]
+iced-x86 = { version = "1.22", default-features = false, features = ["std", "decoder", "block_encoder"] }

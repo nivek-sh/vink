@@ -430,9 +430,11 @@ impl Runner<'_> {
                         timeout_ms: *timeout_ms,
                         run_as_invoker: false,
                         hide_rdp: false,
+                        gamepad: false,
                         capture_output: false,
                         label: None,
                         log_files: Vec::new(),
+                        crash_monitor: false,
                     },
                 )?;
             }

@@ -60,7 +60,11 @@ pub fn lane_of(req: &AgentRequest) -> Lane {
         | R::Focus { .. }
         | R::UiAct { .. }
         | R::ClipboardSet { .. }
-        | R::Batch { .. } => Lane::Input,
+        | R::Batch { .. }
+        | R::KeyDown { .. }
+        | R::KeyUp { .. }
+        | R::MouseMoveRelative { .. }
+        | R::Gamepad { .. } => Lane::Input,
         R::Exec { .. } => Lane::Exec,
         R::Ping
         | R::Status
@@ -79,6 +83,8 @@ pub fn lane_of(req: &AgentRequest) -> Lane {
         | R::UiTree { .. }
         | R::Subscribe(_)
         | R::Unsubscribe { .. }
+        | R::RunPerf { .. }
+        | R::RunHealth { .. }
         | R::Shutdown => Lane::Free,
     }
 }

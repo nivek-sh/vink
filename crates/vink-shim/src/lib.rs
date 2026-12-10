@@ -1,10 +1,15 @@
 #![allow(non_snake_case, non_camel_case_types, clippy::upper_case_acronyms)]
 
+mod hook;
+mod xinput;
+
 use std::ffi::c_void;
 use std::fs::OpenOptions;
 use std::io::Write;
-use std::ptr::{copy_nonoverlapping, null_mut};
+use std::ptr::null_mut;
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicUsize, Ordering};
+
+use hook::install_inline_hook;
 
 type BOOL = i32;
 type DWORD = u32;
@@ -18,16 +23,21 @@ type LPCWSTR = *const u16;
 type LPWSTR = *mut u16;
 
 const DLL_PROCESS_ATTACH: DWORD = 1;
-const PAGE_EXECUTE_READWRITE: DWORD = 0x40;
 const PAGE_READWRITE: DWORD = 0x04;
 const MEM_COMMIT: DWORD = 0x1000;
 const MEM_RESERVE: DWORD = 0x2000;
 const MEM_RELEASE: DWORD = 0x8000;
 const CREATE_SUSPENDED: DWORD = 0x0000_0004;
+const LIST_MODULES_64BIT: DWORD = 0x02;
 
 const SM_REMOTESESSION: i32 = 0x1000;
 const SM_REMOTECONTROL: i32 = 0x2001;
 const WTS_CLIENT_PROTOCOL_TYPE: u32 = 16;
+
+/// Feature bitmask passed as `lpParameter` to `VinkShimInit`.
+/// Zero defaults to `SHIM_FLAG_HIDE_RDP` for direct callers.
+pub const SHIM_FLAG_HIDE_RDP: usize = 1 << 0;
+pub const SHIM_FLAG_XINPUT: usize = 1 << 1;
 
 #[repr(C)]
 struct PROCESS_INFORMATION {
@@ -43,20 +53,7 @@ unsafe extern "system" {
     fn GetModuleHandleA(lpModuleName: LPCSTR) -> HMODULE;
     fn GetProcAddress(hModule: HMODULE, lpProcName: LPCSTR) -> LPVOID;
     fn GetModuleFileNameW(hModule: HMODULE, lpFilename: LPWSTR, nSize: DWORD) -> DWORD;
-    fn GetCurrentProcess() -> HANDLE;
     fn GetCurrentProcessId() -> DWORD;
-    fn VirtualProtect(
-        lpAddress: LPVOID,
-        dwSize: usize,
-        flNewProtect: DWORD,
-        lpflOldProtect: *mut DWORD,
-    ) -> BOOL;
-    fn VirtualAlloc(
-        lpAddress: LPVOID,
-        dwSize: usize,
-        flAllocationType: DWORD,
-        flProtect: DWORD,
-    ) -> LPVOID;
     fn VirtualAllocEx(
         hProcess: HANDLE,
         lpAddress: LPVOID,
@@ -86,20 +83,21 @@ unsafe extern "system" {
     fn ResumeThread(hThread: HANDLE) -> DWORD;
     fn CloseHandle(hObject: HANDLE) -> BOOL;
     fn IsWow64Process(hProcess: HANDLE, Wow64Process: *mut BOOL) -> BOOL;
-    fn FlushInstructionCache(hProcess: HANDLE, lpBaseAddress: LPCVOID, dwSize: usize) -> BOOL;
     fn SetEnvironmentVariableW(lpName: LPCWSTR, lpValue: LPCWSTR) -> BOOL;
-}
-
-// Statically importing user32 & wtsapi32 ensures both DLLs are loaded by the
-// Windows Loader BEFORE DllMain runs (even in CREATE_SUSPENDED processes).
-#[link(name = "user32")]
-unsafe extern "system" {
-    fn GetSystemMetrics(nIndex: i32) -> i32;
-}
-
-#[link(name = "wtsapi32")]
-unsafe extern "system" {
-    fn WTSFreeMemory(pMemory: LPVOID);
+    fn LoadLibraryA(lpLibFileName: LPCSTR) -> HMODULE;
+    fn K32EnumProcessModulesEx(
+        hProcess: HANDLE,
+        lphModule: *mut HMODULE,
+        cb: DWORD,
+        lpcbNeeded: *mut DWORD,
+        dwFilterFlag: DWORD,
+    ) -> BOOL;
+    fn K32GetModuleBaseNameW(
+        hProcess: HANDLE,
+        hModule: HMODULE,
+        lpBaseName: LPWSTR,
+        nSize: DWORD,
+    ) -> DWORD;
 }
 
 type FnGetSystemMetrics = unsafe extern "system" fn(i32) -> i32;
@@ -122,6 +120,10 @@ type FnWtsQuerySessionInfo =
     unsafe extern "system" fn(HANDLE, DWORD, u32, *mut *mut u8, *mut DWORD) -> BOOL;
 
 static SELF_MODULE: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
+static ENABLED_FLAGS: AtomicUsize = AtomicUsize::new(0);
+static HOOKED_HIDE_RDP: AtomicBool = AtomicBool::new(false);
+static HOOKED_CREATE_PROCESS: AtomicBool = AtomicBool::new(false);
+
 static ORIG_GET_SYSTEM_METRICS: AtomicUsize = AtomicUsize::new(0);
 static ORIG_GET_SYSTEM_METRICS_FOR_DPI: AtomicUsize = AtomicUsize::new(0);
 static ORIG_CREATE_PROCESS_INTERNAL_W: AtomicUsize = AtomicUsize::new(0);
@@ -139,7 +141,7 @@ fn current_exe_name() -> String {
     full.rsplit('\\').next().unwrap_or(&full).to_string()
 }
 
-fn shim_log(msg: &str) {
+pub(crate) fn shim_log(msg: &str) {
     // Logging is opt-in (set VINK_SHIM_LOG=1) to avoid growing %TEMP%\vink_shim.log during normal runs.
     if std::env::var("VINK_SHIM_LOG").ok().as_deref() != Some("1") {
         return;
@@ -242,6 +244,46 @@ unsafe extern "system" fn hooked_wts_query_a(
     ok
 }
 
+/// Find the 64-bit base address of `target_file_name` inside `h_process`.
+unsafe fn find_remote_module_base(h_process: HANDLE, target_file_name: &str) -> Option<usize> {
+    let mut modules = vec![null_mut(); 256];
+    let mut needed: DWORD = 0;
+    let ok = unsafe {
+        K32EnumProcessModulesEx(
+            h_process,
+            modules.as_mut_ptr(),
+            (modules.len() * std::mem::size_of::<HMODULE>()) as DWORD,
+            &mut needed,
+            LIST_MODULES_64BIT,
+        )
+    };
+    if ok == 0 {
+        return None;
+    }
+    let count = (needed as usize / std::mem::size_of::<HMODULE>()).min(modules.len());
+    let mut name_buf = [0u16; 260];
+    for &hmod in &modules[..count] {
+        if hmod.is_null() {
+            continue;
+        }
+        let len = unsafe {
+            K32GetModuleBaseNameW(
+                h_process,
+                hmod,
+                name_buf.as_mut_ptr(),
+                name_buf.len() as u32,
+            )
+        };
+        if len > 0 {
+            let name = String::from_utf16_lossy(&name_buf[..len as usize]);
+            if name.eq_ignore_ascii_case(target_file_name) {
+                return Some(hmod as usize);
+            }
+        }
+    }
+    None
+}
+
 unsafe fn inject_self_into_child(h_process: HANDLE, child_pid: DWORD) {
     let mut is_wow64: BOOL = 0;
     if unsafe { IsWow64Process(h_process, &mut is_wow64) } != 0 && is_wow64 != 0 {
@@ -259,6 +301,8 @@ unsafe fn inject_self_into_child(h_process: HANDLE, child_pid: DWORD) {
     if len == 0 || (len as usize) >= path_buf.len() {
         return;
     }
+    let full_path = String::from_utf16_lossy(&path_buf[..len as usize]);
+    let file_name = full_path.rsplit('\\').next().unwrap_or(&full_path);
 
     let bytes_len = ((len as usize) + 1) * std::mem::size_of::<u16>();
     let remote_mem = unsafe {
@@ -294,6 +338,7 @@ unsafe fn inject_self_into_child(h_process: HANDLE, child_pid: DWORD) {
 
     let k32 = unsafe { GetModuleHandleA(c"kernel32.dll".as_ptr().cast()) };
     let load_lib = unsafe { GetProcAddress(k32, c"LoadLibraryW".as_ptr().cast()) };
+    let mut loaded = false;
     if !load_lib.is_null() {
         let h_thread = unsafe {
             CreateRemoteThread(
@@ -311,14 +356,47 @@ unsafe fn inject_self_into_child(h_process: HANDLE, child_pid: DWORD) {
                 WaitForSingleObject(h_thread, 5_000);
                 CloseHandle(h_thread);
             }
-            shim_log(&format!(
-                "Propagated vink_shim.dll to child pid={child_pid}"
-            ));
+            loaded = true;
         }
     }
 
     unsafe {
         VirtualFreeEx(h_process, remote_mem, 0, MEM_RELEASE);
+    }
+
+    if !loaded {
+        return;
+    }
+
+    // Run VinkShimInit in the child outside loader lock, before ResumeThread.
+    let init_rva = (VinkShimInit as *const () as usize).saturating_sub(self_mod as usize);
+    if let Some(remote_base) = unsafe { find_remote_module_base(h_process, file_name) } {
+        let remote_init = (remote_base + init_rva) as LPVOID;
+        let flags = ENABLED_FLAGS.load(Ordering::Acquire);
+        let h_init = unsafe {
+            CreateRemoteThread(
+                h_process,
+                null_mut(),
+                0,
+                remote_init,
+                flags as LPVOID,
+                0,
+                null_mut(),
+            )
+        };
+        if !h_init.is_null() {
+            unsafe {
+                WaitForSingleObject(h_init, 5_000);
+                CloseHandle(h_init);
+            }
+            shim_log(&format!(
+                "Propagated and initialized vink_shim.dll in child pid={child_pid} (flags=0x{flags:x})"
+            ));
+        }
+    } else {
+        shim_log(&format!(
+            "Loaded vink_shim.dll in child pid={child_pid} but could not locate remote base for VinkShimInit"
+        ));
     }
 }
 
@@ -370,109 +448,31 @@ unsafe extern "system" fn hooked_create_process_internal_w(
     ok
 }
 
-/// Measure safe non-RIP-relative x64 prologue instruction lengths until >= 14 bytes.
-unsafe fn measure_safe_prologue(code: *const u8) -> Option<usize> {
-    let mut off = 0usize;
-    while off < 14 {
-        let b0 = unsafe { *code.add(off) };
-        let b1 = unsafe { *code.add(off + 1) };
-        let b2 = unsafe { *code.add(off + 2) };
-
-        let insn_len = match b0 {
-            // NOP / INT3 / 1-byte PUSH r64 (50..57)
-            0x90 | 0xCC | 0x50..=0x57 => 1,
-            // REX + PUSH r64 (40 50..57 / 41 50..57)
-            0x40 | 0x41 if (0x50..=0x57).contains(&b1) => 2,
-            // mov r32, imm32 (B8..BF imm32)
-            0xB8..=0xBF => 5,
-            // REX.W (48 / 4C)
-            0x48 | 0x4C => match b1 {
-                // sub/add rsp, imm8 (48 83 EC xx)
-                0x83 if (b2 & 0xC0) == 0xC0 => 4,
-                // mov r64, r64 (48 8B xx or 48 89 xx with mod=11)
-                0x89 | 0x8B if (b2 & 0xC0) == 0xC0 => 3,
-                // mov/lea [rsp+disp8], r64 (48 89/8B/8D xx 24 disp8)
-                0x89 | 0x8B | 0x8D if (b2 & 0xC7) == 0x44 => 5,
-                // mov [rsp], r64 (48 89 xx 24)
-                0x89 | 0x8B if (b2 & 0xC7) == 0x04 => 4,
-                // sub rsp, imm32 (48 81 EC xx xx xx xx)
-                0x81 if (b2 & 0xC0) == 0xC0 => 7,
-                _ => return None,
-            },
-            // 32-bit mov r32, r32 (8B / 89 mod=11)
-            0x89 | 0x8B if (b1 & 0xC0) == 0xC0 => 2,
-            // 32-bit cmp/add/sub r32, imm8 (83 mod=11 imm8)
-            0x83 if (b1 & 0xC0) == 0xC0 => 3,
-            // xor r32, r32 (31 / 33 mod=11)
-            0x31 | 0x33 if (b1 & 0xC0) == 0xC0 => 2,
-            _ => return None,
-        };
-        off += insn_len;
-        if off > 28 {
-            return None;
+unsafe fn install_create_process_hook() -> bool {
+    if HOOKED_CREATE_PROCESS.swap(true, Ordering::AcqRel) {
+        return ORIG_CREATE_PROCESS_INTERNAL_W.load(Ordering::Acquire) != 0;
+    }
+    let kb_mod = unsafe { GetModuleHandleA(c"kernelbase.dll".as_ptr().cast()) };
+    if !kb_mod.is_null() {
+        let cpi = unsafe { GetProcAddress(kb_mod, c"CreateProcessInternalW".as_ptr().cast()) };
+        if let Some(tramp) = unsafe {
+            install_inline_hook(cpi, hooked_create_process_internal_w as *const () as usize)
+        } {
+            ORIG_CREATE_PROCESS_INTERNAL_W.store(tramp, Ordering::Release);
+            return true;
         }
     }
-    Some(off)
+    false
 }
 
-/// Install an x64 14-byte absolute jump inline hook (`FF 25 00 00 00 00 <addr64>`)
-/// with an executable trampoline returning to `target + stolen_len`.
-unsafe fn install_inline_hook(target: LPVOID, detour: usize) -> Option<usize> {
-    if target.is_null() {
-        return None;
-    }
-    let stolen_len = unsafe { measure_safe_prologue(target as *const u8) }?;
-
-    let tramp = unsafe {
-        VirtualAlloc(
-            null_mut(),
-            stolen_len + 14,
-            MEM_COMMIT | MEM_RESERVE,
-            PAGE_EXECUTE_READWRITE,
-        )
-    } as *mut u8;
-    if tramp.is_null() {
-        return None;
+unsafe fn install_hide_rdp_hooks() -> (bool, bool) {
+    if HOOKED_HIDE_RDP.swap(true, Ordering::AcqRel) {
+        return (
+            ORIG_GET_SYSTEM_METRICS.load(Ordering::Acquire) != 0,
+            ORIG_WTS_QUERY_W.load(Ordering::Acquire) != 0,
+        );
     }
 
-    unsafe {
-        copy_nonoverlapping(target as *const u8, tramp, stolen_len);
-        let back_addr = (target as usize) + stolen_len;
-        let jmp_back = tramp.add(stolen_len);
-        *jmp_back = 0xFF;
-        *jmp_back.add(1) = 0x25;
-        *jmp_back.add(2) = 0x00;
-        *jmp_back.add(3) = 0x00;
-        *jmp_back.add(4) = 0x00;
-        *jmp_back.add(5) = 0x00;
-        copy_nonoverlapping(back_addr.to_le_bytes().as_ptr(), jmp_back.add(6), 8);
-
-        let mut old_prot: DWORD = 0;
-        if VirtualProtect(target, stolen_len, PAGE_EXECUTE_READWRITE, &mut old_prot) == 0 {
-            return None;
-        }
-
-        let dst = target as *mut u8;
-        *dst = 0xFF;
-        *dst.add(1) = 0x25;
-        *dst.add(2) = 0x00;
-        *dst.add(3) = 0x00;
-        *dst.add(4) = 0x00;
-        *dst.add(5) = 0x00;
-        copy_nonoverlapping(detour.to_le_bytes().as_ptr(), dst.add(6), 8);
-        for i in 14..stolen_len {
-            *dst.add(i) = 0x90;
-        }
-
-        let mut _tmp: DWORD = 0;
-        VirtualProtect(target, stolen_len, old_prot, &mut _tmp);
-        FlushInstructionCache(GetCurrentProcess(), target, stolen_len);
-    }
-
-    Some(tramp as usize)
-}
-
-unsafe fn install_hooks() {
     let key: Vec<u16> = "SESSIONNAME\0".encode_utf16().collect();
     let val: Vec<u16> = "Console\0".encode_utf16().collect();
     unsafe {
@@ -480,21 +480,14 @@ unsafe fn install_hooks() {
     }
 
     let mut gsm_ok = false;
-    let mut cpi_ok = false;
     let mut wts_ok = false;
 
-    // Force linker to keep static imports of user32.dll and wtsapi32.dll in release builds.
-    let _keep_u32 = std::hint::black_box(GetSystemMetrics as *const () as usize);
-    let _keep_wts = std::hint::black_box(WTSFreeMemory as *const () as usize);
-    if _keep_u32 == 1 && _keep_wts == 1 {
-        unsafe {
-            let _ = GetSystemMetrics(0);
-            WTSFreeMemory(null_mut());
-        }
+    // Outside DllMain we can safely load user32.dll and wtsapi32.dll if they
+    // are not yet mapped in the target process.
+    let mut u32_mod = unsafe { GetModuleHandleA(c"user32.dll".as_ptr().cast()) };
+    if u32_mod.is_null() {
+        u32_mod = unsafe { LoadLibraryA(c"user32.dll".as_ptr().cast()) };
     }
-
-    // 1) Inline hook user32!GetSystemMetrics (+ ForDpi).
-    let u32_mod = unsafe { GetModuleHandleA(c"user32.dll".as_ptr().cast()) };
     if !u32_mod.is_null() {
         let gsm = unsafe { GetProcAddress(u32_mod, c"GetSystemMetrics".as_ptr().cast()) };
         if let Some(tramp) =
@@ -515,22 +508,10 @@ unsafe fn install_hooks() {
         }
     }
 
-    // 2) Inline hook kernelbase!CreateProcessInternalW so ALL child process creation
-    //    (CreateProcessW/A, ShellExecuteW/Ex, .NET Process.Start, sider.exe -> FL_2027.exe)
-    //    automatically propagates vink_shim.dll before the child runs a single instruction.
-    let kb_mod = unsafe { GetModuleHandleA(c"kernelbase.dll".as_ptr().cast()) };
-    if !kb_mod.is_null() {
-        let cpi = unsafe { GetProcAddress(kb_mod, c"CreateProcessInternalW".as_ptr().cast()) };
-        if let Some(tramp) = unsafe {
-            install_inline_hook(cpi, hooked_create_process_internal_w as *const () as usize)
-        } {
-            ORIG_CREATE_PROCESS_INTERNAL_W.store(tramp, Ordering::Release);
-            cpi_ok = true;
-        }
+    let mut wts_mod = unsafe { GetModuleHandleA(c"wtsapi32.dll".as_ptr().cast()) };
+    if wts_mod.is_null() {
+        wts_mod = unsafe { LoadLibraryA(c"wtsapi32.dll".as_ptr().cast()) };
     }
-
-    // 3) If wtsapi32.dll is already loaded, inline hook WTSQuerySessionInformationW/A too.
-    let wts_mod = unsafe { GetModuleHandleA(c"wtsapi32.dll".as_ptr().cast()) };
     if !wts_mod.is_null() {
         let qw = unsafe { GetProcAddress(wts_mod, c"WTSQuerySessionInformationW".as_ptr().cast()) };
         if let Some(tramp) =
@@ -548,17 +529,53 @@ unsafe fn install_hooks() {
         }
     }
 
-    shim_log(&format!(
-        "Loaded (gsm_inline={gsm_ok}, createproc_inline={cpi_ok}, wts_inline={wts_ok})"
-    ));
+    (gsm_ok, wts_ok)
 }
 
-/// DLL entry point called by the Windows loader.
+/// Explicit initialization entry point invoked via `CreateRemoteThread` AFTER
+/// `LoadLibraryW` completes (outside the Windows loader lock) and BEFORE the
+/// target process's main thread is resumed.
+///
+/// `param` is a `SHIM_FLAG_*` bitmask cast to `LPVOID` (`0` defaults to
+/// `SHIM_FLAG_HIDE_RDP`). Returns `1` on success.
 ///
 /// # Safety
 ///
-/// Only the Windows loader may call this function, with the arguments it documents
-/// for `DllMain`.
+/// Must be called as a thread entry point or directly after `vink_shim.dll` is
+/// loaded in the current process.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn VinkShimInit(param: LPVOID) -> DWORD {
+    let raw = param as usize;
+    let flags = if raw == 0 { SHIM_FLAG_HIDE_RDP } else { raw };
+    ENABLED_FLAGS.fetch_or(flags, Ordering::AcqRel);
+
+    let cpi_ok = unsafe { install_create_process_hook() };
+    let (gsm_ok, wts_ok) = if (flags & SHIM_FLAG_HIDE_RDP) != 0 {
+        unsafe { install_hide_rdp_hooks() }
+    } else {
+        (false, false)
+    };
+    let (xinput_dlls, xinput_watcher) = if (flags & SHIM_FLAG_XINPUT) != 0 {
+        unsafe { xinput::install_xinput_hooks() }
+    } else {
+        (0, false)
+    };
+
+    shim_log(&format!(
+        "VinkShimInit(flags=0x{flags:x}): gsm={gsm_ok}, createproc={cpi_ok}, wts={wts_ok}, xinput_dlls={xinput_dlls}, xinput_watcher={xinput_watcher}"
+    ));
+    1
+}
+
+/// Minimal DLL entry point called by the Windows loader.
+///
+/// Does no hooking, memory protection changes, module loading, or I/O while
+/// holding the loader lock; all hook installation happens in [`VinkShimInit`].
+///
+/// # Safety
+///
+/// Only the Windows loader may call this function, with the arguments it
+/// documents for `DllMain`.
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn DllMain(
     hinst_dll: HMODULE,
@@ -569,8 +586,52 @@ pub unsafe extern "system" fn DllMain(
         SELF_MODULE.store(hinst_dll, Ordering::Release);
         unsafe {
             DisableThreadLibraryCalls(hinst_dll);
-            install_hooks();
         }
     }
     1
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn GetSystemMetrics(nIndex: i32) -> i32;
+    }
+
+    #[test]
+    fn shim_init_hooks_real_win32_apis_and_preserves_originals() {
+        let rc = unsafe { VinkShimInit(SHIM_FLAG_HIDE_RDP as LPVOID) };
+        assert_eq!(rc, 1);
+
+        // Every core hook must have installed on this Windows x64 build.
+        assert_ne!(
+            ORIG_GET_SYSTEM_METRICS.load(Ordering::Acquire),
+            0,
+            "GetSystemMetrics hook failed"
+        );
+        assert_ne!(
+            ORIG_CREATE_PROCESS_INTERNAL_W.load(Ordering::Acquire),
+            0,
+            "CreateProcessInternalW hook failed"
+        );
+        assert_ne!(
+            ORIG_WTS_QUERY_W.load(Ordering::Acquire),
+            0,
+            "WTSQuerySessionInformationW hook failed"
+        );
+
+        // Hiding remote session returns 0; non-RDP metrics still pass through trampoline.
+        assert_eq!(unsafe { GetSystemMetrics(SM_REMOTESESSION) }, 0);
+        assert_eq!(unsafe { GetSystemMetrics(SM_REMOTECONTROL) }, 0);
+        assert!(
+            unsafe {
+                GetSystemMetrics(0 /* SM_CXSCREEN */)
+            } > 0
+        );
+
+        // Re-running VinkShimInit is idempotent.
+        assert_eq!(unsafe { VinkShimInit(SHIM_FLAG_HIDE_RDP as LPVOID) }, 1);
+    }
 }

@@ -37,6 +37,9 @@ pub struct AppSection {
     pub wait_timeout_ms: u64,
     #[serde(default)]
     pub hide_rdp: bool,
+    /// Inject `vink_shim.dll` with XInput virtual gamepad hooks at launch.
+    #[serde(default)]
+    pub gamepad: bool,
     #[serde(default)]
     pub run_as_invoker: bool,
     /// The app needs administrator rights, so only the elevated agent can
@@ -45,6 +48,13 @@ pub struct AppSection {
     pub elevated: bool,
     #[serde(default)]
     pub stop_processes: Vec<String>,
+    /// Run the app under vink's in-agent mini-debugger for crash forensics
+    /// (minidump, `<module>+0x<offset>`). Off by default: a debugger changes
+    /// how some apps behave. On x64, an exception that escapes a window
+    /// procedure is ignored without a debugger but fatal with one
+    /// (0xC000041D), which killed FL 2027 under sider.dll.
+    #[serde(default)]
+    pub crash_monitor: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -815,9 +825,11 @@ files = ["C:\\Games\\sider.log"]
                 target_process: None,
                 wait_timeout_ms: 5000,
                 hide_rdp: true,
+                gamepad: false,
                 run_as_invoker: false,
                 elevated: false,
                 stop_processes: vec![],
+                crash_monitor: false,
             },
             session: SessionSection::default(),
             capture: CaptureSection::default(),
@@ -1036,9 +1048,11 @@ files = ["C:\\Games\\sider.log"]
                 target_process: None,
                 wait_timeout_ms: 5000,
                 hide_rdp: true,
+                gamepad: false,
                 run_as_invoker: false,
                 elevated: false,
                 stop_processes: vec![],
+                crash_monitor: false,
             },
             session: SessionSection::default(),
             capture: CaptureSection::default(),

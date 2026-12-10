@@ -13,11 +13,27 @@
 //!   first frame after each key press or click.
 //!
 //! Escape closes it. `--width` and `--height` set the client size (default 1280x720).
+//!
+//! Oracle test switches (for verifying crash forensics, hang detection,
+//! performance metrics and `OutputDebugString` capture):
+//! - `--crash-after-ms <N>` / `--crash-after-frames <N>`: trigger an access
+//!   violation inside `crash_mod.dll` (or `--crash-dll <PATH>`).
+//! - `--hang-after-ms <N>` (`--hang-duration-ms <M>`): stop pumping messages
+//!   on the UI thread so `IsHungAppWindow` triggers.
+//! - `--debug-log <TEXT>` (`--debug-every-frames <N>`): emit `OutputDebugStringW`
+//!   at startup and every N frames (default 60).
+//! - `--frame-delay-ms <N>`: add per-frame delay (via `crash_mod.dll` when
+//!   available) to simulate a slow mod for FPS delta benchmarks.
+//! - `--stop-present-after-ms <N>`: stop calling `Present()` while keeping the
+//!   window responsive (tests "app stopped presenting" vs capture failure).
 
 #![windows_subsystem = "windows"]
 
 use std::cell::RefCell;
-use std::time::Instant;
+use std::collections::HashSet;
+use std::ffi::c_void;
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{HMODULE, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct3D::{
@@ -35,16 +51,21 @@ use windows::Win32::Graphics::Dxgi::{
     DXGI_PRESENT, DXGI_SWAP_CHAIN_DESC, DXGI_SWAP_CHAIN_FLAG, DXGI_SWAP_EFFECT_FLIP_DISCARD,
     DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGISwapChain,
 };
-use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Diagnostics::Debug::OutputDebugStringW;
+use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
 use windows::Win32::UI::Input::KeyboardAndMouse::{VK_DOWN, VK_ESCAPE, VK_LEFT, VK_RIGHT, VK_UP};
+use windows::Win32::UI::Input::{
+    GetRawInputData, HRAWINPUT, RAWINPUT, RAWINPUTDEVICE, RAWINPUTHEADER, RID_INPUT,
+    RIDEV_INPUTSINK, RIM_TYPEMOUSE, RegisterRawInputDevices,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     AdjustWindowRect, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, CreateWindowExW, DefWindowProcW,
-    DestroyWindow, DispatchMessageW, GetClientRect, IDC_ARROW, LoadCursorW, MSG, PM_REMOVE,
-    PeekMessageW, PostQuitMessage, RegisterClassW, SetWindowTextW, TranslateMessage,
-    WINDOW_EX_STYLE, WM_DESTROY, WM_KEYDOWN, WM_LBUTTONDOWN, WM_QUIT, WNDCLASSW,
-    WS_OVERLAPPEDWINDOW, WS_VISIBLE,
+    DestroyWindow, DispatchMessageW, GetClientRect, GetSystemMetrics, IDC_ARROW, LoadCursorW, MSG,
+    PM_REMOVE, PeekMessageW, PostQuitMessage, RegisterClassW, SM_REMOTESESSION, SetWindowTextW,
+    TranslateMessage, WINDOW_EX_STYLE, WM_DESTROY, WM_INPUT, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN,
+    WM_QUIT, WNDCLASSW, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
 };
-use windows::core::{HSTRING, Interface, Result, w};
+use windows::core::{HSTRING, Interface, Result, s, w};
 
 const SQUARE: i32 = 120;
 const PLAYER: i32 = 60;
@@ -52,17 +73,58 @@ const STEP: i32 = 20;
 const BITS: u32 = 24;
 const CELL: i32 = 16;
 
+#[repr(C)]
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+struct XInputGamepad {
+    buttons: u16,
+    left_trigger: u8,
+    right_trigger: u8,
+    thumb_lx: i16,
+    thumb_ly: i16,
+    thumb_rx: i16,
+    thumb_ry: i16,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct XInputState {
+    packet_number: u32,
+    gamepad: XInputGamepad,
+}
+
+type FnXInputGetState = unsafe extern "system" fn(u32, *mut XInputState) -> u32;
+
+fn load_xinput_get_state() -> Option<FnXInputGetState> {
+    unsafe {
+        let hmod = LoadLibraryW(w!("xinput1_4.dll"))
+            .or_else(|_| LoadLibraryW(w!("xinput1_3.dll")))
+            .or_else(|_| LoadLibraryW(w!("xinput9_1_0.dll")))
+            .ok()?;
+        let proc = GetProcAddress(hmod, s!("XInputGetState"))?;
+        Some(std::mem::transmute::<
+            unsafe extern "system" fn() -> isize,
+            FnXInputGetState,
+        >(proc))
+    }
+}
+
 #[derive(Default)]
 struct Input {
     player: (i32, i32),
     click: Option<(i32, i32)>,
     /// Key presses and clicks received; the title is refreshed on the next frame after each.
     inputs: u32,
+    held_keys: HashSet<u16>,
+    last_vk: u16,
+    raw_mouse: (i64, i64),
     dirty: bool,
 }
 
 thread_local! {
-    static INPUT: RefCell<Input> = const { RefCell::new(Input { player: (200, 200), click: None, inputs: 0, dirty: false }) };
+    static INPUT: RefCell<Input> = RefCell::new(Input {
+        player: (200, 200),
+        ..Default::default()
+    });
 }
 
 fn arg(name: &str, default: i32) -> i32 {
@@ -72,6 +134,91 @@ fn arg(name: &str, default: i32) -> i32 {
         .and_then(|i| args.get(i + 1))
         .and_then(|v| v.parse().ok())
         .unwrap_or(default)
+}
+
+fn opt_u64(name: &str) -> Option<u64> {
+    let args: Vec<String> = std::env::args().collect();
+    args.iter()
+        .position(|a| a == name)
+        .and_then(|i| args.get(i + 1))
+        .and_then(|v| {
+            v.strip_prefix("0x")
+                .or_else(|| v.strip_prefix("0X"))
+                .map_or_else(|| v.parse().ok(), |hex| u64::from_str_radix(hex, 16).ok())
+        })
+}
+
+fn opt_str(name: &str) -> Option<String> {
+    let args: Vec<String> = std::env::args().collect();
+    args.iter()
+        .position(|a| a == name)
+        .and_then(|i| args.get(i + 1))
+        .cloned()
+}
+
+fn debug_log(msg: &str) {
+    let wide = HSTRING::from(msg);
+    unsafe { OutputDebugStringW(&wide) };
+}
+
+struct ModDll {
+    _module: HMODULE,
+    crash_fn: Option<unsafe extern "C" fn(usize) -> u32>,
+    work_fn: Option<extern "C" fn(u32)>,
+}
+
+impl ModDll {
+    fn load(explicit_path: Option<&str>) -> Option<Self> {
+        let path: PathBuf = match explicit_path {
+            Some("self") => return None,
+            Some(p) => PathBuf::from(p),
+            None => std::env::current_exe()
+                .ok()?
+                .parent()?
+                .join("crash_mod.dll"),
+        };
+        if !path.is_file() {
+            return None;
+        }
+        let wide = HSTRING::from(path.as_os_str());
+        let module = unsafe { LoadLibraryW(&wide) }.ok()?;
+        let crash_fn = unsafe { GetProcAddress(module, s!("trigger_access_violation")) }
+            .map(|p| unsafe { std::mem::transmute(p) });
+        let work_fn = unsafe { GetProcAddress(module, s!("mod_frame_work")) }
+            .map(|p| unsafe { std::mem::transmute(p) });
+        Some(Self {
+            _module: module,
+            crash_fn,
+            work_fn,
+        })
+    }
+
+    fn crash(&self, addr: usize) -> ! {
+        if let Some(f) = self.crash_fn {
+            let _ = unsafe { f(addr) };
+        }
+        // Fallback: dereference in dx11-spin itself.
+        unsafe {
+            std::ptr::write_volatile(addr as *mut u32, 0xDEAD_BEEF);
+        }
+        std::process::abort()
+    }
+
+    fn frame_work(&self, delay_ms: u32) {
+        if let Some(f) = self.work_fn {
+            f(delay_ms);
+        } else if delay_ms > 0 {
+            std::thread::sleep(Duration::from_millis(u64::from(delay_ms)));
+        }
+    }
+}
+
+#[inline(never)]
+fn crash_self(addr: usize) -> ! {
+    unsafe {
+        std::ptr::write_volatile(addr as *mut u32, 0xDEAD_BEEF);
+    }
+    std::process::abort()
 }
 
 /// Position on a back-and-forth path of length `span`.
@@ -126,10 +273,53 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                         v if v == VK_DOWN.0 => *y += STEP,
                         _ => {}
                     }
+                    i.held_keys.insert(vk);
+                    i.last_vk = vk;
                     i.inputs += 1;
                     i.dirty = true;
                 });
                 LRESULT(0)
+            }
+            WM_KEYUP => {
+                let vk = wparam.0 as u16;
+                INPUT.with_borrow_mut(|i| {
+                    i.held_keys.remove(&vk);
+                    i.dirty = true;
+                });
+                LRESULT(0)
+            }
+            WM_INPUT => {
+                let mut size = 0u32;
+                let hdr_size = std::mem::size_of::<RAWINPUTHEADER>() as u32;
+                let hraw = HRAWINPUT(lparam.0 as *mut c_void);
+                let _ = GetRawInputData(hraw, RID_INPUT, None, &mut size, hdr_size);
+                if size as usize >= std::mem::size_of::<RAWINPUTHEADER>() && size as usize <= 256 {
+                    let mut buf = [0u8; 256];
+                    let got = GetRawInputData(
+                        hraw,
+                        RID_INPUT,
+                        Some(buf.as_mut_ptr().cast()),
+                        &mut size,
+                        hdr_size,
+                    );
+                    if got != u32::MAX {
+                        let raw = &*(buf.as_ptr() as *const RAWINPUT);
+                        if raw.header.dwType == RIM_TYPEMOUSE.0 {
+                            let mouse = raw.data.mouse;
+                            // MOUSE_MOVE_ABSOLUTE = 0x01; only accumulate genuine relative deltas.
+                            if (mouse.usFlags.0 & 0x01) == 0
+                                && (mouse.lLastX != 0 || mouse.lLastY != 0)
+                            {
+                                INPUT.with_borrow_mut(|i| {
+                                    i.raw_mouse.0 += i64::from(mouse.lLastX);
+                                    i.raw_mouse.1 += i64::from(mouse.lLastY);
+                                    i.dirty = true;
+                                });
+                            }
+                        }
+                    }
+                }
+                DefWindowProcW(hwnd, msg, wparam, lparam)
             }
             WM_LBUTTONDOWN => {
                 let x = (lparam.0 & 0xFFFF) as i16 as i32;
@@ -230,6 +420,31 @@ impl Gpu {
 
 fn main() -> Result<()> {
     let (w, h) = (arg("--width", 1280), arg("--height", 720));
+    let crash_after_ms = opt_u64("--crash-after-ms");
+    let crash_after_frames = opt_u64("--crash-after-frames");
+    let crash_dll = opt_str("--crash-dll");
+    let crash_addr = opt_u64("--crash-addr").unwrap_or(0) as usize;
+    let hang_after_ms = opt_u64("--hang-after-ms");
+    let hang_duration_ms = opt_u64("--hang-duration-ms").unwrap_or(60_000);
+    let debug_tag = opt_str("--debug-log");
+    let debug_every_frames = opt_u64("--debug-every-frames").unwrap_or(60).max(1);
+    let frame_delay_ms = opt_u64("--frame-delay-ms").unwrap_or(0) as u32;
+    let stop_present_after_ms = opt_u64("--stop-present-after-ms");
+
+    let mod_dll = if crash_after_ms.is_some()
+        || crash_after_frames.is_some()
+        || crash_dll.is_some()
+        || frame_delay_ms > 0
+    {
+        ModDll::load(crash_dll.as_deref())
+    } else {
+        None
+    };
+
+    if let Some(tag) = &debug_tag {
+        debug_log(&format!("dx11-spin: {tag} started"));
+    }
+
     unsafe {
         let instance = GetModuleHandleW(None)?;
         let class = w!("VinkDx11Spin");
@@ -260,10 +475,25 @@ fn main() -> Result<()> {
         )?;
 
         let mut gpu = Gpu::new(hwnd)?;
+        let rid = RAWINPUTDEVICE {
+            usUsagePage: 0x01, // HID_USAGE_PAGE_GENERIC
+            usUsage: 0x02,     // HID_USAGE_GENERIC_MOUSE
+            dwFlags: RIDEV_INPUTSINK,
+            hwndTarget: hwnd,
+        };
+        let _ = RegisterRawInputDevices(&[rid], std::mem::size_of::<RAWINPUTDEVICE>() as u32);
+        let xinput_get_state = load_xinput_get_state();
+        let mut pad_connected = false;
+        let mut pad_cur = XInputGamepad::default();
+        let mut pad_last_active = XInputGamepad::default();
+        let mut pad_hits = 0u32;
+        let mut pad_last_pkt = 0u32;
+
         let start = Instant::now();
         let mut frame: u64 = 0;
         let mut fps_mark = (Instant::now(), 0u64, 0.0f64);
         let mut msg = MSG::default();
+        let mut hung_once = false;
 
         loop {
             while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
@@ -272,6 +502,101 @@ fn main() -> Result<()> {
                 }
                 let _ = TranslateMessage(&msg);
                 DispatchMessageW(&msg);
+            }
+
+            let mut pad_dirty = false;
+            if let Some(get_state) = xinput_get_state {
+                let mut st = XInputState::default();
+                let rc = get_state(0, &mut st);
+                let conn = rc == 0;
+                if conn != pad_connected {
+                    pad_connected = conn;
+                    pad_dirty = true;
+                }
+                if conn {
+                    if st.packet_number != pad_last_pkt || st.gamepad != pad_cur {
+                        pad_last_pkt = st.packet_number;
+                        pad_cur = st.gamepad;
+                        pad_dirty = true;
+                        let active = pad_cur.buttons != 0
+                            || pad_cur.left_trigger != 0
+                            || pad_cur.right_trigger != 0
+                            || pad_cur.thumb_lx.abs() > 4000
+                            || pad_cur.thumb_ly.abs() > 4000
+                            || pad_cur.thumb_rx.abs() > 4000
+                            || pad_cur.thumb_ry.abs() > 4000;
+                        if active {
+                            pad_last_active = pad_cur;
+                            pad_hits += 1;
+                            INPUT.with_borrow_mut(|i| {
+                                i.inputs += 1;
+                                if pad_cur.thumb_lx > 8000 || (pad_cur.buttons & 0x0008) != 0 {
+                                    i.player.0 += STEP;
+                                }
+                                if pad_cur.thumb_lx < -8000 || (pad_cur.buttons & 0x0004) != 0 {
+                                    i.player.0 -= STEP;
+                                }
+                                if pad_cur.thumb_ly > 8000 || (pad_cur.buttons & 0x0001) != 0 {
+                                    i.player.1 -= STEP;
+                                }
+                                if pad_cur.thumb_ly < -8000 || (pad_cur.buttons & 0x0002) != 0 {
+                                    i.player.1 += STEP;
+                                }
+                            });
+                        }
+                    }
+                } else {
+                    pad_cur = XInputGamepad::default();
+                }
+            }
+
+            let elapsed_ms = start.elapsed().as_millis() as u64;
+            if let Some(ms) = hang_after_ms
+                && !hung_once
+                && elapsed_ms >= ms
+            {
+                hung_once = true;
+                if let Some(tag) = &debug_tag {
+                    debug_log(&format!("dx11-spin: {tag} hanging UI thread"));
+                }
+                if hang_duration_ms == 0 {
+                    loop {
+                        std::thread::sleep(Duration::from_secs(60));
+                    }
+                } else {
+                    std::thread::sleep(Duration::from_millis(hang_duration_ms));
+                }
+            }
+
+            let should_crash = crash_after_ms.is_some_and(|ms| elapsed_ms >= ms)
+                || crash_after_frames.is_some_and(|f| frame >= f);
+            if should_crash {
+                if let Some(tag) = &debug_tag {
+                    debug_log(&format!(
+                        "dx11-spin: {tag} triggering crash at frame={frame}"
+                    ));
+                }
+                if let Some(m) = &mod_dll {
+                    m.crash(crash_addr);
+                } else {
+                    crash_self(crash_addr);
+                }
+            }
+
+            if let Some(ms) = stop_present_after_ms
+                && elapsed_ms >= ms
+            {
+                // Keep pumping messages so the window stays responsive, but stop presenting.
+                std::thread::sleep(Duration::from_millis(20));
+                continue;
+            }
+
+            if frame_delay_ms > 0 {
+                if let Some(m) = &mod_dll {
+                    m.frame_work(frame_delay_ms);
+                } else {
+                    std::thread::sleep(Duration::from_millis(u64::from(frame_delay_ms)));
+                }
             }
 
             let mut client = RECT::default();
@@ -289,13 +614,30 @@ fn main() -> Result<()> {
             gpu.ctx
                 .ClearView(&rtv, &[1.0, 1.0, 1.0, 1.0], Some(&[square]));
 
-            let (player, click, inputs, dirty) = INPUT
-                .with_borrow_mut(|i| (i.player, i.click, i.inputs, std::mem::take(&mut i.dirty)));
+            let (player, click, inputs, held_count, last_vk, raw_mouse, dirty) = INPUT
+                .with_borrow_mut(|i| {
+                    (
+                        i.player,
+                        i.click,
+                        i.inputs,
+                        i.held_keys.len(),
+                        i.last_vk,
+                        i.raw_mouse,
+                        std::mem::take(&mut i.dirty),
+                    )
+                });
             gpu.ctx.ClearView(
                 &rtv,
                 &[0.1, 0.9, 0.2, 1.0],
                 Some(&[rect(player.0, player.1, PLAYER, PLAYER)]),
             );
+            if pad_cur.buttons != 0 || pad_cur.right_trigger > 0 {
+                gpu.ctx.ClearView(
+                    &rtv,
+                    &[0.95, 0.85, 0.1, 1.0],
+                    Some(&[rect(16, 16, 160, 24)]),
+                );
+            }
             if let Some((x, y)) = click {
                 gpu.ctx.ClearView(
                     &rtv,
@@ -325,7 +667,13 @@ fn main() -> Result<()> {
             let _ = gpu.swap.Present(1, DXGI_PRESENT(0));
             frame += 1;
 
-            if dirty || frame.is_multiple_of(30) {
+            if let Some(tag) = &debug_tag
+                && frame.is_multiple_of(debug_every_frames)
+            {
+                debug_log(&format!("dx11-spin: {tag} frame={frame}"));
+            }
+
+            if dirty || pad_dirty || frame.is_multiple_of(30) {
                 let elapsed = fps_mark.0.elapsed().as_secs_f64();
                 if elapsed >= 0.5 {
                     fps_mark = (Instant::now(), frame, (frame - fps_mark.1) as f64 / elapsed);
@@ -333,12 +681,20 @@ fn main() -> Result<()> {
                 let click = click
                     .map(|(x, y)| format!("{x},{y}"))
                     .unwrap_or_else(|| "none".into());
+                let rdp = GetSystemMetrics(SM_REMOTESESSION);
+                let pad_flag = if pad_connected { "on" } else { "off" };
                 let title = format!(
-                    "vink dx11-spin | frame {frame} | {:.0} fps | player {},{} | click {click} | input {inputs} | {}s",
+                    "vink dx11-spin | frame {frame} | {:.0} fps | player {},{} | click {click} | input {inputs} | {}s | rdp {rdp} | held {held_count} vk=0x{last_vk:02X} | raw {},{} | pad {pad_flag} cur=0x{:04X} last=0x{:04X} lx={} rt={} hits={pad_hits}",
                     fps_mark.2,
                     player.0,
                     player.1,
-                    start.elapsed().as_secs()
+                    start.elapsed().as_secs(),
+                    raw_mouse.0,
+                    raw_mouse.1,
+                    pad_cur.buttons,
+                    pad_last_active.buttons,
+                    pad_last_active.thumb_lx,
+                    pad_last_active.right_trigger,
                 );
                 let _ = SetWindowTextW(hwnd, &HSTRING::from(title));
             }

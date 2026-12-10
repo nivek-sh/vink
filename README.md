@@ -185,7 +185,27 @@ vink kill --run r1234-1                     # terminate right away
 
 Launchers that hand off to another process, such as a game launcher that starts the game and exits, put the game outside the job. vink then links the `--wait-process` process to the run when it started in the same session after the launch. The result shows `"target_ownership": "inferred"` and a warning, because vink cannot prove the launch started it. `stop` and `kill` still stop it.
 
-`--capture-output` gives the process no console window, and its stdin reads as empty. The agent keeps the last 256 KB of each stream. `--log-file <path>` (repeatable) names a log the app writes, so `logs --run` returns only the lines this launch added; `vink run` passes the profile's `[logs]` files. The agent remembers the last 64 runs until it restarts. MCP clients pass `run_id` to `vink_stop`, `vink_kill`, `vink_logs` and `vink_process_status` (with no arguments, it lists the runs).
+`--capture-output` gives the process no console window, and its stdin reads as empty. The agent keeps the last 256 KB of each stream, plus a 256 KB buffer of `OutputDebugString` output per run (captured from both the crash monitor and the session's `DBWIN_BUFFER`). `--log-file <path>` (repeatable) names a log the app writes, so `logs --run` returns only the lines this launch added; `vink run` passes the profile's `[logs]` files. Pass `--crash-monitor` (or `crash_monitor = true` in a profile) to run the app under the in-agent mini-debugger, which adds a minidump and the faulting `module+offset` to a crash report. It is off by default because a debugger changes how some apps behave: anti-debug checks notice it, and on x64 an exception that escapes a window procedure, which Windows ignores without a debugger, becomes fatal (`0xC000041D`). FL 2027 dies that way in `sider.dll`. Without it, a crash still reports the exit code and the last frame. The agent remembers the last 64 runs until it restarts. MCP clients pass `run_id` to `vink_stop`, `vink_kill`, `vink_logs` and `vink_process_status` (with no arguments, it lists the runs).
+
+### Run health, crash forensics and benchmarks
+
+`vink health` returns a single diagnostic snapshot of a run: whether it is alive, hung (`IsHungAppWindow`), or crashed; crash forensics (exception code, `<module>+0x<offset>`, minidump path under `%LOCALAPPDATA%\vink\dumps`, and the last frame captured before the crash); FPS, frametime percentiles, stalls, per-process VRAM and GPU usage (PDH); present-vs-capture correlation (`presenting`, `app_hung`, `app_stopped_presenting`, `capture_stalled`); and the last stdout/stderr/`OutputDebugString`/log lines.
+
+```powershell
+vink health --profile fl27 --out last-frame.png
+vink health --run r1234-1 --tail 40 --no-frame
+```
+
+Crash monitoring runs inside the standard, non-elevated agent via a Win32 mini-debugger rather than `HKLM` WER `LocalDumps`, so no administrator rights are required. For frame timing, the agent opens a real-time `Microsoft-Windows-DXGI` ETW session when it has permission (Administrator or *Performance Log Users*) and otherwise falls back cleanly to WGC frame timestamps and DWM composition timing.
+
+`vink bench` runs a profile or existing run for a fixed window after warmup and exports average FPS, 1 % low FPS, frametime p50/p95/p99, stalls, VRAM and GPU utilization to JSON. Pass `--compare` against a previous report to compute FPS and VRAM deltas.
+
+```powershell
+vink bench --profile fl27 --seconds 15 --warmup 3 --out baseline.json
+vink bench --profile fl27 --seconds 15 --warmup 3 --out after.json --compare baseline.json
+```
+
+MCP clients have `vink_health` (which also attaches the last pre-crash or current frame as an inline image) and `vink_bench`.
 
 ### Events
 
@@ -202,7 +222,7 @@ vink events --process game.exe --quiet-ms 1500 --type screen_stable --count 1   
 |---|---|
 | `window_shown`, `window_closed` | A top-level window with a title appears or goes away |
 | `foreground` | Another window comes to the front |
-| `process_exited`, `run_ended` | A process of a run exits (with its exit code), or the last one does |
+| `process_exited`, `process_crashed`, `run_ended` | A process of a run exits (with its exit code), crashes (with exception code, module+offset and minidump path), or the last process ends |
 | `log_line` | A new line in a file given with `--log`, from the file's end when you start |
 | `screen_stable`, `screen_changed` | The screen, or the `--process`/`--title` window, stayed unchanged for `--quiet-ms`, or changed after that |
 
@@ -242,7 +262,9 @@ vink act --profile fl27 @plan.json --continue-on-error
 | `click`, `move` | `x`, `y` (window pixels, or pixels of `frame_id`), `button`, `double` |
 | `drag` | `x1`, `y1`, `x2`, `y2` |
 | `scroll` | `delta`, optional `x`, `y`, `horizontal` |
-| `key`, `type`, `paste` | `keys`; `text` (`paste` copies it and presses Ctrl+V) |
+| `key`, `key_down`, `key_up`, `type`, `paste` | `keys` (names, numpad, punctuation, `0x1C`/`0xE048`); `lease_ms` (`key_down`); `text` (`paste` copies it and presses Ctrl+V) |
+| `mouse_move_relative` | `dx`, `dy`, optional `steps`, `duration_ms` (relative `MOUSEEVENTF_MOVE` for 3D cameras) |
+| `gamepad` | `buttons`, `lx`, `ly`, `rx`, `ry`, `lt`, `rt`, `hold_ms`, `delay_ms`, `slot`, `hold`, `lease_ms`, `reset`, `disconnect` |
 | `focus`, `ui` | `ui` acts on a control by `name`/`control_type` with `action` and `value` |
 | `wait`, `wait_window` | `until`: `stable`, `changed` or `non_black` (with `quiet_ms`, `threshold`, `timeout_ms`); `gone` |
 
@@ -261,6 +283,30 @@ vink clipboard get --image clip.png                                 # also save 
 ```
 
 This is the session's own clipboard. The host's clipboard is shared only when the session started with `--clipboard`. MCP clients call `vink_clipboard` with `action: "set"` and `paste: true` to enter text in one call. `action: "get"` with `image: true` returns the image inline.
+
+### Game input: held keys, relative mouse and virtual gamepad
+
+For games and 3D apps inside the Child Session, vink supports held keyboard keys with auto-release leases, relative mouse movement, a full scancode table (numpad, punctuation, F1–F24, locks, media, and `0xE0xx` extended scancodes), and a driverless virtual XInput gamepad:
+
+```powershell
+# Hold movement/sprint keys (automatically released when --lease-ms expires, or sooner with key-up)
+vink key-down W Shift --lease-ms 2000 --process game.exe
+vink key-up W Shift                     # or `vink key-up` with no keys to release all held keys
+
+# Relative mouse movement (MOUSEEVENTF_MOVE without ABSOLUTE) for 3D cameras and raw mouse input
+vink mouse-move-relative -120 45 --steps 5 --duration-ms 50 --process game.exe
+
+# Virtual XInput gamepad (buttons, sticks -1..1, triggers 0..1, timed sequences, leased holds)
+vink launch "C:\Games\game.exe" --gamepad --wait-process game.exe
+vink gamepad --process game.exe --buttons a,rb --lx 1.0 --rt 1.0 --hold-ms 150
+vink gamepad --process game.exe --sequence '[{"buttons":["dpad_down"]},{"buttons":["a"],"hold_ms":120}]'
+vink gamepad --process game.exe --lx 1.0 --rt 1.0 --hold --lease-ms 3000
+vink gamepad --process game.exe --reset
+```
+
+The virtual gamepad works without administrator rights or a kernel driver by hooking XInput (`xinput1_4`, `xinput1_3`, `xinput9_1_0`, including `XInputGetStateEx` ordinal 100 and dynamically loaded XInput DLLs) inside the target x64 process via `vink_shim.dll` and feeding it through per-process shared memory (`Local\vink-xinput-<pid>`). Pass `--gamepad` to `vink launch` (or `gamepad = true` in a profile) to pre-attach before the first frame, or call `vink gamepad` directly to attach on demand. Avoid with anti-cheat games.
+
+MCP clients have `vink_key_down`, `vink_key_up`, `vink_mouse_move_relative`, and `vink_gamepad` (all four are also available as steps in `vink_act`). Keys and gamepad holds created over MCP are also released automatically if the MCP client disconnects.
 
 ## Connect an MCP client
 
@@ -303,7 +349,7 @@ vink also offers MCP resources, which a client can read or watch instead of poll
 
 A client that opens `subscriptions/listen` with `resourceSubscriptions` gets `notifications/resources/updated` when one changes. Window changes come from the agent's events, a run's logs from new lines in its log files, and the status from runs ending or the session going down. Changes closer together than 250 ms are announced once.
 
-To cut tool calls, `vink_act` runs a plan of input and waits in one call, `vink_wait_visual` replaces fixed sleeps, `vink_clipboard` pastes long text, and `vink_verify_change` restarts, deploys, launches and checks an app in one call (see the sections above).
+To cut tool calls, `vink_act` runs a plan of input and waits in one call, `vink_wait_visual` replaces fixed sleeps, `vink_clipboard` pastes long text, `vink_verify_change` restarts, deploys, launches and checks an app in one call, `vink_health` summarizes run status, crash forensics, FPS/VRAM, logs and the last frame, and `vink_bench` exports and compares JSON performance reports (see the sections above).
 
 ## Automated tests
 
@@ -318,10 +364,10 @@ vink test examples/scenarios --junit vink-junit.xml
 For CI, the repository is also a GitHub Action. Child Sessions need Windows 11 Pro, Enterprise or Education, so use a self-hosted runner where `vink doctor` passes:
 
 ```yaml
-- uses: nivek-sh/vink@v0.1.0-alpha.12
+- uses: nivek-sh/vink@v0.1.0-alpha.13
   with:
     scenarios: tests/vink
-    version: v0.1.0-alpha.12
+    version: v0.1.0-alpha.13
 ```
 
 The runner must run in your signed-in Windows session (start it with `run.cmd`, for example from a logon task), not as a Windows service: a service runs in session 0, which cannot open a Child Session. GitHub does not charge for self-hosted runners. On a public repository, anyone who opens a pull request could run code on that machine, so only trigger the job on pushes to your branches or by hand (`workflow_dispatch`), never on `pull_request` from forks.

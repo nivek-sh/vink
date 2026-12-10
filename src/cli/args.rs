@@ -327,6 +327,9 @@ pub enum Commands {
         /// Inject vink_shim.dll so the app does not detect the remote session (SM_REMOTESESSION). Use only for apps that refuse to run otherwise
         #[arg(long)]
         hide_rdp: bool,
+        /// Inject vink_shim.dll with virtual XInput gamepad hooks enabled at launch
+        #[arg(long)]
+        gamepad: bool,
         /// Keep the process's stdout and stderr (read them with `vink logs --run`). The process gets no console window
         #[arg(long)]
         capture_output: bool,
@@ -336,6 +339,9 @@ pub enum Commands {
         /// A log file the app writes (repeatable): `vink logs --run` then shows only the lines this launch added
         #[arg(long = "log-file", value_name = "PATH")]
         log_files: Vec<String>,
+        /// Run under vink's crash-forensics mini-debugger (minidump, module+offset). Off by default: a debugger changes how some apps behave
+        #[arg(long)]
+        crash_monitor: bool,
     },
 
     /// List the runs the agent launched, or show one: state, exit code and process tree
@@ -839,6 +845,162 @@ pub enum Commands {
         #[arg(long)]
         supervise: bool,
     },
+
+    /// Press and hold hardware scancode keys with an automatic release lease (game movement/sprint/aim)
+    KeyDown {
+        /// Keys or combos to hold down (e.g. W Shift)
+        #[arg(required = true)]
+        keys: Vec<String>,
+        /// Auto-release lease in ms if `vink key-up` is not called (100..=60000)
+        #[arg(long, default_value_t = 5000)]
+        lease_ms: u64,
+        #[arg(short = 'P', long)]
+        profile: Option<String>,
+        #[arg(long)]
+        process: Option<String>,
+        #[arg(long = "frame", value_name = "ID")]
+        frame: Option<String>,
+    },
+
+    /// Release held keys (omit keys to release every currently held key)
+    KeyUp {
+        /// Keys to release; leave empty to release all held keys
+        keys: Vec<String>,
+        #[arg(short = 'P', long)]
+        profile: Option<String>,
+    },
+
+    /// Move the mouse by a relative delta (MOUSEEVENTF_MOVE without ABSOLUTE), for 3D game cameras
+    MouseMoveRelative {
+        /// Horizontal delta in counts (negative = left, positive = right)
+        #[arg(allow_hyphen_values = true)]
+        dx: i32,
+        /// Vertical delta in counts (negative = up, positive = down)
+        #[arg(allow_hyphen_values = true)]
+        dy: i32,
+        /// Split the movement into this many steps (default 1)
+        #[arg(long, default_value_t = 1)]
+        steps: u32,
+        /// Spread multi-step movement over this many milliseconds
+        #[arg(long, default_value_t = 0)]
+        duration_ms: u64,
+        #[arg(short = 'P', long)]
+        profile: Option<String>,
+        #[arg(long)]
+        process: Option<String>,
+        #[arg(long = "frame", value_name = "ID")]
+        frame: Option<String>,
+    },
+
+    /// Drive a virtual XInput gamepad for a target app inside the Child Session (buttons, sticks, triggers, sequences)
+    Gamepad {
+        #[arg(short = 'P', long)]
+        profile: Option<String>,
+        #[arg(long)]
+        process: Option<String>,
+        #[arg(long)]
+        title: Option<String>,
+        #[arg(long)]
+        hwnd: Option<isize>,
+        #[arg(long)]
+        pid: Option<u32>,
+        /// Controller slot 0..=3 (default 0)
+        #[arg(long, default_value_t = 0, value_parser = clap::value_parser!(u8).range(0..=3))]
+        slot: u8,
+        /// Buttons to press (comma-separated or repeatable: a, b, x, y, lb, rb, ls, rs, start, back, guide, dpad_up/down/left/right)
+        #[arg(long, value_delimiter = ',')]
+        buttons: Vec<String>,
+        /// Left stick X axis (-1.0..=1.0)
+        #[arg(long, allow_hyphen_values = true)]
+        lx: Option<f32>,
+        /// Left stick Y axis (-1.0..=1.0)
+        #[arg(long, allow_hyphen_values = true)]
+        ly: Option<f32>,
+        /// Right stick X axis (-1.0..=1.0)
+        #[arg(long, allow_hyphen_values = true)]
+        rx: Option<f32>,
+        /// Right stick Y axis (-1.0..=1.0)
+        #[arg(long, allow_hyphen_values = true)]
+        ry: Option<f32>,
+        /// Left trigger (0.0..=1.0)
+        #[arg(long)]
+        lt: Option<f32>,
+        /// Right trigger (0.0..=1.0)
+        #[arg(long)]
+        rt: Option<f32>,
+        /// How long to hold the input in ms (default 100)
+        #[arg(long, default_value_t = 100)]
+        hold_ms: u64,
+        /// Neutral pause in ms between steps in a sequence (default 60)
+        #[arg(long, default_value_t = 60)]
+        delay_ms: u64,
+        /// JSON array of gamepad steps (or @file.json), e.g. '[{"buttons":["dpad_down"]},{"buttons":["a"],"hold_ms":120}]'
+        #[arg(long, value_name = "JSON")]
+        sequence: Option<String>,
+        /// Keep the final state held until --lease-ms expires (or until --reset / --disconnect)
+        #[arg(long)]
+        hold: bool,
+        /// Auto-reset lease in ms when --hold is used (100..=60000, default 5000)
+        #[arg(long, default_value_t = 5000)]
+        lease_ms: u64,
+        /// Reset the virtual slot to neutral (connected, zeroed buttons and axes)
+        #[arg(long, conflicts_with = "disconnect")]
+        reset: bool,
+        /// Disconnect the virtual controller in this slot
+        #[arg(long)]
+        disconnect: bool,
+    },
+
+    /// Summarize a run's health: alive, hung, crashed (minidump + module+offset), FPS, VRAM, last lines and last frame
+    Health {
+        /// Run id returned by launch or run (defaults to newest run, or newest run of --profile)
+        #[arg(long = "run", value_name = "RUN_ID")]
+        run: Option<String>,
+        /// Profile name or path (selects its newest run)
+        #[arg(short = 'P', long)]
+        profile: Option<String>,
+        /// Trailing lines per output stream and log file
+        #[arg(long, default_value_t = 20)]
+        tail: usize,
+        /// Save the last frame (pre-crash frame if crashed, else live frame) to this image file
+        #[arg(long, value_name = "PATH")]
+        out: Option<String>,
+        /// Optional max width when saving --out
+        #[arg(long)]
+        max_width: Option<u32>,
+    },
+
+    /// Benchmark a profile (or running run) for N seconds and export average FPS, 1% low and VRAM as JSON
+    #[command(group(clap::ArgGroup::new("bench_what").required(true).args(["profile", "run"])))]
+    Bench {
+        /// Profile name or path to launch and benchmark
+        #[arg(short = 'P', long)]
+        profile: Option<String>,
+        /// Existing run id to benchmark without launching or stopping it
+        #[arg(long = "run", value_name = "RUN_ID")]
+        run: Option<String>,
+        /// Measurement duration in seconds
+        #[arg(short = 'd', long, default_value_t = 10)]
+        seconds: u64,
+        /// Warmup seconds before measuring
+        #[arg(long, default_value_t = 2)]
+        warmup: u64,
+        /// Run the profile's [[deploy]] steps before launching
+        #[arg(long)]
+        deploy: bool,
+        /// Like --deploy, but copy files even if unchanged
+        #[arg(long)]
+        force_deploy: bool,
+        /// Leave the launched profile running after the benchmark finishes
+        #[arg(long)]
+        keep_running: bool,
+        /// Write the benchmark JSON report to this file
+        #[arg(short, long, value_name = "JSON")]
+        out: Option<std::path::PathBuf>,
+        /// Compare against a previous benchmark JSON file to compute FPS and VRAM deltas
+        #[arg(long, value_name = "BASELINE_JSON")]
+        compare: Option<std::path::PathBuf>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -971,5 +1133,43 @@ mod tests {
         assert!(parse(&["vink", "logs", "--run", "r1-1", "--tail", "5"]));
         assert!(!parse(&["vink", "logs"]));
         assert!(!parse(&["vink", "kill", "--run", "r1-1", "--pid", "3"]));
+        assert!(parse(&[
+            "vink",
+            "key-down",
+            "W",
+            "Shift",
+            "--lease-ms",
+            "2000"
+        ]));
+        assert!(parse(&["vink", "key-up"]));
+        assert!(parse(&[
+            "vink",
+            "mouse-move-relative",
+            "-120",
+            "45",
+            "--steps",
+            "4"
+        ]));
+        assert!(parse(&[
+            "vink",
+            "gamepad",
+            "--process",
+            "game.exe",
+            "--buttons",
+            "a,rb",
+            "--lx",
+            "-0.75",
+            "--rt",
+            "1.0",
+            "--hold-ms",
+            "150"
+        ]));
+        assert!(parse(&[
+            "vink",
+            "gamepad",
+            "--process",
+            "game.exe",
+            "--reset"
+        ]));
     }
 }

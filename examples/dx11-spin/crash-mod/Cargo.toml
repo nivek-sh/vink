@@ -1,0 +1,11 @@
+[package]
+name = "crash-mod"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+description = "Test DLL for dx11-spin that triggers an access violation on demand to verify vink crash forensics"
+
+[lib]
+name = "crash_mod"
+crate-type = ["cdylib"]

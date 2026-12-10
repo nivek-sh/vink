@@ -1,4 +1,4 @@
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -14,8 +14,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use crate::capture::{CaptureRequest, capture_frame};
 use crate::input::{
-    send_key_sequence, send_mouse_click, send_mouse_drag, send_mouse_move, send_mouse_scroll,
-    send_unicode_text,
+    send_key_sequence, send_mouse_click, send_mouse_drag, send_mouse_move,
+    send_mouse_move_relative, send_mouse_scroll, send_unicode_text,
 };
 use crate::process::{
     LaunchSpec, exec_command, find_window, focus_window, kill_process, launch_app, list_windows,
@@ -259,6 +259,8 @@ pub fn run_agent_server(config: AgentConfig) -> Result<()> {
     // Cached COM objects (captures, OCR) outlive the request threads.
     crate::wgc::keep_mta_alive();
     crate::events::start();
+    crate::dbwin::start();
+    crate::perf::start();
 
     let status = build_agent_status();
     eprintln!(
@@ -308,6 +310,7 @@ const MAX_IN_FLIGHT: usize = 64;
 /// One client connection: requests run on their own threads and answer
 /// through `reply`, one frame at a time.
 struct Connection {
+    id: u64,
     pipe: Pipe,
     write: Mutex<()>,
     in_flight: AtomicUsize,
@@ -433,10 +436,13 @@ fn greet(pipe: &Pipe) -> Result<bool> {
 }
 
 fn handle_connection(pipe: Pipe, state: Arc<AgentState>) -> Result<()> {
+    static NEXT_CONN_ID: AtomicU64 = AtomicU64::new(1);
     if !greet(&pipe)? {
         return Ok(());
     }
+    let conn_id = NEXT_CONN_ID.fetch_add(1, Ordering::Relaxed);
     let conn = Arc::new(Connection {
+        id: conn_id,
         pipe,
         write: Mutex::new(()),
         in_flight: AtomicUsize::new(0),
@@ -445,6 +451,8 @@ fn handle_connection(pipe: Pipe, state: Arc<AgentState>) -> Result<()> {
     });
     let served = serve_requests(&conn, &state);
     conn.closed.store(true, Ordering::SeqCst);
+    crate::keys::release_for_connection(conn_id);
+    crate::gamepad::release_for_connection(conn_id);
     served
 }
 
@@ -493,10 +501,12 @@ fn serve_requests(conn: &Arc<Connection>, state: &Arc<AgentState>) -> Result<()>
                 req => RequestEnvelope { req, ..env },
             };
             let shutdown = matches!(env.req, AgentRequest::Shutdown);
-            let (resp, receipt, attachment) = serve(&state, env, bin);
+            let (resp, receipt, attachment) = serve(&state, conn.id, env, bin);
             let sent = conn.reply(seq, &resp, receipt.as_ref(), &attachment);
             conn.in_flight.fetch_sub(1, Ordering::SeqCst);
             if shutdown {
+                crate::keys::release_all();
+                crate::gamepad::release_all();
                 conn.pipe.flush();
                 eprintln!("[vink-agent] Shutting down.");
                 std::process::exit(0);
@@ -512,6 +522,7 @@ fn serve_requests(conn: &Arc<Connection>, state: &Arc<AgentState>) -> Result<()>
 /// Runs one request: its answer, its receipt and its binary payload.
 fn serve(
     state: &AgentState,
+    conn_id: u64,
     env: RequestEnvelope,
     input: Vec<u8>,
 ) -> (AgentResponse, Option<crate::dispatch::Receipt>, Vec<u8>) {
@@ -522,7 +533,8 @@ fn serve(
             Vec::new(),
         ),
         AgentRequest::Status => {
-            let (mut resp, _) = handle_request(AgentRequest::Status, Vec::new(), &state.config);
+            let (mut resp, _) =
+                handle_request(AgentRequest::Status, Vec::new(), &state.config, conn_id);
             if let AgentResponse::Ok { data } = &mut resp {
                 data["lanes"] = state.dispatcher.lanes();
                 data["event_seq"] = crate::events::last_seq().into();
@@ -532,7 +544,7 @@ fn serve(
         req => {
             let mut attachment = Vec::new();
             let (resp, receipt) = state.dispatcher.run(env.id, env.deadline_ms, req, |r| {
-                let (resp, bin) = handle_request(r, input, &state.config);
+                let (resp, bin) = handle_request(r, input, &state.config, conn_id);
                 attachment = bin;
                 resp
             });
@@ -573,11 +585,20 @@ fn batchable(req: &AgentRequest) -> bool {
             | R::WaitWindow { .. }
             | R::WaitVisual { .. }
             | R::ClipboardSet { image: false, .. }
+            | R::KeyDown { .. }
+            | R::KeyUp { .. }
+            | R::MouseMoveRelative { .. }
+            | R::Gamepad { .. }
     )
 }
 
 /// Runs the steps of a batch in order, reporting each one.
-fn run_batch(steps: Vec<AgentRequest>, stop_on_error: bool, config: &AgentConfig) -> AgentResponse {
+fn run_batch(
+    steps: Vec<AgentRequest>,
+    stop_on_error: bool,
+    config: &AgentConfig,
+    conn_id: u64,
+) -> AgentResponse {
     if steps.is_empty() {
         return AgentResponse::err("A batch needs at least one step");
     }
@@ -593,7 +614,7 @@ fn run_batch(steps: Vec<AgentRequest>, stop_on_error: bool, config: &AgentConfig
     for (i, step) in steps.into_iter().enumerate() {
         let op = crate::dispatch::op_name(&step);
         let t = std::time::Instant::now();
-        let (resp, _) = handle_request(step, Vec::new(), config);
+        let (resp, _) = handle_request(step, Vec::new(), config, conn_id);
         let ms = t.elapsed().as_millis() as u64;
         let (ok, result) = match resp {
             // A wait that timed out did not do what the plan needs.
@@ -633,6 +654,7 @@ fn handle_request(
     req: AgentRequest,
     input: Vec<u8>,
     config: &AgentConfig,
+    conn_id: u64,
 ) -> (AgentResponse, Vec<u8>) {
     match req {
         AgentRequest::Screenshot {
@@ -679,7 +701,7 @@ fn handle_request(
         AgentRequest::Batch {
             steps,
             stop_on_error,
-        } => (run_batch(steps, stop_on_error, config), Vec::new()),
+        } => (run_batch(steps, stop_on_error, config, conn_id), Vec::new()),
         AgentRequest::ClipboardGet { image } => match crate::clipboard::get(image) {
             Ok((contents, img)) => {
                 let png = match img.map(|i| crate::imagediff::encode_png(&i)).transpose() {
@@ -722,11 +744,29 @@ fn handle_request(
             };
             (resp, Vec::new())
         }
-        req => (act(req, config), Vec::new()),
+        AgentRequest::RunHealth {
+            run_id,
+            label,
+            tail_lines,
+            include_frame,
+            max_width,
+            format,
+        } => match crate::health::build(
+            run_id.as_deref(),
+            label.as_deref(),
+            tail_lines,
+            include_frame,
+            max_width,
+            format,
+        ) {
+            Ok((report, frame)) => (AgentResponse::ok(report), frame),
+            Err(e) => (AgentResponse::err(format!("{e:#}")), Vec::new()),
+        },
+        req => (act(req, config, conn_id), Vec::new()),
     }
 }
 
-fn act(req: AgentRequest, config: &AgentConfig) -> AgentResponse {
+fn act(req: AgentRequest, config: &AgentConfig, conn_id: u64) -> AgentResponse {
     let allow_console_input = config.allow_console_input;
     let allow_exec = config.allow_exec;
     match req {
@@ -749,9 +789,11 @@ fn act(req: AgentRequest, config: &AgentConfig) -> AgentResponse {
             timeout_ms,
             run_as_invoker,
             hide_rdp,
+            gamepad,
             capture_output,
             label,
             log_files,
+            crash_monitor,
         } => {
             // Held until the process exists, so the checked file is the one launched.
             let guard = if config.restrict_launch {
@@ -780,8 +822,10 @@ fn act(req: AgentRequest, config: &AgentConfig) -> AgentResponse {
                 timeout_ms,
                 run_as_invoker,
                 hide_rdp,
+                gamepad,
                 capture_output,
                 label,
+                crash_monitor,
             }) {
                 Ok(res) => {
                     if let Some(run_id) = &res.run_id
@@ -872,7 +916,8 @@ fn act(req: AgentRequest, config: &AgentConfig) -> AgentResponse {
         AgentRequest::Screenshot { .. }
         | AgentRequest::Batch { .. }
         | AgentRequest::ClipboardGet { .. }
-        | AgentRequest::ClipboardSet { .. } => {
+        | AgentRequest::ClipboardSet { .. }
+        | AgentRequest::RunHealth { .. } => {
             AgentResponse::err("this request is answered by handle_request")
         }
         AgentRequest::Key {
@@ -889,7 +934,12 @@ fn act(req: AgentRequest, config: &AgentConfig) -> AgentResponse {
                 return action_error(e);
             }
             match send_key_sequence(&keys, hold_ms, delay_ms) {
-                Ok(()) => AgentResponse::ok(serde_json::json!({ "sent": keys })),
+                Ok(()) => {
+                    if let Some(p) = focus_process.as_deref() {
+                        crate::perf::note_input_for_process(p);
+                    }
+                    AgentResponse::ok(serde_json::json!({ "sent": keys }))
+                }
                 Err(e) => AgentResponse::err(format!("{e:#}")),
             }
         }
@@ -907,7 +957,12 @@ fn act(req: AgentRequest, config: &AgentConfig) -> AgentResponse {
                 return action_error(e);
             }
             match send_unicode_text(&text, hold_ms, delay_ms) {
-                Ok(chars) => AgentResponse::ok(serde_json::json!({ "typed_chars": chars })),
+                Ok(chars) => {
+                    if let Some(p) = focus_process.as_deref() {
+                        crate::perf::note_input_for_process(p);
+                    }
+                    AgentResponse::ok(serde_json::json!({ "typed_chars": chars }))
+                }
                 Err(e) => AgentResponse::err(format!("{e:#}")),
             }
         }
@@ -965,10 +1020,21 @@ fn act(req: AgentRequest, config: &AgentConfig) -> AgentResponse {
                 Err(e) => return action_error(e),
             };
             match send_mouse_click(points[0].0, points[0].1, button, double, rect, hold_ms) {
-                Ok((sx, sy)) => with_frame(
-                    serde_json::json!({ "screen_x": sx, "screen_y": sy }),
-                    checked.as_ref(),
-                ),
+                Ok((sx, sy)) => {
+                    if let Some(h) = checked
+                        .as_ref()
+                        .and_then(|c| c.record.info.hwnd)
+                        .or(relative_to_hwnd)
+                    {
+                        crate::perf::note_input_for_hwnd(h);
+                    } else if let Some(p) = relative_to_process.as_deref() {
+                        crate::perf::note_input_for_process(p);
+                    }
+                    with_frame(
+                        serde_json::json!({ "screen_x": sx, "screen_y": sy }),
+                        checked.as_ref(),
+                    )
+                }
                 Err(e) => AgentResponse::err(format!("{e:#}")),
             }
         }
@@ -1145,6 +1211,137 @@ fn act(req: AgentRequest, config: &AgentConfig) -> AgentResponse {
         AgentRequest::Shutdown => AgentResponse::ok(serde_json::json!({ "shutting_down": true })),
         AgentRequest::Subscribe(_) | AgentRequest::Unsubscribe { .. } => {
             AgentResponse::err("subscriptions are served by their connection")
+        }
+        AgentRequest::KeyDown {
+            keys,
+            lease_ms,
+            focus_process,
+            frame_id,
+            release_on_disconnect,
+        } => {
+            if let Err(e) = ensure_safe_for_input(allow_console_input) {
+                return AgentResponse::err(format!("{e:#}"));
+            }
+            if let Err(e) = focus_for_keys(frame_id.as_deref(), focus_process.as_deref()) {
+                return action_error(e);
+            }
+            let owner = release_on_disconnect.then_some(conn_id);
+            match crate::keys::key_down(&keys, lease_ms, owner) {
+                Ok((clamped_ms, held_count)) => AgentResponse::ok(serde_json::json!({
+                    "held": keys,
+                    "lease_ms": clamped_ms,
+                    "held_count": held_count,
+                })),
+                Err(e) => AgentResponse::err(format!("{e:#}")),
+            }
+        }
+        AgentRequest::KeyUp { keys } => {
+            if let Err(e) = ensure_safe_for_input(allow_console_input) {
+                return AgentResponse::err(format!("{e:#}"));
+            }
+            match crate::keys::key_up(&keys) {
+                Ok((released_count, remaining_held)) => AgentResponse::ok(serde_json::json!({
+                    "released": keys,
+                    "released_count": released_count,
+                    "remaining_held": remaining_held,
+                })),
+                Err(e) => AgentResponse::err(format!("{e:#}")),
+            }
+        }
+        AgentRequest::MouseMoveRelative {
+            dx,
+            dy,
+            steps,
+            duration_ms,
+            focus_process,
+            frame_id,
+        } => {
+            if let Err(e) = ensure_safe_for_input(allow_console_input) {
+                return AgentResponse::err(format!("{e:#}"));
+            }
+            if let Err(e) = focus_for_keys(frame_id.as_deref(), focus_process.as_deref()) {
+                return action_error(e);
+            }
+            match send_mouse_move_relative(dx, dy, steps, duration_ms) {
+                Ok(()) => AgentResponse::ok(serde_json::json!({
+                    "dx": dx,
+                    "dy": dy,
+                    "steps": steps.max(1),
+                })),
+                Err(e) => AgentResponse::err(format!("{e:#}")),
+            }
+        }
+        AgentRequest::Gamepad {
+            pid,
+            process_name,
+            title_contains,
+            hwnd,
+            slot,
+            steps,
+            hold,
+            lease_ms,
+            reset,
+            disconnect,
+            release_on_disconnect,
+        } => {
+            if let Err(e) = ensure_safe_for_input(allow_console_input) {
+                return AgentResponse::err(format!("{e:#}"));
+            }
+            let owner = release_on_disconnect.then_some(conn_id);
+            match crate::gamepad::execute(crate::gamepad::GamepadParams {
+                pid,
+                hwnd,
+                process_name: process_name.as_deref(),
+                title_contains: title_contains.as_deref(),
+                slot,
+                steps: &steps,
+                hold,
+                lease_ms,
+                reset,
+                disconnect,
+                disconnect_owner: owner,
+            }) {
+                Ok(data) => AgentResponse::ok(data),
+                Err(e) => AgentResponse::err(format!("{e:#}")),
+            }
+        }
+        AgentRequest::RunPerf {
+            run_id,
+            label,
+            window_ms,
+            reset,
+        } => {
+            let resolved_id = match run_id {
+                Some(id) => id,
+                None => match crate::runs::newest_run_id(label.as_deref()) {
+                    Some(id) => id,
+                    None => {
+                        return AgentResponse::err(match label {
+                            Some(l) => format!("No run with label '{l}' is known to this agent"),
+                            None => "No runs are known to this agent".into(),
+                        });
+                    }
+                },
+            };
+            let info = match crate::runs::info(&resolved_id) {
+                Ok(i) => i,
+                Err(e) => return AgentResponse::err(format!("{e:#}")),
+            };
+            let pids = crate::runs::pids_of(&resolved_id);
+            if reset {
+                crate::perf::reset_for_pids(&pids);
+            }
+            let window = window_ms.map(Duration::from_millis);
+            let perf =
+                crate::perf::snapshot_for_run(&resolved_id, &pids, info.running, info.hung, window);
+            AgentResponse::ok(serde_json::json!({
+                "run_id": resolved_id,
+                "label": info.label,
+                "running": info.running,
+                "hung": info.hung,
+                "crashed": info.crash.is_some(),
+                "perf": perf,
+            }))
         }
     }
 }

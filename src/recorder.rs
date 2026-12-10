@@ -115,7 +115,10 @@ fn replayable(req: &AgentRequest, data: &serde_json::Value) -> AgentRequest {
         .zip(data["screen_y"].as_i64())
         .map(|(x, y)| (x as i32, y as i32));
     match &mut req {
-        R::Key { frame_id, .. } | R::TypeText { frame_id, .. } => *frame_id = None,
+        R::Key { frame_id, .. }
+        | R::TypeText { frame_id, .. }
+        | R::KeyDown { frame_id, .. }
+        | R::MouseMoveRelative { frame_id, .. } => *frame_id = None,
         R::MouseMove {
             x,
             y,

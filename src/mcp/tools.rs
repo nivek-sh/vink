@@ -162,10 +162,12 @@ struct LaunchArgs {
     timeout_ms: Option<u64>,
     run_as_invoker: Option<bool>,
     hide_rdp: Option<bool>,
+    gamepad: Option<bool>,
     capture_output: Option<bool>,
     label: Option<String>,
     #[serde(default)]
     log_files: Vec<String>,
+    crash_monitor: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -476,6 +478,90 @@ struct UiActArgs {
     observe: ObserveArgs,
 }
 
+#[derive(Deserialize)]
+struct KeyDownArgs {
+    keys: Vec<String>,
+    lease_ms: Option<u64>,
+    frame_id: Option<String>,
+    #[serde(flatten)]
+    target: Target,
+    #[serde(flatten)]
+    observe: ObserveArgs,
+}
+
+#[derive(Deserialize)]
+struct KeyUpArgs {
+    #[serde(default)]
+    keys: Vec<String>,
+    #[serde(flatten)]
+    target: Target,
+    #[serde(flatten)]
+    observe: ObserveArgs,
+}
+
+#[derive(Deserialize)]
+struct MouseMoveRelativeArgs {
+    dx: i32,
+    dy: i32,
+    steps: Option<u32>,
+    duration_ms: Option<u64>,
+    frame_id: Option<String>,
+    #[serde(flatten)]
+    target: Target,
+    #[serde(flatten)]
+    observe: ObserveArgs,
+}
+
+#[derive(Deserialize)]
+struct GamepadArgs {
+    #[serde(flatten)]
+    target: Target,
+    pid: Option<u32>,
+    slot: Option<u8>,
+    #[serde(default)]
+    buttons: Vec<String>,
+    lx: Option<f32>,
+    ly: Option<f32>,
+    rx: Option<f32>,
+    ry: Option<f32>,
+    lt: Option<f32>,
+    rt: Option<f32>,
+    hold_ms: Option<u64>,
+    delay_ms: Option<u64>,
+    #[serde(default)]
+    steps: Vec<crate::protocol::GamepadStep>,
+    hold: Option<bool>,
+    lease_ms: Option<u64>,
+    reset: Option<bool>,
+    disconnect: Option<bool>,
+    #[serde(flatten)]
+    observe: ObserveArgs,
+}
+
+#[derive(Deserialize)]
+struct HealthArgs {
+    run_id: Option<String>,
+    profile: Option<String>,
+    tail: Option<usize>,
+    frame: Option<bool>,
+    max_width: Option<u32>,
+    #[serde(default)]
+    format: ImageFormat,
+}
+
+#[derive(Deserialize)]
+struct BenchArgs {
+    profile: Option<String>,
+    run_id: Option<String>,
+    seconds: Option<u64>,
+    warmup: Option<u64>,
+    deploy: Option<bool>,
+    force_deploy: Option<bool>,
+    keep_running: Option<bool>,
+    out_path: Option<String>,
+    compare_path: Option<String>,
+}
+
 // ---------------------------------------------------------------------------
 // Handlers
 // ---------------------------------------------------------------------------
@@ -586,9 +672,11 @@ fn launch(args: Value, ctx: &Ctx) -> Result<Value> {
             timeout_ms: a.timeout_ms.unwrap_or(30_000),
             run_as_invoker: a.run_as_invoker.unwrap_or(false),
             hide_rdp: a.hide_rdp.unwrap_or(false),
+            gamepad: a.gamepad.unwrap_or(false),
             capture_output: a.capture_output.unwrap_or(false),
             label: a.label,
             log_files: a.log_files,
+            crash_monitor: a.crash_monitor.unwrap_or(false),
         },
     )
 }
@@ -1130,6 +1218,126 @@ fn ui_act(args: Value, ctx: &Ctx) -> Result<Value> {
     input(t, &a.observe, req)
 }
 
+fn key_down(args: Value, ctx: &Ctx) -> Result<Value> {
+    let a: KeyDownArgs = parse(args)?;
+    if a.keys.is_empty() {
+        bail!("'keys' array must contain at least one key name");
+    }
+    let t = a.target.resolve(ctx.default_port)?;
+    let req = AgentRequest::KeyDown {
+        keys: a.keys,
+        lease_ms: a.lease_ms.unwrap_or(crate::keys::DEFAULT_LEASE_MS),
+        focus_process: t.process.clone(),
+        frame_id: a.frame_id,
+        release_on_disconnect: true,
+    };
+    input(t, &a.observe, req)
+}
+
+fn key_up(args: Value, ctx: &Ctx) -> Result<Value> {
+    let a: KeyUpArgs = parse(args)?;
+    let t = a.target.resolve(ctx.default_port)?;
+    let req = AgentRequest::KeyUp { keys: a.keys };
+    input(t, &a.observe, req)
+}
+
+fn mouse_move_relative(args: Value, ctx: &Ctx) -> Result<Value> {
+    let a: MouseMoveRelativeArgs = parse(args)?;
+    let t = a.target.resolve(ctx.default_port)?;
+    let req = AgentRequest::MouseMoveRelative {
+        dx: a.dx,
+        dy: a.dy,
+        steps: a.steps.unwrap_or(1),
+        duration_ms: a.duration_ms.unwrap_or(0),
+        focus_process: t.process.clone(),
+        frame_id: a.frame_id,
+    };
+    input(t, &a.observe, req)
+}
+
+fn gamepad(args: Value, ctx: &Ctx) -> Result<Value> {
+    let a: GamepadArgs = parse(args)?;
+    let t = a.target.resolve(ctx.default_port)?;
+    let reset = a.reset.unwrap_or(false);
+    let disconnect = a.disconnect.unwrap_or(false);
+    let steps = if reset || disconnect {
+        Vec::new()
+    } else if !a.steps.is_empty() {
+        a.steps
+    } else {
+        vec![crate::protocol::GamepadStep {
+            buttons: a.buttons,
+            lx: a.lx,
+            ly: a.ly,
+            rx: a.rx,
+            ry: a.ry,
+            lt: a.lt,
+            rt: a.rt,
+            hold_ms: a.hold_ms.unwrap_or(100),
+            delay_ms: a.delay_ms.unwrap_or(60),
+        }]
+    };
+    let req = AgentRequest::Gamepad {
+        pid: a.pid,
+        process_name: t.process.clone(),
+        title_contains: t.title.clone(),
+        hwnd: t.hwnd,
+        slot: a.slot.unwrap_or(0),
+        steps,
+        hold: a.hold.unwrap_or(false),
+        lease_ms: a.lease_ms.unwrap_or(crate::keys::DEFAULT_LEASE_MS),
+        reset,
+        disconnect,
+        release_on_disconnect: true,
+    };
+    input(t, &a.observe, req)
+}
+
+fn health(args: Value, ctx: &Ctx) -> Result<Value> {
+    let a: HealthArgs = parse(args)?;
+    let want_frame = a.frame.unwrap_or(true);
+    let (report, frame_bytes) = crate::health::query(
+        ctx.default_port,
+        a.profile.as_deref(),
+        a.run_id.as_deref(),
+        a.tail.unwrap_or(20),
+        want_frame,
+        a.max_width.or(Some(1024)),
+        a.format,
+    )?;
+    let mut result = text_result(report);
+    if want_frame
+        && !frame_bytes.is_empty()
+        && let Some(content) = result["content"].as_array_mut()
+    {
+        content.push(json!({
+            "type": "image",
+            "data": crate::base64::encode(&frame_bytes),
+            "mimeType": a.format.mime(),
+        }));
+    }
+    Ok(result)
+}
+
+fn bench(args: Value, ctx: &Ctx) -> Result<Value> {
+    let a: BenchArgs = parse(args)?;
+    let report = crate::bench::run(
+        ctx.default_port,
+        &crate::bench::BenchOptions {
+            profile: a.profile,
+            run_id: a.run_id,
+            seconds: a.seconds.unwrap_or(10),
+            warmup: a.warmup.unwrap_or(2),
+            deploy: a.deploy.unwrap_or(false),
+            force_deploy: a.force_deploy.unwrap_or(false),
+            keep_running: a.keep_running.unwrap_or(false),
+            out: a.out_path.map(std::path::PathBuf::from),
+            compare: a.compare_path.map(std::path::PathBuf::from),
+        },
+    )?;
+    Ok(text_result(report))
+}
+
 // ---------------------------------------------------------------------------
 // Registry
 // ---------------------------------------------------------------------------
@@ -1256,9 +1464,11 @@ pub static TOOLS: &[Tool] = &[
             "timeout_ms": { "type": "integer", "description": "Wait timeout in ms (default 30000)" },
             "run_as_invoker": { "type": "boolean" },
             "hide_rdp": { "type": "boolean", "description": "Inject vink_shim.dll to hide SM_REMOTESESSION (default false). Only for apps that refuse to run in a remote session; avoid with anti-cheat games." },
+            "gamepad": { "type": "boolean", "description": "Inject vink_shim.dll with virtual XInput gamepad hooks enabled at launch (default false). Avoid with anti-cheat games." },
             "capture_output": { "type": "boolean", "description": "Keep stdout and stderr (read them with vink_logs run_id). The process gets no console window" },
             "label": { "type": "string", "description": "Label for the run, to find it later with vink_process_status label" },
-            "log_files": { "type": "array", "items": { "type": "string" }, "description": "Log files the app writes: vink_logs run_id then returns only the lines this launch added" }
+            "log_files": { "type": "array", "items": { "type": "string" }, "description": "Log files the app writes: vink_logs run_id then returns only the lines this launch added" },
+            "crash_monitor": { "type": "boolean", "description": "Run under vink's in-agent mini-debugger for crash forensics: minidump and module+offset (default false). A debugger changes how some apps behave (anti-debug checks; on x64 an exception escaping a window procedure becomes fatal)." }
         }
     ),
     tool!(
@@ -1356,7 +1566,7 @@ pub static TOOLS: &[Tool] = &[
         ["steps"],
         {
             "steps": { "type": "array", "items": { "type": "object", "required": ["do"], "properties": {
-                "do": { "type": "string", "enum": ["click", "move", "drag", "scroll", "key", "type", "paste", "focus", "ui", "wait", "wait_window"] },
+                "do": { "type": "string", "enum": ["click", "move", "drag", "scroll", "key", "type", "paste", "focus", "ui", "wait", "wait_window", "key_down", "key_up", "mouse_move_relative", "gamepad"] },
                 "x": { "type": "integer" },
                 "y": { "type": "integer" },
                 "x1": { "type": "integer" },
@@ -1380,7 +1590,25 @@ pub static TOOLS: &[Tool] = &[
                 "timeout_ms": { "type": "integer", "description": "wait: default 10000; wait_window: default 15000" },
                 "gone": { "type": "boolean" },
                 "frame_id": { "type": "string" },
-                "coord_space": { "type": "string", "enum": ["window", "image"] }
+                "coord_space": { "type": "string", "enum": ["window", "image"] },
+                "lease_ms": { "type": "integer", "description": "key_down: auto-release lease in ms (default 5000)" },
+                "dx": { "type": "integer", "description": "mouse_move_relative: horizontal delta" },
+                "dy": { "type": "integer", "description": "mouse_move_relative: vertical delta" },
+                "steps": { "type": "integer", "description": "mouse_move_relative: split delta into steps (default 1)" },
+                "duration_ms": { "type": "integer", "description": "mouse_move_relative: duration across steps in ms" },
+                "buttons": { "type": "array", "items": { "type": "string" }, "description": "gamepad: buttons (a, b, x, y, lb, rb, ls, rs, start, back, guide, dpad_up/down/left/right)" },
+                "lx": { "type": "number", "description": "gamepad: left stick X (-1.0..=1.0)" },
+                "ly": { "type": "number", "description": "gamepad: left stick Y (-1.0..=1.0)" },
+                "rx": { "type": "number", "description": "gamepad: right stick X (-1.0..=1.0)" },
+                "ry": { "type": "number", "description": "gamepad: right stick Y (-1.0..=1.0)" },
+                "lt": { "type": "number", "description": "gamepad: left trigger (0.0..=1.0)" },
+                "rt": { "type": "number", "description": "gamepad: right trigger (0.0..=1.0)" },
+                "hold_ms": { "type": "integer", "description": "gamepad: hold duration in ms (default 100)" },
+                "delay_ms": { "type": "integer", "description": "gamepad: neutral pause after step in ms (default 60)" },
+                "slot": { "type": "integer", "description": "gamepad: controller slot 0..=3 (default 0)" },
+                "hold": { "type": "boolean", "description": "gamepad: keep state held up to lease_ms" },
+                "reset": { "type": "boolean", "description": "gamepad: reset slot to neutral" },
+                "disconnect": { "type": "boolean", "description": "gamepad: disconnect virtual controller" }
             } } },
             "profile": { "type": "string", "description": "Optional profile name (applies target_process, client_area)" },
             "process": { "type": "string", "description": "The window every step acts on, e.g. notepad.exe" },
@@ -1702,6 +1930,128 @@ pub static TOOLS: &[Tool] = &[
         [],
         {
             "keep_session": { "type": "boolean", "description": "If true, only stop vink-agent without closing host or logging off" }
+        }
+    ),
+    tool!(
+        "vink_key_down",
+        KeyDownArgs,
+        key_down,
+        "Press and hold hardware scancode keys inside the Child Session with an automatic release lease (released on lease expiry or client disconnect so keys never stick). Useful for holding movement, sprint, or modifier keys in games.",
+        ["keys"],
+        {
+            "keys": { "type": "array", "items": { "type": "string" }, "description": "Keys or combos to hold down (e.g. ['W', 'Shift'], Numpad0-9, punctuation, 0x1C, 0xE048)" },
+            "lease_ms": { "type": "integer", "description": "Auto-release lease in ms if vink_key_up is not called (100..=60000, default 5000)" },
+            "profile": { "type": "string" },
+            "process": { "type": "string", "description": "Optional process to focus before holding keys" },
+            "frame_id": { "type": "string", "description": "capture.frame.id of a vink_screenshot to verify and focus before holding keys" },
+            "observe": { "type": "boolean" },
+            "observe_ms": { "type": "integer" }
+        }
+    ),
+    tool!(
+        "vink_key_up",
+        KeyUpArgs,
+        key_up,
+        "Release keys held by vink_key_down inside the Child Session. Omit or pass an empty array for keys to release every currently held key.",
+        [],
+        {
+            "keys": { "type": "array", "items": { "type": "string" }, "description": "Keys to release; empty or omitted releases all held keys" },
+            "profile": { "type": "string" },
+            "process": { "type": "string" },
+            "observe": { "type": "boolean" },
+            "observe_ms": { "type": "integer" }
+        }
+    ),
+    tool!(
+        "vink_mouse_move_relative",
+        MouseMoveRelativeArgs,
+        mouse_move_relative,
+        "Send relative mouse movement (MOUSEEVENTF_MOVE without ABSOLUTE) inside the Child Session for 3D game cameras and raw mouse input.",
+        ["dx", "dy"],
+        {
+            "dx": { "type": "integer", "description": "Horizontal delta in mouse counts (negative = left, positive = right)" },
+            "dy": { "type": "integer", "description": "Vertical delta in mouse counts (negative = up, positive = down)" },
+            "steps": { "type": "integer", "description": "Split the delta across this many steps (default 1)" },
+            "duration_ms": { "type": "integer", "description": "Duration across multi-step moves in ms (default 0)" },
+            "profile": { "type": "string" },
+            "process": { "type": "string", "description": "Optional process to focus before moving" },
+            "frame_id": { "type": "string", "description": "capture.frame.id of a vink_screenshot to verify and focus before moving" },
+            "observe": { "type": "boolean" },
+            "observe_ms": { "type": "integer" }
+        }
+    ),
+    tool!(
+        "vink_gamepad",
+        GamepadArgs,
+        gamepad,
+        "Drive a virtual XInput gamepad (buttons, sticks, triggers, durations, sequences, or leased holds) for an x64 app inside the Child Session via vink_shim.dll + Local\\vink-xinput-<pid> (no kernel driver or admin required). Pass flat fields (buttons/lx/ly/rx/ry/lt/rt/hold_ms) for a single input, steps for a timed sequence, hold: true to keep holding up to lease_ms, or reset/disconnect: true.",
+        [],
+        {
+            "profile": { "type": "string", "description": "Optional profile name (applies target_process)" },
+            "process": { "type": "string", "description": "Target process name (e.g. FL_2027.exe or dx11-spin.exe)" },
+            "title": { "type": "string" },
+            "hwnd": { "type": "integer" },
+            "pid": { "type": "integer", "description": "Target PID inside the Child Session" },
+            "slot": { "type": "integer", "description": "XInput controller slot 0..=3 (default 0)" },
+            "buttons": { "type": "array", "items": { "type": "string" }, "description": "Single-step buttons: a, b, x, y, lb, rb, ls, rs, start, back, guide, dpad_up, dpad_down, dpad_left, dpad_right (or aliases up/down/left/right/l1/r1/l3/r3)" },
+            "lx": { "type": "number", "description": "Left stick X axis (-1.0..=1.0)" },
+            "ly": { "type": "number", "description": "Left stick Y axis (-1.0..=1.0)" },
+            "rx": { "type": "number", "description": "Right stick X axis (-1.0..=1.0)" },
+            "ry": { "type": "number", "description": "Right stick Y axis (-1.0..=1.0)" },
+            "lt": { "type": "number", "description": "Left trigger (0.0..=1.0)" },
+            "rt": { "type": "number", "description": "Right trigger (0.0..=1.0)" },
+            "hold_ms": { "type": "integer", "description": "Hold duration for a single input in ms (default 100)" },
+            "delay_ms": { "type": "integer", "description": "Neutral pause in ms (default 60)" },
+            "steps": { "type": "array", "items": { "type": "object", "properties": {
+                "buttons": { "type": "array", "items": { "type": "string" } },
+                "lx": { "type": "number" },
+                "ly": { "type": "number" },
+                "rx": { "type": "number" },
+                "ry": { "type": "number" },
+                "lt": { "type": "number" },
+                "rt": { "type": "number" },
+                "hold_ms": { "type": "integer" },
+                "delay_ms": { "type": "integer" }
+            } }, "description": "Timed sequence of gamepad states to execute in order" },
+            "hold": { "type": "boolean", "description": "Keep the final step held until lease_ms expires or reset/disconnect is called (default false)" },
+            "lease_ms": { "type": "integer", "description": "Auto-reset lease in ms when hold is true (100..=60000, default 5000)" },
+            "reset": { "type": "boolean", "description": "Reset slot to neutral (connected, zeroed axes/buttons)" },
+            "disconnect": { "type": "boolean", "description": "Disconnect virtual controller in this slot" },
+            "observe": { "type": "boolean" },
+            "observe_ms": { "type": "integer" }
+        }
+    ),
+    tool!(
+        "vink_health",
+        HealthArgs,
+        health,
+        "Summarize a run's health in one call: alive, hung (IsHungAppWindow), crashed (minidump path and module+offset), FPS/frametimes/stalls, GPU/VRAM (PDH), present-vs-capture diagnosis, recent stdout/stderr/OutputDebugString/log lines, and the last frame (pre-crash frame if crashed, else live frame).",
+        [],
+        {
+            "run_id": { "type": "string", "description": "Run id from vink_launch or vink_run (default: newest run, or newest run of profile)" },
+            "profile": { "type": "string", "description": "Profile name or path to inspect its newest run" },
+            "tail": { "type": "integer", "description": "Trailing lines per stream and log file (default 20)" },
+            "frame": { "type": "boolean", "description": "Attach the last frame inline as an image (default true)" },
+            "max_width": { "type": "integer", "description": "Downscale attached frame to at most this width (default 1024)" },
+            "format": { "type": "string", "enum": ["png", "jpeg"], "description": "Image format for the attached frame (default png)" }
+        }
+    ),
+    tool!(
+        "vink_bench",
+        BenchArgs,
+        bench,
+        "Benchmark a profile (or an existing run_id) for N seconds and return average FPS, 1% low FPS, frametime p95/p99, stalls, and VRAM/GPU usage as JSON. Pass compare_path to compute FPS and VRAM deltas against a previous benchmark JSON.",
+        [],
+        {
+            "profile": { "type": "string", "description": "Profile name or path to launch and benchmark" },
+            "run_id": { "type": "string", "description": "Existing run id to benchmark without launching or stopping it" },
+            "seconds": { "type": "integer", "description": "Measurement duration in seconds (default 10)" },
+            "warmup": { "type": "integer", "description": "Warmup seconds before measuring (default 2)" },
+            "deploy": { "type": "boolean", "description": "Run profile [[deploy]] steps before launching" },
+            "force_deploy": { "type": "boolean", "description": "Like deploy, copying unchanged files too" },
+            "keep_running": { "type": "boolean", "description": "Leave the launched profile running afterwards" },
+            "out_path": { "type": "string", "description": "Optional path to write the benchmark JSON report" },
+            "compare_path": { "type": "string", "description": "Optional path to a previous benchmark JSON to compute FPS/VRAM deltas" }
         }
     ),
 ];
