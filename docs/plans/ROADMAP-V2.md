@@ -201,7 +201,7 @@ Objetivo: menos idas y vueltas, menos tokens, menos `sleep` a ciegas.
 
 **Hecho cuando:** en los escenarios de referencia, llamadas MCP y tokens de imagen bajan al menos un 50 % frente a la línea base.
 
-*Resultado (2026-12-10, `bench/e3.ts`):* llamadas MCP 19 → 6 (−68 %) y tokens de imagen 4473 → 1491 (−67 %) en `notepad`, `dx11` y `verify`. Por escenario: llamadas −50 %, −71 % y −83 %; tokens de imagen −100 %, −67 % y 0 %, porque `verify` conserva su única captura como prueba. `fl27` queda sin medir porque necesita el agente elevado. Detalle en [baseline.md](../benchmarks/baseline.md#e3-bucle-de-agente-2026-12-10).
+*Resultado (2026-12-10, `bench/e3.ts`):* llamadas MCP 24 → 7 (−71 %) y tokens de imagen 5259 → 2277 (−57 %) en `notepad`, `dx11`, `verify` y `fl27`. Por escenario: llamadas −50 %, −71 %, −83 % y −80 %; tokens de imagen −100 %, −67 %, 0 % y 0 %, porque `verify` y `fl27` conservan su única captura como prueba. `fl27` se midió con el agente elevado. Detalle en [baseline.md](../benchmarks/baseline.md#e3-bucle-de-agente-2026-12-10).
 
 ---
 

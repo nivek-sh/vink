@@ -1,0 +1,74 @@
+{
+  "date": "2026-12-10T12:09:33.940Z",
+  "runs": 3,
+  "agent": {
+    "elevated": true
+  },
+  "notepad": {
+    "task": "Open Notepad, replace its text with four lines and check they are shown",
+    "before": {
+      "calls": 6,
+      "images": 2,
+      "image_tokens": 1384,
+      "text_chars": 2768,
+      "ms": 6765
+    },
+    "after": {
+      "calls": 3,
+      "images": 0,
+      "image_tokens": 0,
+      "text_chars": 2707,
+      "ms": 1326
+    },
+    "reduction_pct": {
+      "calls": 50,
+      "image_tokens": 100,
+      "ms": 80
+    }
+  },
+  "dx11": {
+    "task": "Launch a D3D11 app, wait for its first frame, press a key, click, and check each reaction",
+    "before": {
+      "calls": 7,
+      "images": 3,
+      "image_tokens": 2397,
+      "text_chars": 3842,
+      "ms": 730
+    },
+    "after": {
+      "calls": 2,
+      "images": 1,
+      "image_tokens": 799,
+      "text_chars": 2656,
+      "ms": 848
+    },
+    "reduction_pct": {
+      "calls": 71,
+      "image_tokens": 67,
+      "ms": -16
+    }
+  },
+  "fl27": {
+    "task": "Restart the game after a mod change and check its first screen, logs and processes",
+    "before": {
+      "calls": 5,
+      "images": 1,
+      "image_tokens": 786,
+      "text_chars": 6923,
+      "ms": 27630
+    },
+    "after": {
+      "calls": 1,
+      "images": 1,
+      "image_tokens": 786,
+      "text_chars": 5925,
+      "ms": 16854
+    },
+    "reduction_pct": {
+      "calls": 80,
+      "image_tokens": 0,
+      "ms": 39
+    }
+  },
+  "fl27_date": "2026-12-10T12:11:06.316Z"
+}

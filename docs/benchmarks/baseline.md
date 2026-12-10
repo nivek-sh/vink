@@ -201,7 +201,8 @@ Se midió con el agente **estándar** de desarrollo (alpha.11 + rama E3), con 6 
 | `notepad`: abrir, sustituir el texto por 4 líneas con acentos y comprobarlo | 6 → **3** (−50 %) | 1384 → **0** (−100 %) | 2,8 K → 2,5 K car. | 6,5 s → **1,3 s** |
 | `dx11`: lanzar, esperar el primer frame, tecla, clic y comprobar cada reacción | 7 → **2** (−71 %) | 2397 → **799** (−67 %) | 3,9 K → 2,7 K car. | 0,76 s → 0,86 s |
 | `verify`: deploy, reinicio, ventana, captura, logs y estado tras un cambio | 6 → **1** (−83 %) | 692 → 692 (0 %) | 3,7 K → 2,6 K car. | 0,95 s → 2,2 s |
-| **Total** | **19 → 6 (−68 %)** | **4473 → 1491 (−67 %)** | | |
+| `fl27`: reiniciar el juego tras cambiar un mod y comprobar pantalla, logs y procesos (agente elevado) | 5 → **1** (−80 %) | 786 → 786 (0 %) | 6,9 K → 5,9 K car. | 27,6 s → **16,9 s** |
+| **Total** | **24 → 7 (−71 %)** | **5259 → 2277 (−57 %)** | | |
 
 El flujo «antes» es optimista: hace una sola captura por comprobación y nunca vuelve a sondear, aunque un agente no sabe cuándo está listo un frame y a menudo tiene que mirar otra vez. Por eso la reducción medida es un mínimo.
 
@@ -213,7 +214,11 @@ El flujo «antes» es optimista: hace una sola captura por comprobación y nunca
   - La captura se mantiene porque es la prueba de que la app arrancó bien.
   - Tarda más porque espera a que la ventana esté estable (`quiet_ms` 1000), mientras que el flujo antiguo capturaba en cuanto aparecía la ventana, aunque estuviera a medio pintar.
   - El informe trae solo las líneas de log de este run y marca la línea `ERROR`; el benchmark lo comprueba.
-- **`fl27` sin medir:** necesita el agente elevado con lista de permitidos, y E3 se desarrolló con el estándar.
+- **`fl27`:**
+  - Se midió con el agente **elevado** y lista de permitidos, 3 repeticiones; datos en [`raw/2026-12-10-e3-elevated.json`](raw/2026-12-10-e3-elevated.json).
+  - El flujo antiguo duerme 15 s a ciegas tras aparecer la ventana, como en E0. `vink_verify_change` espera lo justo y ahorra ~11 s.
+  - Las dos capturas son de la pantalla de carga (negra con «Powered by FL ModStudio»), que se queda quieta ~8 s antes de la intro y del título. Llegar al título es trabajo de E4 (mando).
+  - En la misma tanda, `notepad` y `dx11` con el agente elevado dan las mismas cifras que con el estándar.
 
 ### Hallazgo: el agente caía dentro de GraphicsCapture.dll
 
@@ -223,4 +228,12 @@ Causa: los hilos de cada petición entran en el MTA de COM (WIC, UIA, OCR) y ter
 
 Arreglo: el agente mantiene una referencia al MTA mientras vive (`CoIncrementMTAUsage`). Después, 21 pasadas del benchmark sin caídas, con el mismo PID de agente.
 
-**Resultado:** el objetivo de E3 (−50 % de llamadas MCP y de tokens de imagen) se cumple en el total y en llamadas en cada escenario. En tokens de imagen, `verify` queda igual porque su única captura es la prueba de que la app arrancó bien.
+### Hallazgo: una ventana en blanco contaba como primer frame
+
+Al medir FL27, `vink verify` dio por buena la ventana del juego en cuanto apareció, y la captura salió en blanco: `non_black` se cumplía con el blanco que pinta una ventana antes de su primer frame. Ahora `non_black` exige píxeles distintos del color principal del frame, así que un color plano no cuenta, sea cual sea; la respuesta lo da como `content`.
+
+Además, `stable` nunca se cumplía en la pantalla de título: el «ENTER» parpadeante cambia el 0,14 % de los píxeles. El umbral por defecto de `stable` pasa del 0,1 % al 0,5 %.
+
+`vink verify` espera como mucho 10 s (o 4 × `quiet_ms`) a que se asiente una ventana que ya muestra algo. Si sigue animada, la devuelve tal cual con una nota en vez de un problema.
+
+**Resultado:** el objetivo de E3 (−50 % de llamadas MCP y de tokens de imagen) se cumple en el total y en llamadas en cada escenario. En tokens de imagen, `verify` y `fl27` quedan igual porque su única captura es la prueba de que la app arrancó bien.
