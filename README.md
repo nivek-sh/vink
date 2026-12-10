@@ -185,7 +185,27 @@ vink kill --run r1234-1                     # terminate right away
 
 Launchers that hand off to another process, such as a game launcher that starts the game and exits, put the game outside the job. vink then links the `--wait-process` process to the run when it started in the same session after the launch. The result shows `"target_ownership": "inferred"` and a warning, because vink cannot prove the launch started it. `stop` and `kill` still stop it.
 
-`--capture-output` gives the process no console window, and its stdin reads as empty. The agent keeps the last 256 KB of each stream. `--log-file <path>` (repeatable) names a log the app writes, so `logs --run` returns only the lines this launch added; `vink run` passes the profile's `[logs]` files. The agent remembers the last 64 runs until it restarts. MCP clients pass `run_id` to `vink_stop`, `vink_kill`, `vink_logs` and `vink_process_status` (with no arguments, it lists the runs).
+`--capture-output` gives the process no console window, and its stdin reads as empty. The agent keeps the last 256 KB of each stream, plus a 256 KB buffer of `OutputDebugString` output per run (captured from both the crash monitor and the session's `DBWIN_BUFFER`). `--log-file <path>` (repeatable) names a log the app writes, so `logs --run` returns only the lines this launch added; `vink run` passes the profile's `[logs]` files. Pass `--no-crash-monitor` (or `crash_monitor = false` in a profile) to disable the in-agent mini-debugger for apps with anti-debug checks. The agent remembers the last 64 runs until it restarts. MCP clients pass `run_id` to `vink_stop`, `vink_kill`, `vink_logs` and `vink_process_status` (with no arguments, it lists the runs).
+
+### Run health, crash forensics and benchmarks
+
+`vink health` returns a single diagnostic snapshot of a run: whether it is alive, hung (`IsHungAppWindow`), or crashed; crash forensics (exception code, `<module>+0x<offset>`, minidump path under `%LOCALAPPDATA%\vink\dumps`, and the last frame captured before the crash); FPS, frametime percentiles, stalls, per-process VRAM and GPU usage (PDH); present-vs-capture correlation (`presenting`, `app_hung`, `app_stopped_presenting`, `capture_stalled`); and the last stdout/stderr/`OutputDebugString`/log lines.
+
+```powershell
+vink health --profile fl27 --out last-frame.png
+vink health --run r1234-1 --tail 40 --no-frame
+```
+
+Crash monitoring runs inside the standard, non-elevated agent via a Win32 mini-debugger rather than `HKLM` WER `LocalDumps`, so no administrator rights are required. For frame timing, the agent opens a real-time `Microsoft-Windows-DXGI` ETW session when it has permission (Administrator or *Performance Log Users*) and otherwise falls back cleanly to WGC frame timestamps and DWM composition timing.
+
+`vink bench` runs a profile or existing run for a fixed window after warmup and exports average FPS, 1 % low FPS, frametime p50/p95/p99, stalls, VRAM and GPU utilization to JSON. Pass `--compare` against a previous report to compute FPS and VRAM deltas.
+
+```powershell
+vink bench --profile fl27 --seconds 15 --warmup 3 --out baseline.json
+vink bench --profile fl27 --seconds 15 --warmup 3 --out after.json --compare baseline.json
+```
+
+MCP clients have `vink_health` (which also attaches the last pre-crash or current frame as an inline image) and `vink_bench`.
 
 ### Events
 
@@ -202,7 +222,7 @@ vink events --process game.exe --quiet-ms 1500 --type screen_stable --count 1   
 |---|---|
 | `window_shown`, `window_closed` | A top-level window with a title appears or goes away |
 | `foreground` | Another window comes to the front |
-| `process_exited`, `run_ended` | A process of a run exits (with its exit code), or the last one does |
+| `process_exited`, `process_crashed`, `run_ended` | A process of a run exits (with its exit code), crashes (with exception code, module+offset and minidump path), or the last process ends |
 | `log_line` | A new line in a file given with `--log`, from the file's end when you start |
 | `screen_stable`, `screen_changed` | The screen, or the `--process`/`--title` window, stayed unchanged for `--quiet-ms`, or changed after that |
 
@@ -303,7 +323,7 @@ vink also offers MCP resources, which a client can read or watch instead of poll
 
 A client that opens `subscriptions/listen` with `resourceSubscriptions` gets `notifications/resources/updated` when one changes. Window changes come from the agent's events, a run's logs from new lines in its log files, and the status from runs ending or the session going down. Changes closer together than 250 ms are announced once.
 
-To cut tool calls, `vink_act` runs a plan of input and waits in one call, `vink_wait_visual` replaces fixed sleeps, `vink_clipboard` pastes long text, and `vink_verify_change` restarts, deploys, launches and checks an app in one call (see the sections above).
+To cut tool calls, `vink_act` runs a plan of input and waits in one call, `vink_wait_visual` replaces fixed sleeps, `vink_clipboard` pastes long text, `vink_verify_change` restarts, deploys, launches and checks an app in one call, `vink_health` summarizes run status, crash forensics, FPS/VRAM, logs and the last frame, and `vink_bench` exports and compares JSON performance reports (see the sections above).
 
 ## Automated tests
 
