@@ -197,6 +197,18 @@ struct WaitWindowArgs {
 }
 
 #[derive(Deserialize)]
+struct ObserveToolArgs {
+    #[serde(flatten)]
+    target: Target,
+    ui: Option<bool>,
+    ocr: Option<bool>,
+    lang: Option<String>,
+    #[serde(default)]
+    image: observe::ImagePolicy,
+    max_width: Option<u32>,
+}
+
+#[derive(Deserialize)]
 struct VerifyArgs {
     profile: String,
     deploy: Option<bool>,
@@ -628,6 +640,19 @@ fn wait_window(args: Value, ctx: &Ctx) -> Result<Value> {
             gone: a.gone.unwrap_or(false),
             timeout_ms: a.timeout_ms.unwrap_or(15_000),
         },
+    )
+}
+
+fn observe_tool(args: Value, ctx: &Ctx) -> Result<Value> {
+    let a: ObserveToolArgs = parse(args)?;
+    let t = a.target.resolve(ctx.default_port)?;
+    observe::observe(
+        &t,
+        a.ui.unwrap_or(true),
+        a.ocr.unwrap_or(true),
+        a.lang.as_deref(),
+        a.image,
+        a.max_width,
     )
 }
 
@@ -1284,6 +1309,24 @@ pub static TOOLS: &[Tool] = &[
             "title": { "type": "string" },
             "gone": { "type": "boolean" },
             "timeout_ms": { "type": "integer", "description": "Timeout in ms (default 15000)" }
+        }
+    ),
+    tool!(
+        "vink_observe",
+        ObserveToolArgs,
+        observe_tool,
+        "Look at a window as text instead of pixels: its UI Automation controls ([type, name, center_x, center_y]) and the text OCR reads ([text, x, y, width, height]), all in client-area pixels you can click with client_area: true, plus what changed since the last vink_observe of the same target. An image comes only when needed (image: auto): the changed region, or the whole frame when few controls or text describe the window (a game). Usually much cheaper than vink_screenshot.",
+        [],
+        {
+            "profile": { "type": "string", "description": "Optional profile name (applies target_process)" },
+            "process": { "type": "string" },
+            "title": { "type": "string" },
+            "hwnd": { "type": "integer" },
+            "ui": { "type": "boolean", "description": "List UI Automation controls (default true)" },
+            "ocr": { "type": "boolean", "description": "Read text with OCR (default true)" },
+            "lang": { "type": "string", "description": "OCR language tag such as en-US or es-ES (default: the user's)" },
+            "image": { "type": "string", "enum": ["auto", "always", "never"], "description": "When to attach an image (default auto)" },
+            "max_width": { "type": "integer", "description": "Width of an attached full frame (default 1024)" }
         }
     ),
     tool!(

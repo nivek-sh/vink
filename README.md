@@ -291,6 +291,10 @@ To save image tokens, call `vink_screenshot` with `diff: true`: after the first 
 
 For standard Windows apps, `vink_ui_tree` lists the window's controls through UI Automation (name, type, click point) and `vink_ui_act` invokes a button, toggles a check box, selects an item, focuses a control or sets a text box by name, without coordinates. The CLI equivalents are `vink ui-tree` and `vink ui-act`. Apps that draw their own UI, such as games and many launchers, expose no controls; use OCR for those.
 
+`vink_observe` combines these in one call and describes a window as text: its named controls as `[type, name, center_x, center_y]`, the text OCR reads as `[text, x, y, width, height]` (without repeating control names), and what changed since the last `vink_observe` of the same target. All positions are client-area pixels, so they go straight to `vink_click` or `vink_act` with `client_area: true`. It attaches an image only when needed (`image: "auto"`). It sends the changed region when that is small, or the whole frame when few controls or text describe the window, as in a game. In Notepad the description is about 1,700 characters and no image, where a screenshot costs about 700 image tokens.
+
+To cut tool calls, `vink_act` runs a plan of input and waits in one call, `vink_wait_visual` replaces fixed sleeps, `vink_clipboard` pastes long text, and `vink_verify_change` restarts, deploys, launches and checks an app in one call (see the sections above).
+
 ## Automated tests
 
 `vink test` runs scenario files: a TOML file with a target and a list of steps. Steps can run a profile, launch an app, wait for a window, send keys, type, click, act on a control by name (`ui`), run a command, check that OCR finds a text (`expect_text`), compare the window with a baseline image (`expect_screenshot`, with masks and a tolerance), or replay a recording. See [examples/scenarios/notepad.toml](examples/scenarios/notepad.toml).
