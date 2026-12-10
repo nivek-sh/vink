@@ -12,7 +12,8 @@
 //!   profile's working folder;
 //! - keeps the executable open, so nobody can change or replace it, from the
 //!   hash check until the process is created;
-//! - returns screenshots inline instead of writing files (see `agent.rs`).
+//! - like every agent, returns screenshots in the answer and never writes
+//!   files for clients (see `wire.rs`).
 //!
 //! The allow list lives in the protected elevated folder (`%ProgramFiles%\vink`);
 //! `vink allow` (`allow.rs`) changes it.

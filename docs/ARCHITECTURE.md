@@ -39,15 +39,22 @@ flowchart LR
 1. `vink up` starts `vink host` if it is not running and waits for the agent.
 2. The host connects the RDP control to the Child Session with your saved credentials (or Windows prompts).
 3. Windows logs on the Child Session. Autostart starts `vink agent --only-child-session` there through the windowless `vinkw.exe`: a `vink-child-agent` entry under `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` for the standard agent, or the `vink-child-agent` Scheduled Task for the elevated one. The same launchers exit immediately in your desktop session.
-4. The agent creates its pipe. Clients connect, send one JSON line (`{"v": 2, "op": "...", ...}`), and read one JSON line back.
+4. The agent creates its pipe. Each client process keeps one connection to it and sends all its requests there.
 
 ## Protocol
 
-Requests and responses are single JSON lines, defined in `src/protocol.rs`. `v` is `PROTOCOL_VERSION`; the agent rejects other versions with a message that tells you to restart the session. Responses are `{"status": "ok", "data": ...}` or `{"status": "error", "message": "...", "code": "..."}`.
+Protocol 3 (`src/wire.rs`) runs over one persistent connection:
+
+1. The client sends `VNK3\n` and a hello, `{"hello": {"protocol": 3, "vink_version": "...", "features": [...]}}`.
+2. The agent answers with its own hello, listing the features both ends support: today `receipts`, `lanes` and `attachments`. A compatible addition is a new feature, so a client can tell what an older agent lacks and say so. Only an incompatible change bumps `protocol`; the agent then answers with `{"error": {"message": "Protocol mismatch: ..."}}`, which tells you to restart the session. A client of an older vink, which sends JSON lines, gets that error as a JSON line.
+3. Every message after that is a frame: `[u32 json_len][u32 bin_len][json][bin]`, little endian. A request is `{"seq": 7, "op": "...", ...}` (requests are defined in `src/protocol.rs`); its answer carries the same `seq` and is `{"status": "ok", "data": ...}` or `{"status": "error", "message": "...", "code": "..."}`. Several requests may be in flight, and answers come back as each finishes, not in the order sent.
+4. The binary part carries payloads. A screenshot's image comes back there, so the agent never writes files for clients and the two need no shared disk.
+
+The CLI and MCP server keep the connection for the life of the process and open a new one when the agent restarts.
 
 ### Lanes, deadlines and receipts
 
-The agent serves each connection on its own thread and runs each request in a lane (`src/dispatch.rs`):
+The agent runs each request on its own thread, in a lane (`src/dispatch.rs`):
 
 | Lane | Requests | Runs |
 |---|---|---|
@@ -57,7 +64,7 @@ The agent serves each connection on its own thread and runs each request in a la
 
 A screenshot or a `wait_window` therefore never waits for input, and `kill` never waits for a long command.
 
-Two optional envelope fields change how a request runs:
+Two optional request fields change how it runs:
 
 - `"deadline_ms": N` bounds how long it may wait for its lane. A request that cannot start in time returns `code: "expired"`, and nothing was done. The CLI and MCP server send 15 s for input and exec requests.
 - `"id": "..."` asks for a receipt. The response then carries `"receipt": {"id", "op", "lane", "state", "queued_ms", "run_ms"}`, with `state` one of `queued`, `started`, `done`, `expired` or `indeterminate` (the agent failed while running it, so it may have partly happened). Sending the same id again returns the first result with `"replayed": true` instead of acting twice, and waits for it while it still runs. `{"op": "receipt", "request_id": "..."}` reads a receipt without waiting. Reusing an id for a different request returns `code: "id_reused"`.

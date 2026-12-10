@@ -591,8 +591,6 @@ fn capture_fallback(
 
 /// One screenshot request, as the agent received it.
 pub struct CaptureRequest<'a> {
-    /// Write the image here instead of returning it.
-    pub out_path: Option<&'a str>,
     pub hwnd: Option<isize>,
     pub client_area: bool,
     pub max_width: Option<u32>,
@@ -632,7 +630,6 @@ fn requested_area(hwnd: Option<isize>, client_area: bool) -> Area {
 fn unchanged_result(rec: provenance::Record) -> CaptureResult {
     let (orig_width, orig_height) = rec.source_size();
     CaptureResult {
-        path: String::new(),
         width: rec.image_size.0,
         height: rec.image_size.1,
         orig_width,
@@ -640,8 +637,6 @@ fn unchanged_result(rec: provenance::Record) -> CaptureResult {
         method_used: rec.method_used,
         non_black_ratio: rec.non_black_ratio,
         blank: rec.blank,
-        png_base64: None,
-        jpeg_base64: None,
         frame: Some(rec.info),
         unchanged: true,
         changed_region: Some(crate::imagediff::Rect {
@@ -672,7 +667,9 @@ fn scale_region(r: RECT, from: (u32, u32), to: (u32, u32)) -> crate::imagediff::
 /// Captures the request's target, encodes it and registers the frame's
 /// provenance. With `since_frame`, a target that drew nothing new since that
 /// frame is answered `unchanged`, without capturing or encoding.
-pub fn capture_frame(req: &CaptureRequest) -> Result<CaptureResult> {
+/// Captures a frame: its description and the encoded image, which is empty
+/// when the target drew nothing new since `since_frame`.
+pub fn capture_frame(req: &CaptureRequest) -> Result<(CaptureResult, Vec<u8>)> {
     let key = req.key();
     let since = req.since_frame.and_then(provenance::lookup);
     if let Some(since_id) = req.since_frame
@@ -680,7 +677,7 @@ pub fn capture_frame(req: &CaptureRequest) -> Result<CaptureResult> {
         && let Some(rec) =
             provenance::unchanged_since(since_id, &key, crate::wgc::content_seq(req.hwnd))
     {
-        return Ok(unchanged_result(rec));
+        return Ok((unchanged_result(rec), Vec::new()));
     }
     // Only a frame of the same request has a comparable content counter.
     let since_seq = since
@@ -765,20 +762,7 @@ pub fn capture_frame(req: &CaptureRequest) -> Result<CaptureResult> {
         non_black_ratio,
         img.content_seq,
     );
-    let (mut png_base64, mut jpeg_base64) = (None, None);
-    match req.out_path {
-        Some(p) => write_png_file(p, &bytes)?,
-        None => {
-            let b64 = Some(crate::base64::encode(&bytes));
-            match req.format {
-                ImageFormat::Png => png_base64 = b64,
-                ImageFormat::Jpeg => jpeg_base64 = b64,
-            }
-        }
-    }
-
-    Ok(CaptureResult {
-        path: req.out_path.unwrap_or_default().to_string(),
+    let result = CaptureResult {
         width: final_w,
         height: final_h,
         orig_width,
@@ -786,12 +770,11 @@ pub fn capture_frame(req: &CaptureRequest) -> Result<CaptureResult> {
         method_used: img.method.to_string(),
         non_black_ratio,
         blank,
-        png_base64,
-        jpeg_base64,
         frame: Some(frame),
         unchanged: false,
         changed_region,
-    })
+    };
+    Ok((result, bytes))
 }
 
 #[cfg(test)]

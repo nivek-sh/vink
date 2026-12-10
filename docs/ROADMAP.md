@@ -16,7 +16,7 @@ vink is in alpha. This page says what is done, what comes next, and what will on
 2. **More apps known to work**: grow [COMPATIBILITY.md](../COMPATIBILITY.md) and the [profile gallery](../profiles/README.md) from user reports.
 3. **Game input**: raw input and gamepad support for games that ignore `SendInput`.
 4. **Signed releases** by default (minisign, and Authenticode when a certificate is available).
-5. **A stable 0.1.0**: freeze protocol v2 and the MCP tool names once the alpha feedback settles.
+5. **A stable 0.1.0**: freeze protocol 3 and the MCP tool names once the alpha feedback settles.
 
 ## Experiments
 
