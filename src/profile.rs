@@ -45,6 +45,10 @@ pub struct AppSection {
     pub elevated: bool,
     #[serde(default)]
     pub stop_processes: Vec<String>,
+    /// Attach vink's in-agent mini-debugger for crash forensics (minidump +
+    /// `<module>+0x<offset>`). Disable for apps with anti-debug checks.
+    #[serde(default = "default_true")]
+    pub crash_monitor: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -818,6 +822,7 @@ files = ["C:\\Games\\sider.log"]
                 run_as_invoker: false,
                 elevated: false,
                 stop_processes: vec![],
+                crash_monitor: true,
             },
             session: SessionSection::default(),
             capture: CaptureSection::default(),
@@ -1039,6 +1044,7 @@ files = ["C:\\Games\\sider.log"]
                 run_as_invoker: false,
                 elevated: false,
                 stop_processes: vec![],
+                crash_monitor: true,
             },
             session: SessionSection::default(),
             capture: CaptureSection::default(),

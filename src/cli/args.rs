@@ -336,6 +336,9 @@ pub enum Commands {
         /// A log file the app writes (repeatable): `vink logs --run` then shows only the lines this launch added
         #[arg(long = "log-file", value_name = "PATH")]
         log_files: Vec<String>,
+        /// Do not attach vink's crash-forensics mini-debugger (use for apps with anti-debug checks or external debuggers)
+        #[arg(long)]
+        no_crash_monitor: bool,
     },
 
     /// List the runs the agent launched, or show one: state, exit code and process tree

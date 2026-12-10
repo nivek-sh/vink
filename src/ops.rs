@@ -258,6 +258,7 @@ pub fn run_profile(default_port: u16, spec: &str, opts: &RunOptions) -> Result<s
             capture_output: false,
             label: Some(prof.app.name.clone()),
             log_files: prof.logs.files.clone(),
+            crash_monitor: prof.app.crash_monitor,
         },
     )? {
         AgentResponse::Ok { data } => data,

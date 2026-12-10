@@ -98,6 +98,7 @@ pub fn run(port: u16, command: Commands) -> Result<()> {
             capture_output,
             label,
             log_files,
+            no_crash_monitor,
         } => send(
             port,
             AgentRequest::Launch {
@@ -111,6 +112,7 @@ pub fn run(port: u16, command: Commands) -> Result<()> {
                 capture_output,
                 label,
                 log_files,
+                crash_monitor: !no_crash_monitor,
             },
         ),
         C::Runs { run, label } => send(port, AgentRequest::Runs { run_id: run, label }),

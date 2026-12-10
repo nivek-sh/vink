@@ -146,7 +146,7 @@ fn crop_rgba(
 /// faster than the default on photographic content (4.6 vs 29 ms for a
 /// 1280x720 desktop) with a similar size; flat UI grows a little, which does
 /// not change what an image costs a vision model.
-fn encode_png(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>> {
+pub(crate) fn encode_png(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>> {
     let rgb: Vec<u8> = rgba
         .as_chunks::<4>()
         .0

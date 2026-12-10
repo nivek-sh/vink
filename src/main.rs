@@ -7,6 +7,7 @@ mod capture;
 mod cli;
 mod client;
 mod clipboard;
+mod crash;
 mod dispatch;
 mod doctor;
 mod elevate;

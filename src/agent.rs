@@ -752,6 +752,7 @@ fn act(req: AgentRequest, config: &AgentConfig) -> AgentResponse {
             capture_output,
             label,
             log_files,
+            crash_monitor,
         } => {
             // Held until the process exists, so the checked file is the one launched.
             let guard = if config.restrict_launch {
@@ -782,6 +783,7 @@ fn act(req: AgentRequest, config: &AgentConfig) -> AgentResponse {
                 hide_rdp,
                 capture_output,
                 label,
+                crash_monitor,
             }) {
                 Ok(res) => {
                     if let Some(run_id) = &res.run_id

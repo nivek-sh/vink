@@ -166,6 +166,7 @@ struct LaunchArgs {
     label: Option<String>,
     #[serde(default)]
     log_files: Vec<String>,
+    crash_monitor: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -589,6 +590,7 @@ fn launch(args: Value, ctx: &Ctx) -> Result<Value> {
             capture_output: a.capture_output.unwrap_or(false),
             label: a.label,
             log_files: a.log_files,
+            crash_monitor: a.crash_monitor.unwrap_or(true),
         },
     )
 }
@@ -1258,7 +1260,8 @@ pub static TOOLS: &[Tool] = &[
             "hide_rdp": { "type": "boolean", "description": "Inject vink_shim.dll to hide SM_REMOTESESSION (default false). Only for apps that refuse to run in a remote session; avoid with anti-cheat games." },
             "capture_output": { "type": "boolean", "description": "Keep stdout and stderr (read them with vink_logs run_id). The process gets no console window" },
             "label": { "type": "string", "description": "Label for the run, to find it later with vink_process_status label" },
-            "log_files": { "type": "array", "items": { "type": "string" }, "description": "Log files the app writes: vink_logs run_id then returns only the lines this launch added" }
+            "log_files": { "type": "array", "items": { "type": "string" }, "description": "Log files the app writes: vink_logs run_id then returns only the lines this launch added" },
+            "crash_monitor": { "type": "boolean", "description": "Attach vink's in-agent mini-debugger for crash forensics (minidump and module+offset, default true). Set false for apps with anti-debug checks." }
         }
     ),
     tool!(

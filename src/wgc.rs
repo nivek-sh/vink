@@ -38,7 +38,7 @@ use windows::Win32::System::WinRT::Direct3D11::{
     CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess,
 };
 use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
-use windows::Win32::UI::WindowsAndMessaging::IsWindow;
+use windows::Win32::UI::WindowsAndMessaging::{GetWindowThreadProcessId, IsWindow};
 use windows::core::Interface;
 
 use crate::capture::{RawImage, crop_bgra_to_rgba};
@@ -58,6 +58,8 @@ const PIXEL_FORMAT: DirectXPixelFormat = DirectXPixelFormat::B8G8R8A8UIntNormali
 const BUFFERS: i32 = 2;
 /// Frames whose redrawn region is remembered, for `changed since`.
 const HISTORY: usize = 512;
+/// Grace period to keep a closed window's last GPU frame available for crash forensics.
+const DEAD_WINDOW_GRACE: Duration = Duration::from_secs(5);
 
 /// Numbers every frame of every capture, so a number never names two
 /// frames, even across captures that were closed and started again.
@@ -324,10 +326,22 @@ struct Capture {
     shared: Arc<Shared>,
     staging: Option<(ID3D11Texture2D, D3D11_TEXTURE2D_DESC)>,
     last_used: Instant,
+    last_read_at: Option<Instant>,
+    pid: Option<u32>,
+    pinned_run: Option<String>,
+    dead_since: Option<Instant>,
 }
 
 impl Capture {
     fn start(gpu: &Arc<Gpu>, target: Target) -> Result<Self> {
+        let pid = match target {
+            Target::Window(h) => {
+                let mut pid = 0u32;
+                unsafe { GetWindowThreadProcessId(HWND(h as *mut _), Some(&mut pid)) };
+                (pid != 0).then_some(pid)
+            }
+            Target::Monitor => None,
+        };
         let item = item_for(target)?;
         let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(
             &gpu.winrt,
@@ -361,6 +375,64 @@ impl Capture {
             shared,
             staging: None,
             last_used: Instant::now(),
+            last_read_at: None,
+            pid,
+            pinned_run: None,
+            dead_since: None,
+        })
+    }
+
+    /// Copies whatever frame is already cached on the GPU to CPU without
+    /// waiting. Works even after the target window has closed.
+    fn read_cached(&mut self) -> Result<RawImage> {
+        let latest = self.shared.latest();
+        if latest.frames == 0 {
+            bail!("No cached WGC frame yet");
+        }
+        let texture = latest.texture.clone().context("No frame texture")?;
+        let desc = latest.desc;
+        let (width, height, seq) = (latest.width, latest.height, latest.seq);
+
+        let gpu = &self.shared.gpu;
+        let staging = match &self.staging {
+            Some((t, d)) if same_size(d, &desc) => t.clone(),
+            _ => {
+                let t = gpu.texture(&desc, true)?;
+                self.staging = Some((t.clone(), desc));
+                t
+            }
+        };
+        let context = gpu.context();
+        unsafe { context.CopyResource(&staging, &texture) };
+        drop(latest);
+
+        let crop = RECT {
+            left: 0,
+            top: 0,
+            right: width as i32,
+            bottom: height as i32,
+        };
+        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+        unsafe { context.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped)) }
+            .context("Mapping the staging texture failed")?;
+        let bytes = unsafe {
+            std::slice::from_raw_parts(
+                mapped.pData as *const u8,
+                mapped.RowPitch as usize * desc.Height as usize,
+            )
+        };
+        let cropped = crop_bgra_to_rgba(bytes, mapped.RowPitch as usize, width, height, Some(crop));
+        unsafe { context.Unmap(&staging, 0) };
+        let (width, height, rgba) = cropped?;
+        self.last_read_at = Some(Instant::now());
+        Ok(RawImage {
+            width,
+            height,
+            rgba,
+            method: "wgc",
+            area: Some(Area::FrameBounds),
+            content_seq: Some(seq),
+            changed: None,
         })
     }
 
@@ -420,6 +492,7 @@ impl Capture {
         let cropped = crop_bgra_to_rgba(bytes, mapped.RowPitch as usize, width, height, Some(crop));
         unsafe { context.Unmap(&staging, 0) };
         let (width, height, rgba) = cropped?;
+        self.last_read_at = Some(Instant::now());
         Ok(RawImage {
             width,
             height,
@@ -499,13 +572,20 @@ impl Engine {
                 Target::Window(h) => unsafe { IsWindow(Some(HWND(*h as *mut _))).as_bool() },
                 Target::Monitor => true,
             };
-            alive && now.duration_since(capture.last_used) < IDLE_TIMEOUT
+            if !alive {
+                let dead_since = *capture.dead_since.get_or_insert(now);
+                return now.duration_since(dead_since) < DEAD_WINDOW_GRACE;
+            }
+            capture.dead_since = None;
+            capture.pinned_run.is_some() || now.duration_since(capture.last_used) < IDLE_TIMEOUT
         });
         while self.captures.len() >= MAX_CAPTURES {
             let Some(oldest) = self
                 .captures
                 .iter()
+                .filter(|(_, c)| c.pinned_run.is_none())
                 .min_by_key(|(_, c)| c.last_used)
+                .or_else(|| self.captures.iter().min_by_key(|(_, c)| c.last_used))
                 .map(|(t, _)| *t)
             else {
                 break;
@@ -608,6 +688,69 @@ pub fn content_seq(hwnd: Option<isize>) -> Option<u64> {
     capture.last_used = Instant::now();
     let latest = capture.shared.latest();
     (latest.frames > 0 && latest.error.is_none()).then_some(latest.seq)
+}
+
+/// Starts (or pins) a persistent WGC session for `hwnd` without waiting for
+/// the first frame, so its latest GPU frame and frame arrival timestamps are
+/// tracked continuously in the background for crash forensics and FPS stats.
+pub fn arm_window(hwnd: isize, run_id: Option<&str>) -> bool {
+    if !is_supported() {
+        return false;
+    }
+    keep_mta_alive();
+    let target = Target::Window(hwnd);
+    let mut guard = ENGINE.lock().unwrap_or_else(|e| e.into_inner());
+    let engine = guard.get_or_insert_with(Engine::default);
+    let now = Instant::now();
+    if let Some(cap) = engine.captures.get_mut(&target) {
+        cap.last_used = now;
+        if let Some(id) = run_id {
+            cap.pinned_run = Some(id.to_string());
+        }
+        return true;
+    }
+    engine.prune(now);
+    let Ok(gpu) = engine.gpu() else {
+        return false;
+    };
+    let Ok(mut cap) = Capture::start(&gpu, target) else {
+        return false;
+    };
+    if let Some(id) = run_id {
+        cap.pinned_run = Some(id.to_string());
+    }
+    engine.captures.insert(target, cap);
+    true
+}
+
+/// Releases any WGC capture pinned to `run_id` so idle pruning can reclaim it.
+pub fn unpin_run(run_id: &str) {
+    let mut guard = ENGINE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(engine) = guard.as_mut() {
+        for cap in engine.captures.values_mut() {
+            if cap.pinned_run.as_deref() == Some(run_id) {
+                cap.pinned_run = None;
+            }
+        }
+    }
+}
+
+/// Reads the newest GPU-cached frame belonging to any PID in `pids`, even if
+/// the window has already closed. Prefers the capture with the most frames.
+pub fn snapshot_last_frame_for_pids(pids: &[u32]) -> Option<RawImage> {
+    if pids.is_empty() {
+        return None;
+    }
+    let mut guard = ENGINE.lock().unwrap_or_else(|e| e.into_inner());
+    let engine = guard.as_mut()?;
+    let best_target = engine
+        .captures
+        .iter()
+        .filter(|(_, c)| c.pid.is_some_and(|p| pids.contains(&p)))
+        .max_by_key(|(_, c)| c.shared.latest().frames)
+        .map(|(t, _)| *t)?;
+    let cap = engine.captures.get_mut(&best_target)?;
+    cap.read_cached().ok()
 }
 
 #[cfg(test)]

@@ -84,6 +84,11 @@ pub enum AgentRequest {
         /// gain from the launch on.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         log_files: Vec<String>,
+        /// Attach vink's in-agent mini-debugger for crash forensics (minidump,
+        /// `<module>+0x<offset>`, last frame). Default true; set false for
+        /// apps with anti-debug checks.
+        #[serde(default = "default_true", skip_serializing_if = "is_true")]
+        crash_monitor: bool,
     },
     Exec {
         command: String,
@@ -468,6 +473,10 @@ fn default_true() -> bool {
     true
 }
 
+fn is_true(v: &bool) -> bool {
+    *v
+}
+
 fn default_quiet_ms() -> u64 {
     500
 }
@@ -750,6 +759,7 @@ mod tests {
                 capture_output: true,
                 label: Some("np".into()),
                 log_files: vec![r"C:\Temp\np.log".into()],
+                crash_monitor: false,
             },
             AgentRequest::Exec {
                 command: "echo hi".into(),
