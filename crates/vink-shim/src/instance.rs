@@ -10,6 +10,7 @@
 //!   driver and Windows itself.
 //! - **A window**, found with `FindWindow`. Windows of other copies of the
 //!   same executable are skipped, unless they belong to this instance.
+//!   A copy outside any instance skips the windows of every instance.
 //!
 //! The agent passes the instance in the environment, which child processes
 //! inherit along with the shim.
@@ -25,6 +26,7 @@ pub type NTSTATUS = i32;
 
 const PROCESS_QUERY_LIMITED_INFORMATION: DWORD = 0x1000;
 const SYNCHRONIZE: DWORD = 0x0010_0000;
+const ERROR_ACCESS_DENIED: DWORD = 5;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -56,12 +58,14 @@ unsafe extern "system" {
         name: *mut u16,
         size: *mut DWORD,
     ) -> BOOL;
+    fn GetLastError() -> DWORD;
     fn CreateEventW(security: *const c_void, manual: BOOL, set: BOOL, name: LPCWSTR) -> HANDLE;
     fn OpenEventW(access: DWORD, inherit: BOOL, name: LPCWSTR) -> HANDLE;
 }
 
 struct Instance {
-    name: String,
+    /// `None` for a copy launched without an instance.
+    name: Option<String>,
     /// Object names to rename, lowercase; `*` matches any text.
     objects: Vec<Vec<u16>>,
     /// This process's executable, without its folder.
@@ -118,7 +122,7 @@ impl Instance {
         if own.is_empty() || vinks || !self.objects.iter().any(|p| matches(p, own)) {
             return None;
         }
-        let suffix = format!(".vink-{}", self.name);
+        let suffix = format!(".vink-{}", self.name.as_ref()?);
         Some(name.iter().copied().chain(suffix.encode_utf16()).collect())
     }
 }
@@ -204,9 +208,27 @@ named_object_hook!(
 );
 named_object_hook!(OPEN_SECTION, hook_open_section);
 
-/// The event that says process `pid` belongs to instance `name`.
-fn marker(name: &str, pid: DWORD) -> Vec<u16> {
-    wide(&format!(r"Local\vink-instance-{name}-{pid}"))
+/// The event that says process `pid` belongs to instance `name`, or to any
+/// instance without a name.
+fn marker(name: Option<&str>, pid: DWORD) -> Vec<u16> {
+    wide(&match name {
+        Some(name) => format!(r"Local\vink-instance-{name}-{pid}"),
+        None => format!(r"Local\vink-instanced-{pid}"),
+    })
+}
+
+/// Whether the process that creates this marker is running.
+fn marked(marker: &[u16]) -> bool {
+    // SAFETY: the name ends in a zero, and the handle is closed once.
+    unsafe {
+        let event = OpenEventW(SYNCHRONIZE, 0, marker.as_ptr());
+        if event.is_null() {
+            // It exists, but an elevated copy made it.
+            return GetLastError() == ERROR_ACCESS_DENIED;
+        }
+        CloseHandle(event);
+        true
+    }
 }
 
 /// File name of a process's executable.
@@ -234,7 +256,7 @@ pub fn exe_path(pid: DWORD) -> Option<String> {
     Some(String::from_utf16_lossy(&buf[..len as usize]))
 }
 
-/// Whether `pid` is another copy of this app, outside this instance.
+/// Whether `pid` is a copy of this app that this one must not find.
 fn is_other_copy(pid: DWORD) -> bool {
     let Some(me) = INSTANCE.get() else {
         return false;
@@ -244,12 +266,8 @@ fn is_other_copy(pid: DWORD) -> bool {
     {
         return false;
     }
-    let event = unsafe { OpenEventW(SYNCHRONIZE, 0, marker(&me.name, pid).as_ptr()) };
-    if event.is_null() {
-        return true;
-    }
-    unsafe { CloseHandle(event) };
-    false
+    let same = marked(&marker(me.name.as_deref(), pid));
+    if me.name.is_some() { !same } else { same }
 }
 
 type FnGetWindowThreadProcessId = unsafe extern "system" fn(HANDLE, *mut DWORD) -> DWORD;
@@ -328,7 +346,7 @@ find_window_hooks!(
 );
 
 /// Reads the instance from the environment and installs the hooks. Returns
-/// how many were installed, or `None` when there is no instance to apply.
+/// how many were installed, or `None` when they already were.
 ///
 /// # Safety
 ///
@@ -336,7 +354,7 @@ find_window_hooks!(
 pub unsafe fn install() -> Option<usize> {
     let name = std::env::var("VINK_INSTANCE")
         .ok()
-        .filter(|n| !n.is_empty())?;
+        .filter(|n| !n.is_empty());
     let pid = unsafe { GetCurrentProcessId() };
     let instance = Instance {
         objects: std::env::var("VINK_INSTANCE_OBJECTS")
@@ -348,9 +366,13 @@ pub unsafe fn install() -> Option<usize> {
         exe: exe_of(pid).unwrap_or_default(),
         name,
     };
-    // Kept open on purpose: it marks this process until it exits.
-    unsafe { CreateEventW(std::ptr::null(), 1, 0, marker(&instance.name, pid).as_ptr()) };
-    let renames = !instance.objects.is_empty();
+    if let Some(name) = &instance.name {
+        // Kept open on purpose: they mark this process until it exits.
+        for marker in [marker(Some(name), pid), marker(None, pid)] {
+            unsafe { CreateEventW(std::ptr::null(), 1, 0, marker.as_ptr()) };
+        }
+    }
+    let renames = instance.name.is_some() && !instance.objects.is_empty();
     if INSTANCE.set(instance).is_err() {
         return None; // already installed
     }
@@ -456,7 +478,7 @@ mod tests {
 
     fn instance(objects: &[&str]) -> Instance {
         Instance {
-            name: "b".into(),
+            name: Some("b".into()),
             objects: objects
                 .iter()
                 .map(|o| o.encode_utf16().map(lower).collect())
@@ -500,6 +522,7 @@ mod tests {
         let i = instance(&["*"]);
         assert!(renamed(&i, r"Local\anything").is_some());
         assert_eq!(renamed(&i, r"Local\vink-instance-b-42"), None);
+        assert_eq!(renamed(&i, r"Local\vink-instanced-42"), None);
         assert_eq!(renamed(&i, r"Local\vink-xinput-42"), None);
     }
 
@@ -507,7 +530,6 @@ mod tests {
     unsafe extern "system" {
         fn CreateMutexA(security: *const c_void, owned: BOOL, name: LPCSTR) -> HANDLE;
         fn CreateMutexW(security: *const c_void, owned: BOOL, name: LPCWSTR) -> HANDLE;
-        fn GetLastError() -> DWORD;
     }
     #[link(name = "user32")]
     unsafe extern "system" {
@@ -532,6 +554,10 @@ mod tests {
     const ERROR_ALREADY_EXISTS: DWORD = 183;
     /// Names the first copy's objects, for the second copy of this binary.
     const FIRST_COPY: &str = "VINK_TEST_FIRST_COPY";
+    /// The same for a copy without an instance.
+    const PLAIN_COPY: &str = "VINK_TEST_PLAIN_COPY";
+    /// Set when that copy must see the first one's window.
+    const PLAIN_SEES: &str = "VINK_TEST_PLAIN_SEES";
 
     /// Creates a mutex, as an app does to find out whether it is the first.
     fn first(name: &str) -> bool {
@@ -539,6 +565,29 @@ mod tests {
             assert!(!CreateMutexW(std::ptr::null(), 0, wide(name).as_ptr()).is_null());
             GetLastError() != ERROR_ALREADY_EXISTS
         }
+    }
+
+    /// Opens a window with this title, which stays until the test ends.
+    fn window(title: &str) {
+        let (class, title) = (wide("Static"), wide(title));
+        let null = std::ptr::null_mut();
+        let window = unsafe {
+            CreateWindowExW(
+                0,
+                class.as_ptr(),
+                title.as_ptr(),
+                0,
+                0,
+                0,
+                1,
+                1,
+                null,
+                null,
+                null,
+                null,
+            )
+        };
+        assert!(!window.is_null());
     }
 
     fn finds(title: &str) -> (bool, bool) {
@@ -573,30 +622,56 @@ mod tests {
         assert_eq!(finds(&name), (false, false), "its window is hidden");
     }
 
+    /// The copy without an instance, which the test below starts.
+    #[test]
+    fn plain_copy() {
+        let Ok(name) = std::env::var(PLAIN_COPY) else {
+            return;
+        };
+        let window = format!("{name}_window");
+        assert_eq!(finds(&window), (true, true), "the first copy's window");
+        assert_eq!(unsafe { install() }, Some(4), "only the window hooks");
+        assert!(!first(&name), "objects keep their names");
+        let seen = std::env::var(PLAIN_SEES).is_ok();
+        assert_eq!(finds(&window), (seen, seen), "only instances are hidden");
+    }
+
+    /// Other copies of the app are visible to one without an instance, as
+    /// always, but those in an instance are not.
+    #[test]
+    fn a_copy_without_an_instance_does_not_see_the_instances() {
+        let name = format!("vink_test_plain_{}", std::process::id());
+        assert!(first(&name));
+        window(&format!("{name}_window"));
+        let copy = |sees: bool| {
+            let mut copy = std::process::Command::new(std::env::current_exe().unwrap());
+            copy.args(["--exact", "instance::tests::plain_copy", "--nocapture"])
+                .env(PLAIN_COPY, &name)
+                .env_remove("VINK_INSTANCE");
+            if sees {
+                copy.env(PLAIN_SEES, "1");
+            }
+            let out = copy.output().unwrap();
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        copy(true);
+        let pid = std::process::id();
+        let mark = unsafe { CreateEventW(std::ptr::null(), 1, 0, marker(None, pid).as_ptr()) };
+        assert!(!mark.is_null());
+        copy(false);
+        unsafe { CloseHandle(mark) };
+    }
+
     #[test]
     fn a_second_copy_does_not_see_the_first() {
         let name = format!("vink_test_copy_{}", std::process::id());
         assert!(first(&name));
         assert!(first(&format!("{name}_other")));
-        let (class, title) = (wide("Static"), wide(&name));
-        let null = std::ptr::null_mut();
-        let window = unsafe {
-            CreateWindowExW(
-                0,
-                class.as_ptr(),
-                title.as_ptr(),
-                0,
-                0,
-                0,
-                1,
-                1,
-                null,
-                null,
-                null,
-                null,
-            )
-        };
-        assert!(!window.is_null());
+        window(&name);
         let second = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", "instance::tests::second_copy", "--nocapture"])
             .env(FIRST_COPY, &name)

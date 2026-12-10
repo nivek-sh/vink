@@ -127,8 +127,16 @@ Con el agente elevado y `--instance b --instance-object "Football Life 2027 Boot
 
 **Cambio de diseño:** en lugar del overlay híbrido en disco (decisión 1), el shim separa las carpetas al vuelo y se carga antes que las DLL de la app. No prepara nada antes de lanzar, no puede escribir en el original, y el ejecutable conserva su ruta: no pide otra vez permiso del Firewall ni del agente elevado.
 
+**Resultado con el shim** (`folders = ["{app_dir}", "{documents}/SPGAME"]`, una sola instalación de 396.876 archivos):
+
+- Dos copias en el menú principal a la vez, a 66 fps cada una y 2,2 GB de VRAM en total. La instancia arranca en 14 s, deploy incluido, y sus archivos ocupan unos 4 MB.
+- Con `b` abierta, sola o junto a `a`, la instalación y las partidas originales no cambian.
+- Cada copia carga su build (módulo Lua marcador distinto y `sider.ini` propio) y tiene su Sider.
+- Al cambiar un ajuste en `b`, `SYSTEM00000000` se guarda en la instancia. El original no cambia.
+- **Hueco encontrado:** una copia sin `--instance` abierta después de `b` encontraba la ventana de su Sider y no abría el suyo. Ahora las ventanas de las instancias también se ocultan a las copias sin nombre (prueba automática; falta repetirlo en FL27).
+
 ## Pendiente (no bloquea la decisión)
 
 - Probar lo que falta del puente a Steam (overlay, Steam Input, reinicio de Steam).
 - FPS de dos instancias en partida (no solo en menús).
-- FL27 con carpetas separadas por el shim (`[instances] folders`).
+- Carpetas separadas en otros juegos, y en FL27 durante un partido.

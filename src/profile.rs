@@ -193,6 +193,8 @@ pub struct DeployReport {
     pub copied: Vec<String>,
     pub skipped: Vec<String>,
     pub bytes_copied: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -768,6 +770,19 @@ fn resolve_step(
     Ok(text)
 }
 
+/// Creates the instance's own app folder: installers often check that the
+/// folder they install to exists.
+fn own_app_dir(profile: &Profile, instance: &DeployInstance) -> Result<()> {
+    let folder = Path::new(&profile.app.launch_exe).parent();
+    let files = instance.files.as_ref();
+    match folder.zip(files).and_then(|(dir, f)| f.stored(dir)) {
+        Some(own) => {
+            fs::create_dir_all(&own).with_context(|| format!("Failed to create {}", own.display()))
+        }
+        None => Ok(()),
+    }
+}
+
 /// Where a copied file or folder goes: to the instance's own version of `to`,
 /// if it has one.
 fn deploy_destination(from: &Path, to: &Path, instance: Option<&DeployInstance>) -> PathBuf {
@@ -795,12 +810,24 @@ pub fn run_deploy(
         copied: Vec::new(),
         skipped: Vec::new(),
         bytes_copied: 0,
+        warnings: Vec::new(),
     };
 
     let resolve = |text: &str| resolve_step(text, profile, instance);
     for (i, entry) in profile.deploy.iter().enumerate() {
         match (&entry.run, &entry.from, &entry.to) {
             (Some(cmd), None, None) => {
+                if let Some(b) = instance.filter(|i| i.files.is_some()) {
+                    if !cmd.contains("{app_dir}") {
+                        report.warnings.push(format!(
+                            "[[deploy]] step #{} does not use {{app_dir}}. If it installs files, they go to the original folders, not to instance '{}': {cmd}",
+                            i + 1,
+                            b.name
+                        ));
+                    } else if !dry_run {
+                        own_app_dir(profile, b)?;
+                    }
+                }
                 let mut entry = entry.clone();
                 entry.cwd = entry.cwd.as_deref().map(resolve).transpose()?;
                 let cmd_report = run_deploy_command(&entry, &resolve(cmd)?, dry_run)?;
@@ -999,6 +1026,24 @@ files = ["C:\\Games\\sider.log"]
         // The other copies keep the installed build.
         assert_eq!(fs::read(mods.join("my_mod.dll")).unwrap(), b"installed");
         assert!(!mods.join("data").exists());
+
+        // A command that names no folder of the instance is warned about.
+        files.forget().unwrap();
+        let copy = prof.deploy[0].clone();
+        let step = |run: &str| DeployEntry {
+            run: Some(run.into()),
+            from: None,
+            to: None,
+            ..copy.clone()
+        };
+        prof.deploy = vec![step("if ($true) { exit 0 }")];
+        let report = run_deploy(&prof, false, false, Some(&b)).unwrap();
+        assert!(report.warnings[0].contains("instance 'b'"), "{report:?}");
+        let report = run_deploy(&prof, false, false, None).unwrap();
+        assert!(report.warnings.is_empty(), "{report:?}");
+        prof.deploy = vec![step("if (-not (Test-Path '{app_dir}')) { exit 1 }")];
+        let report = run_deploy(&prof, false, false, Some(&b)).unwrap();
+        assert!(report.warnings.is_empty(), "{report:?}");
 
         files.forget().unwrap();
         assert!(!files.store.exists());

@@ -327,7 +327,7 @@ vink launch "C:\Games\MyGame\game.exe"
 vink launch "C:\Games\MyGame\game.exe" --instance b --instance-object "MyGame Boot"
 ```
 
-An app finds its other copies by a window or by a named object, usually a mutex. vink hides the windows of other copies by itself. The objects depend on the app, so name them with `--instance-object` (repeatable, `*` matches any text), or in the profile's `[instances]` section and then use `vink run --profile mygame --instance b`. Each copy is its own run: act on it with its `run_id`. `vink run --instance b --restart` restarts only that copy, and `vink stop --profile mygame` stops them all.
+An app finds its other copies by a window or by a named object, usually a mutex. vink hides the windows of other copies by itself. A copy launched without `--instance` only gets this when `hide_rdp` is on; otherwise start it before the others, or give every copy a name. The objects depend on the app, so name them with `--instance-object` (repeatable, `*` matches any text), or in the profile's `[instances]` section and then use `vink run --profile mygame --instance b`. Each copy is its own run: act on it with its `run_id`. `vink run --instance b --restart` restarts only that copy, and `vink stop --profile mygame` stops them all.
 
 **By default the copies share their files:** install folder, settings and saved games, so do not save in two of them at once. To keep them apart, list the folders each instance gets its own version of. This runs two builds of a mod side by side, from one installation:
 
@@ -352,7 +352,7 @@ Some limits:
 
 - Instances share the registry, and the programs (`.exe`) of the original folder.
 - 32-bit programs always use the original folders.
-- A `[[deploy]]` command only changes the instance if it installs to `{app_dir}`. A path written in the script is the original one.
+- A `[[deploy]]` command only changes the instance if it installs to `{app_dir}`. A path written in the script is the original one. Pass the folder to the script: `run = '& "C:/mods/my_mod/install.ps1" -GameDir "{app_dir}"'`. vink warns about commands that do not use `{app_dir}`.
 - Both copies must fit in your GPU's memory.
 - This uses `vink_shim.dll`, so do not use it with online games that have anti-cheat.
 

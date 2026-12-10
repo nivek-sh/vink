@@ -60,7 +60,7 @@ folders = []                    # folders each instance has its own version of, 
 
 # Optional steps for `vink run --deploy`, in order. Each copies a file or runs a command on your desktop session.
 # [[deploy]]
-# run = '& "C:\path\to\build.ps1"'
+# run = '& "C:\path\to\build.ps1"'   # add an argument with "{app_dir}" if it installs files, so `--instance` works
 # shell = "auto"                # auto, pwsh, powershell or cmd
 # timeout_ms = 600000
 #

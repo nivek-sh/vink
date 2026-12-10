@@ -772,7 +772,8 @@ fn spawn_run(
     if gamepad {
         shim_flags |= crate::shim::FLAG_XINPUT;
     }
-    if instance {
+    // Without an instance, it keeps this copy from finding those that have one.
+    if instance || shim_flags != 0 {
         shim_flags |= crate::shim::FLAG_INSTANCE;
     }
     let mut shim_injected = false;

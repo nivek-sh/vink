@@ -41,7 +41,8 @@ const WTS_CLIENT_PROTOCOL_TYPE: u32 = 16;
 /// Zero defaults to `SHIM_FLAG_HIDE_RDP` for direct callers.
 pub const SHIM_FLAG_HIDE_RDP: usize = 1 << 0;
 pub const SHIM_FLAG_XINPUT: usize = 1 << 1;
-/// Apply the instance in `VINK_INSTANCE` (see `instance.rs`).
+/// Apply the instance in `VINK_INSTANCE`, or hide the instances from a copy
+/// without one (see `instance.rs`).
 pub const SHIM_FLAG_INSTANCE: usize = 1 << 2;
 
 #[repr(C)]
