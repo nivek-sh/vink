@@ -68,6 +68,55 @@ Apagar
 - [ ] *Spike RemoteApp (RAIL), 1–2 días*: MsTscAx puede mostrar cada ventana remota como una ventana nativa del escritorio del usuario (modo RemoteProgram), con calidad RDP. Hay que comprobar si la Child Session lo soporta (en Windows cliente RemoteApp no es oficial). Aun así, solo cubre el escritorio activo de la sesión, no los ocultos: sería una mejora para «Desktop 1», no un sustituto del espejo.
 - [ ] Ventanas del host por app: hoy la clase de ventana del host es singleton (ver la fase 1), así que hace falta permitir varias ventanas de vista a la vez.
 
+## Fase 2c — Instancias paralelas de la misma app (M, 3–4 semanas; tras la fase 2; decide un spike)
+
+Caso de uso: abrir la misma app o juego dos o más veces a la vez, cada instancia con su build (de un mod, de un plugin, de la propia app), su configuración y sus datos, sin que se pisen. Por ejemplo, comparar la build A y la build B de un mod lado a lado, o lanzar N pruebas de la misma app en paralelo. Debe servir para cualquier app; FL27 es solo el primer caso real.
+
+Al abrir la misma app dos veces choca esto (los Job Objects de E2 aíslan la vida de los procesos, no sus datos):
+
+| Choque | Ejemplos | Solución propuesta |
+|---|---|---|
+| Instancia única | mutex con nombre, `FindWindow` de su propia clase, launchers que detectan otra copia | el shim añade un sufijo por instancia a los nombres de mutex, eventos y mapeos (`CreateMutex`/`OpenMutex`/`CreateEvent`/`CreateFileMapping`), y filtra `FindWindow`/`EnumWindows` |
+| Carpeta de instalación compartida | archivos del mod, plugins, `.ini` junto al exe | **overlay por instancia**: árbol de enlaces duros (segundos aunque ocupe decenas de GB; sin copiar datos) más copias reales de lo que cambia (el `deploy` de la build) y de lo que la app escribe |
+| Escrituras en archivos enlazados | logs, configs y cachés dentro de la instalación | *copy-on-write* en el shim: si `CreateFile` abre un archivo enlazado para escribir, se rompe el enlace y se copia antes |
+| Datos del usuario | partidas, configuración en Documentos/AppData | el shim redirige `SHGetKnownFolderPath`/`SHGetFolderPath` y las variables `APPDATA`, `LOCALAPPDATA` y `USERPROFILE` a carpetas de la instancia |
+| Registro | ajustes en `HKCU\Software\<app>` | opcional: redirigir `RegOpenKeyEx`/`RegCreateKeyEx` de las claves configuradas a una rama por instancia |
+| Input y ventanas | dos ventanas iguales | entrada por proceso y escritorio por agente (fase 2); vistas por app (fase 2b) |
+| GPU y VRAM | dos juegos en 8 GB | medir; `vink health` (E5) informa de la VRAM por instancia |
+
+**Ultra configurable desde el perfil.** Ningún comportamiento se escribe para una app concreta: cada choque es una opción, con valores por defecto prudentes y un modo `auto` que propone una configuración. Esbozo:
+
+```toml
+[instances]
+max = 2                                # cuántas a la vez
+install = "overlay"                    # overlay | copy | shared
+writable = ["*.ini", "logs/**", "SiderAddons/*.log"]   # se copian, no se enlazan
+single_instance = "rename"             # rename | ignore
+user_data = ["Documents/KONAMI", "AppData/Local/FL27"] # redirigidos por instancia
+registry = ["HKCU/Software/MyGame"]    # opcional
+
+[builds.a]                             # cada build es un deploy propio
+deploy = [{ from = "C:/mods/my_mod/build-a", to = "SiderAddons/modules" }]
+
+[builds.b]
+deploy = [{ from = "C:/mods/my_mod/build-b", to = "SiderAddons/modules" }]
+```
+
+`vink run fl27 --build a` y `vink run fl27 --build b` (y `vink_run` con `build`) lanzan cada instancia en su overlay y su run. `vink diff`/`vink_verify_change` comparan las dos lado a lado.
+
+- [ ] **Spike de descubrimiento (3–4 días): ¿aporta valor real?** Antes de construir, medir con apps de distinto tipo, no solo FL27:
+  - **FL27** (juego con launcher y Sider): ¿abre una segunda instancia? ¿Qué mutex o comprobación usa? ¿Aguanta Sider dos instancias?
+  - **Un juego Unity y uno de Unreal** (gratuitos o de muestra): instancia única, dónde escriben (`AppData/LocalLow`, `Saved/`), VRAM.
+  - **Una app de escritorio** (por ejemplo, un editor con su propia carpeta de configuración) y **dx11-spin**.
+  - Modo *descubrimiento*: lanzar con el shim registrando qué mutex, rutas y claves de registro toca la app (sin redirigir nada). El informe es la base del modo `auto` y del perfil de cada app. Es útil aunque el resto no se construya.
+
+  **Criterio para seguir:** al menos 3 de 4 apps funcionan en dos instancias con solo configuración (sin código específico de la app), el overlay se crea en menos de 10 s, y dos instancias caben en la VRAM. Si no se cumple, se documenta por qué y el caso pasa a la VM (fase 3).
+- [ ] Overlay por instancia: árbol de enlaces duros, copias de `writable` y del `deploy` de la build, limpieza al terminar el run (o conservarlo con `--keep`, para inspeccionar).
+- [ ] Hooks del shim: nombres de objetos por instancia, carpetas conocidas, copy-on-write, registro opcional. Comparten infraestructura con los hooks de E4.0.
+- [ ] Perfiles con `[instances]` y `[builds.*]`; `vink run --build`, `vink_run { build }`; cada instancia es un run con su `run_id`, sus logs (E3.5) y su salud (E5).
+- [ ] `vink instances discover <perfil>`: el modo descubrimiento como comando, que propone el bloque `[instances]`.
+- [ ] Limitaciones documentadas: anti-cheat de kernel, DRM que comprueba la instalación, apps que validan sus archivos con hash, servicios o drivers propios. Esos casos van a la VM.
+
 ## Fase 3 — Backend de VM con GPU-PV (L, 4–6 semanas; tras medir)
 
 - [ ] **Medir antes de escribir código** (admin): `docs/research/scripts/new-gpupv-vm.ps1` y `measure-gpupv-vm.ps1`. Arranque, FPS de dx11-spin, APIs en el invitado y dos VMs a la vez. Probar también App Sandbox.
