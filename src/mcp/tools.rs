@@ -197,6 +197,21 @@ struct WaitWindowArgs {
 }
 
 #[derive(Deserialize)]
+struct VerifyArgs {
+    profile: String,
+    deploy: Option<bool>,
+    force_deploy: Option<bool>,
+    wait: Option<bool>,
+    quiet_ms: Option<u64>,
+    timeout_ms: Option<u64>,
+    tail: Option<usize>,
+    screenshot: Option<bool>,
+    max_width: Option<u32>,
+    #[serde(default)]
+    format: ImageFormat,
+}
+
+#[derive(Deserialize)]
 struct ActArgs {
     #[serde(flatten)]
     target: Target,
@@ -614,6 +629,45 @@ fn wait_window(args: Value, ctx: &Ctx) -> Result<Value> {
             timeout_ms: a.timeout_ms.unwrap_or(15_000),
         },
     )
+}
+
+fn verify_change(args: Value, ctx: &Ctx) -> Result<Value> {
+    let a: VerifyArgs = parse(args)?;
+    let (report, t) = crate::ops::verify_change(
+        ctx.default_port,
+        &a.profile,
+        &crate::ops::VerifyOptions {
+            up: true,
+            deploy: a.deploy.unwrap_or(true),
+            force_deploy: a.force_deploy.unwrap_or(false),
+            wait: a.wait.unwrap_or(true),
+            quiet_ms: a.quiet_ms.unwrap_or(1_000),
+            timeout_ms: a.timeout_ms.unwrap_or(30_000),
+            tail: a.tail.unwrap_or(40),
+        },
+    )?;
+    let mut result = text_result(report);
+    if a.screenshot.unwrap_or(true) {
+        let shot = Shot::new(&t, a.max_width, CaptureMethod::Auto);
+        match observe::screenshot(&shot, None, false, a.format, None) {
+            Ok(frame) => {
+                if let (Some(content), Some(image)) = (
+                    result["content"].as_array_mut(),
+                    frame["content"].as_array(),
+                ) {
+                    content.extend(image.iter().cloned());
+                }
+            }
+            Err(e) => {
+                if let Some(content) = result["content"].as_array_mut() {
+                    content.push(
+                        json!({ "type": "text", "text": format!("Screenshot failed: {e:#}") }),
+                    );
+                }
+            }
+        }
+    }
+    Ok(result)
 }
 
 fn act(args: Value, ctx: &Ctx) -> Result<Value> {
@@ -1230,6 +1284,25 @@ pub static TOOLS: &[Tool] = &[
             "title": { "type": "string" },
             "gone": { "type": "boolean" },
             "timeout_ms": { "type": "integer", "description": "Timeout in ms (default 15000)" }
+        }
+    ),
+    tool!(
+        "vink_verify_change",
+        VerifyArgs,
+        verify_change,
+        "Check a code change in one call: stop the profile's app, run its deploy steps, launch it, wait until its window shows something and settles, then return a screenshot, only the log lines this run wrote (plus lines that look like errors), whether it still runs with its memory and CPU, and how long each phase took. ok is false with problems when the window never settled, the app exited or the logs show errors.",
+        ["profile"],
+        {
+            "profile": { "type": "string", "description": "Profile name (e.g. 'fl27') or path to .toml" },
+            "deploy": { "type": "boolean", "description": "Run the profile's deploy steps first (default true)" },
+            "force_deploy": { "type": "boolean", "description": "Copy every deploy file even when unchanged" },
+            "wait": { "type": "boolean", "description": "Wait for the window to show something and settle (default true)" },
+            "quiet_ms": { "type": "integer", "description": "How long the window must not change to count as settled (default 1000)" },
+            "timeout_ms": { "type": "integer", "description": "How long to wait for it (default 30000)" },
+            "tail": { "type": "integer", "description": "New lines kept per log file and stream (default 40)" },
+            "screenshot": { "type": "boolean", "description": "Return the settled frame (default true)" },
+            "max_width": { "type": "integer", "description": "Screenshot width (default: the profile's, else 1024)" },
+            "format": { "type": "string", "enum": ["png", "jpeg"], "description": "png (default) or jpeg" }
         }
     ),
     tool!(

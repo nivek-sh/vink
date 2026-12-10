@@ -171,6 +171,36 @@ pub enum Commands {
         action: PreviewAction,
     },
 
+    /// Check a change in one command: stop the profile's app, deploy, launch it, wait
+    /// for its window to settle, then report its screenshot, the log lines this run
+    /// wrote, whether it still runs, its memory and CPU, and how long each phase took.
+    /// Exits with an error when something looks wrong
+    Verify {
+        #[arg(short = 'P', long)]
+        profile: String,
+        /// Skip the deploy steps
+        #[arg(long)]
+        no_deploy: bool,
+        /// Copy every deploy file even when unchanged
+        #[arg(long)]
+        force_deploy: bool,
+        /// Do not wait for the window to show something and settle
+        #[arg(long)]
+        no_wait: bool,
+        /// How long the window must not change to count as settled
+        #[arg(long, default_value_t = 1000)]
+        quiet_ms: u64,
+        /// How long to wait for the window to show something and settle
+        #[arg(long, default_value_t = 30000)]
+        timeout_ms: u64,
+        /// New lines kept per log file and stream
+        #[arg(long, default_value_t = 40)]
+        tail: usize,
+        /// Save the screenshot here (default: none)
+        #[arg(long, value_name = "PNG")]
+        out: Option<String>,
+    },
+
     /// Run a plan of input and waits on one window as one request, e.g.
     /// '[{"do":"click","x":40,"y":60},{"do":"wait","until":"changed"},{"do":"paste","text":"hi"}]'.
     /// Exits with an error when a step fails

@@ -157,13 +157,24 @@ If a command exits with a non-zero code or times out, vink stops the deploy, doe
 
 `vink exec` runs shell commands inside the session and returns stdout, stderr, and the exit code. It uses PowerShell 7 when available and falls back to Windows PowerShell 5.1. Use `--shell cmd` to select Command Prompt.
 
+### Check a change in one command
+
+`vink verify` runs the whole loop after you change code: it stops the app, deploys, launches it, waits until its window shows something and settles, and reports the result.
+
+```powershell
+vink verify --profile fl27 --out fl27.png
+vink verify --profile fl27 --no-deploy --quiet-ms 2000 --timeout-ms 60000
+```
+
+The report holds the time each phase took, the deploy summary, the lines the profile's log files gained during this run (not earlier ones), and lines that look like errors. It also says whether the app still runs, with the memory and processor time of each of its processes. `ok` is false, and the command exits with an error, when the window never settled, the app exited, or the logs show errors. `problems` says which. MCP clients call `vink_verify_change`, which also returns the settled frame.
+
 ### Runs
 
 Every `launch` and `run` returns a `run_id`. The agent puts the process in a Windows Job Object, so the run knows every process the app starts, their exit codes, and when they exit. Commands that take `--run` act on that run and on nothing else:
 
 ```powershell
 vink launch "C:\Tools\build.exe" --capture-output --label build   # returns run_id, e.g. r1234-1
-vink runs                                   # every run: state, exit code, process tree
+vink runs                                   # every run: state, exit code, process tree with memory and CPU
 vink process-status --run r1234-1
 vink logs --run r1234-1 --tail 50           # stdout/stderr (--capture-output) and new lines of each --log-file
 vink stop --run r1234-1                     # WM_CLOSE first, then terminate after --grace-ms (default 3000)

@@ -89,6 +89,12 @@ pub struct RunProcess {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exit_code: Option<u32>,
     pub ownership: Ownership,
+    /// Memory it uses now (working set), while it runs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_mb: Option<f64>,
+    /// Processor time it used so far (user and kernel).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_ms: Option<u64>,
 }
 
 /// What `runs` reports about a run.
@@ -230,12 +236,16 @@ impl Proc {
     }
 
     fn report(&self) -> RunProcess {
+        let running = self.running();
+        let usage = self.handle.as_ref().filter(|_| running).map(|h| usage(h.0));
         RunProcess {
             pid: self.pid,
             name: self.name.clone(),
-            running: self.running(),
+            running,
             exit_code: self.exit_code,
             ownership: self.ownership,
+            memory_mb: usage.and_then(|u| u.0),
+            cpu_ms: usage.and_then(|u| u.1),
         }
     }
 }
@@ -628,6 +638,27 @@ pub fn adopt(run_id: &str, pid: u32) -> Option<Ownership> {
         ));
         None
     }
+}
+
+/// Working set in MB and processor time in ms of a process.
+fn usage(process: HANDLE) -> (Option<f64>, Option<u64>) {
+    use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+    let mut mem = PROCESS_MEMORY_COUNTERS {
+        cb: std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
+        ..Default::default()
+    };
+    let memory = unsafe { GetProcessMemoryInfo(process, &mut mem, mem.cb) }
+        .ok()
+        .map(|_| (mem.WorkingSetSize as f64 / 1_048_576.0 * 10.0).round() / 10.0);
+    let (mut created, mut exited, mut kernel, mut user) = Default::default();
+    let cpu =
+        unsafe { GetProcessTimes(process, &mut created, &mut exited, &mut kernel, &mut user) }
+            .ok()
+            .map(|_| {
+                let t = |f: FILETIME| ((f.dwHighDateTime as u64) << 32) | f.dwLowDateTime as u64;
+                (t(kernel) + t(user)) / 10_000
+            });
+    (memory, cpu)
 }
 
 pub fn info(run_id: &str) -> Result<RunInfo> {
