@@ -432,6 +432,7 @@ impl Runner<'_> {
                         hide_rdp: false,
                         capture_output: false,
                         label: None,
+                        log_files: Vec::new(),
                     },
                 )?;
             }

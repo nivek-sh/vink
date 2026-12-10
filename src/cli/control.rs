@@ -97,6 +97,7 @@ pub fn run(port: u16, command: Commands) -> Result<()> {
             hide_rdp,
             capture_output,
             label,
+            log_files,
         } => send(
             port,
             AgentRequest::Launch {
@@ -109,6 +110,7 @@ pub fn run(port: u16, command: Commands) -> Result<()> {
                 hide_rdp,
                 capture_output,
                 label,
+                log_files,
             },
         ),
         C::Runs { run, label } => send(port, AgentRequest::Runs { run_id: run, label }),

@@ -109,19 +109,30 @@ pub struct RunInfo {
     pub exit_code: Option<u32>,
     pub processes: Vec<RunProcess>,
     pub output_captured: bool,
+    /// Log files whose new lines `run_output` returns.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub log_files: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
 }
 
-/// Captured output, newest last.
+/// What a run wrote, newest last: its captured output and the lines its log
+/// files gained since it was launched.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct RunOutput {
     pub run_id: String,
+    /// stdout and stderr were kept (launched with `capture_output`).
+    pub output_captured: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub stdout: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub stderr: Vec<String>,
     /// Older output was dropped to keep the last 256 KB per stream.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub truncated: bool,
+    /// Lines the launch's log files gained since the launch.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub logs: Vec<crate::profile::LogSince>,
 }
 
 /// What `stop` and `kill` did.
@@ -242,6 +253,8 @@ struct Run {
     /// The launched process first.
     procs: Vec<Proc>,
     output: Option<Arc<Output>>,
+    /// Where the launch's log files ended before it started.
+    logs: Vec<crate::profile::LogMark>,
     warnings: Vec<String>,
 }
 
@@ -254,6 +267,16 @@ impl Run {
 
     fn running(&self) -> bool {
         self.procs.iter().any(Proc::running)
+    }
+
+    /// Marks where the log files ended, once no process of the run is left,
+    /// so a later run's lines are not this run's.
+    fn close_logs(&mut self) {
+        if !self.running() {
+            self.logs
+                .iter_mut()
+                .for_each(crate::profile::LogMark::close);
+        }
     }
 
     fn proc_mut(&mut self, pid: u32) -> Option<&mut Proc> {
@@ -273,6 +296,7 @@ impl Run {
             exit_code: self.procs.first().and_then(|p| p.exit_code),
             processes: self.procs.iter().map(Proc::report).collect(),
             output_captured: self.output.is_some(),
+            log_files: self.logs.iter().map(|m| m.path.clone()).collect(),
             warnings: self.warnings.clone(),
         }
     }
@@ -408,6 +432,7 @@ fn read_job_events(port: HANDLE) {
             }),
             MSG_ACTIVE_PROCESS_ZERO => {
                 run.refresh();
+                run.close_logs();
                 let first = run.procs.first();
                 let fields = serde_json::json!({
                     "run_id": run_id, "label": label,
@@ -556,9 +581,17 @@ pub fn register(p: NewProcess) -> String {
         job,
         procs: vec![root],
         output,
+        logs: Vec::new(),
         warnings,
     });
     id
+}
+
+/// Remembers where the run's log files ended before it was launched, so its
+/// output holds only the lines this run wrote.
+pub fn set_log_marks(run_id: &str, marks: Vec<crate::profile::LogMark>) -> Result<()> {
+    registry().get(run_id)?.logs = marks;
+    Ok(())
 }
 
 /// Links `pid` (the window a launch waited for) to the run. Returns how it
@@ -627,20 +660,32 @@ pub fn running_with_label(label: &str) -> Vec<String> {
 pub fn output(run_id: &str, tail_lines: usize) -> Result<RunOutput> {
     let mut reg = registry();
     let run = reg.get(run_id)?;
-    let Some(out) = run.output.clone() else {
-        bail!(
-            "Run {run_id} was launched without capture_output, so its stdout and stderr were not kept"
-        );
-    };
+    run.refresh();
+    run.close_logs();
+    let (output, marks) = (run.output.clone(), run.logs.clone());
     drop(reg);
-    let stdout = out.stdout.lock().unwrap_or_else(|e| e.into_inner());
-    let stderr = out.stderr.lock().unwrap_or_else(|e| e.into_inner());
-    Ok(RunOutput {
+    if output.is_none() && marks.is_empty() {
+        bail!(
+            "Run {run_id} was launched without capture_output and without log files, so nothing it wrote was kept"
+        );
+    }
+    let mut res = RunOutput {
         run_id: run_id.to_string(),
-        stdout: stdout.tail(tail_lines),
-        stderr: stderr.tail(tail_lines),
-        truncated: stdout.dropped || stderr.dropped,
-    })
+        output_captured: output.is_some(),
+        logs: marks
+            .iter()
+            .map(|m| crate::profile::lines_since_mark(m, tail_lines))
+            .collect(),
+        ..Default::default()
+    };
+    if let Some(out) = output {
+        let stdout = out.stdout.lock().unwrap_or_else(|e| e.into_inner());
+        let stderr = out.stderr.lock().unwrap_or_else(|e| e.into_inner());
+        res.stdout = stdout.tail(tail_lines);
+        res.stderr = stderr.tail(tail_lines);
+        res.truncated = stdout.dropped || stderr.dropped;
+    }
+    Ok(res)
 }
 
 /// Exit code of `pid` when a run launched it: known even after the process

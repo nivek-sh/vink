@@ -50,7 +50,7 @@ Start with `vink doctor`. It checks the setup and prints the command that fixes 
 ```powershell
 vink doctor --output json > doctor.json
 vink status > status.json
-vink logs --profile <name> --tail 200
+vink logs --profile <name> --tail 200 --history
 ```
 
 Attach these files and the output of the failing command to the issue.

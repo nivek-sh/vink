@@ -371,19 +371,15 @@ fn dispatch(cli: Cli) -> Result<()> {
             run,
             tail,
             file,
-        } => match (run, profile) {
-            (Some(run_id), _) => control::send(
-                port,
-                crate::protocol::AgentRequest::RunOutput {
-                    run_id,
-                    tail_lines: tail,
-                },
-            ),
-            (None, Some(profile)) => {
-                print_json(&crate::ops::profile_logs(&profile, tail, file.as_deref())?)
-            }
-            (None, None) => unreachable!("clap requires --profile or --run"),
-        },
+            history,
+        } => print_json(&crate::ops::logs(
+            port,
+            profile.as_deref(),
+            run.as_deref(),
+            tail,
+            file.as_deref(),
+            history,
+        )?),
         C::Host {
             width,
             height,

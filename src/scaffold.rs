@@ -151,6 +151,7 @@ fn detect_target_process(port: u16, exe: &Path, timeout: Duration) -> Result<Str
             hide_rdp: false,
             capture_output: false,
             label: None,
+            log_files: Vec::new(),
         },
     )?;
     if let AgentResponse::Error { message, .. } = launch {

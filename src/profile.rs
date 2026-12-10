@@ -239,6 +239,151 @@ pub fn lines_since(
     Ok((lines[keep..].to_vec(), len))
 }
 
+/// Bytes kept from just before a mark, to tell an appended file from one
+/// that was rewritten since.
+const MARK_TAIL: u64 = 64;
+
+/// A position in a log file and the bytes just before it.
+#[derive(Debug, Clone, Default)]
+struct Pos {
+    offset: u64,
+    tail: Vec<u8>,
+}
+
+impl Pos {
+    /// The end of the open file.
+    fn end_of(f: &mut File) -> Option<Self> {
+        let len = f.metadata().ok()?.len();
+        let from = len.saturating_sub(MARK_TAIL);
+        let mut tail = Vec::new();
+        f.seek(SeekFrom::Start(from)).ok()?;
+        f.take(len - from).read_to_end(&mut tail).ok()?;
+        Some(Pos {
+            offset: from + tail.len() as u64,
+            tail,
+        })
+    }
+
+    /// The file still holds what it held up to this position: it was only
+    /// appended to, not truncated or rewritten.
+    fn holds(&self, f: &mut File, len: u64) -> bool {
+        if len < self.offset {
+            return false;
+        }
+        let from = self.offset - self.tail.len() as u64;
+        let mut now = Vec::with_capacity(self.tail.len());
+        f.seek(SeekFrom::Start(from)).is_ok()
+            && f.take(self.tail.len() as u64).read_to_end(&mut now).is_ok()
+            && now == self.tail
+    }
+}
+
+/// The part of a log file written during a run: where the file ended when
+/// the run started and, once it ended, where it ended then.
+#[derive(Debug, Clone, Default)]
+pub struct LogMark {
+    pub path: String,
+    start: Pos,
+    end: Option<Pos>,
+    /// The run rewrote the file (as apps do with their log on start), so
+    /// all of it up to the end is the run's.
+    rewritten: bool,
+}
+
+impl LogMark {
+    /// Marks the current end of `path` as the start; a missing file is
+    /// marked at 0.
+    pub fn now(path: &str) -> Self {
+        LogMark {
+            path: path.to_string(),
+            start: File::open(path)
+                .ok()
+                .and_then(|mut f| Pos::end_of(&mut f))
+                .unwrap_or_default(),
+            ..Default::default()
+        }
+    }
+
+    /// Marks the current end of the file as the end of the run.
+    pub fn close(&mut self) {
+        if self.end.is_some() {
+            return;
+        }
+        let Ok(mut f) = File::open(&self.path) else {
+            self.end = Some(Pos::default());
+            return;
+        };
+        let len = f.metadata().map(|m| m.len()).unwrap_or(0);
+        if !self.start.holds(&mut f, len) {
+            self.rewritten = self.start.offset > 0;
+            self.start = Pos::default();
+        }
+        self.end = Some(Pos::end_of(&mut f).unwrap_or_default());
+    }
+}
+
+/// What a log file gained during a run.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct LogSince {
+    pub path: String,
+    pub exists: bool,
+    /// The run rewrote the file, so all of it is the run's.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub rewritten: bool,
+    /// The file was rewritten after the run ended: its lines are gone.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub overwritten: bool,
+    /// Older lines were left out to keep the last `max_lines`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub truncated: bool,
+    pub lines: Vec<String>,
+}
+
+/// The lines written to the marked file during its run (since the start
+/// while it runs), at most the last `max_lines`.
+pub fn lines_since_mark(mark: &LogMark, max_lines: usize) -> LogSince {
+    let mut out = LogSince {
+        path: mark.path.clone(),
+        rewritten: mark.rewritten,
+        ..Default::default()
+    };
+    let Ok(mut f) = File::open(&mark.path) else {
+        return out;
+    };
+    out.exists = true;
+    let len = f.metadata().map(|m| m.len()).unwrap_or(0);
+    let (from, upto) = match &mark.end {
+        Some(end) if !end.holds(&mut f, len) => {
+            out.overwritten = true;
+            return out;
+        }
+        Some(end) => (mark.start.offset, end.offset),
+        None if mark.start.holds(&mut f, len) => (mark.start.offset, len),
+        None => {
+            out.rewritten = mark.start.offset > 0;
+            (0, len)
+        }
+    };
+    let upto = upto.max(from);
+    let skipped = upto - from > LOG_TAIL_MAX_BYTES;
+    let start = if skipped {
+        upto - LOG_TAIL_MAX_BYTES
+    } else {
+        from
+    };
+    let mut buf = Vec::new();
+    if f.seek(SeekFrom::Start(start)).is_err()
+        || f.take(upto - start).read_to_end(&mut buf).is_err()
+    {
+        return out;
+    }
+    let lines = lines_of(&buf, skipped);
+    out.truncated = skipped || lines.len() > max_lines;
+    let keep = lines.len().saturating_sub(max_lines);
+    out.lines = lines[keep..].to_vec();
+    out
+}
+
 fn default_true() -> bool {
     true
 }
@@ -780,6 +925,99 @@ files = ["C:\\Games\\sider.log"]
         // Rotated (shorter than before): everything is new.
         fs::write(&path, "fresh\n").unwrap();
         assert_eq!(lines_since(&path, len, 50, 1 << 20).unwrap().0, ["fresh"]);
+        let _ = fs::remove_file(&path);
+    }
+
+    fn temp_log(name: &str) -> PathBuf {
+        std::env::temp_dir().join(format!("vink_mark_{name}_{}.log", std::process::id()))
+    }
+
+    #[test]
+    fn mark_returns_only_lines_appended_after_it() {
+        let path = temp_log("append");
+        fs::write(&path, "old1\nold2\n").unwrap();
+        let mark = LogMark::now(&path.display().to_string());
+        assert_eq!(mark.start.offset, 10);
+        let mut f = fs::OpenOptions::new().append(true).open(&path).unwrap();
+        std::io::Write::write_all(&mut f, b"new1\nnew2\nnew3\n").unwrap();
+        drop(f);
+
+        let since = lines_since_mark(&mark, 80);
+        assert!(since.exists && !since.rewritten && !since.truncated);
+        assert_eq!(since.lines, vec!["new1", "new2", "new3"]);
+
+        let last = lines_since_mark(&mark, 2);
+        assert!(last.truncated);
+        assert_eq!(last.lines, vec!["new2", "new3"]);
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn mark_sees_a_rewritten_log_as_all_new() {
+        let path = temp_log("rewrite");
+        fs::write(&path, "previous run line\n").unwrap();
+        let mark = LogMark::now(&path.display().to_string());
+        // Rewritten from the start and already longer than at the mark.
+        fs::write(&path, "this run, line one\nthis run, line two\n").unwrap();
+
+        let since = lines_since_mark(&mark, 80);
+        assert!(since.rewritten);
+        assert_eq!(
+            since.lines,
+            vec!["this run, line one", "this run, line two"]
+        );
+
+        // Truncated to shorter than the mark.
+        let mark = LogMark::now(&path.display().to_string());
+        fs::write(&path, "short\n").unwrap();
+        let since = lines_since_mark(&mark, 80);
+        assert!(since.rewritten);
+        assert_eq!(since.lines, vec!["short"]);
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn closed_mark_keeps_only_the_runs_lines() {
+        let path = temp_log("closed");
+        fs::write(&path, "before\n").unwrap();
+        let mut mark = LogMark::now(&path.display().to_string());
+        let append = |text: &str| {
+            let mut f = fs::OpenOptions::new().append(true).open(&path).unwrap();
+            std::io::Write::write_all(&mut f, text.as_bytes()).unwrap();
+        };
+        append("during\n");
+        mark.close();
+        append("next run\n");
+        assert_eq!(lines_since_mark(&mark, 80).lines, vec!["during"]);
+
+        // A run that rewrote its log on start keeps all of it.
+        let mut mark = LogMark::now(&path.display().to_string());
+        fs::write(&path, "fresh log of this run\n").unwrap();
+        mark.close();
+        append("next run\n");
+        let since = lines_since_mark(&mark, 80);
+        assert!(since.rewritten);
+        assert_eq!(since.lines, vec!["fresh log of this run"]);
+
+        // The next run rewrote it: the finished run's lines are gone.
+        fs::write(&path, "another fresh log, longer than before\n").unwrap();
+        let since = lines_since_mark(&mark, 80);
+        assert!(since.overwritten && since.lines.is_empty());
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn mark_of_a_missing_log_counts_all_of_it() {
+        let path = temp_log("missing");
+        let _ = fs::remove_file(&path);
+        let mark = LogMark::now(&path.display().to_string());
+        assert_eq!(mark.start.offset, 0);
+        assert!(!lines_since_mark(&mark, 80).exists);
+
+        fs::write(&path, "created by the run\n").unwrap();
+        let since = lines_since_mark(&mark, 80);
+        assert!(since.exists && !since.rewritten);
+        assert_eq!(since.lines, vec!["created by the run"]);
         let _ = fs::remove_file(&path);
     }
 
