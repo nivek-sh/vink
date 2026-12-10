@@ -199,6 +199,18 @@ Every event has a `seq`. The agent keeps the last 1024 window, foreground and pr
 
 Watching the screen captures a small thumbnail five times a second while the subscription lasts. It does not register frames, so frame ids from `vink_screenshot` stay valid.
 
+### Wait for the screen
+
+`vink wait-visual` waits on what a window (or the whole screen) shows, instead of a fixed `sleep`:
+
+```powershell
+vink wait-visual non-black --process game.exe --timeout-ms 60000   # the first frame that is not black
+vink wait-visual stable --profile fl27 --quiet-ms 800              # nothing changed for 800 ms (a menu finished animating)
+vink wait-visual changed --process notepad.exe                     # it differs from when the wait began
+```
+
+The answer says whether the condition held (`met`), how long it took, and for `changed` how much changed and where, in window pixels. When the timeout passes first, the command prints the answer and exits with an error. vink compares a 384-pixel-wide grayscale copy every 50 ms and skips frames the window did not redraw. `--threshold` sets the share of pixels that must differ to count as a change. The default is 0.001 for `stable`, which ignores a blinking caret, and 0.0002 for `changed`, which is enough for a few typed characters. MCP clients call `vink_wait_visual`. With `screenshot: true` it also returns the frame the wait ended on.
+
 ## Connect an MCP client
 
 Register `vink mcp` as a local server over `stdio`. Adjust the configuration for your client.

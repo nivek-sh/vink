@@ -191,7 +191,7 @@ Todo lo demás se apoya aquí. Hacerlo antes evita seguir construyendo sobre la 
 
 Objetivo: menos idas y vueltas, menos tokens, menos `sleep` a ciegas.
 
-- [ ] **3.1 `vink_wait_visual`**: esperar a `stable` (N ms sin cambios), `changed` (> umbral) o `non_black`, guiado por eventos de E2.4.
+- [x] **3.1 `vink_wait_visual`**: esperar a `stable` (N ms sin cambios), `changed` (> umbral) o `non_black`, guiado por eventos de E2.4. *Hecho:* op `wait_visual`; copia en gris de 384 px cada 50 ms, saltándose los frames que WGC no redibujó (`content_seq`); `changed` devuelve cuánto y dónde; `screenshot: true` adjunta el frame final en la misma llamada MCP. Notepad: 4 caracteres tecleados se detectan en ~220 ms, y el cursor parpadeando no cuenta.
 - [ ] **3.2 `vink_act`**: micro-plan atómico en un solo round-trip (`focus → click → wait changed → type → key → wait stable → screenshot`), con `stop_on_error`.
 - [ ] **3.3 Portapapeles**: `vink_clipboard get/set` (texto e imagen) para pegar bloques largos en vez de teclearlos.
 - [ ] **3.4 `vink_verify_change`**: el bucle del agente de código en una llamada: `stop → deploy → marcar offsets de log → launch → wait stable → captura + log delta + estado + métricas`.

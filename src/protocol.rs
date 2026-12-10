@@ -112,6 +112,26 @@ pub enum AgentRequest {
         #[serde(default = "default_timeout_ms")]
         timeout_ms: u64,
     },
+    /// Wait until what a window (or the screen) shows settles, changes or
+    /// stops being black; the answer says whether it did before the timeout.
+    WaitVisual {
+        #[serde(default)]
+        hwnd: Option<isize>,
+        #[serde(default)]
+        process_name: Option<String>,
+        #[serde(default)]
+        title_contains: Option<String>,
+        condition: VisualCondition,
+        /// For `stable`: how long nothing may change.
+        #[serde(default = "default_quiet_ms")]
+        quiet_ms: u64,
+        /// Share of pixels that must differ to count as a change (0-1).
+        /// Defaults: 0.001 for `stable`, 0.0002 for `changed`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        threshold: Option<f64>,
+        #[serde(default = "default_timeout_ms")]
+        timeout_ms: u64,
+    },
     ProcessStatus {
         #[serde(default)]
         pid: Option<u32>,
@@ -327,6 +347,18 @@ pub enum AgentRequest {
     },
 }
 
+/// What `wait_visual` waits for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
+#[serde(rename_all = "snake_case")]
+pub enum VisualCondition {
+    /// Nothing changed for `quiet_ms`.
+    Stable,
+    /// It differs from when the wait began by more than the threshold.
+    Changed,
+    /// It shows something other than black.
+    NonBlack,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
 #[serde(rename_all = "snake_case")]
 pub enum EventKind {
@@ -405,6 +437,10 @@ fn default_drag_steps() -> u32 {
 
 fn default_drag_duration_ms() -> u64 {
     250
+}
+
+fn default_quiet_ms() -> u64 {
+    500
 }
 
 fn default_timeout_ms() -> u64 {
@@ -718,6 +754,15 @@ mod tests {
                 quality: Some(70),
                 since_frame: Some("1-2".into()),
             },
+            AgentRequest::WaitVisual {
+                hwnd: Some(1),
+                process_name: Some("a.exe".into()),
+                title_contains: Some("T".into()),
+                condition: VisualCondition::NonBlack,
+                quiet_ms: 300,
+                threshold: Some(0.01),
+                timeout_ms: 2_000,
+            },
             AgentRequest::Key {
                 keys: vec!["Alt+Return".into(), "0x1C".into()],
                 hold_ms: 1,
@@ -885,7 +930,7 @@ mod tests {
     #[test]
     fn every_request_round_trips_through_the_envelope() {
         let reqs = all_requests();
-        assert_eq!(reqs.len(), 25, "add new request kinds to all_requests()");
+        assert_eq!(reqs.len(), 26, "add new request kinds to all_requests()");
         for req in reqs {
             let sent = wire(&req);
             assert_eq!(sent["seq"], 7);
@@ -914,6 +959,7 @@ mod tests {
                 "wait_window",
                 "process_status",
                 "screenshot",
+                "wait_visual",
                 "key",
                 "type_text",
                 "mouse_move",

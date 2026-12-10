@@ -349,6 +349,31 @@ pub enum Commands {
         timeout_ms: u64,
     },
 
+    /// Wait until a window (or the screen) settles, changes or stops being black.
+    /// Exits with an error when the timeout passes first
+    WaitVisual {
+        /// stable: nothing changes for --quiet-ms; changed: it differs from the start;
+        /// non-black: it shows something
+        condition: crate::protocol::VisualCondition,
+        #[arg(short = 'P', long)]
+        profile: Option<String>,
+        #[arg(long)]
+        process: Option<String>,
+        #[arg(long)]
+        title: Option<String>,
+        #[arg(long)]
+        hwnd: Option<isize>,
+        /// For stable: how long nothing may change
+        #[arg(long, default_value_t = 500)]
+        quiet_ms: u64,
+        /// Share of pixels (0-1) that must differ to count as a change
+        /// (default 0.001 for stable, 0.0002 for changed)
+        #[arg(long)]
+        threshold: Option<f64>,
+        #[arg(long, default_value_t = 15000)]
+        timeout_ms: u64,
+    },
+
     /// Stream events from the Child Session as JSON lines: windows shown, closed and
     /// focused, run processes exiting, new log lines, the screen settling
     Events {

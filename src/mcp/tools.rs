@@ -197,6 +197,20 @@ struct WaitWindowArgs {
 }
 
 #[derive(Deserialize)]
+struct WaitVisualArgs {
+    #[serde(flatten)]
+    target: Target,
+    condition: crate::protocol::VisualCondition,
+    quiet_ms: Option<u64>,
+    threshold: Option<f64>,
+    timeout_ms: Option<u64>,
+    screenshot: Option<bool>,
+    max_width: Option<u32>,
+    #[serde(default)]
+    format: ImageFormat,
+}
+
+#[derive(Deserialize)]
 struct WaitEventArgs {
     #[serde(flatten)]
     target: Target,
@@ -579,6 +593,34 @@ fn wait_window(args: Value, ctx: &Ctx) -> Result<Value> {
             timeout_ms: a.timeout_ms.unwrap_or(15_000),
         },
     )
+}
+
+fn wait_visual(args: Value, ctx: &Ctx) -> Result<Value> {
+    let a: WaitVisualArgs = parse(args)?;
+    let t = a.target.resolve(ctx.default_port)?;
+    let req = AgentRequest::WaitVisual {
+        hwnd: t.hwnd,
+        process_name: t.process.clone(),
+        title_contains: t.title.clone(),
+        condition: a.condition,
+        quiet_ms: a.quiet_ms.unwrap_or(500),
+        threshold: a.threshold,
+        timeout_ms: a.timeout_ms.unwrap_or(15_000),
+    };
+    let waited = unwrap_agent(send_request(t.port, &req)?)?;
+    let mut result = text_result(waited);
+    if a.screenshot.unwrap_or(false) {
+        // The frame the wait ended on, in the same call.
+        let shot = Shot::new(&t, a.max_width, CaptureMethod::Auto);
+        let frame = observe::screenshot(&shot, None, false, a.format, None)?;
+        if let (Some(content), Some(image)) = (
+            result["content"].as_array_mut(),
+            frame["content"].as_array(),
+        ) {
+            content.extend(image.iter().cloned());
+        }
+    }
+    Ok(result)
 }
 
 fn wait_event(args: Value, ctx: &Ctx) -> Result<Value> {
@@ -1090,6 +1132,26 @@ pub static TOOLS: &[Tool] = &[
             "title": { "type": "string" },
             "gone": { "type": "boolean" },
             "timeout_ms": { "type": "integer", "description": "Timeout in ms (default 15000)" }
+        }
+    ),
+    tool!(
+        "vink_wait_visual",
+        WaitVisualArgs,
+        wait_visual,
+        "Wait until a window (or the screen) settles, changes or stops being black, instead of sleeping: stable = nothing changed for quiet_ms (after a click, a load or an animation); changed = it differs from when the wait began (returns where, in window pixels); non_black = it shows something (a game's first frame). Returns met: false with a note when the timeout passes first. screenshot: true also returns the frame it ended on, saving a vink_screenshot call.",
+        ["condition"],
+        {
+            "condition": { "type": "string", "enum": ["stable", "changed", "non_black"] },
+            "profile": { "type": "string", "description": "Optional profile name (applies target_process)" },
+            "process": { "type": "string", "description": "Window of this process; waits for it to appear. Without a target, the whole screen" },
+            "title": { "type": "string" },
+            "hwnd": { "type": "integer" },
+            "quiet_ms": { "type": "integer", "description": "For stable: how long nothing may change (default 500)" },
+            "threshold": { "type": "number", "description": "Share of pixels (0-1) that must differ to count as a change (default 0.001 for stable, 0.0002 for changed)" },
+            "timeout_ms": { "type": "integer", "description": "Timeout in ms (default 15000)" },
+            "screenshot": { "type": "boolean", "description": "Also return the frame the wait ended on (default false)" },
+            "max_width": { "type": "integer", "description": "With screenshot: downscale width in pixels (default 1024)" },
+            "format": { "type": "string", "enum": ["png", "jpeg"], "description": "With screenshot: png (default) or jpeg" }
         }
     ),
     tool!(

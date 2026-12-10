@@ -62,7 +62,7 @@ The agent runs each request on its own thread, in a lane (`src/dispatch.rs`):
 |---|---|---|
 | input | `key`, `type_text`, `mouse_move`, `click`, `drag`, `scroll`, `focus`, `ui_act` | One at a time, so two clients never interleave their input |
 | exec | `exec` | Up to four at a time |
-| free | everything else: captures, queries, `wait_window`, `launch`, `kill`, `stop` | Right away |
+| free | everything else: captures, queries, `wait_window`, `wait_visual`, `launch`, `kill`, `stop` | Right away |
 
 A screenshot or a `wait_window` therefore never waits for input, and `kill` never waits for a long command.
 

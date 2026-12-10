@@ -33,6 +33,7 @@ mod supervise;
 mod transport;
 mod uia;
 mod update;
+mod visual;
 mod wgc;
 mod wic;
 mod wire;
