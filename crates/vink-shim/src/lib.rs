@@ -1,6 +1,7 @@
 #![allow(non_snake_case, non_camel_case_types, clippy::upper_case_acronyms)]
 
 mod hook;
+mod instance;
 mod xinput;
 
 use std::ffi::c_void;
@@ -38,6 +39,8 @@ const WTS_CLIENT_PROTOCOL_TYPE: u32 = 16;
 /// Zero defaults to `SHIM_FLAG_HIDE_RDP` for direct callers.
 pub const SHIM_FLAG_HIDE_RDP: usize = 1 << 0;
 pub const SHIM_FLAG_XINPUT: usize = 1 << 1;
+/// Apply the instance in `VINK_INSTANCE` (see `instance.rs`).
+pub const SHIM_FLAG_INSTANCE: usize = 1 << 2;
 
 #[repr(C)]
 struct PROCESS_INFORMATION {
@@ -561,8 +564,14 @@ pub unsafe extern "system" fn VinkShimInit(param: LPVOID) -> DWORD {
         (0, false)
     };
 
+    let instance_hooks = if (flags & SHIM_FLAG_INSTANCE) != 0 {
+        unsafe { instance::install() }
+    } else {
+        None
+    };
+
     shim_log(&format!(
-        "VinkShimInit(flags=0x{flags:x}): gsm={gsm_ok}, createproc={cpi_ok}, wts={wts_ok}, xinput_dlls={xinput_dlls}, xinput_watcher={xinput_watcher}"
+        "VinkShimInit(flags=0x{flags:x}): gsm={gsm_ok}, createproc={cpi_ok}, wts={wts_ok}, xinput_dlls={xinput_dlls}, xinput_watcher={xinput_watcher}, instance_hooks={instance_hooks:?}"
     ));
     1
 }

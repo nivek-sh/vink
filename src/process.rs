@@ -550,6 +550,7 @@ fn spawn_run(
     capture_output: bool,
     label: Option<String>,
     crash_monitor: bool,
+    instance: bool,
     extra_env: &[(&str, String)],
 ) -> Result<Spawned> {
     let started_ft = crate::runs::launch_time();
@@ -614,7 +615,7 @@ fn spawn_run(
     let exe_display = exe_path.display().to_string();
     // The shim is injected while the process is suspended, which a debugger
     // created with it would block: attach the debugger after resuming instead.
-    let use_debug_create = crash_monitor && !hide_rdp && !gamepad;
+    let use_debug_create = crash_monitor && !hide_rdp && !gamepad && !instance;
 
     let spawn_suspended = move |extra_flags: u32| -> Result<(usize, usize, u32)> {
         let mut cmd_wide = cmd_wide;
@@ -770,6 +771,9 @@ fn spawn_run(
     if gamepad {
         shim_flags |= crate::shim::FLAG_XINPUT;
     }
+    if instance {
+        shim_flags |= crate::shim::FLAG_INSTANCE;
+    }
     let (mut shim_injected, mut shim_note) = (false, None);
     if shim_flags == 0 {
         shim_note = Some("shim not requested".into());
@@ -843,6 +847,7 @@ pub struct LaunchSpec<'a> {
     pub hide_rdp: bool,
     pub gamepad: bool,
     pub steam: bool,
+    pub instance: Option<&'a crate::protocol::Instance>,
     pub capture_output: bool,
     pub label: Option<String>,
     pub crash_monitor: bool,
@@ -859,6 +864,7 @@ pub fn launch_app(spec: LaunchSpec) -> Result<LaunchResult> {
         hide_rdp,
         gamepad,
         steam,
+        instance,
         capture_output,
         label,
         crash_monitor,
@@ -877,11 +883,20 @@ pub fn launch_app(spec: LaunchSpec) -> Result<LaunchResult> {
             .map(Path::to_path_buf)
     };
 
-    let steam = if steam {
+    let crate::steam::Bridge {
+        mut env,
+        mut warnings,
+    } = if steam {
         crate::steam::connect(exe_path)?
     } else {
         Default::default()
     };
+    if let Some(instance) = instance {
+        instance.check()?;
+        // Read by the shim; child processes inherit both.
+        env.push(("VINK_INSTANCE", instance.name.clone()));
+        env.push(("VINK_INSTANCE_OBJECTS", instance.objects.join("\n")));
+    }
 
     // What already ran before the launch, so the wait prefers what it started.
     let before = wait_process.map(|name| {
@@ -899,8 +914,18 @@ pub fn launch_app(spec: LaunchSpec) -> Result<LaunchResult> {
         capture_output,
         label,
         crash_monitor,
-        &steam.env,
+        instance.is_some(),
+        &env,
     )?;
+    if instance.is_some() && !spawned.shim_injected {
+        warnings.push(format!(
+            "The instance is not separated from other copies of the app: {}",
+            spawned
+                .shim_note
+                .as_deref()
+                .unwrap_or("vink_shim.dll was not injected")
+        ));
+    }
     let mut result = LaunchResult {
         launched_pid: spawned.pid,
         target_pid: None,
@@ -909,7 +934,7 @@ pub fn launch_app(spec: LaunchSpec) -> Result<LaunchResult> {
         shim_note: spawned.shim_note,
         run_id: Some(spawned.run_id.clone()),
         target_ownership: None,
-        warnings: steam.warnings,
+        warnings,
     };
 
     let Some(target_proc) = wait_process else {

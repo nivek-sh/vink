@@ -889,6 +889,7 @@ mod tests {
             hide_rdp: false,
             gamepad: false,
             steam: false,
+            instance: None,
             capture_output: true,
             label: Some("dbg-clean-test".into()),
             crash_monitor: true,

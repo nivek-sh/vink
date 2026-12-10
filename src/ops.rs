@@ -203,6 +203,8 @@ pub struct RunOptions {
     pub force_deploy: bool,
     pub restart: bool,
     pub no_hide_rdp: bool,
+    /// Start another copy of the app under this name.
+    pub instance: Option<String>,
 }
 
 /// Launch a profile's app: optionally bring the session up, stop running
@@ -231,8 +233,22 @@ pub fn run_profile(default_port: u16, spec: &str, opts: &RunOptions) -> Result<s
     };
     check_elevation(port, &prof)?;
 
+    let instance = opts
+        .instance
+        .as_ref()
+        .map(|name| crate::protocol::Instance {
+            name: name.clone(),
+            objects: prof.instances.objects.clone(),
+        });
+    let label = match &instance {
+        Some(i) => {
+            i.check()?;
+            format!("{}@{}", prof.app.name, i.name)
+        }
+        None => prof.app.name.clone(),
+    };
     let stopped = if opts.restart {
-        let s = stop_profile_runs(port, &prof, Duration::ZERO);
+        let s = stop_profile_runs(port, &prof, Some(&label), Duration::ZERO);
         std::thread::sleep(Duration::from_millis(500));
         Some(s)
     } else {
@@ -257,8 +273,9 @@ pub fn run_profile(default_port: u16, spec: &str, opts: &RunOptions) -> Result<s
             hide_rdp: !opts.no_hide_rdp && prof.app.hide_rdp,
             gamepad: prof.app.gamepad,
             steam: prof.app.steam,
+            instance,
             capture_output: false,
-            label: Some(prof.app.name.clone()),
+            label: Some(label),
             log_files: prof.logs.files.clone(),
             crash_monitor: prof.app.crash_monitor,
         },
@@ -313,41 +330,73 @@ fn check_elevation(port: u16, prof: &Profile) -> Result<()> {
 pub fn stop_profile(default_port: u16, spec: &str, grace: Duration) -> Result<serde_json::Value> {
     let (_, prof) = load_profile(spec)?;
     let port = prof.effective_port(default_port);
-    let mut out = stop_profile_runs(port, &prof, grace);
+    let mut out = stop_profile_runs(port, &prof, None, grace);
     out["profile"] = prof.app.name.clone().into();
     Ok(out)
 }
 
-/// Stops the runs a profile launched (labelled with its name). Only when the
-/// agent knows no such run, for example after it restarted, falls back to
-/// killing the profile's processes by name.
-pub fn stop_profile_runs(port: u16, prof: &Profile, grace: Duration) -> serde_json::Value {
-    let label = prof.app.name.clone();
-    let known = send_request(
+/// Labels of the runs `name` launched: its own, and `<name>@<instance>` for
+/// each instance.
+fn profile_labels(runs: &serde_json::Value, name: &str) -> Vec<String> {
+    let mut labels: Vec<String> = runs
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|r| r["label"].as_str())
+        .filter(|l| {
+            l.strip_prefix(name)
+                .is_some_and(|r| r.is_empty() || r.starts_with('@'))
+        })
+        .map(str::to_string)
+        .collect();
+    labels.sort();
+    labels.dedup();
+    labels
+}
+
+/// Stops the runs a profile launched, instances included, or only those
+/// labelled `only`. Only when the agent knows no run of the profile, for
+/// example after it restarted, falls back to killing its processes by name.
+pub fn stop_profile_runs(
+    port: u16,
+    prof: &Profile,
+    only: Option<&str>,
+    grace: Duration,
+) -> serde_json::Value {
+    let runs = send_request(
         port,
         &AgentRequest::Runs {
             run_id: None,
-            label: Some(label.clone()),
+            label: None,
         },
     );
-    let known = matches!(
-        known,
-        Ok(AgentResponse::Ok { ref data })
-            if data["runs"].as_array().is_some_and(|runs| !runs.is_empty())
-    );
-    if known {
-        return match send_request(
-            port,
-            &AgentRequest::Stop {
-                run_id: None,
-                label: Some(label),
-                grace_ms: grace.as_millis() as u64,
-            },
-        ) {
-            Ok(AgentResponse::Ok { data }) => serde_json::json!({ "runs": data["stopped"] }),
-            Ok(AgentResponse::Error { message, .. }) => serde_json::json!({ "error": message }),
-            Err(e) => serde_json::json!({ "error": format!("{e:#}") }),
-        };
+    let labels = match runs {
+        Ok(AgentResponse::Ok { data }) => profile_labels(&data["runs"], &prof.app.name),
+        _ => Vec::new(),
+    };
+    // By name, a restart of one instance would stop the others too.
+    let is_instance = only.is_some_and(|l| l != prof.app.name);
+    if !labels.is_empty() || is_instance {
+        let mut stopped = Vec::new();
+        for label in labels.into_iter().filter(|l| only.is_none_or(|o| o == l)) {
+            match send_request(
+                port,
+                &AgentRequest::Stop {
+                    run_id: None,
+                    label: Some(label),
+                    grace_ms: grace.as_millis() as u64,
+                },
+            ) {
+                Ok(AgentResponse::Ok { data }) => {
+                    stopped.extend(data["stopped"].as_array().cloned().unwrap_or_default())
+                }
+                Ok(AgentResponse::Error { message, .. }) => {
+                    return serde_json::json!({ "error": message });
+                }
+                Err(e) => return serde_json::json!({ "error": format!("{e:#}") }),
+            }
+        }
+        return serde_json::json!({ "runs": stopped });
     }
     serde_json::json!({
         "results": stop_profile_processes(port, prof),
@@ -393,6 +442,16 @@ mod verify_tests {
             ]
         );
         assert!(error_lines(&json!(null)).is_empty());
+    }
+
+    #[test]
+    fn a_profile_owns_its_runs_and_its_instances() {
+        let runs = json!([
+            { "label": "fl27" }, { "label": "fl27@b" }, { "label": "fl27@b" },
+            { "label": "fl27-beta" }, { "label": "fl2" }, {}
+        ]);
+        assert_eq!(profile_labels(&runs, "fl27"), ["fl27", "fl27@b"]);
+        assert!(profile_labels(&json!(null), "fl27").is_empty());
     }
 
     #[test]
@@ -457,6 +516,7 @@ pub fn verify_change(
             force_deploy: opts.force_deploy,
             restart: true,
             no_hide_rdp: false,
+            instance: None,
         },
     )?;
     let run_ms = started.elapsed().as_millis() as u64;

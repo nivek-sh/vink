@@ -27,6 +27,7 @@ use windows::core::s;
 /// Feature bitmask matching `crates/vink-shim/src/lib.rs`.
 pub const FLAG_HIDE_RDP: usize = 1 << 0;
 pub const FLAG_XINPUT: usize = 1 << 1;
+pub const FLAG_INSTANCE: usize = 1 << 2;
 
 /// Read the RVA of an exported symbol from a 64-bit PE DLL on disk without
 /// loading it into the current process.

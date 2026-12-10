@@ -54,6 +54,9 @@ client_area = true              # screenshots without the window frame
 [logs]
 files = []                      # files `vink logs` and `observe` read
 
+[instances]
+objects = []                    # mutexes and other named objects the app uses to allow only one copy (`vink run --instance b`)
+
 # Optional steps for `vink run --deploy`, in order. Each copies a file or runs a command on your desktop session.
 # [[deploy]]
 # run = '& "C:\path\to\build.ps1"'

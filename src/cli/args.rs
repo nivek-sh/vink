@@ -253,6 +253,9 @@ pub enum Commands {
         /// Do not inject vink_shim.dll even if the profile sets hide_rdp = true
         #[arg(long)]
         no_hide_rdp: bool,
+        /// Start another copy of the app as this instance (e.g. b), next to the ones already running. --restart then stops only this instance
+        #[arg(long, value_name = "NAME")]
+        instance: Option<String>,
     },
 
     /// Stop a run, or the runs a profile launched, without closing the session
@@ -333,6 +336,12 @@ pub enum Commands {
         /// Let a Steam game use the Steam client open on your desktop. Steam stays there
         #[arg(long)]
         steam: bool,
+        /// Start another copy of an app that allows only one, as this instance (e.g. b). Injects vink_shim.dll
+        #[arg(long, value_name = "NAME")]
+        instance: Option<String>,
+        /// With --instance: a mutex or other named object the app uses to find its other copies; * matches any text (repeatable)
+        #[arg(long = "instance-object", value_name = "OBJECT", requires = "instance")]
+        instance_objects: Vec<String>,
         /// Keep the process's stdout and stderr (read them with `vink logs --run`). The process gets no console window
         #[arg(long)]
         capture_output: bool,
