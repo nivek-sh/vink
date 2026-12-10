@@ -476,6 +476,40 @@ struct UiActArgs {
     observe: ObserveArgs,
 }
 
+#[derive(Deserialize)]
+struct KeyDownArgs {
+    keys: Vec<String>,
+    lease_ms: Option<u64>,
+    frame_id: Option<String>,
+    #[serde(flatten)]
+    target: Target,
+    #[serde(flatten)]
+    observe: ObserveArgs,
+}
+
+#[derive(Deserialize)]
+struct KeyUpArgs {
+    #[serde(default)]
+    keys: Vec<String>,
+    #[serde(flatten)]
+    target: Target,
+    #[serde(flatten)]
+    observe: ObserveArgs,
+}
+
+#[derive(Deserialize)]
+struct MouseMoveRelativeArgs {
+    dx: i32,
+    dy: i32,
+    steps: Option<u32>,
+    duration_ms: Option<u64>,
+    frame_id: Option<String>,
+    #[serde(flatten)]
+    target: Target,
+    #[serde(flatten)]
+    observe: ObserveArgs,
+}
+
 // ---------------------------------------------------------------------------
 // Handlers
 // ---------------------------------------------------------------------------
@@ -1130,6 +1164,43 @@ fn ui_act(args: Value, ctx: &Ctx) -> Result<Value> {
     input(t, &a.observe, req)
 }
 
+fn key_down(args: Value, ctx: &Ctx) -> Result<Value> {
+    let a: KeyDownArgs = parse(args)?;
+    if a.keys.is_empty() {
+        bail!("'keys' array must contain at least one key name");
+    }
+    let t = a.target.resolve(ctx.default_port)?;
+    let req = AgentRequest::KeyDown {
+        keys: a.keys,
+        lease_ms: a.lease_ms.unwrap_or(crate::keys::DEFAULT_LEASE_MS),
+        focus_process: t.process.clone(),
+        frame_id: a.frame_id,
+        release_on_disconnect: true,
+    };
+    input(t, &a.observe, req)
+}
+
+fn key_up(args: Value, ctx: &Ctx) -> Result<Value> {
+    let a: KeyUpArgs = parse(args)?;
+    let t = a.target.resolve(ctx.default_port)?;
+    let req = AgentRequest::KeyUp { keys: a.keys };
+    input(t, &a.observe, req)
+}
+
+fn mouse_move_relative(args: Value, ctx: &Ctx) -> Result<Value> {
+    let a: MouseMoveRelativeArgs = parse(args)?;
+    let t = a.target.resolve(ctx.default_port)?;
+    let req = AgentRequest::MouseMoveRelative {
+        dx: a.dx,
+        dy: a.dy,
+        steps: a.steps.unwrap_or(1),
+        duration_ms: a.duration_ms.unwrap_or(0),
+        focus_process: t.process.clone(),
+        frame_id: a.frame_id,
+    };
+    input(t, &a.observe, req)
+}
+
 // ---------------------------------------------------------------------------
 // Registry
 // ---------------------------------------------------------------------------
@@ -1356,7 +1427,7 @@ pub static TOOLS: &[Tool] = &[
         ["steps"],
         {
             "steps": { "type": "array", "items": { "type": "object", "required": ["do"], "properties": {
-                "do": { "type": "string", "enum": ["click", "move", "drag", "scroll", "key", "type", "paste", "focus", "ui", "wait", "wait_window"] },
+                "do": { "type": "string", "enum": ["click", "move", "drag", "scroll", "key", "type", "paste", "focus", "ui", "wait", "wait_window", "key_down", "key_up", "mouse_move_relative"] },
                 "x": { "type": "integer" },
                 "y": { "type": "integer" },
                 "x1": { "type": "integer" },
@@ -1380,7 +1451,12 @@ pub static TOOLS: &[Tool] = &[
                 "timeout_ms": { "type": "integer", "description": "wait: default 10000; wait_window: default 15000" },
                 "gone": { "type": "boolean" },
                 "frame_id": { "type": "string" },
-                "coord_space": { "type": "string", "enum": ["window", "image"] }
+                "coord_space": { "type": "string", "enum": ["window", "image"] },
+                "lease_ms": { "type": "integer", "description": "key_down: auto-release lease in ms (default 5000)" },
+                "dx": { "type": "integer", "description": "mouse_move_relative: horizontal delta" },
+                "dy": { "type": "integer", "description": "mouse_move_relative: vertical delta" },
+                "steps": { "type": "integer", "description": "mouse_move_relative: split delta into steps (default 1)" },
+                "duration_ms": { "type": "integer", "description": "mouse_move_relative: duration across steps in ms" }
             } } },
             "profile": { "type": "string", "description": "Optional profile name (applies target_process, client_area)" },
             "process": { "type": "string", "description": "The window every step acts on, e.g. notepad.exe" },
@@ -1702,6 +1778,54 @@ pub static TOOLS: &[Tool] = &[
         [],
         {
             "keep_session": { "type": "boolean", "description": "If true, only stop vink-agent without closing host or logging off" }
+        }
+    ),
+    tool!(
+        "vink_key_down",
+        KeyDownArgs,
+        key_down,
+        "Press and hold hardware scancode keys inside the Child Session with an automatic release lease (released on lease expiry or client disconnect so keys never stick). Useful for holding movement, sprint, or modifier keys in games.",
+        ["keys"],
+        {
+            "keys": { "type": "array", "items": { "type": "string" }, "description": "Keys or combos to hold down (e.g. ['W', 'Shift'], Numpad0-9, punctuation, 0x1C, 0xE048)" },
+            "lease_ms": { "type": "integer", "description": "Auto-release lease in ms if vink_key_up is not called (100..=60000, default 5000)" },
+            "profile": { "type": "string" },
+            "process": { "type": "string", "description": "Optional process to focus before holding keys" },
+            "frame_id": { "type": "string", "description": "capture.frame.id of a vink_screenshot to verify and focus before holding keys" },
+            "observe": { "type": "boolean" },
+            "observe_ms": { "type": "integer" }
+        }
+    ),
+    tool!(
+        "vink_key_up",
+        KeyUpArgs,
+        key_up,
+        "Release keys held by vink_key_down inside the Child Session. Omit or pass an empty array for keys to release every currently held key.",
+        [],
+        {
+            "keys": { "type": "array", "items": { "type": "string" }, "description": "Keys to release; empty or omitted releases all held keys" },
+            "profile": { "type": "string" },
+            "process": { "type": "string" },
+            "observe": { "type": "boolean" },
+            "observe_ms": { "type": "integer" }
+        }
+    ),
+    tool!(
+        "vink_mouse_move_relative",
+        MouseMoveRelativeArgs,
+        mouse_move_relative,
+        "Send relative mouse movement (MOUSEEVENTF_MOVE without ABSOLUTE) inside the Child Session for 3D game cameras and raw mouse input.",
+        ["dx", "dy"],
+        {
+            "dx": { "type": "integer", "description": "Horizontal delta in mouse counts (negative = left, positive = right)" },
+            "dy": { "type": "integer", "description": "Vertical delta in mouse counts (negative = up, positive = down)" },
+            "steps": { "type": "integer", "description": "Split the delta across this many steps (default 1)" },
+            "duration_ms": { "type": "integer", "description": "Duration across multi-step moves in ms (default 0)" },
+            "profile": { "type": "string" },
+            "process": { "type": "string", "description": "Optional process to focus before moving" },
+            "frame_id": { "type": "string", "description": "capture.frame.id of a vink_screenshot to verify and focus before moving" },
+            "observe": { "type": "boolean" },
+            "observe_ms": { "type": "integer" }
         }
     ),
 ];

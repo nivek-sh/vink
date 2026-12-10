@@ -839,6 +839,52 @@ pub enum Commands {
         #[arg(long)]
         supervise: bool,
     },
+
+    /// Press and hold hardware scancode keys with an automatic release lease (game movement/sprint/aim)
+    KeyDown {
+        /// Keys or combos to hold down (e.g. W Shift)
+        #[arg(required = true)]
+        keys: Vec<String>,
+        /// Auto-release lease in ms if `vink key-up` is not called (100..=60000)
+        #[arg(long, default_value_t = 5000)]
+        lease_ms: u64,
+        #[arg(short = 'P', long)]
+        profile: Option<String>,
+        #[arg(long)]
+        process: Option<String>,
+        #[arg(long = "frame", value_name = "ID")]
+        frame: Option<String>,
+    },
+
+    /// Release held keys (omit keys to release every currently held key)
+    KeyUp {
+        /// Keys to release; leave empty to release all held keys
+        keys: Vec<String>,
+        #[arg(short = 'P', long)]
+        profile: Option<String>,
+    },
+
+    /// Move the mouse by a relative delta (MOUSEEVENTF_MOVE without ABSOLUTE), for 3D game cameras
+    MouseMoveRelative {
+        /// Horizontal delta in counts (negative = left, positive = right)
+        #[arg(allow_hyphen_values = true)]
+        dx: i32,
+        /// Vertical delta in counts (negative = up, positive = down)
+        #[arg(allow_hyphen_values = true)]
+        dy: i32,
+        /// Split the movement into this many steps (default 1)
+        #[arg(long, default_value_t = 1)]
+        steps: u32,
+        /// Spread multi-step movement over this many milliseconds
+        #[arg(long, default_value_t = 0)]
+        duration_ms: u64,
+        #[arg(short = 'P', long)]
+        profile: Option<String>,
+        #[arg(long)]
+        process: Option<String>,
+        #[arg(long = "frame", value_name = "ID")]
+        frame: Option<String>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -971,5 +1017,22 @@ mod tests {
         assert!(parse(&["vink", "logs", "--run", "r1-1", "--tail", "5"]));
         assert!(!parse(&["vink", "logs"]));
         assert!(!parse(&["vink", "kill", "--run", "r1-1", "--pid", "3"]));
+        assert!(parse(&[
+            "vink",
+            "key-down",
+            "W",
+            "Shift",
+            "--lease-ms",
+            "2000"
+        ]));
+        assert!(parse(&["vink", "key-up"]));
+        assert!(parse(&[
+            "vink",
+            "mouse-move-relative",
+            "-120",
+            "45",
+            "--steps",
+            "4"
+        ]));
     }
 }

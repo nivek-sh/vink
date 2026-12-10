@@ -94,6 +94,23 @@ pub enum Step {
         gone: Option<bool>,
         timeout_ms: Option<u64>,
     },
+    /// Press and hold keys with a lease (default 5000 ms).
+    KeyDown {
+        keys: Vec<String>,
+        lease_ms: Option<u64>,
+    },
+    /// Release held keys (omit or empty to release all).
+    KeyUp {
+        #[serde(default)]
+        keys: Vec<String>,
+    },
+    /// Relative mouse movement (`MOUSEEVENTF_MOVE` without `ABSOLUTE`).
+    MouseMoveRelative {
+        dx: i32,
+        dy: i32,
+        steps: Option<u32>,
+        duration_ms: Option<u64>,
+    },
 }
 
 /// The agent requests for `steps` on target `t`, and for each request the
@@ -252,6 +269,32 @@ pub fn requests(
                     timeout_ms: timeout_ms.unwrap_or(15_000),
                 })
             }
+            Step::KeyDown { keys, lease_ms } => {
+                if keys.is_empty() {
+                    bail!("Step {i}: key_down needs at least one key name");
+                }
+                push(AgentRequest::KeyDown {
+                    keys,
+                    lease_ms: lease_ms.unwrap_or(crate::keys::DEFAULT_LEASE_MS),
+                    focus_process: t.process.clone(),
+                    frame_id: None,
+                    release_on_disconnect: false,
+                })
+            }
+            Step::KeyUp { keys } => push(AgentRequest::KeyUp { keys }),
+            Step::MouseMoveRelative {
+                dx,
+                dy,
+                steps,
+                duration_ms,
+            } => push(AgentRequest::MouseMoveRelative {
+                dx,
+                dy,
+                steps: steps.unwrap_or(1),
+                duration_ms: duration_ms.unwrap_or(0),
+                focus_process: t.process.clone(),
+                frame_id: None,
+            }),
         }
     }
     Ok((reqs, origin))
@@ -334,6 +377,9 @@ mod tests {
             { "do": "wait", "until": "changed" },
             { "do": "paste", "text": "hola" },
             { "do": "key", "keys": ["Return"] },
+            { "do": "key_down", "keys": ["W"], "lease_ms": 1500 },
+            { "do": "mouse_move_relative", "dx": -40, "dy": 15, "steps": 3, "duration_ms": 30 },
+            { "do": "key_up", "keys": ["W"] },
         ]))
         .unwrap();
         let (reqs, origin) = requests(&target(), steps, &no_frame).unwrap();
@@ -346,10 +392,13 @@ mod tests {
                 "wait_visual",
                 "clipboard_set",
                 "key",
-                "key"
+                "key",
+                "key_down",
+                "mouse_move_relative",
+                "key_up"
             ]
         );
-        assert_eq!(origin, [0, 1, 2, 3, 3, 4]);
+        assert_eq!(origin, [0, 1, 2, 3, 3, 4, 5, 6, 7]);
         match &reqs[1] {
             AgentRequest::Click {
                 relative_to_process,

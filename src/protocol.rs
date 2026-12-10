@@ -369,6 +369,40 @@ pub enum AgentRequest {
     Unsubscribe {
         sub: u64,
     },
+    /// Press and hold keys with an automatic release lease.
+    KeyDown {
+        keys: Vec<String>,
+        /// Auto-release lease in ms (clamped to 100..=60000; default 5000).
+        #[serde(default = "default_key_lease_ms")]
+        lease_ms: u64,
+        #[serde(default)]
+        focus_process: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        frame_id: Option<String>,
+        /// Also release the keys immediately if this client's pipe disconnects
+        /// (set by persistent clients like `vink mcp`).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        release_on_disconnect: bool,
+    },
+    /// Release held keys (or all held keys when `keys` is empty).
+    KeyUp {
+        #[serde(default)]
+        keys: Vec<String>,
+    },
+    /// Send relative mouse motion (`MOUSEEVENTF_MOVE` without `ABSOLUTE`),
+    /// for 3D game cameras and raw mouse input.
+    MouseMoveRelative {
+        dx: i32,
+        dy: i32,
+        #[serde(default = "default_rel_steps")]
+        steps: u32,
+        #[serde(default)]
+        duration_ms: u64,
+        #[serde(default)]
+        focus_process: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        frame_id: Option<String>,
+    },
 }
 
 /// What `wait_visual` waits for.
@@ -486,6 +520,14 @@ fn default_grace_ms() -> u64 {
 
 fn default_tail_lines() -> usize {
     200
+}
+
+fn default_key_lease_ms() -> u64 {
+    5_000
+}
+
+fn default_rel_steps() -> u32 {
+    1
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
@@ -919,6 +961,24 @@ mod tests {
                 ..Default::default()
             }),
             AgentRequest::Unsubscribe { sub: 9 },
+            AgentRequest::KeyDown {
+                keys: vec!["W".into(), "Shift".into()],
+                lease_ms: 4_000,
+                focus_process: Some("a.exe".into()),
+                frame_id: Some("1-6".into()),
+                release_on_disconnect: true,
+            },
+            AgentRequest::KeyUp {
+                keys: vec!["W".into()],
+            },
+            AgentRequest::MouseMoveRelative {
+                dx: -120,
+                dy: 45,
+                steps: 4,
+                duration_ms: 80,
+                focus_process: Some("a.exe".into()),
+                frame_id: Some("1-7".into()),
+            },
         ]
     }
 
@@ -981,7 +1041,7 @@ mod tests {
     #[test]
     fn every_request_round_trips_through_the_envelope() {
         let reqs = all_requests();
-        assert_eq!(reqs.len(), 29, "add new request kinds to all_requests()");
+        assert_eq!(reqs.len(), 32, "add new request kinds to all_requests()");
         for req in reqs {
             let sent = wire(&req);
             assert_eq!(sent["seq"], 7);
@@ -1029,7 +1089,10 @@ mod tests {
                 "receipt",
                 "shutdown",
                 "subscribe",
-                "unsubscribe"
+                "unsubscribe",
+                "key_down",
+                "key_up",
+                "mouse_move_relative"
             ]
         );
     }

@@ -359,6 +359,9 @@ fn read_timeout(req: &AgentRequest) -> Duration {
         | AgentRequest::WaitVisual { timeout_ms, .. } => {
             Duration::from_millis(timeout_ms.saturating_add(15_000)).max(Duration::from_secs(60))
         }
+        AgentRequest::MouseMoveRelative { duration_ms, .. } => {
+            Duration::from_millis(duration_ms.saturating_add(15_000)).max(Duration::from_secs(60))
+        }
         _ => Duration::from_secs(60),
     }
 }

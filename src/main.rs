@@ -16,6 +16,7 @@ mod host;
 mod imagediff;
 mod init;
 mod input;
+mod keys;
 mod mcp;
 mod metrics;
 mod ocr;

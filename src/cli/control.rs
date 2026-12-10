@@ -573,6 +573,51 @@ pub fn run(port: u16, command: Commands) -> Result<()> {
                 },
             )
         }
+        C::KeyDown {
+            keys,
+            lease_ms,
+            profile,
+            process,
+            frame,
+        } => {
+            let t = target(profile, process, None, None, false).resolve(port)?;
+            send(
+                t.port,
+                AgentRequest::KeyDown {
+                    keys,
+                    lease_ms,
+                    focus_process: t.process,
+                    frame_id: frame,
+                    release_on_disconnect: false,
+                },
+            )
+        }
+        C::KeyUp { keys, profile } => {
+            let t = target(profile, None, None, None, false).resolve(port)?;
+            send(t.port, AgentRequest::KeyUp { keys })
+        }
+        C::MouseMoveRelative {
+            dx,
+            dy,
+            steps,
+            duration_ms,
+            profile,
+            process,
+            frame,
+        } => {
+            let t = target(profile, process, None, None, false).resolve(port)?;
+            send(
+                t.port,
+                AgentRequest::MouseMoveRelative {
+                    dx,
+                    dy,
+                    steps,
+                    duration_ms,
+                    focus_process: t.process,
+                    frame_id: frame,
+                },
+            )
+        }
         _ => unreachable!("cli::run handles every other command"),
     }
 }

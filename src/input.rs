@@ -17,21 +17,50 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use crate::protocol::MouseButton;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct ScancodeKey {
     pub code: u16,
     pub extended: bool,
 }
 
+fn parse_hex_scancode(hex: &str, token: &str, force_extended: bool) -> Result<ScancodeKey> {
+    let raw = u16::from_str_radix(hex, 16)
+        .map_err(|_| anyhow::anyhow!("Invalid hex scancode: {token}"))?;
+    if !force_extended && (raw & 0xFF00) == 0xE000 {
+        Ok(ScancodeKey {
+            code: raw & 0x00FF,
+            extended: true,
+        })
+    } else if raw <= 0xFF {
+        Ok(ScancodeKey {
+            code: raw,
+            extended: force_extended,
+        })
+    } else {
+        bail!(
+            "Scancode '{token}' out of range: use 0x00..=0xFF for standard scancodes or 0xE000..=0xE0FF for extended scancodes"
+        );
+    }
+}
+
 pub(crate) fn parse_key_token(token: &str) -> Result<ScancodeKey> {
     let t = token.trim();
+    if let Some(rest) = t.strip_prefix("sc:").or_else(|| t.strip_prefix("SC:")) {
+        let hex = rest
+            .strip_prefix("0x")
+            .or_else(|| rest.strip_prefix("0X"))
+            .unwrap_or(rest);
+        return parse_hex_scancode(hex, token, false);
+    }
+    if let Some(rest) = t.strip_prefix("ext:").or_else(|| t.strip_prefix("EXT:")) {
+        let hex = rest
+            .strip_prefix("0x")
+            .or_else(|| rest.strip_prefix("0X"))
+            .unwrap_or(rest);
+        return parse_hex_scancode(hex, token, true);
+    }
     if let Some(hex) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
-        let code = u16::from_str_radix(hex, 16)
-            .map_err(|_| anyhow::anyhow!("Invalid hex scancode: {token}"))?;
-        return Ok(ScancodeKey {
-            code,
-            extended: false,
-        });
+        return parse_hex_scancode(hex, token, false);
     }
 
     let lower = t.to_lowercase();
@@ -48,7 +77,7 @@ pub(crate) fn parse_key_token(token: &str) -> Result<ScancodeKey> {
         "9" => (0x0A, false),
         "0" => (0x0B, false),
         "minus" | "-" => (0x0C, false),
-        "equal" | "=" => (0x0D, false),
+        "equal" | "equals" | "=" => (0x0D, false),
         "backspace" | "bs" => (0x0E, false),
         "tab" => (0x0F, false),
         "q" => (0x10, false),
@@ -61,6 +90,8 @@ pub(crate) fn parse_key_token(token: &str) -> Result<ScancodeKey> {
         "i" => (0x17, false),
         "o" => (0x18, false),
         "p" => (0x19, false),
+        "lbracket" | "leftbracket" | "bracketleft" | "[" => (0x1A, false),
+        "rbracket" | "rightbracket" | "bracketright" | "]" => (0x1B, false),
         "enter" | "return" => (0x1C, false),
         "ctrl" | "lctrl" | "control" => (0x1D, false),
         "rctrl" => (0x1D, true),
@@ -73,7 +104,11 @@ pub(crate) fn parse_key_token(token: &str) -> Result<ScancodeKey> {
         "j" => (0x24, false),
         "k" => (0x25, false),
         "l" => (0x26, false),
+        "semicolon" | ";" => (0x27, false),
+        "quote" | "apostrophe" | "'" => (0x28, false),
+        "grave" | "backtick" | "tilde" | "`" | "~" => (0x29, false),
         "shift" | "lshift" => (0x2A, false),
+        "backslash" | "\\" => (0x2B, false),
         "z" => (0x2C, false),
         "x" => (0x2D, false),
         "c" => (0x2E, false),
@@ -81,10 +116,16 @@ pub(crate) fn parse_key_token(token: &str) -> Result<ScancodeKey> {
         "b" => (0x30, false),
         "n" => (0x31, false),
         "m" => (0x32, false),
+        "comma" | "," => (0x33, false),
+        "period" | "dot" | "." => (0x34, false),
+        "slash" | "forwardslash" | "/" => (0x35, false),
         "rshift" => (0x36, false),
+        "numpadmultiply" | "nummul" | "num*" | "multiply" | "kpmultiply" => (0x37, false),
+        "printscreen" | "prtsc" | "prtsrc" | "snapshot" => (0x37, true),
         "alt" | "lalt" => (0x38, false),
-        "ralt" => (0x38, true),
+        "ralt" | "altgr" => (0x38, true),
         "space" | " " => (0x39, false),
+        "capslock" | "caps" => (0x3A, false),
         "f1" => (0x3B, false),
         "f2" => (0x3C, false),
         "f3" => (0x3D, false),
@@ -95,8 +136,39 @@ pub(crate) fn parse_key_token(token: &str) -> Result<ScancodeKey> {
         "f8" => (0x42, false),
         "f9" => (0x43, false),
         "f10" => (0x44, false),
+        "pause" | "break" => (0x45, false),
+        "numlock" => (0x45, true),
+        "scrolllock" | "scroll" => (0x46, false),
+        "numpad7" | "num7" | "kp7" => (0x47, false),
+        "numpad8" | "num8" | "kp8" => (0x48, false),
+        "numpad9" | "num9" | "kp9" => (0x49, false),
+        "numpadsubtract" | "numsub" | "num-" | "subtract" | "kpsubtract" => (0x4A, false),
+        "numpad4" | "num4" | "kp4" => (0x4B, false),
+        "numpad5" | "num5" | "kp5" => (0x4C, false),
+        "numpad6" | "num6" | "kp6" => (0x4D, false),
+        "numpadadd" | "numadd" | "num+" | "add" | "kpadd" => (0x4E, false),
+        "numpad1" | "num1" | "kp1" => (0x4F, false),
+        "numpad2" | "num2" | "kp2" => (0x50, false),
+        "numpad3" | "num3" | "kp3" => (0x51, false),
+        "numpad0" | "num0" | "kp0" => (0x52, false),
+        "numpaddecimal" | "numdec" | "num." | "decimal" | "kpdecimal" => (0x53, false),
+        "oem102" | "intlbackslash" => (0x56, false),
         "f11" => (0x57, false),
         "f12" => (0x58, false),
+        "f13" => (0x64, false),
+        "f14" => (0x65, false),
+        "f15" => (0x66, false),
+        "f16" => (0x67, false),
+        "f17" => (0x68, false),
+        "f18" => (0x69, false),
+        "f19" => (0x6A, false),
+        "f20" => (0x6B, false),
+        "f21" => (0x6C, false),
+        "f22" => (0x6D, false),
+        "f23" => (0x6E, false),
+        "f24" => (0x76, false),
+        "numpadenter" | "numenter" | "kpenter" => (0x1C, true),
+        "numpaddivide" | "numdiv" | "num/" | "divide" | "kpdivide" => (0x35, true),
         "home" => (0x47, true),
         "up" => (0x48, true),
         "pageup" | "pgup" => (0x49, true),
@@ -108,8 +180,17 @@ pub(crate) fn parse_key_token(token: &str) -> Result<ScancodeKey> {
         "insert" | "ins" => (0x52, true),
         "delete" | "del" => (0x53, true),
         "win" | "lwin" => (0x5B, true),
+        "rwin" => (0x5C, true),
+        "apps" | "menu" | "contextmenu" => (0x5D, true),
+        "volumemute" | "mute" => (0x20, true),
+        "volumedown" | "voldown" => (0x2E, true),
+        "volumeup" | "volup" => (0x30, true),
+        "medianext" => (0x19, true),
+        "mediaprev" => (0x10, true),
+        "mediastop" => (0x24, true),
+        "mediaplaypause" => (0x22, true),
         _ => bail!(
-            "Unknown key name '{token}'. Use names like Return, Escape, Space, Up, Down, Left, Right, A-Z, 0-9, F1-F12, combos like Alt+Return, or hex scancode like 0x1C."
+            "Unknown key name '{token}'. Use names like Return, Escape, Space, Up, Down, Left, Right, A-Z, 0-9, F1-F24, Numpad0-9, punctuation (, . / ; ' [ ] \\ ` - =), combos like Alt+Return, or hex scancodes like 0x1C / 0xE048."
         ),
     };
 
@@ -117,6 +198,35 @@ pub(crate) fn parse_key_token(token: &str) -> Result<ScancodeKey> {
         code: key.0,
         extended: key.1,
     })
+}
+
+/// Split a key chord such as `"Ctrl+Shift+A"` or `"Ctrl+Num+"` into scancodes.
+pub(crate) fn parse_key_combo(step: &str) -> Result<Vec<ScancodeKey>> {
+    let trimmed = step.trim();
+    if trimmed.is_empty() {
+        bail!("Empty key token");
+    }
+    // Single token without a combo separator (or ending in "num+").
+    if trimmed.eq_ignore_ascii_case("num+") {
+        return Ok(vec![parse_key_token(trimmed)?]);
+    }
+    let mut parts: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    let mut chars = trimmed.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '+' {
+            // Preserve `num+` when followed by end-of-string or another `+`.
+            if cur.trim().eq_ignore_ascii_case("num") && matches!(chars.peek(), None | Some('+')) {
+                cur.push('+');
+                continue;
+            }
+            parts.push(std::mem::take(&mut cur));
+        } else {
+            cur.push(ch);
+        }
+    }
+    parts.push(cur);
+    parts.iter().map(|p| parse_key_token(p)).collect()
 }
 
 fn make_key_input(key: ScancodeKey, key_up: bool) -> INPUT {
@@ -172,28 +282,33 @@ fn dispatch_inputs(inputs: &[INPUT]) -> Result<()> {
     Ok(())
 }
 
+pub(crate) fn send_raw_key_down(keys: &[ScancodeKey]) -> Result<()> {
+    let downs: Vec<INPUT> = keys.iter().map(|&k| make_key_input(k, false)).collect();
+    dispatch_inputs(&downs)
+}
+
+pub(crate) fn send_raw_key_up(keys: &[ScancodeKey]) -> Result<()> {
+    let ups: Vec<INPUT> = keys
+        .iter()
+        .rev()
+        .map(|&k| make_key_input(k, true))
+        .collect();
+    dispatch_inputs(&ups)
+}
+
 pub fn send_key_sequence(keys: &[String], hold_ms: u64, delay_ms: u64) -> Result<()> {
     if keys.is_empty() {
         bail!("No keys specified");
     }
 
     for (idx, step) in keys.iter().enumerate() {
-        let combo: Vec<ScancodeKey> = step
-            .split('+')
-            .map(parse_key_token)
-            .collect::<Result<Vec<_>>>()?;
+        let combo = parse_key_combo(step)?;
 
-        let downs: Vec<INPUT> = combo.iter().map(|&k| make_key_input(k, false)).collect();
-        dispatch_inputs(&downs)?;
+        send_raw_key_down(&combo)?;
 
         thread::sleep(Duration::from_millis(hold_ms.max(15)));
 
-        let ups: Vec<INPUT> = combo
-            .iter()
-            .rev()
-            .map(|&k| make_key_input(k, true))
-            .collect();
-        dispatch_inputs(&ups)?;
+        send_raw_key_up(&combo)?;
 
         if idx + 1 < keys.len() && delay_ms > 0 {
             thread::sleep(Duration::from_millis(delay_ms));
@@ -303,6 +418,42 @@ pub fn send_mouse_move(x: i32, y: i32, relative_rect: Option<RECT>) -> Result<(i
     let move_flags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK;
     dispatch_inputs(&[make_mouse_input(ax, ay, 0, move_flags)])?;
     Ok((screen_x, screen_y))
+}
+
+/// Split a relative mouse delta `(dx, dy)` across `steps` without losing
+/// remainder counts to integer rounding.
+pub(crate) fn split_relative_deltas(dx: i32, dy: i32, steps: u32) -> Vec<(i32, i32)> {
+    let steps = steps.max(1);
+    let mut out = Vec::with_capacity(steps as usize);
+    let mut sent_x = 0i32;
+    let mut sent_y = 0i32;
+    for i in 1..=steps {
+        let t = i as f64 / steps as f64;
+        let target_x = (dx as f64 * t).round() as i32;
+        let target_y = (dy as f64 * t).round() as i32;
+        out.push((target_x - sent_x, target_y - sent_y));
+        sent_x = target_x;
+        sent_y = target_y;
+    }
+    out
+}
+
+/// Send relative mouse motion (`MOUSEEVENTF_MOVE` without `MOUSEEVENTF_ABSOLUTE`),
+/// used by 3D games and raw-input cameras.
+pub fn send_mouse_move_relative(dx: i32, dy: i32, steps: u32, duration_ms: u64) -> Result<()> {
+    let chunks = split_relative_deltas(dx, dy, steps);
+    let step_delay = if chunks.len() > 1 && duration_ms > 0 {
+        duration_ms / (chunks.len() as u64)
+    } else {
+        0
+    };
+    for (idx, (sx, sy)) in chunks.iter().enumerate() {
+        dispatch_inputs(&[make_mouse_input(*sx, *sy, 0, MOUSEEVENTF_MOVE)])?;
+        if idx + 1 < chunks.len() && step_delay > 0 {
+            thread::sleep(Duration::from_millis(step_delay));
+        }
+    }
+    Ok(())
 }
 
 pub fn send_mouse_click(
@@ -427,5 +578,112 @@ mod tests {
             }
         );
         assert!(parse_key_token("NotARealKey").is_err());
+    }
+
+    #[test]
+    fn parses_numpad_punctuation_extended_and_combos() {
+        assert_eq!(
+            parse_key_token("Numpad0").unwrap(),
+            ScancodeKey {
+                code: 0x52,
+                extended: false
+            }
+        );
+        assert_eq!(
+            parse_key_token("NumpadEnter").unwrap(),
+            ScancodeKey {
+                code: 0x1C,
+                extended: true
+            }
+        );
+        assert_eq!(
+            parse_key_token("NumpadDivide").unwrap(),
+            ScancodeKey {
+                code: 0x35,
+                extended: true
+            }
+        );
+        assert_eq!(
+            parse_key_token("Num+").unwrap(),
+            ScancodeKey {
+                code: 0x4E,
+                extended: false
+            }
+        );
+        assert_eq!(
+            parse_key_token("[").unwrap(),
+            ScancodeKey {
+                code: 0x1A,
+                extended: false
+            }
+        );
+        assert_eq!(
+            parse_key_token(";").unwrap(),
+            ScancodeKey {
+                code: 0x27,
+                extended: false
+            }
+        );
+        assert_eq!(
+            parse_key_token("`").unwrap(),
+            ScancodeKey {
+                code: 0x29,
+                extended: false
+            }
+        );
+        assert_eq!(
+            parse_key_token("F24").unwrap(),
+            ScancodeKey {
+                code: 0x76,
+                extended: false
+            }
+        );
+        assert_eq!(
+            parse_key_token("0xE048").unwrap(),
+            ScancodeKey {
+                code: 0x48,
+                extended: true
+            }
+        );
+        assert_eq!(
+            parse_key_token("ext:0x35").unwrap(),
+            ScancodeKey {
+                code: 0x35,
+                extended: true
+            }
+        );
+        assert_eq!(
+            parse_key_token("sc:0x1C").unwrap(),
+            ScancodeKey {
+                code: 0x1C,
+                extended: false
+            }
+        );
+        assert!(parse_key_token("0x1234").is_err());
+
+        assert_eq!(
+            parse_key_combo("Ctrl+Num+").unwrap(),
+            vec![
+                ScancodeKey {
+                    code: 0x1D,
+                    extended: false
+                },
+                ScancodeKey {
+                    code: 0x4E,
+                    extended: false
+                }
+            ]
+        );
+    }
+
+    #[test]
+    fn relative_deltas_preserve_exact_totals() {
+        for (dx, dy, steps) in [(100, -55, 7), (-3, 1, 5), (0, 0, 1), (17, 19, 4)] {
+            let chunks = split_relative_deltas(dx, dy, steps);
+            assert_eq!(chunks.len(), steps.max(1) as usize);
+            let sum_x: i32 = chunks.iter().map(|c| c.0).sum();
+            let sum_y: i32 = chunks.iter().map(|c| c.1).sum();
+            assert_eq!((sum_x, sum_y), (dx, dy));
+        }
     }
 }

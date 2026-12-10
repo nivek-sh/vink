@@ -60,7 +60,10 @@ pub fn lane_of(req: &AgentRequest) -> Lane {
         | R::Focus { .. }
         | R::UiAct { .. }
         | R::ClipboardSet { .. }
-        | R::Batch { .. } => Lane::Input,
+        | R::Batch { .. }
+        | R::KeyDown { .. }
+        | R::KeyUp { .. }
+        | R::MouseMoveRelative { .. } => Lane::Input,
         R::Exec { .. } => Lane::Exec,
         R::Ping
         | R::Status
