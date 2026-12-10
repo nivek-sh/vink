@@ -293,6 +293,208 @@ pub fn observed(
     Ok(json!({ "content": content, "isError": false }))
 }
 
+/// When `vink_observe` attaches an image.
+#[derive(serde::Deserialize, Default, Clone, Copy, PartialEq, Debug)]
+#[serde(rename_all = "snake_case")]
+pub enum ImagePolicy {
+    /// Only when the structure does not describe the window well (a game,
+    /// a canvas): the changed region, or the whole frame.
+    #[default]
+    Auto,
+    Always,
+    Never,
+}
+
+/// Controls with a name: the ones worth listing.
+const MAX_UI_NODES: usize = 120;
+/// A changed region larger than this share of the frame is sent whole.
+const MAX_REGION_SHARE: f64 = 0.4;
+
+/// What to attach: "none", "region" or "full", and why.
+fn image_choice(
+    policy: ImagePolicy,
+    ui_named: usize,
+    ocr_lines: usize,
+    change: &Value,
+    frame_size: (u32, u32),
+) -> (&'static str, &'static str) {
+    match policy {
+        ImagePolicy::Never => return ("none", "image: never"),
+        ImagePolicy::Always => return ("full", "image: always"),
+        ImagePolicy::Auto => {}
+    }
+    if ui_named < 5 && ocr_lines < 3 {
+        return ("full", "few controls or text describe this window");
+    }
+    match change["change"].as_str() {
+        Some("region") => {
+            let r = &change["image_region"];
+            let area = r["width"].as_f64().unwrap_or(0.0) * r["height"].as_f64().unwrap_or(0.0);
+            let whole = frame_size.0 as f64 * frame_size.1 as f64;
+            if area > whole.max(1.0) * MAX_REGION_SHARE {
+                (
+                    "none",
+                    "most of the window changed; the structure describes it",
+                )
+            } else {
+                ("region", "the part that changed since the last observe")
+            }
+        }
+        _ => ("none", "the structure describes the window"),
+    }
+}
+
+/// UI Automation controls with a name inside the client area (not the
+/// window itself or its title bar), compactly: `[type, name, x, y]` with
+/// x/y their center.
+fn named_controls(tree: &Value) -> (Vec<Value>, bool) {
+    let mut out = Vec::new();
+    let mut truncated = tree["truncated"].as_bool().unwrap_or(false);
+    for n in tree["nodes"].as_array().into_iter().flatten() {
+        let name = n["name"].as_str().unwrap_or("").trim();
+        let inside =
+            n["center_x"].as_i64().unwrap_or(-1) >= 0 && n["center_y"].as_i64().unwrap_or(-1) >= 0;
+        if name.is_empty() || n["width"].as_i64() == Some(0) || !inside || n["type"] == "window" {
+            continue;
+        }
+        if out.len() >= MAX_UI_NODES {
+            truncated = true;
+            break;
+        }
+        out.push(json!([n["type"], name, n["center_x"], n["center_y"]]));
+    }
+    (out, truncated)
+}
+
+/// `vink_observe`: what a window shows as structure (its UI Automation
+/// controls and the text OCR reads, with positions), what changed since the
+/// last observe, and an image only when the structure is not enough.
+pub fn observe(
+    t: &crate::ops::ResolvedTarget,
+    ui: bool,
+    ocr: bool,
+    language: Option<&str>,
+    policy: ImagePolicy,
+    max_width: Option<u32>,
+) -> Result<Value> {
+    // Client-area pixels at full size: OCR boxes then match UI Automation
+    // coordinates and click points.
+    let mut shot = Shot::new(t, None, crate::protocol::CaptureMethod::Auto);
+    shot.max_width = None;
+    shot.client_area = t.hwnd.is_some() || t.process.is_some() || t.title.is_some();
+    let previous = last(&shot);
+    let (image, change, frame_id) = match capture_unless_unchanged(&shot, previous.as_ref())? {
+        Some(frame) => {
+            let (_, change) = change_contents(previous.as_ref().map(|p| &p.image), &frame.image)?;
+            (frame.image, change, frame.frame_id)
+        }
+        None => {
+            let p = previous.context("The agent reported no change but no frame is remembered")?;
+            (p.image, json!({ "change": "none" }), p.frame_id)
+        }
+    };
+    remember(&shot, &image, frame_id.clone());
+
+    let mut info = json!({
+        "frame_id": frame_id,
+        "size": [image.width, image.height],
+        "coordinates": if shot.client_area {
+            "x/y are client-area pixels: click them with client_area: true (vink_click, vink_act) or frame_id"
+        } else {
+            "x/y are screen pixels"
+        },
+        "change": change,
+    });
+    let mut ui_named = 0;
+    if ui && shot.client_area {
+        let req = crate::protocol::AgentRequest::UiTree {
+            hwnd: t.hwnd,
+            process_name: t.process.clone(),
+            title_contains: t.title.clone(),
+            name: None,
+            control_type: None,
+            max_depth: 12,
+            max_nodes: 400,
+        };
+        info["ui"] = match crate::agent::send_request(t.port, &req) {
+            Ok(crate::protocol::AgentResponse::Ok { data }) => {
+                let (controls, truncated) = named_controls(&data);
+                ui_named = controls.len();
+                json!({ "controls": controls, "format": "[type, name, center_x, center_y]", "truncated": truncated })
+            }
+            Ok(crate::protocol::AgentResponse::Error { message, .. }) => {
+                json!({ "error": message })
+            }
+            Err(e) => json!({ "error": format!("{e:#}") }),
+        };
+    }
+    let mut ocr_lines = 0;
+    if ocr {
+        // Text a control already names is said once.
+        let named: std::collections::HashSet<String> = info["ui"]["controls"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|c| c[1].as_str().map(|s| s.trim().to_lowercase()))
+            .collect();
+        info["text"] = match crate::ocr::recognize(&image, language) {
+            Ok(out) => {
+                ocr_lines = out.lines.len();
+                let lines: Vec<Value> = out
+                    .lines
+                    .iter()
+                    .filter(|l| !named.contains(&l.text.trim().to_lowercase()))
+                    .map(|l| {
+                        json!([
+                            l.text,
+                            l.bounds.x,
+                            l.bounds.y,
+                            l.bounds.width,
+                            l.bounds.height
+                        ])
+                    })
+                    .collect();
+                json!({ "lines": lines, "format": "[text, x, y, width, height]" })
+            }
+            Err(e) => json!({ "error": format!("{e:#}") }),
+        };
+    }
+
+    let (attach, reason) = image_choice(
+        policy,
+        ui_named,
+        ocr_lines,
+        &info["change"],
+        (image.width, image.height),
+    );
+    let mut content = Vec::new();
+    match attach {
+        "region" => {
+            let r: imagediff::Rect =
+                serde_json::from_value(info["change"]["image_region"].clone())?;
+            content.push(image_content(&imagediff::crop(&image, r)?)?);
+        }
+        "full" => {
+            // Downscaled for the model; frame_id still maps clicks.
+            let small = Shot::new(t, max_width, crate::protocol::CaptureMethod::Auto);
+            let frame = screenshot(&small, None, false, ImageFormat::Jpeg, Some(80))?;
+            content.extend(
+                frame["content"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter(|c| c["type"] == "image")
+                    .cloned(),
+            );
+        }
+        _ => {}
+    }
+    info["image"] = json!({ "attached": attach, "reason": reason });
+    // Compact: this text replaces an image, so every token counts.
+    content.insert(0, json!({ "type": "text", "text": info.to_string() }));
+    Ok(json!({ "content": content, "isError": false }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -304,6 +506,51 @@ mod tests {
             height: h,
             rgba: [v, v, v, 255].repeat((w * h) as usize),
         }
+    }
+
+    #[test]
+    fn images_are_attached_only_when_structure_is_not_enough() {
+        let none = json!({ "change": "none" });
+        assert_eq!(
+            image_choice(ImagePolicy::Auto, 0, 1, &none, (100, 100)).0,
+            "full"
+        );
+        assert_eq!(
+            image_choice(ImagePolicy::Auto, 10, 0, &none, (100, 100)).0,
+            "none"
+        );
+        let small = json!({ "change": "region", "image_region": { "width": 20, "height": 20 } });
+        assert_eq!(
+            image_choice(ImagePolicy::Auto, 0, 5, &small, (100, 100)).0,
+            "region"
+        );
+        let big = json!({ "change": "region", "image_region": { "width": 90, "height": 90 } });
+        assert_eq!(
+            image_choice(ImagePolicy::Auto, 0, 5, &big, (100, 100)).0,
+            "none"
+        );
+        assert_eq!(
+            image_choice(ImagePolicy::Never, 0, 0, &none, (1, 1)).0,
+            "none"
+        );
+        assert_eq!(
+            image_choice(ImagePolicy::Always, 9, 9, &none, (1, 1)).0,
+            "full"
+        );
+    }
+
+    #[test]
+    fn controls_are_listed_by_name_and_center() {
+        let tree = json!({ "truncated": false, "nodes": [
+            { "type": "Button", "name": "OK", "width": 40, "center_x": 10, "center_y": 20 },
+            { "type": "Pane", "name": "", "width": 400, "center_x": 0, "center_y": 0 },
+            { "type": "Text", "name": "hidden", "width": 0, "center_x": 0, "center_y": 0 },
+            { "type": "button", "name": "Close", "width": 40, "center_x": 900, "center_y": -15 },
+            { "type": "window", "name": "App", "width": 900, "center_x": 450, "center_y": 300 },
+        ] });
+        let (controls, truncated) = named_controls(&tree);
+        assert_eq!(controls, vec![json!(["Button", "OK", 10, 20])]);
+        assert!(!truncated);
     }
 
     #[test]
