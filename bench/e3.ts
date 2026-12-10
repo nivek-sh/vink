@@ -302,7 +302,8 @@ const fl27: Scenario = {
   },
   after: async (m) => {
     const r = await m.call("vink_verify_change", { profile: fl27Path, timeout_ms: 60000 });
-    if ((r.data as any)?.ok !== true) throw new Error(`vink_verify_change reported problems: ${r.text.slice(0, 300)}`);
+    // The report may be followed by other text parts, so data can be empty.
+    if (!/"ok":\s*true/.test(r.text)) throw new Error(`vink_verify_change reported problems: ${r.text.slice(0, 300)}`);
   },
   cleanup: async (vink) => {
     if (fl27Path) await vink.call("vink_stop", { profile: fl27Path }).catch(() => undefined);
