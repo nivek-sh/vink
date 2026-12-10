@@ -56,6 +56,7 @@ files = []                      # files `vink logs` and `observe` read
 
 [instances]
 objects = []                    # mutexes and other named objects the app uses to allow only one copy (`vink run --instance b`)
+folders = []                    # folders each instance has its own version of, e.g. ["{app_dir}", "{documents}/My Game"]. Also {appdata}, {localappdata}, {locallow}, {saved_games}, {user}
 
 # Optional steps for `vink run --deploy`, in order. Each copies a file or runs a command on your desktop session.
 # [[deploy]]
@@ -65,7 +66,9 @@ objects = []                    # mutexes and other named objects the app uses t
 #
 # [[deploy]]
 # from = "C:\\path\\to\\build\\mod.dll"
-# to = "C:\\Games\\MyGame\\mods\\mod.dll"
+# to = "{app_dir}\\mods\\mod.dll"   # {app_dir}: the folder of launch_exe, or the instance's own version of it
+#
+# {instance} in a step is the name given to --instance, to pick a build: from = "C:\\mods\\build-{instance}"
 ```
 
 An app whose manifest asks for administrator rights fails to start on the standard agent. Try `run_as_invoker = true` first: many launchers ask without needing it. If the app really needs the rights, set `elevated = true`, install the elevated agent with `vink autostart install --elevated`, and allow the profile with `vink allow add <name>`. `vink run` and `vink doctor` then tell you when something is missing, or when the app changed and must be allowed again.

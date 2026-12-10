@@ -467,8 +467,6 @@ struct Place {
     path: Vec<u16>,
     /// `:stream` after the file name, if any.
     stream: Vec<u16>,
-    /// The app named the store itself, which it can learn from a handle.
-    named_store: bool,
 }
 
 /// What `NtCreateFile` or `NtOpenFile` is asked for.
@@ -533,7 +531,7 @@ impl Request<'_> {
 impl Files {
     /// `path` as the app knows it, if it is in a separated folder.
     fn place(&self, mut path: Vec<u16>) -> Option<Place> {
-        let mut named_store = false;
+        // An app can learn the store's paths from its open files.
         if let Some(rest) = inside(&path, &self.store) {
             // S\C\Game -> C:\Game
             let drive = *rest.get(1)?;
@@ -541,7 +539,6 @@ impl Files {
                 return None;
             }
             path = [drive, COLON].iter().chain(&rest[2..]).copied().collect();
-            named_store = true;
         }
         let stream = match path.iter().skip(2).position(|&c| c == COLON) {
             Some(at) => path.split_off(at + 2),
@@ -557,11 +554,7 @@ impl Files {
                 Some([&f.path, rest].concat())
             })?;
         }
-        Some(Place {
-            path,
-            stream,
-            named_store,
-        })
+        Some(Place { path, stream })
     }
 
     /// Like `place`, for what an app passed to a hooked function.
@@ -614,6 +607,15 @@ impl Files {
         }
     }
 
+    /// Why `path` does not exist: Windows tells a missing file from a
+    /// missing folder on the way to it.
+    fn not_found(&self, path: &[u16]) -> NTSTATUS {
+        match self.attributes(parent(path)) {
+            Some(a) if is_dir(a) => NAME_NOT_FOUND,
+            _ => PATH_NOT_FOUND,
+        }
+    }
+
     fn make_folder(&self, folder: &[u16]) -> Result<(), NTSTATUS> {
         std::fs::create_dir_all(std_path(&self.stored(folder))).map_err(|e| status_of(&e))
     }
@@ -623,7 +625,7 @@ impl Files {
     fn prepare_parent(&self, path: &[u16]) -> Result<(), NTSTATUS> {
         let folder = parent(path);
         if !self.attributes(folder).is_some_and(is_dir) {
-            return Err(PATH_NOT_FOUND);
+            return Err(PATH_NOT_FOUND); // as `not_found` says too
         }
         self.make_folder(folder)
     }
@@ -674,6 +676,9 @@ impl Files {
         } else {
             self.open_stream(place, request)?
         };
+        if matches!(status, NAME_NOT_FOUND | PATH_NOT_FOUND) {
+            return Ok(self.not_found(&place.path));
+        }
         // The store's file goes when it closes; the original is hidden now.
         if status >= 0
             && request.options & DELETE_ON_CLOSE != 0
@@ -856,7 +861,11 @@ impl Files {
         let source = from.place.as_ref().map(|p| &p.path[..]);
         let original = source.and_then(attributes_of);
         if original.is_some_and(is_dir) {
-            return Ok(NOT_SAME_DEVICE);
+            // To its own name it would stay where it is.
+            let stays = self
+                .place(to)
+                .is_some_and(|t| source.is_some_and(|s| same(s, &t.path)));
+            return Ok(if stays { SUCCESS } else { NOT_SAME_DEVICE });
         }
         let folder = attributes_of(&from.path).is_some_and(is_dir);
         let target = match self.place(to.clone()) {
@@ -1310,20 +1319,28 @@ unsafe fn redirect_open<'a>(
     Some(status)
 }
 
-/// Where a query about a path should go: the path to ask about, or the
-/// answer. `None` leaves the call as it is.
+/// Answers a query about a path by asking about the instance's version of it.
 unsafe fn redirect_query(
     attributes: *const ObjectAttributes,
-) -> Option<Result<Vec<u16>, NTSTATUS>> {
+    query: impl Fn(*const ObjectAttributes) -> NTSTATUS,
+) -> Option<NTSTATUS> {
     let files = FILES.get()?;
-    let place = unsafe { files.named(attributes) }?;
-    let path = match files.side(&place.path) {
-        Side::Deleted => return Some(Err(NAME_NOT_FOUND)),
-        Side::Original if !place.named_store => return None,
-        Side::Original => place.path,
-        _ => files.stored(&place.path),
+    let _own = OwnCalls::begin()?;
+    let Place { path, stream } = unsafe { files.named(attributes) }?;
+    let side = match files.side(&path) {
+        Side::Deleted => return Some(files.not_found(&path)),
+        Side::Original => path.clone(),
+        _ => files.stored(&path),
     };
-    Some(Ok([path, place.stream].concat()))
+    let status = with_path(
+        unsafe { attributes.as_ref() },
+        &[side, stream].concat(),
+        query,
+    );
+    Some(match status {
+        NAME_NOT_FOUND | PATH_NOT_FOUND => files.not_found(&path),
+        status => status,
+    })
 }
 
 macro_rules! query_hook {
@@ -1333,18 +1350,8 @@ macro_rules! query_hook {
             $($arg: $arg_ty,)*
         ) -> NTSTATUS {
             let query = original!($orig, $ty);
-            if let Some(_own) = OwnCalls::begin() {
-                match unsafe { redirect_query(attributes) } {
-                    Some(Err(status)) => return status,
-                    Some(Ok(path)) => {
-                        return with_path(unsafe { attributes.as_ref() }, &path, |a| unsafe {
-                            query(a, $($arg,)*)
-                        });
-                    }
-                    None => {}
-                }
-            }
-            unsafe { query(attributes, $($arg,)*) }
+            let ask = |a| unsafe { query(a, $($arg,)*) };
+            unsafe { redirect_query(attributes, ask) }.unwrap_or_else(|| ask(attributes))
         }
     };
 }
@@ -1363,8 +1370,8 @@ unsafe extern "system" fn hook_delete(attributes: *const ObjectAttributes) -> NT
     {
         let path = &place.path;
         let in_store = match files.side(path) {
-            Side::Deleted => return NAME_NOT_FOUND,
-            Side::Original if attributes_of(path).is_none() => return NAME_NOT_FOUND,
+            Side::Deleted => return files.not_found(path),
+            Side::Original if attributes_of(path).is_none() => return files.not_found(path),
             side => side != Side::Original,
         };
         let on_stored = || {
@@ -1771,6 +1778,9 @@ mod tests {
         assert_eq!(names(Path::new("saves")), ["slot1"]);
         assert_eq!(error(fs::create_dir("data")), Some(183), "it exists");
         assert_eq!(error(fs::write(r"missing\x", "")), Some(3), "no folder");
+        assert_eq!(error(fs::read(r"missing\x")), Some(3));
+        assert_eq!(error(fs::read(r"saves\x")), Some(2));
+        assert_eq!(error(fs::metadata(r"saves\x")), Some(2));
         assert_eq!(
             error(
                 fs::OpenOptions::new()
@@ -1800,6 +1810,7 @@ mod tests {
         assert_eq!(fs::read_to_string(r"data\level.bak").unwrap(), "level");
         assert_eq!(names(Path::new("data")), ["app.log", "level.bak", "sub"]);
         assert_eq!(error(fs::rename("data", "data2")), Some(17), "copy it");
+        fs::rename("data", "DATA").unwrap();
         fs::rename("saves", "saves2").unwrap();
         assert_eq!(names(Path::new("saves2")), ["slot1"]);
         assert!(!Path::new("saves").exists());
@@ -1807,7 +1818,7 @@ mod tests {
         // A folder goes with everything in it, and comes back empty.
         fs::remove_dir_all("data").unwrap();
         assert!(!Path::new("data").exists());
-        assert_eq!(error(fs::read(r"data\sub\deep.txt")), Some(2));
+        assert_eq!(error(fs::read(r"data\sub\deep.txt")), Some(3));
         fs::create_dir("data").unwrap();
         assert_eq!(names(Path::new("data")), [""; 0]);
         assert!(!Path::new(r"data\app.log").exists());
@@ -1876,23 +1887,20 @@ mod tests {
         let place = |p: &str| {
             files.place(utf16(p)).map(|p| {
                 let text = |t: &[u16]| String::from_utf16(t).unwrap();
-                (text(&p.path), text(&p.stream), p.named_store)
+                (text(&p.path), text(&p.stream))
             })
         };
-        let path = |p: &str| Some((p.to_string(), String::new(), false));
+        let path = |p: &str| Some((p.to_string(), String::new()));
         assert_eq!(place(r"d:\GAME\a.txt"), path(r"d:\GAME\a.txt"));
         assert_eq!(place(r"D:\Game"), path(r"D:\Game"));
         assert_eq!(place(r"D:\Games\a.txt"), None);
         assert_eq!(place(r"D:\"), None);
-        assert_eq!(
-            place(r"C:\store\B\D\Game\a.txt"),
-            Some((r"D:\Game\a.txt".into(), String::new(), true))
-        );
+        assert_eq!(place(r"C:\store\B\D\Game\a.txt"), path(r"D:\Game\a.txt"));
         assert_eq!(place(r"C:\Store\b"), None);
         assert_eq!(place(r"E:\Cloud\Saves\1"), path(r"C:\Users\me\Saves\1"));
         assert_eq!(
             place(r"D:\Game\a.txt:Zone.Identifier"),
-            Some((r"D:\Game\a.txt".into(), ":Zone.Identifier".into(), false))
+            Some((r"D:\Game\a.txt".into(), ":Zone.Identifier".into()))
         );
         assert_eq!(
             String::from_utf16(&files.stored(&utf16(r"D:\Game\a.txt"))).unwrap(),

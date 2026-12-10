@@ -22,6 +22,9 @@ clipboard = false
 client_area = true
 max_width = 1280
 
+[instances]
+objects = ["Football Life 2027 Boot"]
+
 [logs]
 files = [
   "C:\\Games\\SP Football Life 2027\\SiderAddons\\sider.log",
