@@ -477,6 +477,30 @@ struct UiActArgs {
     observe: ObserveArgs,
 }
 
+#[derive(Deserialize)]
+struct HealthArgs {
+    run_id: Option<String>,
+    profile: Option<String>,
+    tail: Option<usize>,
+    frame: Option<bool>,
+    max_width: Option<u32>,
+    #[serde(default)]
+    format: ImageFormat,
+}
+
+#[derive(Deserialize)]
+struct BenchArgs {
+    profile: Option<String>,
+    run_id: Option<String>,
+    seconds: Option<u64>,
+    warmup: Option<u64>,
+    deploy: Option<bool>,
+    force_deploy: Option<bool>,
+    keep_running: Option<bool>,
+    out_path: Option<String>,
+    compare_path: Option<String>,
+}
+
 // ---------------------------------------------------------------------------
 // Handlers
 // ---------------------------------------------------------------------------
@@ -1132,6 +1156,51 @@ fn ui_act(args: Value, ctx: &Ctx) -> Result<Value> {
     input(t, &a.observe, req)
 }
 
+fn health(args: Value, ctx: &Ctx) -> Result<Value> {
+    let a: HealthArgs = parse(args)?;
+    let want_frame = a.frame.unwrap_or(true);
+    let (report, frame_bytes) = crate::health::query(
+        ctx.default_port,
+        a.profile.as_deref(),
+        a.run_id.as_deref(),
+        a.tail.unwrap_or(20),
+        want_frame,
+        a.max_width.or(Some(1024)),
+        a.format,
+    )?;
+    let mut result = text_result(report);
+    if want_frame
+        && !frame_bytes.is_empty()
+        && let Some(content) = result["content"].as_array_mut()
+    {
+        content.push(json!({
+            "type": "image",
+            "data": crate::base64::encode(&frame_bytes),
+            "mimeType": a.format.mime(),
+        }));
+    }
+    Ok(result)
+}
+
+fn bench(args: Value, ctx: &Ctx) -> Result<Value> {
+    let a: BenchArgs = parse(args)?;
+    let report = crate::bench::run(
+        ctx.default_port,
+        &crate::bench::BenchOptions {
+            profile: a.profile,
+            run_id: a.run_id,
+            seconds: a.seconds.unwrap_or(10),
+            warmup: a.warmup.unwrap_or(2),
+            deploy: a.deploy.unwrap_or(false),
+            force_deploy: a.force_deploy.unwrap_or(false),
+            keep_running: a.keep_running.unwrap_or(false),
+            out: a.out_path.map(std::path::PathBuf::from),
+            compare: a.compare_path.map(std::path::PathBuf::from),
+        },
+    )?;
+    Ok(text_result(report))
+}
+
 // ---------------------------------------------------------------------------
 // Registry
 // ---------------------------------------------------------------------------
@@ -1705,6 +1774,39 @@ pub static TOOLS: &[Tool] = &[
         [],
         {
             "keep_session": { "type": "boolean", "description": "If true, only stop vink-agent without closing host or logging off" }
+        }
+    ),
+    tool!(
+        "vink_health",
+        HealthArgs,
+        health,
+        "Summarize a run's health in one call: alive, hung (IsHungAppWindow), crashed (minidump path and module+offset), FPS/frametimes/stalls, GPU/VRAM (PDH), present-vs-capture diagnosis, recent stdout/stderr/OutputDebugString/log lines, and the last frame (pre-crash frame if crashed, else live frame).",
+        [],
+        {
+            "run_id": { "type": "string", "description": "Run id from vink_launch or vink_run (default: newest run, or newest run of profile)" },
+            "profile": { "type": "string", "description": "Profile name or path to inspect its newest run" },
+            "tail": { "type": "integer", "description": "Trailing lines per stream and log file (default 20)" },
+            "frame": { "type": "boolean", "description": "Attach the last frame inline as an image (default true)" },
+            "max_width": { "type": "integer", "description": "Downscale attached frame to at most this width (default 1024)" },
+            "format": { "type": "string", "enum": ["png", "jpeg"], "description": "Image format for the attached frame (default png)" }
+        }
+    ),
+    tool!(
+        "vink_bench",
+        BenchArgs,
+        bench,
+        "Benchmark a profile (or an existing run_id) for N seconds and return average FPS, 1% low FPS, frametime p95/p99, stalls, and VRAM/GPU usage as JSON. Pass compare_path to compute FPS and VRAM deltas against a previous benchmark JSON.",
+        [],
+        {
+            "profile": { "type": "string", "description": "Profile name or path to launch and benchmark" },
+            "run_id": { "type": "string", "description": "Existing run id to benchmark without launching or stopping it" },
+            "seconds": { "type": "integer", "description": "Measurement duration in seconds (default 10)" },
+            "warmup": { "type": "integer", "description": "Warmup seconds before measuring (default 2)" },
+            "deploy": { "type": "boolean", "description": "Run profile [[deploy]] steps before launching" },
+            "force_deploy": { "type": "boolean", "description": "Like deploy, copying unchanged files too" },
+            "keep_running": { "type": "boolean", "description": "Leave the launched profile running afterwards" },
+            "out_path": { "type": "string", "description": "Optional path to write the benchmark JSON report" },
+            "compare_path": { "type": "string", "description": "Optional path to a previous benchmark JSON to compute FPS/VRAM deltas" }
         }
     ),
 ];

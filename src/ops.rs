@@ -531,11 +531,16 @@ pub fn verify_change(
         ),
         None => (json!(null), json!(null)),
     };
-    if status["running"] == false {
+    if let Some(summary) = status["crash"]["summary"].as_str() {
+        problems.push(format!("The app crashed: {summary}"));
+    } else if status["running"] == false {
         problems.push(format!(
             "The app is no longer running (exit code {})",
             status["exit_code"]
         ));
+    }
+    if status["hung"] == true {
+        problems.push("The app window is hung (Not Responding)".into());
     }
     let log_errors = error_lines(&output);
     if !log_errors.is_empty() {
@@ -579,7 +584,7 @@ pub fn verify_change(
         "deploy": deploy,
         "launch": { "target_pid": launch["target_pid"], "target_hwnd": launch["target_hwnd"], "warnings": launch["warnings"] },
         "wait": wait,
-        "status": { "running": status["running"], "exit_code": status["exit_code"], "processes": processes, "error": status["error"] },
+        "status": { "running": status["running"], "exit_code": status["exit_code"], "hung": status["hung"], "crash": status["crash"], "processes": processes, "error": status["error"] },
         "logs": logs,
         "log_errors": log_errors,
     });

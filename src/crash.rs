@@ -127,9 +127,13 @@ pub struct HungWindow {
     pub title: String,
 }
 
-/// Last captured frame retained for a run (saved as PNG on disk).
+/// Last captured frame retained for a run (kept in memory and saved as PNG on disk).
 #[derive(Debug, Clone)]
 pub struct StoredFrame {
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
+    pub png: Vec<u8>,
     pub saved_path: Option<String>,
 }
 
@@ -288,7 +292,13 @@ pub fn capture_last_frame(run_id: &str, pids: &[u32]) -> Option<StoredFrame> {
     let raw = crate::wgc::snapshot_last_frame_for_pids(pids)?;
     let png = crate::capture::encode_png(raw.width, raw.height, &raw.rgba).ok()?;
     let saved_path = save_last_frame_png(run_id, &png);
-    Some(StoredFrame { saved_path })
+    Some(StoredFrame {
+        width: raw.width,
+        height: raw.height,
+        rgba: raw.rgba,
+        png,
+        saved_path,
+    })
 }
 
 fn save_last_frame_png(run_id: &str, png: &[u8]) -> Option<String> {

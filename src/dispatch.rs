@@ -80,6 +80,7 @@ pub fn lane_of(req: &AgentRequest) -> Lane {
         | R::Subscribe(_)
         | R::Unsubscribe { .. }
         | R::RunPerf { .. }
+        | R::RunHealth { .. }
         | R::Shutdown => Lane::Free,
     }
 }

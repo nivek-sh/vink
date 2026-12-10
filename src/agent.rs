@@ -724,6 +724,24 @@ fn handle_request(
             };
             (resp, Vec::new())
         }
+        AgentRequest::RunHealth {
+            run_id,
+            label,
+            tail_lines,
+            include_frame,
+            max_width,
+            format,
+        } => match crate::health::build(
+            run_id.as_deref(),
+            label.as_deref(),
+            tail_lines,
+            include_frame,
+            max_width,
+            format,
+        ) {
+            Ok((report, frame)) => (AgentResponse::ok(report), frame),
+            Err(e) => (AgentResponse::err(format!("{e:#}")), Vec::new()),
+        },
         req => (act(req, config), Vec::new()),
     }
 }
@@ -876,7 +894,8 @@ fn act(req: AgentRequest, config: &AgentConfig) -> AgentResponse {
         AgentRequest::Screenshot { .. }
         | AgentRequest::Batch { .. }
         | AgentRequest::ClipboardGet { .. }
-        | AgentRequest::ClipboardSet { .. } => {
+        | AgentRequest::ClipboardSet { .. }
+        | AgentRequest::RunHealth { .. } => {
             AgentResponse::err("this request is answered by handle_request")
         }
         AgentRequest::Key {

@@ -165,6 +165,36 @@ pub(crate) fn encode_png(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>
     Ok(out)
 }
 
+/// Resizes (if `max_width` is set) and encodes a `RawImage` to PNG or JPEG.
+pub(crate) fn encode_raw_image(
+    img: &RawImage,
+    max_width: Option<u32>,
+    format: ImageFormat,
+    quality: Option<u8>,
+) -> Result<(u32, u32, Vec<u8>)> {
+    let (w, h, owned): (u32, u32, Option<Vec<u8>>) = match max_width {
+        Some(mw) if mw > 0 && img.width > mw => {
+            let sh = ((img.height as u64 * mw as u64) / img.width as u64).max(1) as u32;
+            (
+                mw,
+                sh,
+                Some(resize_rgba_bilinear(
+                    &img.rgba, img.width, img.height, mw, sh,
+                )),
+            )
+        }
+        _ => (img.width, img.height, None),
+    };
+    let rgba = owned.as_deref().unwrap_or(&img.rgba);
+    let bytes = match format {
+        ImageFormat::Png => encode_png(w, h, rgba)?,
+        ImageFormat::Jpeg => {
+            crate::wic::encode_jpeg(w, h, rgba, quality.unwrap_or(crate::wic::DEFAULT_QUALITY))?
+        }
+    };
+    Ok((w, h, bytes))
+}
+
 /// Writes PNG bytes to `out_path`, creating its folder.
 pub fn write_png_file(out_path: &str, png: &[u8]) -> Result<()> {
     let path = Path::new(out_path);

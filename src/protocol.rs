@@ -389,6 +389,23 @@ pub enum AgentRequest {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         reset: bool,
     },
+    /// Full health summary of a run: alive, hung, crashed (minidump +
+    /// module+offset), FPS/VRAM, present-vs-capture correlation, recent output
+    /// lines, and optionally the last frame as a binary attachment.
+    RunHealth {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        run_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        label: Option<String>,
+        #[serde(default = "default_health_tail_lines")]
+        tail_lines: usize,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        include_frame: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_width: Option<u32>,
+        #[serde(default)]
+        format: ImageFormat,
+    },
 }
 
 /// What `wait_visual` waits for.
@@ -510,6 +527,10 @@ fn default_grace_ms() -> u64 {
 
 fn default_tail_lines() -> usize {
     200
+}
+
+fn default_health_tail_lines() -> usize {
+    20
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
@@ -950,6 +971,14 @@ mod tests {
                 window_ms: Some(10_000),
                 reset: true,
             },
+            AgentRequest::RunHealth {
+                run_id: Some("r1-2".into()),
+                label: Some("dx11".into()),
+                tail_lines: 25,
+                include_frame: true,
+                max_width: Some(1024),
+                format: ImageFormat::Jpeg,
+            },
         ]
     }
 
@@ -1012,7 +1041,7 @@ mod tests {
     #[test]
     fn every_request_round_trips_through_the_envelope() {
         let reqs = all_requests();
-        assert_eq!(reqs.len(), 30, "add new request kinds to all_requests()");
+        assert_eq!(reqs.len(), 31, "add new request kinds to all_requests()");
         for req in reqs {
             let sent = wire(&req);
             assert_eq!(sent["seq"], 7);
@@ -1061,7 +1090,8 @@ mod tests {
                 "shutdown",
                 "subscribe",
                 "unsubscribe",
-                "run_perf"
+                "run_perf",
+                "run_health"
             ]
         );
     }

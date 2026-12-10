@@ -842,6 +842,57 @@ pub enum Commands {
         #[arg(long)]
         supervise: bool,
     },
+
+    /// Summarize a run's health: alive, hung, crashed (minidump + module+offset), FPS, VRAM, last lines and last frame
+    Health {
+        /// Run id returned by launch or run (defaults to newest run, or newest run of --profile)
+        #[arg(long = "run", value_name = "RUN_ID")]
+        run: Option<String>,
+        /// Profile name or path (selects its newest run)
+        #[arg(short = 'P', long)]
+        profile: Option<String>,
+        /// Trailing lines per output stream and log file
+        #[arg(long, default_value_t = 20)]
+        tail: usize,
+        /// Save the last frame (pre-crash frame if crashed, else live frame) to this image file
+        #[arg(long, value_name = "PATH")]
+        out: Option<String>,
+        /// Optional max width when saving --out
+        #[arg(long)]
+        max_width: Option<u32>,
+    },
+
+    /// Benchmark a profile (or running run) for N seconds and export average FPS, 1% low and VRAM as JSON
+    #[command(group(clap::ArgGroup::new("bench_what").required(true).args(["profile", "run"])))]
+    Bench {
+        /// Profile name or path to launch and benchmark
+        #[arg(short = 'P', long)]
+        profile: Option<String>,
+        /// Existing run id to benchmark without launching or stopping it
+        #[arg(long = "run", value_name = "RUN_ID")]
+        run: Option<String>,
+        /// Measurement duration in seconds
+        #[arg(short = 'd', long, default_value_t = 10)]
+        seconds: u64,
+        /// Warmup seconds before measuring
+        #[arg(long, default_value_t = 2)]
+        warmup: u64,
+        /// Run the profile's [[deploy]] steps before launching
+        #[arg(long)]
+        deploy: bool,
+        /// Like --deploy, but copy files even if unchanged
+        #[arg(long)]
+        force_deploy: bool,
+        /// Leave the launched profile running after the benchmark finishes
+        #[arg(long)]
+        keep_running: bool,
+        /// Write the benchmark JSON report to this file
+        #[arg(short, long, value_name = "JSON")]
+        out: Option<std::path::PathBuf>,
+        /// Compare against a previous benchmark JSON file to compute FPS and VRAM deltas
+        #[arg(long, value_name = "BASELINE_JSON")]
+        compare: Option<std::path::PathBuf>,
+    },
 }
 
 #[derive(Subcommand)]

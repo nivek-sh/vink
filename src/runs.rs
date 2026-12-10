@@ -827,6 +827,11 @@ pub fn record_last_frame(run_id: &str, frame: crate::crash::StoredFrame) {
     }
 }
 
+/// Returns the stored pre-crash frame for `run_id`, if any.
+pub fn last_frame(run_id: &str) -> Option<crate::crash::StoredFrame> {
+    registry().get(run_id).ok()?.last_frame.clone()
+}
+
 /// Appends an `OutputDebugString` message emitted by `pid` to the owning run's
 /// `debug_output` ring buffer.
 pub fn push_debug_output(pid: u32, text: &str) {
@@ -897,6 +902,44 @@ pub fn output(run_id: &str, tail_lines: usize) -> Result<RunOutput> {
             "Run {run_id} was launched without capture_output and without log files, and emitted no OutputDebugString output"
         );
     }
+    let mut res = RunOutput {
+        run_id: run_id.to_string(),
+        output_captured: output.is_some(),
+        debug_output: dbg_lines,
+        truncated: dbg_dropped,
+        logs: marks
+            .iter()
+            .map(|m| crate::profile::lines_since_mark(m, tail_lines))
+            .collect(),
+        ..Default::default()
+    };
+    if let Some(out) = output {
+        let stdout = out.stdout.lock().unwrap_or_else(|e| e.into_inner());
+        let stderr = out.stderr.lock().unwrap_or_else(|e| e.into_inner());
+        res.stdout = stdout.tail(tail_lines);
+        res.stderr = stderr.tail(tail_lines);
+        res.truncated = res.truncated || stdout.dropped || stderr.dropped;
+    }
+    Ok(res)
+}
+
+/// Non-failing version of `output` used by `health` when a run has no captured
+/// streams or log files yet.
+pub fn output_best_effort(run_id: &str, tail_lines: usize) -> Result<RunOutput> {
+    let mut reg = registry();
+    let run = reg.get(run_id)?;
+    run.refresh();
+    run.close_logs();
+    let (output, debug_output, marks) = (
+        run.output.clone(),
+        run.debug_output.clone(),
+        run.logs.clone(),
+    );
+    drop(reg);
+    let (dbg_lines, dbg_dropped) = {
+        let dbg = debug_output.lock().unwrap_or_else(|e| e.into_inner());
+        (dbg.tail(tail_lines), dbg.dropped)
+    };
     let mut res = RunOutput {
         run_id: run_id.to_string(),
         output_captured: output.is_some(),
