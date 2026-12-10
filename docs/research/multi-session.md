@@ -1,5 +1,7 @@
 # Research: running several isolated sessions in parallel
 
+> **Superseded in part (2026-12-10)** by [session-backends.md](session-backends.md). Option B does not work: Microsoft documents that *"a system can only have one active and connected child session at any given time"*, so a second account's Child Session gives no parallelism. Option E is no longer rejected: a D3D11 app on a hidden desktop kept rendering at 60 FPS and `PrintWindow` captured it; input would go through per-process hooks in the shim instead of `SendInput`.
+
 Status: open. Nothing here is implemented yet. Claims marked **verify** have not been tested on a real machine and must be checked before any design depends on them.
 
 ## The limit today
