@@ -80,6 +80,10 @@ pub enum AgentRequest {
         /// A name for the run, such as the profile's, to find or stop it by.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         label: Option<String>,
+        /// Log files the app writes: `run_output` returns the lines they
+        /// gain from the launch on.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        log_files: Vec<String>,
     },
     Exec {
         command: String,
@@ -263,7 +267,8 @@ pub enum AgentRequest {
         #[serde(default)]
         label: Option<String>,
     },
-    /// The captured stdout and stderr of a run launched with `capture_output`.
+    /// What a run wrote: its stdout and stderr (with `capture_output`) and
+    /// the lines its `log_files` gained since the launch.
     RunOutput {
         run_id: String,
         #[serde(default = "default_tail_lines")]
@@ -679,6 +684,7 @@ mod tests {
                 hide_rdp: false,
                 capture_output: true,
                 label: Some("np".into()),
+                log_files: vec![r"C:\Temp\np.log".into()],
             },
             AgentRequest::Exec {
                 command: "echo hi".into(),

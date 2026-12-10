@@ -16,8 +16,8 @@ use super::observe::{self, Shot};
 use crate::agent::send_request;
 use crate::host::{PreviewAction, control_preview};
 use crate::ops::{
-    ResolvedTarget, RunOptions, UpOptions, WindowTarget as Target, profile_logs, run_profile,
-    shutdown_session, status_snapshot, stop_profile,
+    ResolvedTarget, RunOptions, UpOptions, WindowTarget as Target, run_profile, shutdown_session,
+    status_snapshot, stop_profile,
 };
 use crate::profile::{list_profiles, load_profile, run_deploy};
 use crate::protocol::{
@@ -142,6 +142,7 @@ struct LogsArgs {
     run_id: Option<String>,
     tail: Option<usize>,
     file: Option<String>,
+    history: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -163,6 +164,8 @@ struct LaunchArgs {
     hide_rdp: Option<bool>,
     capture_output: Option<bool>,
     label: Option<String>,
+    #[serde(default)]
+    log_files: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -496,22 +499,17 @@ fn deploy(args: Value, _ctx: &Ctx) -> Result<Value> {
 
 fn logs(args: Value, ctx: &Ctx) -> Result<Value> {
     let a: LogsArgs = parse(args)?;
-    let tail = a.tail.unwrap_or(80);
-    match (a.run_id, a.profile) {
-        (Some(run_id), _) => agent(
-            ctx.default_port,
-            AgentRequest::RunOutput {
-                run_id,
-                tail_lines: tail,
-            },
-        ),
-        (None, Some(profile)) => Ok(text_result(profile_logs(
-            &profile,
-            tail,
-            a.file.as_deref(),
-        )?)),
-        (None, None) => anyhow::bail!("vink_logs needs a profile or a run_id"),
+    if a.profile.is_none() && a.run_id.is_none() {
+        anyhow::bail!("vink_logs needs a profile or a run_id");
     }
+    Ok(text_result(crate::ops::logs(
+        ctx.default_port,
+        a.profile.as_deref(),
+        a.run_id.as_deref(),
+        a.tail.unwrap_or(80),
+        a.file.as_deref(),
+        a.history.unwrap_or(false),
+    )?))
 }
 
 fn launch(args: Value, ctx: &Ctx) -> Result<Value> {
@@ -528,6 +526,7 @@ fn launch(args: Value, ctx: &Ctx) -> Result<Value> {
             hide_rdp: a.hide_rdp.unwrap_or(false),
             capture_output: a.capture_output.unwrap_or(false),
             label: a.label,
+            log_files: a.log_files,
         },
     )
 }
@@ -1014,13 +1013,14 @@ pub static TOOLS: &[Tool] = &[
         "vink_logs",
         LogsArgs,
         logs,
-        "Read the trailing lines of log files configured in a profile's [logs] section (e.g. sider.log), or the stdout/stderr of a run launched with capture_output.",
+        "Read what a run wrote: only the lines its log files gained since it was launched (a profile's [logs] files, e.g. sider.log), plus stdout/stderr when launched with capture_output. With a profile, reads its newest run; history: true reads the end of each log file instead.",
         [],
         {
-            "profile": { "type": "string", "description": "Profile name (e.g. 'fl27') or path to .toml" },
-            "run_id": { "type": "string", "description": "Run launched with capture_output: read its stdout and stderr" },
-            "tail": { "type": "integer", "description": "Number of trailing lines per file (default 80)" },
-            "file": { "type": "string", "description": "Optional substring filter for log file paths" }
+            "profile": { "type": "string", "description": "Profile name (e.g. 'fl27') or path to .toml: reads its newest run" },
+            "run_id": { "type": "string", "description": "Run to read (from vink_run or vink_launch)" },
+            "tail": { "type": "integer", "description": "At most this many of the newest lines per file or stream (default 80)" },
+            "file": { "type": "string", "description": "Optional substring filter for log file paths" },
+            "history": { "type": "boolean", "description": "With a profile: the end of each log file, including lines from earlier runs (default false)" }
         }
     ),
     tool!(
@@ -1038,7 +1038,8 @@ pub static TOOLS: &[Tool] = &[
             "run_as_invoker": { "type": "boolean" },
             "hide_rdp": { "type": "boolean", "description": "Inject vink_shim.dll to hide SM_REMOTESESSION (default false). Only for apps that refuse to run in a remote session; avoid with anti-cheat games." },
             "capture_output": { "type": "boolean", "description": "Keep stdout and stderr (read them with vink_logs run_id). The process gets no console window" },
-            "label": { "type": "string", "description": "Label for the run, to find it later with vink_process_status label" }
+            "label": { "type": "string", "description": "Label for the run, to find it later with vink_process_status label" },
+            "log_files": { "type": "array", "items": { "type": "string" }, "description": "Log files the app writes: vink_logs run_id then returns only the lines this launch added" }
         }
     ),
     tool!(

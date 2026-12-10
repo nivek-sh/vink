@@ -626,6 +626,7 @@ fn act(req: AgentRequest, config: &AgentConfig) -> AgentResponse {
             hide_rdp,
             capture_output,
             label,
+            log_files,
         } => {
             // Held until the process exists, so the checked file is the one launched.
             let guard = if config.restrict_launch {
@@ -641,6 +642,11 @@ fn act(req: AgentRequest, config: &AgentConfig) -> AgentResponse {
                 None
             };
             let exe = guard.as_ref().map_or(exe.as_str(), |g| g.path.as_str());
+            // Marked before the app starts, so its first lines count.
+            let marks: Vec<_> = log_files
+                .iter()
+                .map(|f| crate::profile::LogMark::now(f))
+                .collect();
             match launch_app(LaunchSpec {
                 exe,
                 args: &args,
@@ -652,7 +658,14 @@ fn act(req: AgentRequest, config: &AgentConfig) -> AgentResponse {
                 capture_output,
                 label,
             }) {
-                Ok(res) => AgentResponse::ok(res),
+                Ok(res) => {
+                    if let Some(run_id) = &res.run_id
+                        && !marks.is_empty()
+                    {
+                        let _ = crate::runs::set_log_marks(run_id, marks);
+                    }
+                    AgentResponse::ok(res)
+                }
                 Err(e) => AgentResponse::err(format!("{e:#}")),
             }
         }

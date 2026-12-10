@@ -256,6 +256,7 @@ pub fn run_profile(default_port: u16, spec: &str, opts: &RunOptions) -> Result<s
             hide_rdp: !opts.no_hide_rdp && prof.app.hide_rdp,
             capture_output: false,
             label: Some(prof.app.name.clone()),
+            log_files: prof.logs.files.clone(),
         },
     )? {
         AgentResponse::Ok { data } => data,
@@ -351,12 +352,77 @@ pub fn stop_profile_runs(port: u16, prof: &Profile, grace: Duration) -> serde_js
 }
 
 /// Trailing lines of a profile's log files.
-pub fn profile_logs(spec: &str, tail: usize, filter: Option<&str>) -> Result<serde_json::Value> {
-    let (_, prof) = load_profile(spec)?;
+/// What `vink logs` reads. With a run id, what that run wrote. With a
+/// profile, what its newest run wrote since it was launched, or the tail of
+/// the profile's log files when the agent knows no such run or `history` is
+/// set. `file` keeps only log files whose path contains it.
+pub fn logs(
+    default_port: u16,
+    profile: Option<&str>,
+    run_id: Option<&str>,
+    tail: usize,
+    file: Option<&str>,
+    history: bool,
+) -> Result<serde_json::Value> {
+    let prof = profile.map(load_profile).transpose()?.map(|(_, p)| p);
+    let port = prof
+        .as_ref()
+        .map_or(default_port, |p| p.effective_port(default_port));
+    let run_output = |run_id: &str| -> Result<serde_json::Value> {
+        let req = AgentRequest::RunOutput {
+            run_id: run_id.to_string(),
+            tail_lines: tail,
+        };
+        let mut data = match send_request(port, &req)? {
+            AgentResponse::Ok { data } => data,
+            AgentResponse::Error { message, .. } => bail!("Agent error: {message}"),
+        };
+        if let Some(f) = file
+            && let Some(logs) = data.get_mut("logs").and_then(|l| l.as_array_mut())
+        {
+            let f = f.to_lowercase();
+            logs.retain(|l| {
+                l["path"]
+                    .as_str()
+                    .is_some_and(|p| p.to_lowercase().contains(&f))
+            });
+        }
+        Ok(data)
+    };
+    if let Some(run_id) = run_id {
+        return run_output(run_id);
+    }
+    let Some(prof) = prof else {
+        bail!("logs needs a profile or a run id");
+    };
+    let name = prof.app.name.clone();
+    if !history && let Some(run_id) = newest_run_with_logs(port, &name) {
+        let mut data = run_output(&run_id)?;
+        data["profile"] = name.into();
+        return Ok(data);
+    }
     Ok(serde_json::json!({
-        "profile": prof.app.name,
-        "files": crate::profile::read_profile_logs(&prof, tail, filter),
+        "profile": name,
+        "files": crate::profile::read_profile_logs(&prof, tail, file),
     }))
+}
+
+/// The newest run labelled `label` that knows where its log files started.
+fn newest_run_with_logs(port: u16, label: &str) -> Option<String> {
+    let req = AgentRequest::Runs {
+        run_id: None,
+        label: Some(label.to_string()),
+    };
+    let Ok(AgentResponse::Ok { data }) = send_request(port, &req) else {
+        return None;
+    };
+    data["runs"]
+        .as_array()?
+        .iter()
+        .rev()
+        .find(|r| r["log_files"].as_array().is_some_and(|a| !a.is_empty()))
+        .and_then(|r| r["run_id"].as_str())
+        .map(str::to_string)
 }
 
 pub fn ensure_session_up(

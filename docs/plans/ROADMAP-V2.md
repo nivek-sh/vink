@@ -195,7 +195,7 @@ Objetivo: menos idas y vueltas, menos tokens, menos `sleep` a ciegas.
 - [ ] **3.2 `vink_act`**: micro-plan atómico en un solo round-trip (`focus → click → wait changed → type → key → wait stable → screenshot`), con `stop_on_error`.
 - [ ] **3.3 Portapapeles**: `vink_clipboard get/set` (texto e imagen) para pegar bloques largos en vez de teclearlos.
 - [ ] **3.4 `vink_verify_change`**: el bucle del agente de código en una llamada: `stop → deploy → marcar offsets de log → launch → wait stable → captura + log delta + estado + métricas`.
-- [ ] **3.5 Logs por ejecución**: `vink_logs` devuelve solo lo nuevo desde el inicio del run (offsets por `run_id`), no líneas de ejecuciones anteriores.
+- [x] **3.5 Logs por ejecución**: `vink_logs` devuelve solo lo nuevo desde el inicio del run (offsets por `run_id`), no líneas de ejecuciones anteriores. *Hecho:* `Launch.log_files`; el agente marca inicio y fin de cada log por run (detecta logs reescritos al arrancar o por el run siguiente); `vink_logs {profile}` lee el run más reciente, `history` para la cola completa.
 - [ ] **3.6 MCP Resources**: `vink://session/status`, `vink://run/<id>/logs`, `vink://windows`, con notificaciones de cambio.
 - [ ] **3.7 Observación fusionada**: un único `observe` que devuelve estructura (árbol UIA + OCR con cajas + región cambiada) y solo adjunta imagen cuando hace falta. Se apoya en OCR/UIA del v1.
 

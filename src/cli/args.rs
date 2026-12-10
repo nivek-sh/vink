@@ -244,6 +244,9 @@ pub enum Commands {
         /// Filter to log files whose path contains this substring
         #[arg(long)]
         file: Option<String>,
+        /// With --profile: the end of each log file, not only what the newest run wrote
+        #[arg(long)]
+        history: bool,
     },
 
     /// Launch an executable inside the Child Session (e.g., FL 2027 start.exe)
@@ -274,6 +277,9 @@ pub enum Commands {
         /// Label for the run, used to find or stop it later (`vink runs --label`)
         #[arg(long)]
         label: Option<String>,
+        /// A log file the app writes (repeatable): `vink logs --run` then shows only the lines this launch added
+        #[arg(long = "log-file", value_name = "PATH")]
+        log_files: Vec<String>,
     },
 
     /// List the runs the agent launched, or show one: state, exit code and process tree

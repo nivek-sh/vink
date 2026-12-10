@@ -113,6 +113,8 @@ vink logs --profile fl27 --tail 40
 vink stop --profile fl27
 ```
 
+`vink logs --profile` shows only what the profile's newest run wrote to its `[logs]` files, not lines from earlier runs. vink notes where each file ended at launch and where it ended when the run stopped. A log the app rewrites on start counts as all new. Add `--history` for the end of each file instead.
+
 For another app, create a profile with `vink profile new`:
 
 ```powershell
@@ -163,7 +165,7 @@ Every `launch` and `run` returns a `run_id`. The agent puts the process in a Win
 vink launch "C:\Tools\build.exe" --capture-output --label build   # returns run_id, e.g. r1234-1
 vink runs                                   # every run: state, exit code, process tree
 vink process-status --run r1234-1
-vink logs --run r1234-1 --tail 50           # stdout and stderr, kept with --capture-output
+vink logs --run r1234-1 --tail 50           # stdout/stderr (--capture-output) and new lines of each --log-file
 vink stop --run r1234-1                     # WM_CLOSE first, then terminate after --grace-ms (default 3000)
 vink kill --run r1234-1                     # terminate right away
 ```
@@ -172,7 +174,7 @@ vink kill --run r1234-1                     # terminate right away
 
 Launchers that hand off to another process, such as a game launcher that starts the game and exits, put the game outside the job. vink then links the `--wait-process` process to the run when it started in the same session after the launch. The result shows `"target_ownership": "inferred"` and a warning, because vink cannot prove the launch started it. `stop` and `kill` still stop it.
 
-`--capture-output` gives the process no console window, and its stdin reads as empty. The agent keeps the last 256 KB of each stream. The agent remembers the last 64 runs until it restarts. MCP clients pass `run_id` to `vink_stop`, `vink_kill`, `vink_logs` and `vink_process_status` (with no arguments, it lists the runs).
+`--capture-output` gives the process no console window, and its stdin reads as empty. The agent keeps the last 256 KB of each stream. `--log-file <path>` (repeatable) names a log the app writes, so `logs --run` returns only the lines this launch added; `vink run` passes the profile's `[logs]` files. The agent remembers the last 64 runs until it restarts. MCP clients pass `run_id` to `vink_stop`, `vink_kill`, `vink_logs` and `vink_process_status` (with no arguments, it lists the runs).
 
 ### Events
 
