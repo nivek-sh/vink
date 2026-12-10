@@ -360,6 +360,7 @@ struct Capture {
     session: GraphicsCaptureSession,
     shared: Arc<Shared>,
     staging: Option<(ID3D11Texture2D, D3D11_TEXTURE2D_DESC)>,
+    created: Instant,
     last_used: Instant,
     last_read_at: Option<Instant>,
     pid: Option<u32>,
@@ -404,12 +405,14 @@ impl Capture {
         let _ = session.SetIsCursorCaptureEnabled(false);
         let _ = session.SetIsBorderRequired(false);
         session.StartCapture().context("StartCapture failed")?;
+        let now = Instant::now();
         Ok(Self {
             pool,
             session,
             shared,
             staging: None,
-            last_used: Instant::now(),
+            created: now,
+            last_used: now,
             last_read_at: None,
             pid,
             pinned_run: None,
@@ -738,11 +741,17 @@ pub fn arm_window(hwnd: isize, run_id: Option<&str>) -> bool {
     let engine = guard.get_or_insert_with(Engine::default);
     let now = Instant::now();
     if let Some(cap) = engine.captures.get_mut(&target) {
-        cap.last_used = now;
-        if let Some(id) = run_id {
-            cap.pinned_run = Some(id.to_string());
+        let stuck_empty = cap.shared.latest().frames == 0
+            && now.duration_since(cap.created) > Duration::from_secs(2);
+        if !stuck_empty {
+            cap.last_used = now;
+            if let Some(id) = run_id {
+                cap.pinned_run = Some(id.to_string());
+            }
+            return true;
         }
-        return true;
+        // Session armed before the window created its swap chain / painted: recreate it.
+        engine.captures.remove(&target);
     }
     engine.prune(now);
     let Ok(gpu) = engine.gpu() else {

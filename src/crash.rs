@@ -286,16 +286,43 @@ pub fn hung_windows_for_pids(pids: &[u32]) -> Vec<HungWindow> {
         .collect()
 }
 
-/// Snapshots the last WGC GPU frame for `pids`, encodes it to PNG, and saves
-/// it to `%LOCALAPPDATA%\vink\dumps\<run_id>-last-frame.png`.
+/// Snapshots the last WGC GPU frame for `pids` (falling back to a direct
+/// window capture if WGC has not delivered a frame yet while the faulting
+/// window is still alive), encodes it to PNG, and saves it to
+/// `%LOCALAPPDATA%\vink\dumps\<run_id>-last-frame.png`.
 pub fn capture_last_frame(run_id: &str, pids: &[u32]) -> Option<StoredFrame> {
-    let raw = crate::wgc::snapshot_last_frame_for_pids(pids)?;
-    let png = crate::capture::encode_png(raw.width, raw.height, &raw.rgba).ok()?;
+    if let Some(raw) = crate::wgc::snapshot_last_frame_for_pids(pids)
+        && let Ok(png) = crate::capture::encode_png(raw.width, raw.height, &raw.rgba)
+    {
+        let saved_path = save_last_frame_png(run_id, &png);
+        return Some(StoredFrame {
+            width: raw.width,
+            height: raw.height,
+            rgba: raw.rgba,
+            png,
+            saved_path,
+        });
+    }
+    let win = crate::process::list_windows(false)
+        .into_iter()
+        .filter(|w| w.visible && w.width > 0 && w.height > 0 && pids.contains(&w.pid))
+        .max_by_key(|w| w.width * w.height)?;
+    let (res, png) = crate::capture::capture_frame(&crate::capture::CaptureRequest {
+        hwnd: Some(win.hwnd),
+        client_area: false,
+        max_width: None,
+        method: crate::protocol::CaptureMethod::Auto,
+        format: crate::protocol::ImageFormat::Png,
+        quality: None,
+        since_frame: None,
+    })
+    .ok()?;
+    let decoded = crate::imagediff::decode_png(&png).ok();
     let saved_path = save_last_frame_png(run_id, &png);
     Some(StoredFrame {
-        width: raw.width,
-        height: raw.height,
-        rgba: raw.rgba,
+        width: res.width,
+        height: res.height,
+        rgba: decoded.map(|i| i.rgba).unwrap_or_default(),
         png,
         saved_path,
     })

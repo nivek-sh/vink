@@ -383,9 +383,10 @@ unsafe extern "system" fn on_window_event(
             if let Some(pid) = fields["pid"].as_u64().map(|p| p as u32)
                 && let Some(run_id) = crate::runs::run_id_for_pid(pid)
             {
-                // Arm WGC capture off the WinEvent callback thread so the run
-                // keeps its last frame before any crash and records frame timing.
+                // Arm WGC capture off the WinEvent callback thread after a brief
+                // pause so D3D/DXGI apps finish creating their swap chain first.
                 std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_millis(300));
                     crate::wgc::arm_window(raw, Some(&run_id));
                 });
             }
