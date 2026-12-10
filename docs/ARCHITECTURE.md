@@ -31,7 +31,7 @@ flowchart LR
 | `vink host` | Desktop session | `src/host/` (`rdp.rs`: the RDP client; `window.rs`: preview window and tray) | Hosts the Remote Desktop ActiveX control (`MsTscAx`) in a hidden window and connects it to the Child Session with `ConnectToChildSession`. Shows the tray icon and the optional preview window. Starts the agent as the session's start program. |
 | `vink agent` | Child Session | `src/agent.rs`, `src/transport.rs` | Serves requests on a named pipe: launch apps, inject keyboard and mouse input, capture screenshots, list windows, run commands. Input only works inside the Child Session, so your own desktop never receives it. |
 | CLI and `vink mcp` | Desktop session | `src/cli/`, `src/mcp/` (tool registry in `tools.rs`), `src/ops.rs` | Turn commands and MCP tool calls into agent requests; logic both share (profile resolution, `up`, `run`, window targeting) lives in `ops.rs`. Profiles (`src/profile.rs`) supply defaults; `[[deploy]]` steps run here, before the app starts. |
-| `vink_shim.dll` | Inside the app | `crates/vink-shim`, `src/shim.rs` | Optional x64 DLL injected while the target is suspended. Hooks `GetSystemMetrics`/`WTSQuerySessionInformation` (for `hide_rdp`) and `CreateProcessInternalW` (to propagate to children). Off by default. |
+| `vink_shim.dll` | Inside the app | `crates/vink-shim`, `src/shim.rs` | Optional x64 DLL injected while the target is suspended (or on demand for gamepad). Hooks `GetSystemMetrics`/`WTSQuerySessionInformation` (for `hide_rdp`), `XInputGetState`/`Ex`/`Capabilities`/`SetState` + `LoadLibraryExW` (for virtual gamepad via `Local\vink-xinput-<pid>`), and `CreateProcessInternalW` (to propagate to children). Off by default. |
 | `vinkw.exe` | Anywhere | `src/bin/vinkw.rs` | Windowless launcher for scheduled tasks; starts the `vink.exe` next to it without a console. |
 
 ## Startup
@@ -46,7 +46,7 @@ flowchart LR
 Protocol 3 (`src/wire.rs`) runs over one persistent connection:
 
 1. The client sends `VNK3\n` and a hello, `{"hello": {"protocol": 3, "vink_version": "...", "features": [...]}}`.
-2. The agent answers with its own hello, listing the features both ends support: today `receipts`, `lanes`, `attachments` and `events`. A compatible addition is a new feature, so a client can tell what an older agent lacks and say so. Only an incompatible change bumps `protocol`; the agent then answers with `{"error": {"message": "Protocol mismatch: ..."}}`, which tells you to restart the session. A client of an older vink, which sends JSON lines, gets that error as a JSON line.
+2. The agent answers with its own hello, listing the features both ends support: today `receipts`, `lanes`, `attachments`, `events` and `game_input`. A compatible addition is a new feature, so a client can tell what an older agent lacks and say so. Only an incompatible change bumps `protocol`; the agent then answers with `{"error": {"message": "Protocol mismatch: ..."}}`, which tells you to restart the session. A client of an older vink, which sends JSON lines, gets that error as a JSON line.
 3. Every message after that is a frame: `[u32 json_len][u32 bin_len][json][bin]`, little endian. A request is `{"seq": 7, "op": "...", ...}` (requests are defined in `src/protocol.rs`); its answer carries the same `seq` and is `{"status": "ok", "data": ...}` or `{"status": "error", "message": "...", "code": "..."}`. Several requests may be in flight, and answers come back as each finishes, not in the order sent.
 4. The binary part carries payloads both ways. A screenshot's image comes back there, and an image to copy (`clipboard_set`) goes there, so the agent never reads or writes files for clients and the two need no shared disk.
 
@@ -60,7 +60,7 @@ The agent runs each request on its own thread, in a lane (`src/dispatch.rs`):
 
 | Lane | Requests | Runs |
 |---|---|---|
-| input | `key`, `type_text`, `mouse_move`, `click`, `drag`, `scroll`, `focus`, `ui_act`, `clipboard_set`, `batch` (its steps run in order inside the lane, waits included) | One at a time, so two clients never interleave their input |
+| input | `key`, `key_down`, `key_up`, `type_text`, `mouse_move`, `mouse_move_relative`, `click`, `drag`, `scroll`, `gamepad`, `focus`, `ui_act`, `clipboard_set`, `batch` (its steps run in order inside the lane, waits included) | One at a time, so two clients never interleave their input |
 | exec | `exec` | Up to four at a time |
 | free | everything else: captures, queries, `wait_window`, `wait_visual`, `launch`, `kill`, `stop` | Right away |
 
@@ -80,6 +80,7 @@ The CLI and MCP server give every action an id. When a response is lost, they re
 1. `CreateRemoteThread(LoadLibraryW, dll_path)` maps the DLL. `DllMain` only saves its module handle and calls `DisableThreadLibraryCalls` — no hooks, module loads, or memory-protection changes run under the Windows loader lock.
 2. `src/shim.rs` reads the RVA of `VinkShimInit` from the DLL's PE64 export table, finds the loaded 64-bit module base via `EnumProcessModulesEx`, and runs `CreateRemoteThread(remote_base + rva, flags)` before `ResumeThread`.
 3. Inline hooks (`crates/vink-shim/src/hook.rs`) decode and relocate prologues (including RIP-relative instructions and branches) with `iced-x86` (`Decoder` + `BlockEncoder`). Each trampoline/relay page is allocated `PAGE_READWRITE`, written, and flipped to `PAGE_EXECUTE_READ` (strict W^X, never RWX).
+4. Virtual XInput gamepad (`crates/vink-shim/src/xinput.rs`, `src/gamepad.rs`): when `FLAG_XINPUT` is enabled (at launch via `--gamepad` / `gamepad = true`, or attached on demand by `vink gamepad` / `vink_gamepad`), the shim hooks `xinput1_4.dll`, `xinput1_3.dll`, and `xinput9_1_0.dll` (including ordinal 100 `XInputGetStateEx` and late `LoadLibraryExW` loads) and reads lock-free seqlock state from `Local\vink-xinput-<pid>`. No kernel driver or administrator privileges are required, and state is isolated per PID inside the Child Session.
 
 **WoW64 (32-bit) decision:** `vink_shim.dll` is x64-only. Modern Windows games and vink's Windows 11 Pro x64 target are 64-bit, while supporting WoW64 would require shipping a second `vink_shim32.dll`, resolving 32-bit `LoadLibraryW` across architectures, and maintaining dual-ABI hooks. When a 32-bit target is launched with shim features enabled, `IsWow64Process` skips injection with a `shim_note` advising to launch the 64-bit game executable directly if a 32-bit launcher spawned it.
 

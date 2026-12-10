@@ -242,7 +242,9 @@ vink act --profile fl27 @plan.json --continue-on-error
 | `click`, `move` | `x`, `y` (window pixels, or pixels of `frame_id`), `button`, `double` |
 | `drag` | `x1`, `y1`, `x2`, `y2` |
 | `scroll` | `delta`, optional `x`, `y`, `horizontal` |
-| `key`, `type`, `paste` | `keys`; `text` (`paste` copies it and presses Ctrl+V) |
+| `key`, `key_down`, `key_up`, `type`, `paste` | `keys` (names, numpad, punctuation, `0x1C`/`0xE048`); `lease_ms` (`key_down`); `text` (`paste` copies it and presses Ctrl+V) |
+| `mouse_move_relative` | `dx`, `dy`, optional `steps`, `duration_ms` (relative `MOUSEEVENTF_MOVE` for 3D cameras) |
+| `gamepad` | `buttons`, `lx`, `ly`, `rx`, `ry`, `lt`, `rt`, `hold_ms`, `delay_ms`, `slot`, `hold`, `lease_ms`, `reset`, `disconnect` |
 | `focus`, `ui` | `ui` acts on a control by `name`/`control_type` with `action` and `value` |
 | `wait`, `wait_window` | `until`: `stable`, `changed` or `non_black` (with `quiet_ms`, `threshold`, `timeout_ms`); `gone` |
 
@@ -261,6 +263,30 @@ vink clipboard get --image clip.png                                 # also save 
 ```
 
 This is the session's own clipboard. The host's clipboard is shared only when the session started with `--clipboard`. MCP clients call `vink_clipboard` with `action: "set"` and `paste: true` to enter text in one call. `action: "get"` with `image: true` returns the image inline.
+
+### Game input: held keys, relative mouse and virtual gamepad
+
+For games and 3D apps inside the Child Session, vink supports held keyboard keys with auto-release leases, relative mouse movement, a full scancode table (numpad, punctuation, F1–F24, locks, media, and `0xE0xx` extended scancodes), and a driverless virtual XInput gamepad:
+
+```powershell
+# Hold movement/sprint keys (automatically released when --lease-ms expires, or sooner with key-up)
+vink key-down W Shift --lease-ms 2000 --process game.exe
+vink key-up W Shift                     # or `vink key-up` with no keys to release all held keys
+
+# Relative mouse movement (MOUSEEVENTF_MOVE without ABSOLUTE) for 3D cameras and raw mouse input
+vink mouse-move-relative -120 45 --steps 5 --duration-ms 50 --process game.exe
+
+# Virtual XInput gamepad (buttons, sticks -1..1, triggers 0..1, timed sequences, leased holds)
+vink launch "C:\Games\game.exe" --gamepad --wait-process game.exe
+vink gamepad --process game.exe --buttons a,rb --lx 1.0 --rt 1.0 --hold-ms 150
+vink gamepad --process game.exe --sequence '[{"buttons":["dpad_down"]},{"buttons":["a"],"hold_ms":120}]'
+vink gamepad --process game.exe --lx 1.0 --rt 1.0 --hold --lease-ms 3000
+vink gamepad --process game.exe --reset
+```
+
+The virtual gamepad works without administrator rights or a kernel driver by hooking XInput (`xinput1_4`, `xinput1_3`, `xinput9_1_0`, including `XInputGetStateEx` ordinal 100 and dynamically loaded XInput DLLs) inside the target x64 process via `vink_shim.dll` and feeding it through per-process shared memory (`Local\vink-xinput-<pid>`). Pass `--gamepad` to `vink launch` (or `gamepad = true` in a profile) to pre-attach before the first frame, or call `vink gamepad` directly to attach on demand. Avoid with anti-cheat games.
+
+MCP clients have `vink_key_down`, `vink_key_up`, `vink_mouse_move_relative`, and `vink_gamepad` (all four are also available as steps in `vink_act`). Keys and gamepad holds created over MCP are also released automatically if the MCP client disconnects.
 
 ## Connect an MCP client
 
