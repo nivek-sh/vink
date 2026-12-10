@@ -211,6 +211,20 @@ vink wait-visual changed --process notepad.exe                     # it differs 
 
 The answer says whether the condition held (`met`), how long it took, and for `changed` how much changed and where, in window pixels. When the timeout passes first, the command prints the answer and exits with an error. vink compares a 384-pixel-wide grayscale copy every 50 ms and skips frames the window did not redraw. `--threshold` sets the share of pixels that must differ to count as a change. The default is 0.001 for `stable`, which ignores a blinking caret, and 0.0002 for `changed`, which is enough for a few typed characters. MCP clients call `vink_wait_visual`. With `screenshot: true` it also returns the frame the wait ended on.
 
+### Clipboard
+
+`vink clipboard` reads and replaces the Child Session's clipboard. To enter long text, copy it and paste it, which is much faster than `vink type`:
+
+```powershell
+vink clipboard set --file notes.txt --paste --process notepad.exe   # copy the file's text, then Ctrl+V in Notepad
+vink clipboard set "some text"
+vink clipboard set --image logo.png                                 # copy a PNG image
+vink clipboard get                                                  # the text, and the image size if there is one
+vink clipboard get --image clip.png                                 # also save the image
+```
+
+This is the session's own clipboard. The host's clipboard is shared only when the session started with `--clipboard`. MCP clients call `vink_clipboard` with `action: "set"` and `paste: true` to enter text in one call. `action: "get"` with `image: true` returns the image inline.
+
 ## Connect an MCP client
 
 Register `vink mcp` as a local server over `stdio`. Adjust the configuration for your client.

@@ -58,7 +58,8 @@ pub fn lane_of(req: &AgentRequest) -> Lane {
         | R::Drag { .. }
         | R::Scroll { .. }
         | R::Focus { .. }
-        | R::UiAct { .. } => Lane::Input,
+        | R::UiAct { .. }
+        | R::ClipboardSet { .. } => Lane::Input,
         R::Exec { .. } => Lane::Exec,
         R::Ping
         | R::Status
@@ -67,6 +68,7 @@ pub fn lane_of(req: &AgentRequest) -> Lane {
         | R::Launch { .. }
         | R::WaitWindow { .. }
         | R::WaitVisual { .. }
+        | R::ClipboardGet { .. }
         | R::ProcessStatus { .. }
         | R::Screenshot { .. }
         | R::Kill { .. }

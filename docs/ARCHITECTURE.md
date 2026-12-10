@@ -48,7 +48,7 @@ Protocol 3 (`src/wire.rs`) runs over one persistent connection:
 1. The client sends `VNK3\n` and a hello, `{"hello": {"protocol": 3, "vink_version": "...", "features": [...]}}`.
 2. The agent answers with its own hello, listing the features both ends support: today `receipts`, `lanes`, `attachments` and `events`. A compatible addition is a new feature, so a client can tell what an older agent lacks and say so. Only an incompatible change bumps `protocol`; the agent then answers with `{"error": {"message": "Protocol mismatch: ..."}}`, which tells you to restart the session. A client of an older vink, which sends JSON lines, gets that error as a JSON line.
 3. Every message after that is a frame: `[u32 json_len][u32 bin_len][json][bin]`, little endian. A request is `{"seq": 7, "op": "...", ...}` (requests are defined in `src/protocol.rs`); its answer carries the same `seq` and is `{"status": "ok", "data": ...}` or `{"status": "error", "message": "...", "code": "..."}`. Several requests may be in flight, and answers come back as each finishes, not in the order sent.
-4. The binary part carries payloads. A screenshot's image comes back there, so the agent never writes files for clients and the two need no shared disk.
+4. The binary part carries payloads both ways. A screenshot's image comes back there, and an image to copy (`clipboard_set`) goes there, so the agent never reads or writes files for clients and the two need no shared disk.
 
 5. `{"seq": 9, "op": "subscribe", ...}` starts an event stream (`src/events.rs`). Its answer is `{"sub": 9, "seq": <newest event>}`; then each event arrives as `{"sub": 9, "event": {...}}` until `{"op": "unsubscribe", "sub": 9}` or the connection closes. Window events come from `SetWinEventHook` on a thread of the agent, process events from the Job of each run, and log and screen events from a worker per subscription that polls the file or a thumbnail every 200 ms.
 
@@ -60,7 +60,7 @@ The agent runs each request on its own thread, in a lane (`src/dispatch.rs`):
 
 | Lane | Requests | Runs |
 |---|---|---|
-| input | `key`, `type_text`, `mouse_move`, `click`, `drag`, `scroll`, `focus`, `ui_act` | One at a time, so two clients never interleave their input |
+| input | `key`, `type_text`, `mouse_move`, `click`, `drag`, `scroll`, `focus`, `ui_act`, `clipboard_set` | One at a time, so two clients never interleave their input |
 | exec | `exec` | Up to four at a time |
 | free | everything else: captures, queries, `wait_window`, `wait_visual`, `launch`, `kill`, `stop` | Right away |
 

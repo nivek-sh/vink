@@ -1,6 +1,6 @@
 //! Commands that send one request to the running agent and print its reply.
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 
 use super::Commands;
 use crate::agent::send_request;
@@ -154,6 +154,41 @@ pub fn run(port: u16, command: Commands) -> Result<()> {
                 },
             )
         }
+        C::Clipboard { action } => match action {
+            crate::cli::args::ClipboardCommand::Get { image } => {
+                let (mut data, png) = crate::ops::clipboard_get(port, image.is_some())?;
+                if let Some(path) = image {
+                    if png.is_empty() {
+                        bail!("The clipboard holds no image");
+                    }
+                    std::fs::write(&path, &png)
+                        .with_context(|| format!("Could not write {path}"))?;
+                    data["image_path"] = path.into();
+                }
+                super::print_json(&data)
+            }
+            crate::cli::args::ClipboardCommand::Set {
+                text,
+                file,
+                image,
+                paste,
+                profile,
+                process,
+            } => {
+                let text = match file {
+                    Some(f) => Some(
+                        std::fs::read_to_string(&f)
+                            .with_context(|| format!("Could not read {f}"))?,
+                    ),
+                    None => text,
+                };
+                let png = image
+                    .map(|p| std::fs::read(&p).with_context(|| format!("Could not read {p}")))
+                    .transpose()?;
+                let t = target(profile, process, None, None, false).resolve(port)?;
+                super::print_json(&crate::ops::clipboard_set(&t, text, png, paste)?)
+            }
+        },
         C::WaitVisual {
             condition,
             profile,

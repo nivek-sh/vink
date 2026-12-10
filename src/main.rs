@@ -6,6 +6,7 @@ mod base64;
 mod capture;
 mod cli;
 mod client;
+mod clipboard;
 mod dispatch;
 mod doctor;
 mod elevate;

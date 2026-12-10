@@ -171,6 +171,13 @@ pub enum Commands {
         action: PreviewAction,
     },
 
+    /// Read or replace the Child Session's clipboard: paste long text or an image
+    /// instead of typing it
+    Clipboard {
+        #[command(subcommand)]
+        action: ClipboardCommand,
+    },
+
     /// Create or manage profiles
     Profile {
         #[command(subcommand)]
@@ -782,6 +789,35 @@ pub enum Commands {
         /// Run the agent as a child process and restart it if it crashes
         #[arg(long)]
         supervise: bool,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum ClipboardCommand {
+    /// Print the clipboard's text (and image size)
+    Get {
+        /// Also save its image to this PNG file
+        #[arg(long, value_name = "PNG")]
+        image: Option<String>,
+    },
+    /// Replace the clipboard's contents
+    Set {
+        /// Text to copy
+        text: Option<String>,
+        /// Copy the text of this file instead
+        #[arg(long, value_name = "PATH", conflicts_with = "text")]
+        file: Option<String>,
+        /// Copy this PNG image (with text, both)
+        #[arg(long, value_name = "PNG")]
+        image: Option<String>,
+        /// Then press Ctrl+V in the target window
+        #[arg(long)]
+        paste: bool,
+        #[arg(short = 'P', long)]
+        profile: Option<String>,
+        /// Window to paste into (focused first)
+        #[arg(long)]
+        process: Option<String>,
     },
 }
 

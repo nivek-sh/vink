@@ -197,6 +197,24 @@ struct WaitWindowArgs {
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum ClipboardAction {
+    Get,
+    Set,
+}
+
+#[derive(Deserialize)]
+struct ClipboardArgs {
+    #[serde(flatten)]
+    target: Target,
+    action: ClipboardAction,
+    text: Option<String>,
+    image_path: Option<String>,
+    image: Option<bool>,
+    paste: Option<bool>,
+}
+
+#[derive(Deserialize)]
 struct WaitVisualArgs {
     #[serde(flatten)]
     target: Target,
@@ -593,6 +611,50 @@ fn wait_window(args: Value, ctx: &Ctx) -> Result<Value> {
             timeout_ms: a.timeout_ms.unwrap_or(15_000),
         },
     )
+}
+
+fn clipboard(args: Value, ctx: &Ctx) -> Result<Value> {
+    let a: ClipboardArgs = parse(args)?;
+    let t = a.target.resolve(ctx.default_port)?;
+    match a.action {
+        ClipboardAction::Get => {
+            let want_image = a.image.unwrap_or(false) || a.image_path.is_some();
+            let (mut data, png) = crate::ops::clipboard_get(t.port, want_image)?;
+            let mut content = Vec::new();
+            if !png.is_empty() {
+                if let Some(path) = &a.image_path {
+                    std::fs::write(path, &png)
+                        .with_context(|| format!("Could not write {path}"))?;
+                    data["image_path"] = path.clone().into();
+                }
+                if a.image.unwrap_or(false) {
+                    content.push(json!({
+                        "type": "image",
+                        "data": crate::base64::encode(&png),
+                        "mimeType": "image/png",
+                    }));
+                }
+            }
+            let mut result = text_result(data);
+            if let Some(items) = result["content"].as_array_mut() {
+                items.extend(content);
+            }
+            Ok(result)
+        }
+        ClipboardAction::Set => {
+            let png = a
+                .image_path
+                .as_ref()
+                .map(|p| std::fs::read(p).with_context(|| format!("Could not read {p}")))
+                .transpose()?;
+            Ok(text_result(crate::ops::clipboard_set(
+                &t,
+                a.text,
+                png,
+                a.paste.unwrap_or(false),
+            )?))
+        }
+    }
 }
 
 fn wait_visual(args: Value, ctx: &Ctx) -> Result<Value> {
@@ -1132,6 +1194,22 @@ pub static TOOLS: &[Tool] = &[
             "title": { "type": "string" },
             "gone": { "type": "boolean" },
             "timeout_ms": { "type": "integer", "description": "Timeout in ms (default 15000)" }
+        }
+    ),
+    tool!(
+        "vink_clipboard",
+        ClipboardArgs,
+        clipboard,
+        "Read or replace the Child Session's clipboard. To enter long text, set it with paste: true (one call; pastes with Ctrl+V into the target window) instead of vink_type. get returns the text, and the image with image: true.",
+        ["action"],
+        {
+            "action": { "type": "string", "enum": ["get", "set"] },
+            "text": { "type": "string", "description": "set: text to copy" },
+            "image_path": { "type": "string", "description": "set: PNG file to copy. get: save the clipboard's image here" },
+            "image": { "type": "boolean", "description": "get: also return the clipboard's image inline" },
+            "paste": { "type": "boolean", "description": "set: then press Ctrl+V in the target window (default false)" },
+            "profile": { "type": "string", "description": "Optional profile name (applies target_process)" },
+            "process": { "type": "string", "description": "set with paste: window to paste into (focused first)" }
         }
     ),
     tool!(
