@@ -551,6 +551,7 @@ fn spawn_run(
     label: Option<String>,
     crash_monitor: bool,
     instance: bool,
+    files: Option<&crate::instances::Files>,
     extra_env: &[(&str, String)],
 ) -> Result<Spawned> {
     let started_ft = crate::runs::launch_time();
@@ -774,7 +775,8 @@ fn spawn_run(
     if instance {
         shim_flags |= crate::shim::FLAG_INSTANCE;
     }
-    let (mut shim_injected, mut shim_note) = (false, None);
+    let mut shim_injected = false;
+    let shim_note;
     if shim_flags == 0 {
         shim_note = Some("shim not requested".into());
     } else {
@@ -789,9 +791,17 @@ fn spawn_run(
             if gamepad {
                 let _ = crate::gamepad::prepare_for_launch(pid, false);
             }
-            match unsafe { crate::shim::inject_into_process(pi_proc, &dll, shim_flags) } {
-                Ok(()) => {
+            let own_version = |name: &str| {
+                let stored = files?.stored(&exe_path.parent()?.join(name))?;
+                stored.is_file().then(|| stored.display().to_string())
+            };
+            let own_version = files.map(|_| &own_version as crate::shim::OwnVersion);
+            match unsafe {
+                crate::shim::inject_into_process(pi_proc, &dll, shim_flags, own_version)
+            } {
+                Ok(note) => {
                     shim_injected = true;
+                    shim_note = note;
                     if gamepad {
                         let _ = crate::gamepad::prepare_for_launch(pid, true);
                     }
@@ -891,11 +901,18 @@ pub fn launch_app(spec: LaunchSpec) -> Result<LaunchResult> {
     } else {
         Default::default()
     };
+    let files = match instance {
+        Some(instance) => crate::instances::Files::of(exe_path, instance)?,
+        None => None,
+    };
     if let Some(instance) = instance {
         instance.check()?;
-        // Read by the shim; child processes inherit both.
+        // Read by the shim; child processes inherit them.
         env.push(("VINK_INSTANCE", instance.name.clone()));
         env.push(("VINK_INSTANCE_OBJECTS", instance.objects.join("\n")));
+    }
+    if let Some(files) = &files {
+        env.extend(files.prepare()?);
     }
 
     // What already ran before the launch, so the wait prefers what it started.
@@ -915,6 +932,7 @@ pub fn launch_app(spec: LaunchSpec) -> Result<LaunchResult> {
         label,
         crash_monitor,
         instance.is_some(),
+        files.as_ref(),
         &env,
     )?;
     if instance.is_some() && !spawned.shim_injected {
@@ -925,6 +943,8 @@ pub fn launch_app(spec: LaunchSpec) -> Result<LaunchResult> {
                 .as_deref()
                 .unwrap_or("vink_shim.dll was not injected")
         ));
+    } else if files.is_some() {
+        warnings.extend(spawned.shim_note.clone());
     }
     let mut result = LaunchResult {
         launched_pid: spawned.pid,
@@ -934,6 +954,7 @@ pub fn launch_app(spec: LaunchSpec) -> Result<LaunchResult> {
         shim_note: spawned.shim_note,
         run_id: Some(spawned.run_id.clone()),
         target_ownership: None,
+        instance_files: files.map(|f| f.store.display().to_string()),
         warnings,
     };
 

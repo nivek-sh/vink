@@ -21,28 +21,28 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use crate::hook::install_inline_hook;
 use crate::{BOOL, DWORD, GetModuleHandleA, GetProcAddress, HANDLE, LPCSTR, LPCWSTR, LoadLibraryA};
 
-type NTSTATUS = i32;
+pub type NTSTATUS = i32;
 
 const PROCESS_QUERY_LIMITED_INFORMATION: DWORD = 0x1000;
 const SYNCHRONIZE: DWORD = 0x0010_0000;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
-struct UnicodeString {
-    length: u16,
-    maximum_length: u16,
-    buffer: *const u16,
+pub struct UnicodeString {
+    pub length: u16,
+    pub maximum_length: u16,
+    pub buffer: *const u16,
 }
 
 #[repr(C)]
 #[derive(Clone, Copy)]
-struct ObjectAttributes {
-    length: u32,
-    root_directory: HANDLE,
-    object_name: *const UnicodeString,
-    attributes: u32,
-    security_descriptor: *const c_void,
-    security_quality_of_service: *const c_void,
+pub struct ObjectAttributes {
+    pub length: u32,
+    pub root_directory: HANDLE,
+    pub object_name: *const UnicodeString,
+    pub attributes: u32,
+    pub security_descriptor: *const c_void,
+    pub security_quality_of_service: *const c_void,
 }
 
 #[link(name = "kernel32")]
@@ -183,7 +183,7 @@ macro_rules! named_object_hook {
 
 /// The trampoline of a hook. Another thread can enter the hook between its
 /// installation and the store that follows it.
-fn wait_for(original: &AtomicUsize) -> usize {
+pub fn wait_for(original: &AtomicUsize) -> usize {
     loop {
         match original.load(Ordering::Acquire) {
             0 => std::hint::spin_loop(),
@@ -211,6 +211,11 @@ fn marker(name: &str, pid: DWORD) -> Vec<u16> {
 
 /// File name of a process's executable.
 fn exe_of(pid: DWORD) -> Option<String> {
+    exe_path(pid)?.rsplit('\\').next().map(str::to_string)
+}
+
+/// Path of a process's executable.
+pub fn exe_path(pid: DWORD) -> Option<String> {
     let mut buf = [0u16; 1024];
     let mut len = buf.len() as DWORD;
     // SAFETY: `len` is the buffer's size, and the handle is closed once.
@@ -226,8 +231,7 @@ fn exe_of(pid: DWORD) -> Option<String> {
     if ok == 0 {
         return None;
     }
-    let path = String::from_utf16_lossy(&buf[..len as usize]);
-    path.rsplit('\\').next().map(str::to_string)
+    Some(String::from_utf16_lossy(&buf[..len as usize]))
 }
 
 /// Whether `pid` is another copy of this app, outside this instance.

@@ -144,6 +144,7 @@ pub fn run(default_port: u16, opts: &BenchOptions) -> Result<Value> {
                 restart: true,
                 no_hide_rdp: false,
                 instance: None,
+                fresh: false,
             },
         )?;
         crate::client::require(port, "oracles")?;

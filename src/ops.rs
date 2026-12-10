@@ -205,6 +205,8 @@ pub struct RunOptions {
     pub no_hide_rdp: bool,
     /// Start another copy of the app under this name.
     pub instance: Option<String>,
+    /// Delete the instance's own files first, after stopping it.
+    pub fresh: bool,
 }
 
 /// Launch a profile's app: optionally bring the session up, stop running
@@ -233,13 +235,17 @@ pub fn run_profile(default_port: u16, spec: &str, opts: &RunOptions) -> Result<s
     };
     check_elevation(port, &prof)?;
 
-    let instance = opts
-        .instance
-        .as_ref()
-        .map(|name| crate::protocol::Instance {
-            name: name.clone(),
-            objects: prof.instances.objects.clone(),
-        });
+    let instance = opts.instance.as_deref().map(|name| prof.instance(name));
+    let deploy_instance = match &opts.instance {
+        Some(name) => Some(prof.deploy_instance(name)?),
+        None => None,
+    };
+    let own_files = deploy_instance.as_ref().and_then(|i| i.files.as_ref());
+    if opts.fresh && own_files.is_none() {
+        bail!(
+            "--fresh deletes an instance's own files: pass --instance, and list its folders in [instances] folders of the profile."
+        );
+    }
     let label = match &instance {
         Some(i) => {
             i.check()?;
@@ -247,7 +253,7 @@ pub fn run_profile(default_port: u16, spec: &str, opts: &RunOptions) -> Result<s
         }
         None => prof.app.name.clone(),
     };
-    let stopped = if opts.restart {
+    let stopped = if opts.restart || opts.fresh {
         let s = stop_profile_runs(port, &prof, Some(&label), Duration::ZERO);
         std::thread::sleep(Duration::from_millis(500));
         Some(s)
@@ -255,8 +261,19 @@ pub fn run_profile(default_port: u16, spec: &str, opts: &RunOptions) -> Result<s
         None
     };
 
+    if opts.fresh
+        && let Some(files) = own_files
+    {
+        files.forget()?;
+    }
+
     let deploy_report = if opts.deploy || opts.force_deploy {
-        Some(crate::profile::run_deploy(&prof, opts.force_deploy, false)?)
+        Some(crate::profile::run_deploy(
+            &prof,
+            opts.force_deploy,
+            false,
+            deploy_instance.as_ref(),
+        )?)
     } else {
         None
     };
@@ -517,6 +534,7 @@ pub fn verify_change(
             restart: true,
             no_hide_rdp: false,
             instance: None,
+            fresh: false,
         },
     )?;
     let run_ms = started.elapsed().as_millis() as u64;

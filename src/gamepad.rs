@@ -329,7 +329,8 @@ fn ensure_xinput_shim(pid: u32) -> Result<bool> {
         let dll = crate::process::resolve_shim_dll_path().context(
             "vink_shim.dll not found next to vink.exe; cannot attach virtual XInput gamepad",
         )?;
-        unsafe { crate::shim::inject_into_process(h, &dll, crate::shim::FLAG_XINPUT) }
+        unsafe { crate::shim::inject_into_process(h, &dll, crate::shim::FLAG_XINPUT, None) }
+            .map(|_| ())
     })();
 
     unsafe {

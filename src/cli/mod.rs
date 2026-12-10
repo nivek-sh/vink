@@ -328,6 +328,7 @@ fn dispatch(cli: Cli) -> Result<()> {
             restart,
             no_hide_rdp,
             instance,
+            fresh,
         } => print_json(&crate::ops::run_profile(
             port,
             &profile,
@@ -338,6 +339,7 @@ fn dispatch(cli: Cli) -> Result<()> {
                 restart,
                 no_hide_rdp,
                 instance,
+                fresh,
             },
         )?),
         C::Stop {
@@ -364,9 +366,14 @@ fn dispatch(cli: Cli) -> Result<()> {
             profile,
             force,
             dry_run,
+            instance,
         } => {
             let (_, prof) = crate::profile::load_profile(&profile)?;
-            print_json(&crate::profile::run_deploy(&prof, force, dry_run)?)
+            let instance = instance.map(|i| prof.deploy_instance(&i)).transpose()?;
+            let instance = instance.as_ref();
+            print_json(&crate::profile::run_deploy(
+                &prof, force, dry_run, instance,
+            )?)
         }
         C::Logs {
             profile,

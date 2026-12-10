@@ -99,6 +99,7 @@ pub fn run(port: u16, command: Commands) -> Result<()> {
             steam,
             instance,
             instance_objects,
+            instance_folders,
             capture_output,
             label,
             log_files,
@@ -118,6 +119,7 @@ pub fn run(port: u16, command: Commands) -> Result<()> {
                 instance: instance.map(|name| crate::protocol::Instance {
                     name,
                     objects: instance_objects,
+                    folders: instance_folders,
                 }),
                 capture_output,
                 label,
