@@ -8,6 +8,7 @@ mod cli;
 mod client;
 mod clipboard;
 mod crash;
+mod dbwin;
 mod dispatch;
 mod doctor;
 mod elevate;

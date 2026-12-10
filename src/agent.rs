@@ -259,6 +259,7 @@ pub fn run_agent_server(config: AgentConfig) -> Result<()> {
     // Cached COM objects (captures, OCR) outlive the request threads.
     crate::wgc::keep_mta_alive();
     crate::events::start();
+    crate::dbwin::start();
 
     let status = build_agent_status();
     eprintln!(
