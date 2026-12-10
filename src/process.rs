@@ -637,7 +637,9 @@ fn spawn_run(
     label: Option<String>,
 ) -> Result<Spawned> {
     let started_ft = crate::runs::launch_time();
-    let mut cmdline = quote_win_arg(&exe_path.to_string_lossy());
+    // Backslashes in the program's own name: cmd.exe reads switches anywhere
+    // in its command line, so "C:/Windows/System32/cmd.exe" would turn on /S.
+    let mut cmdline = quote_win_arg(&exe_path.to_string_lossy().replace('/', "\\"));
     for a in args {
         cmdline.push(' ');
         cmdline.push_str(&quote_win_arg(a));
