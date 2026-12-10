@@ -51,6 +51,9 @@ pub struct RunHealthReport {
     pub hung_windows: Vec<crate::crash::HungWindow>,
     pub performance: crate::perf::PerfSnapshot,
     pub processes: Vec<crate::runs::RunProcess>,
+    /// Processes of the run the crash monitor is debugging (empty when it is
+    /// off, or the process could not be debugged).
+    pub crash_monitor_pids: Vec<u32>,
     pub last_lines: crate::runs::RunOutput,
     pub frame: HealthFrame,
 }
@@ -132,6 +135,7 @@ pub fn build(
         hung_windows: info.hung_windows,
         performance,
         processes: info.processes,
+        crash_monitor_pids: crate::crash::watched_of(&pids),
         last_lines,
         frame,
     };

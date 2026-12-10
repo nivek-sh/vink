@@ -6,7 +6,7 @@
 //! 1. **Process has a debugger attached** (vink's crash mini-debugger, default):
 //!    Windows sends `OUTPUT_DEBUG_STRING_EVENT` directly to the debugger instead
 //!    of writing to `DBWIN_BUFFER`. `src/crash.rs` handles that path.
-//! 2. **Process has no debugger attached** (`--no-crash-monitor`, or an inferred
+//! 2. **Process has no debugger attached** (the default without `--crash-monitor`, or an inferred
 //!    child process outside the debugger): Windows writes `(u32 pid, char text[])`
 //!    into the session's `DBWIN_BUFFER` shared memory, synchronized by
 //!    `DBWIN_BUFFER_READY` and `DBWIN_DATA_READY`.

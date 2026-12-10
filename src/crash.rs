@@ -25,10 +25,12 @@
 //!   `OutputDebugString` to the debugger instead of `DBWIN_BUFFER` whenever a
 //!   debugger is attached).
 //!
-//! **Trade-off:** apps with anti-debug checks (`IsDebuggerPresent`) or sessions
-//! where a developer wants to attach VS/WinDbg can disable it
-//! (`crash_monitor = false` / `--no-crash-monitor`). When disabled, vink still
-//! detects crashes from NTSTATUS exit codes and saves the last WGC frame.
+//! **Opt-in** (`crash_monitor = true` / `--crash-monitor`): a debugger changes
+//! how some apps behave. Anti-debug checks (`IsDebuggerPresent`) notice it,
+//! and on x64 an exception that escapes a window procedure is silently
+//! ignored without a debugger but fatal with one (`0xC000041D`): FL 2027
+//! died that way in `sider.dll`. Without it, vink still detects crashes from
+//! NTSTATUS exit codes and saves the last WGC frame.
 
 use std::collections::{HashMap, HashSet};
 use std::os::windows::io::AsRawHandle;
@@ -591,18 +593,42 @@ fn read_debug_string(
     }
 }
 
+/// Processes the crash monitor is debugging right now, across runs.
+fn watched() -> std::sync::MutexGuard<'static, HashSet<u32>> {
+    static WATCHED: std::sync::LazyLock<Mutex<HashSet<u32>>> =
+        std::sync::LazyLock::new(Default::default);
+    WATCHED.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Which of `pids` the crash monitor is watching.
+pub fn watched_of(pids: &[u32]) -> Vec<u32> {
+    let w = watched();
+    pids.iter().copied().filter(|p| w.contains(p)).collect()
+}
+
 /// Attaches the mini-debugger to an already-running process (`pid`) belonging
 /// to `run_id` (used when `hide_rdp` shim injection ran before debugging).
 pub fn attach_debugger(run_id: String, pid: u32) {
-    let _ = std::thread::Builder::new()
+    // A process can be named twice: by the launch and by the run's job.
+    static ATTACHED: Mutex<Option<HashSet<u32>>> = Mutex::new(None);
+    let attached = || ATTACHED.lock().unwrap_or_else(|e| e.into_inner());
+    if !attached().get_or_insert_with(HashSet::new).insert(pid) {
+        return;
+    }
+    let spawned = std::thread::Builder::new()
         .name(format!("vink-dbg-{pid}"))
         .spawn(move || {
-            if unsafe { DebugActiveProcess(pid) }.is_err() {
-                return;
+            if unsafe { DebugActiveProcess(pid) }.is_ok() {
+                let _ = unsafe { DebugSetProcessKillOnExit(false) };
+                run_debug_loop(run_id);
             }
-            let _ = unsafe { DebugSetProcessKillOnExit(false) };
-            run_debug_loop(run_id);
+            // The process is gone (or could not be debugged): its id may be
+            // reused by a later process.
+            attached().get_or_insert_with(HashSet::new).remove(&pid);
         });
+    if spawned.is_err() {
+        attached().get_or_insert_with(HashSet::new).remove(&pid);
+    }
 }
 
 /// Runs the Win32 debug event loop on the current thread (which must already be
@@ -625,6 +651,7 @@ pub fn run_debug_loop(run_id: String) {
             CREATE_PROCESS_DEBUG_EVENT => {
                 let info = unsafe { ev.u.CreateProcessInfo };
                 live_pids.insert(pid);
+                watched().insert(pid);
                 if !info.hProcess.is_invalid() && !info.hProcess.0.is_null() {
                     proc_handles.insert(pid, info.hProcess);
                 }
@@ -786,6 +813,7 @@ pub fn run_debug_loop(run_id: String) {
             }
             EXIT_PROCESS_DEBUG_EVENT => {
                 live_pids.remove(&pid);
+                watched().remove(&pid);
                 seen_initial_bp.remove(&pid);
                 proc_handles.remove(&pid);
                 proc_names.remove(&pid);

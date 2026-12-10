@@ -286,6 +286,9 @@ struct Run {
     /// Where the launch's log files ended before it started.
     logs: Vec<crate::profile::LogMark>,
     warnings: Vec<String>,
+    /// Attach the crash monitor to every process that joins the run (set
+    /// when the launch could not start under the debugger).
+    debug_children: bool,
 }
 
 impl Run {
@@ -455,6 +458,9 @@ fn read_job_events(port: HANDLE) {
         let event = match msg {
             MSG_NEW_PROCESS => {
                 run.track(pid, Ownership::Job);
+                if run.debug_children {
+                    crate::crash::attach_debugger(run_id.clone(), pid);
+                }
                 None
             }
             MSG_EXIT_PROCESS | MSG_ABNORMAL_EXIT_PROCESS => {
@@ -646,12 +652,22 @@ pub fn register(p: NewProcess) -> String {
         last_frame: None,
         logs: Vec::new(),
         warnings,
+        debug_children: false,
     });
     id
 }
 
 /// Remembers where the run's log files ended before it was launched, so its
 /// output holds only the lines this run wrote.
+/// Watches every later process of the run for crashes too. A launch that
+/// attached the crash monitor after starting (because the shim had to be
+/// injected first) would otherwise miss the processes its launcher starts,
+/// such as a game started by its launcher.
+pub fn debug_children(run_id: &str) -> Result<()> {
+    registry().get(run_id)?.debug_children = true;
+    Ok(())
+}
+
 pub fn set_log_marks(run_id: &str, marks: Vec<crate::profile::LogMark>) -> Result<()> {
     registry().get(run_id)?.logs = marks;
     Ok(())

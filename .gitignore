@@ -1,5 +1,6 @@
 # Build and release outputs
 /target/
+/examples/*/target/
 /dist/
 
 # Local captures and logs

@@ -809,6 +809,10 @@ fn spawn_run(
     if let Some(tx) = dbg_start_tx {
         let _ = tx.send(run_id.clone());
     }
+    if crash_monitor && !use_debug_create {
+        // Before it runs, so the processes it starts are watched as well.
+        let _ = crate::runs::debug_children(&run_id);
+    }
     unsafe {
         let _ = ResumeThread(pi_thread);
         let _ = CloseHandle(pi_thread);

@@ -87,10 +87,10 @@ pub enum AgentRequest {
         /// gain from the launch on.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         log_files: Vec<String>,
-        /// Attach vink's in-agent mini-debugger for crash forensics (minidump,
-        /// `<module>+0x<offset>`, last frame). Default true; set false for
-        /// apps with anti-debug checks.
-        #[serde(default = "default_true", skip_serializing_if = "is_true")]
+        /// Run under vink's in-agent mini-debugger for crash forensics
+        /// (minidump, `<module>+0x<offset>`, last frame). Off by default:
+        /// a debugger changes how some apps behave.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         crash_monitor: bool,
     },
     Exec {
@@ -605,10 +605,6 @@ fn default_drag_duration_ms() -> u64 {
 
 fn default_true() -> bool {
     true
-}
-
-fn is_true(v: &bool) -> bool {
-    *v
 }
 
 fn default_quiet_ms() -> u64 {

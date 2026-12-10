@@ -48,9 +48,12 @@ pub struct AppSection {
     pub elevated: bool,
     #[serde(default)]
     pub stop_processes: Vec<String>,
-    /// Attach vink's in-agent mini-debugger for crash forensics (minidump +
-    /// `<module>+0x<offset>`). Disable for apps with anti-debug checks.
-    #[serde(default = "default_true")]
+    /// Run the app under vink's in-agent mini-debugger for crash forensics
+    /// (minidump, `<module>+0x<offset>`). Off by default: a debugger changes
+    /// how some apps behave. On x64, an exception that escapes a window
+    /// procedure is ignored without a debugger but fatal with one
+    /// (0xC000041D), which killed FL 2027 under sider.dll.
+    #[serde(default)]
     pub crash_monitor: bool,
 }
 
@@ -826,7 +829,7 @@ files = ["C:\\Games\\sider.log"]
                 run_as_invoker: false,
                 elevated: false,
                 stop_processes: vec![],
-                crash_monitor: true,
+                crash_monitor: false,
             },
             session: SessionSection::default(),
             capture: CaptureSection::default(),
@@ -1049,7 +1052,7 @@ files = ["C:\\Games\\sider.log"]
                 run_as_invoker: false,
                 elevated: false,
                 stop_processes: vec![],
-                crash_monitor: true,
+                crash_monitor: false,
             },
             session: SessionSection::default(),
             capture: CaptureSection::default(),
