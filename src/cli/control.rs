@@ -154,6 +154,36 @@ pub fn run(port: u16, command: Commands) -> Result<()> {
                 },
             )
         }
+        C::WaitVisual {
+            condition,
+            profile,
+            process,
+            title,
+            hwnd,
+            quiet_ms,
+            threshold,
+            timeout_ms,
+        } => {
+            let t = target(profile, process, title, hwnd, false).resolve(port)?;
+            let req = AgentRequest::WaitVisual {
+                hwnd: t.hwnd,
+                process_name: t.process,
+                title_contains: t.title,
+                condition,
+                quiet_ms,
+                threshold,
+                timeout_ms,
+            };
+            let data = match send_request(t.port, &req)? {
+                AgentResponse::Ok { data } => data,
+                AgentResponse::Error { message, .. } => bail!("Agent error: {message}"),
+            };
+            super::print_json(&data)?;
+            if data["met"].as_bool() != Some(true) {
+                bail!("{}", data["note"].as_str().unwrap_or("The wait timed out"));
+            }
+            Ok(())
+        }
         C::Events {
             profile,
             process,

@@ -340,7 +340,8 @@ fn read_timeout(req: &AgentRequest) -> Duration {
     match req {
         AgentRequest::Exec { timeout_ms, .. }
         | AgentRequest::Launch { timeout_ms, .. }
-        | AgentRequest::WaitWindow { timeout_ms, .. } => {
+        | AgentRequest::WaitWindow { timeout_ms, .. }
+        | AgentRequest::WaitVisual { timeout_ms, .. } => {
             Duration::from_millis(timeout_ms.saturating_add(15_000)).max(Duration::from_secs(60))
         }
         _ => Duration::from_secs(60),

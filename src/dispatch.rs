@@ -66,6 +66,7 @@ pub fn lane_of(req: &AgentRequest) -> Lane {
         | R::Windows { .. }
         | R::Launch { .. }
         | R::WaitWindow { .. }
+        | R::WaitVisual { .. }
         | R::ProcessStatus { .. }
         | R::Screenshot { .. }
         | R::Kill { .. }

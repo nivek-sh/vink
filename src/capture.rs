@@ -648,10 +648,9 @@ fn unchanged_result(rec: provenance::Record) -> CaptureResult {
     }
 }
 
-/// A cheap fingerprint of what `hwnd` (or the screen) shows now, to notice
-/// when it stops changing. Registers no frame, so frame ids stay valid.
-pub fn fingerprint(hwnd: Option<isize>) -> Result<u64> {
-    use std::hash::{Hash, Hasher};
+/// What `hwnd` (or the screen) shows now, without registering a frame, so
+/// frame ids stay valid.
+fn grab(hwnd: Option<isize>) -> Result<RawImage> {
     let crop_rect = match hwnd {
         Some(h) => unsafe {
             let mut r = RECT::default();
@@ -660,10 +659,51 @@ pub fn fingerprint(hwnd: Option<isize>) -> Result<u64> {
         },
         None => None,
     };
-    let img = match crate::wgc::capture(hwnd, false, None) {
-        Ok(img) => img,
-        Err(_) => capture_fallback(hwnd, false, crop_rect)?,
-    };
+    match crate::wgc::capture(hwnd, false, None) {
+        Ok(img) => Ok(img),
+        Err(_) => capture_fallback(hwnd, false, crop_rect),
+    }
+}
+
+/// A small grayscale copy of what `hwnd` (or the screen) shows, to compare
+/// frames cheaply.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Thumb {
+    pub width: u32,
+    pub height: u32,
+    /// One byte of brightness per pixel.
+    pub luma: Vec<u8>,
+    /// Size of the full image, to map a region back to it.
+    pub source: (u32, u32),
+    /// Frames the target had presented (Windows.Graphics.Capture only).
+    pub content_seq: Option<u64>,
+}
+
+pub fn thumbnail(hwnd: Option<isize>, max_width: u32) -> Result<Thumb> {
+    let img = grab(hwnd)?;
+    let w = img.width.min(max_width).max(1);
+    let h = ((img.height as u64 * w as u64) / img.width.max(1) as u64).max(1) as u32;
+    let small = resize_rgba_bilinear(&img.rgba, img.width, img.height, w, h);
+    let luma = small
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|p| ((p[0] as u32 * 77 + p[1] as u32 * 150 + p[2] as u32 * 29) >> 8) as u8)
+        .collect();
+    Ok(Thumb {
+        width: w,
+        height: h,
+        luma,
+        source: (img.width, img.height),
+        content_seq: img.content_seq,
+    })
+}
+
+/// A cheap fingerprint of what `hwnd` (or the screen) shows now, to notice
+/// when it stops changing. Registers no frame, so frame ids stay valid.
+pub fn fingerprint(hwnd: Option<isize>) -> Result<u64> {
+    use std::hash::{Hash, Hasher};
+    let img = grab(hwnd)?;
     // Small enough to be cheap, big enough to see a cursor blink or a
     // progress bar move.
     let w = img.width.min(320);

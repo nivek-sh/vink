@@ -719,6 +719,25 @@ fn act(req: AgentRequest, config: &AgentConfig) -> AgentResponse {
             Ok(None) => AgentResponse::ok(serde_json::json!({ "gone": true })),
             Err(e) => AgentResponse::err(format!("{e:#}")),
         },
+        AgentRequest::WaitVisual {
+            hwnd,
+            process_name,
+            title_contains,
+            condition,
+            quiet_ms,
+            threshold,
+            timeout_ms,
+        } => {
+            let target = crate::visual::Target {
+                hwnd,
+                process_name: process_name.as_deref(),
+                title_contains: title_contains.as_deref(),
+            };
+            match crate::visual::wait(&target, condition, quiet_ms, threshold, timeout_ms) {
+                Ok(res) => AgentResponse::ok(res),
+                Err(e) => AgentResponse::err(format!("{e:#}")),
+            }
+        }
         AgentRequest::ProcessStatus { pid, process_name } => {
             match query_process_status(pid, process_name.as_deref()) {
                 Ok(res) => AgentResponse::ok(res),
