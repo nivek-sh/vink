@@ -405,6 +405,58 @@ fn dispatch(cli: Cli) -> Result<()> {
         C::Shutdown { keep_session, .. } => {
             print_json(&crate::ops::shutdown_session(port, keep_session))
         }
+        C::Health {
+            run,
+            profile,
+            tail,
+            out,
+            max_width,
+        } => {
+            let format = out
+                .as_deref()
+                .map(crate::frames::format_for_path)
+                .unwrap_or_default();
+            let (mut report, frame_bytes) = crate::health::query(
+                port,
+                profile.as_deref(),
+                run.as_deref(),
+                tail,
+                out.is_some(),
+                max_width,
+                format,
+            )?;
+            if let Some(out_path) = out
+                && !frame_bytes.is_empty()
+            {
+                crate::capture::write_png_file(&out_path, &frame_bytes)?;
+                report["frame"]["exported_path"] = out_path.into();
+            }
+            print_json(&report)
+        }
+        C::Bench {
+            profile,
+            run,
+            seconds,
+            warmup,
+            deploy,
+            force_deploy,
+            keep_running,
+            out,
+            compare,
+        } => print_json(&crate::bench::run(
+            port,
+            &crate::bench::BenchOptions {
+                profile,
+                run_id: run,
+                seconds,
+                warmup,
+                deploy,
+                force_deploy,
+                keep_running,
+                out,
+                compare,
+            },
+        )?),
 
         // Requests to the running agent.
         command => control::run(port, command),

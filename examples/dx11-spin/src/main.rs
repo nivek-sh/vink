@@ -13,13 +13,27 @@
 //!   first frame after each key press or click.
 //!
 //! Escape closes it. `--width` and `--height` set the client size (default 1280x720).
+//!
+//! Oracle test switches (for verifying crash forensics, hang detection,
+//! performance metrics and `OutputDebugString` capture):
+//! - `--crash-after-ms <N>` / `--crash-after-frames <N>`: trigger an access
+//!   violation inside `crash_mod.dll` (or `--crash-dll <PATH>`).
+//! - `--hang-after-ms <N>` (`--hang-duration-ms <M>`): stop pumping messages
+//!   on the UI thread so `IsHungAppWindow` triggers.
+//! - `--debug-log <TEXT>` (`--debug-every-frames <N>`): emit `OutputDebugStringW`
+//!   at startup and every N frames (default 60).
+//! - `--frame-delay-ms <N>`: add per-frame delay (via `crash_mod.dll` when
+//!   available) to simulate a slow mod for FPS delta benchmarks.
+//! - `--stop-present-after-ms <N>`: stop calling `Present()` while keeping the
+//!   window responsive (tests "app stopped presenting" vs capture failure).
 
 #![windows_subsystem = "windows"]
 
 use std::cell::RefCell;
 use std::collections::HashSet;
 use std::ffi::c_void;
-use std::time::Instant;
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{HMODULE, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct3D::{
@@ -37,6 +51,7 @@ use windows::Win32::Graphics::Dxgi::{
     DXGI_PRESENT, DXGI_SWAP_CHAIN_DESC, DXGI_SWAP_CHAIN_FLAG, DXGI_SWAP_EFFECT_FLIP_DISCARD,
     DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGISwapChain,
 };
+use windows::Win32::System::Diagnostics::Debug::OutputDebugStringW;
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
 use windows::Win32::UI::Input::KeyboardAndMouse::{VK_DOWN, VK_ESCAPE, VK_LEFT, VK_RIGHT, VK_UP};
 use windows::Win32::UI::Input::{
@@ -119,6 +134,91 @@ fn arg(name: &str, default: i32) -> i32 {
         .and_then(|i| args.get(i + 1))
         .and_then(|v| v.parse().ok())
         .unwrap_or(default)
+}
+
+fn opt_u64(name: &str) -> Option<u64> {
+    let args: Vec<String> = std::env::args().collect();
+    args.iter()
+        .position(|a| a == name)
+        .and_then(|i| args.get(i + 1))
+        .and_then(|v| {
+            v.strip_prefix("0x")
+                .or_else(|| v.strip_prefix("0X"))
+                .map_or_else(|| v.parse().ok(), |hex| u64::from_str_radix(hex, 16).ok())
+        })
+}
+
+fn opt_str(name: &str) -> Option<String> {
+    let args: Vec<String> = std::env::args().collect();
+    args.iter()
+        .position(|a| a == name)
+        .and_then(|i| args.get(i + 1))
+        .cloned()
+}
+
+fn debug_log(msg: &str) {
+    let wide = HSTRING::from(msg);
+    unsafe { OutputDebugStringW(&wide) };
+}
+
+struct ModDll {
+    _module: HMODULE,
+    crash_fn: Option<unsafe extern "C" fn(usize) -> u32>,
+    work_fn: Option<extern "C" fn(u32)>,
+}
+
+impl ModDll {
+    fn load(explicit_path: Option<&str>) -> Option<Self> {
+        let path: PathBuf = match explicit_path {
+            Some("self") => return None,
+            Some(p) => PathBuf::from(p),
+            None => std::env::current_exe()
+                .ok()?
+                .parent()?
+                .join("crash_mod.dll"),
+        };
+        if !path.is_file() {
+            return None;
+        }
+        let wide = HSTRING::from(path.as_os_str());
+        let module = unsafe { LoadLibraryW(&wide) }.ok()?;
+        let crash_fn = unsafe { GetProcAddress(module, s!("trigger_access_violation")) }
+            .map(|p| unsafe { std::mem::transmute(p) });
+        let work_fn = unsafe { GetProcAddress(module, s!("mod_frame_work")) }
+            .map(|p| unsafe { std::mem::transmute(p) });
+        Some(Self {
+            _module: module,
+            crash_fn,
+            work_fn,
+        })
+    }
+
+    fn crash(&self, addr: usize) -> ! {
+        if let Some(f) = self.crash_fn {
+            let _ = unsafe { f(addr) };
+        }
+        // Fallback: dereference in dx11-spin itself.
+        unsafe {
+            std::ptr::write_volatile(addr as *mut u32, 0xDEAD_BEEF);
+        }
+        std::process::abort()
+    }
+
+    fn frame_work(&self, delay_ms: u32) {
+        if let Some(f) = self.work_fn {
+            f(delay_ms);
+        } else if delay_ms > 0 {
+            std::thread::sleep(Duration::from_millis(u64::from(delay_ms)));
+        }
+    }
+}
+
+#[inline(never)]
+fn crash_self(addr: usize) -> ! {
+    unsafe {
+        std::ptr::write_volatile(addr as *mut u32, 0xDEAD_BEEF);
+    }
+    std::process::abort()
 }
 
 /// Position on a back-and-forth path of length `span`.
@@ -320,6 +420,31 @@ impl Gpu {
 
 fn main() -> Result<()> {
     let (w, h) = (arg("--width", 1280), arg("--height", 720));
+    let crash_after_ms = opt_u64("--crash-after-ms");
+    let crash_after_frames = opt_u64("--crash-after-frames");
+    let crash_dll = opt_str("--crash-dll");
+    let crash_addr = opt_u64("--crash-addr").unwrap_or(0) as usize;
+    let hang_after_ms = opt_u64("--hang-after-ms");
+    let hang_duration_ms = opt_u64("--hang-duration-ms").unwrap_or(60_000);
+    let debug_tag = opt_str("--debug-log");
+    let debug_every_frames = opt_u64("--debug-every-frames").unwrap_or(60).max(1);
+    let frame_delay_ms = opt_u64("--frame-delay-ms").unwrap_or(0) as u32;
+    let stop_present_after_ms = opt_u64("--stop-present-after-ms");
+
+    let mod_dll = if crash_after_ms.is_some()
+        || crash_after_frames.is_some()
+        || crash_dll.is_some()
+        || frame_delay_ms > 0
+    {
+        ModDll::load(crash_dll.as_deref())
+    } else {
+        None
+    };
+
+    if let Some(tag) = &debug_tag {
+        debug_log(&format!("dx11-spin: {tag} started"));
+    }
+
     unsafe {
         let instance = GetModuleHandleW(None)?;
         let class = w!("VinkDx11Spin");
@@ -368,6 +493,7 @@ fn main() -> Result<()> {
         let mut frame: u64 = 0;
         let mut fps_mark = (Instant::now(), 0u64, 0.0f64);
         let mut msg = MSG::default();
+        let mut hung_once = false;
 
         loop {
             while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
@@ -421,6 +547,55 @@ fn main() -> Result<()> {
                     }
                 } else {
                     pad_cur = XInputGamepad::default();
+                }
+            }
+
+            let elapsed_ms = start.elapsed().as_millis() as u64;
+            if let Some(ms) = hang_after_ms
+                && !hung_once
+                && elapsed_ms >= ms
+            {
+                hung_once = true;
+                if let Some(tag) = &debug_tag {
+                    debug_log(&format!("dx11-spin: {tag} hanging UI thread"));
+                }
+                if hang_duration_ms == 0 {
+                    loop {
+                        std::thread::sleep(Duration::from_secs(60));
+                    }
+                } else {
+                    std::thread::sleep(Duration::from_millis(hang_duration_ms));
+                }
+            }
+
+            let should_crash = crash_after_ms.is_some_and(|ms| elapsed_ms >= ms)
+                || crash_after_frames.is_some_and(|f| frame >= f);
+            if should_crash {
+                if let Some(tag) = &debug_tag {
+                    debug_log(&format!(
+                        "dx11-spin: {tag} triggering crash at frame={frame}"
+                    ));
+                }
+                if let Some(m) = &mod_dll {
+                    m.crash(crash_addr);
+                } else {
+                    crash_self(crash_addr);
+                }
+            }
+
+            if let Some(ms) = stop_present_after_ms
+                && elapsed_ms >= ms
+            {
+                // Keep pumping messages so the window stays responsive, but stop presenting.
+                std::thread::sleep(Duration::from_millis(20));
+                continue;
+            }
+
+            if frame_delay_ms > 0 {
+                if let Some(m) = &mod_dll {
+                    m.frame_work(frame_delay_ms);
+                } else {
+                    std::thread::sleep(Duration::from_millis(u64::from(frame_delay_ms)));
                 }
             }
 
@@ -491,6 +666,12 @@ fn main() -> Result<()> {
 
             let _ = gpu.swap.Present(1, DXGI_PRESENT(0));
             frame += 1;
+
+            if let Some(tag) = &debug_tag
+                && frame.is_multiple_of(debug_every_frames)
+            {
+                debug_log(&format!("dx11-spin: {tag} frame={frame}"));
+            }
 
             if dirty || pad_dirty || frame.is_multiple_of(30) {
                 let elapsed = fps_mark.0.elapsed().as_secs_f64();

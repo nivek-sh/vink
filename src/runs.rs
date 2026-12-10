@@ -120,6 +120,16 @@ pub struct RunInfo {
     pub log_files: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
+    /// Crash forensics when a process of the run terminated with an unhandled
+    /// exception (minidump path, `<module>+0x<offset>`, last frame path).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub crash: Option<crate::crash::CrashReport>,
+    /// True when any visible window of the run is currently unresponsive
+    /// (`IsHungAppWindow`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub hung: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hung_windows: Vec<crate::crash::HungWindow>,
 }
 
 /// What a run wrote, newest last: its captured output and the lines its log
@@ -133,6 +143,10 @@ pub struct RunOutput {
     pub stdout: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub stderr: Vec<String>,
+    /// `OutputDebugString` lines emitted by processes of this run (DBWIN or
+    /// debugger `OUTPUT_DEBUG_STRING_EVENT`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub debug_output: Vec<String>,
     /// Older output was dropped to keep the last 256 KB per stream.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub truncated: bool,
@@ -263,6 +277,12 @@ struct Run {
     /// The launched process first.
     procs: Vec<Proc>,
     output: Option<Arc<Output>>,
+    /// `OutputDebugString` lines captured for this run's processes.
+    debug_output: Arc<Mutex<Ring>>,
+    /// Crash forensics if a process of the run hit an unhandled exception.
+    crash: Option<crate::crash::CrashReport>,
+    /// Last WGC frame snapshotted before a crash.
+    last_frame: Option<crate::crash::StoredFrame>,
     /// Where the launch's log files ended before it started.
     logs: Vec<crate::profile::LogMark>,
     warnings: Vec<String>,
@@ -308,6 +328,9 @@ impl Run {
             output_captured: self.output.is_some(),
             log_files: self.logs.iter().map(|m| m.path.clone()).collect(),
             warnings: self.warnings.clone(),
+            crash: self.crash.clone(),
+            hung: false,
+            hung_windows: Vec::new(),
         }
     }
 
@@ -427,22 +450,36 @@ fn read_job_events(port: HANDLE) {
             continue;
         };
         let (run_id, label) = (run.id.clone(), run.label.clone());
+        let mut fallback_crash: Option<(String, u32, String, u32, Vec<u32>)> = None;
+        let mut unpin: Option<String> = None;
         let event = match msg {
             MSG_NEW_PROCESS => {
                 run.track(pid, Ownership::Job);
                 None
             }
-            MSG_EXIT_PROCESS | MSG_ABNORMAL_EXIT_PROCESS => run.proc_mut(pid).map(|p| {
-                p.refresh();
-                let fields = serde_json::json!({
-                    "run_id": run_id, "label": label, "pid": pid,
-                    "process_name": p.name, "exit_code": p.exit_code,
-                });
-                ("process_exited", fields)
-            }),
+            MSG_EXIT_PROCESS | MSG_ABNORMAL_EXIT_PROCESS => {
+                let has_crash = run.crash.is_some();
+                let all_pids: Vec<u32> = run.procs.iter().map(|p| p.pid).collect();
+                run.proc_mut(pid).map(|p| {
+                    p.refresh();
+                    if !has_crash
+                        && let Some(code) = p.exit_code
+                        && crate::crash::is_crash_exit_code(code)
+                    {
+                        fallback_crash =
+                            Some((run_id.clone(), pid, p.name.clone(), code, all_pids));
+                    }
+                    let fields = serde_json::json!({
+                        "run_id": run_id, "label": label, "pid": pid,
+                        "process_name": p.name, "exit_code": p.exit_code,
+                    });
+                    ("process_exited", fields)
+                })
+            }
             MSG_ACTIVE_PROCESS_ZERO => {
                 run.refresh();
                 run.close_logs();
+                unpin = Some(run_id.clone());
                 let first = run.procs.first();
                 let fields = serde_json::json!({
                     "run_id": run_id, "label": label,
@@ -454,6 +491,19 @@ fn read_job_events(port: HANDLE) {
             _ => None,
         };
         drop(reg);
+        if let Some((cid, cpid, cname, ccode, cpids)) = fallback_crash {
+            // Snapshot any GPU-cached WGC frame before unpinning.
+            let frame = crate::crash::capture_last_frame(&cid, &cpids);
+            let frame_path = frame.as_ref().and_then(|f| f.saved_path.clone());
+            if let Some(frame) = frame {
+                record_last_frame(&cid, frame);
+            }
+            let report = crate::crash::report_from_exit_code(cpid, cname, ccode, frame_path);
+            record_crash(&cid, report);
+        }
+        if let Some(uid) = unpin {
+            crate::wgc::unpin_run(&uid);
+        }
         if let Some((kind, fields)) = event {
             crate::events::publish(kind, fields);
         }
@@ -591,6 +641,9 @@ pub fn register(p: NewProcess) -> String {
         job,
         procs: vec![root],
         output,
+        debug_output: Arc::new(Mutex::new(Ring::default())),
+        crash: None,
+        last_frame: None,
         logs: Vec::new(),
         warnings,
     });
@@ -661,18 +714,159 @@ fn usage(process: HANDLE) -> (Option<f64>, Option<u64>) {
     (memory, cpu)
 }
 
+fn populate_hung(info: &mut RunInfo) {
+    if !info.running || info.crash.is_some() {
+        return;
+    }
+    let live: Vec<u32> = info
+        .processes
+        .iter()
+        .filter(|p| p.running)
+        .map(|p| p.pid)
+        .collect();
+    let hung = crate::crash::hung_windows_for_pids(&live);
+    info.hung = !hung.is_empty();
+    info.hung_windows = hung;
+}
+
 pub fn info(run_id: &str) -> Result<RunInfo> {
-    Ok(registry().get(run_id)?.info())
+    let mut info = registry().get(run_id)?.info();
+    populate_hung(&mut info);
+    Ok(info)
 }
 
 /// Every run, or those with `label`, newest last.
 pub fn list(label: Option<&str>) -> Vec<RunInfo> {
-    registry()
+    let mut infos: Vec<RunInfo> = registry()
         .runs
         .iter_mut()
         .filter(|r| label.is_none_or(|l| r.label.as_deref() == Some(l)))
         .map(Run::info)
-        .collect()
+        .collect();
+    for info in &mut infos {
+        populate_hung(info);
+    }
+    infos
+}
+
+/// Newest run id matching `label` (or newest overall when `label` is `None`).
+pub fn newest_run_id(label: Option<&str>) -> Option<String> {
+    registry()
+        .runs
+        .iter()
+        .rev()
+        .find(|r| label.is_none_or(|l| r.label.as_deref() == Some(l)))
+        .map(|r| r.id.clone())
+}
+
+/// All PIDs ever associated with `run_id` (launched, job descendants, inferred).
+pub fn pids_of(run_id: &str) -> Vec<u32> {
+    let mut reg = registry();
+    let Ok(run) = reg.get(run_id) else {
+        return Vec::new();
+    };
+    for pid in run.job_pids() {
+        run.track(pid, Ownership::Job);
+    }
+    run.procs.iter().map(|p| p.pid).collect()
+}
+
+/// Run id owning `pid` (newest matching run).
+pub fn run_id_for_pid(pid: u32) -> Option<String> {
+    let reg = registry();
+    reg.runs
+        .iter()
+        .rev()
+        .find(|r| r.procs.iter().any(|p| p.pid == pid))
+        .map(|r| r.id.clone())
+}
+
+/// Stores a crash report on `run_id` (keeping a debugger report over a fallback
+/// exit-code report) and publishes a `process_crashed` event.
+pub fn record_crash(run_id: &str, report: crate::crash::CrashReport) {
+    let (label, should_publish) = {
+        let mut reg = registry();
+        let Ok(run) = reg.get(run_id) else {
+            return;
+        };
+        let replace = match &run.crash {
+            None => true,
+            Some(existing) => existing.source != "debugger" && report.source == "debugger",
+        };
+        if replace {
+            run.crash = Some(report.clone());
+        }
+        (run.label.clone(), replace)
+    };
+    if should_publish {
+        crate::events::publish(
+            "process_crashed",
+            serde_json::json!({
+                "run_id": run_id,
+                "label": label,
+                "pid": report.pid,
+                "process_name": report.process_name,
+                "exception_code": report.exception_code,
+                "exception_name": report.exception_name,
+                "location": report.location,
+                "minidump_path": report.minidump_path,
+                "last_frame_path": report.last_frame_path,
+                "summary": report.summary,
+            }),
+        );
+    }
+}
+
+/// Stores the last captured frame before a crash for `run_id`.
+pub fn record_last_frame(run_id: &str, frame: crate::crash::StoredFrame) {
+    let mut reg = registry();
+    if let Ok(run) = reg.get(run_id)
+        && run.last_frame.is_none()
+    {
+        run.last_frame = Some(frame);
+    }
+}
+
+/// Returns the stored pre-crash frame for `run_id`, if any.
+pub fn last_frame(run_id: &str) -> Option<crate::crash::StoredFrame> {
+    registry().get(run_id).ok()?.last_frame.clone()
+}
+
+/// Appends an `OutputDebugString` message emitted by `pid` to the owning run's
+/// `debug_output` ring buffer.
+pub fn push_debug_output(pid: u32, text: &str) {
+    let trimmed = text.trim_end_matches(['\r', '\n', '\0']);
+    if trimmed.is_empty() {
+        return;
+    }
+    let ring = {
+        let mut reg = registry();
+        // Refresh job pids of running runs in case a new child emitted debug
+        // output before MSG_NEW_PROCESS was processed.
+        for r in reg.runs.iter_mut().rev() {
+            if r.procs.iter().any(|p| p.pid == pid) {
+                return push_line(&r.debug_output, trimmed);
+            }
+        }
+        let mut found = None;
+        for r in reg.runs.iter_mut().rev() {
+            if r.running() && r.job_pids().contains(&pid) {
+                r.track(pid, Ownership::Job);
+                found = Some(r.debug_output.clone());
+                break;
+            }
+        }
+        found
+    };
+    if let Some(ring) = ring {
+        push_line(&ring, trimmed);
+    }
+}
+
+fn push_line(ring: &Mutex<Ring>, line: &str) {
+    let mut guard = ring.lock().unwrap_or_else(|e| e.into_inner());
+    guard.push(line.as_bytes());
+    guard.push(b"\n");
 }
 
 /// Ids of the running runs with `label`.
@@ -693,16 +887,26 @@ pub fn output(run_id: &str, tail_lines: usize) -> Result<RunOutput> {
     let run = reg.get(run_id)?;
     run.refresh();
     run.close_logs();
-    let (output, marks) = (run.output.clone(), run.logs.clone());
+    let (output, debug_output, marks) = (
+        run.output.clone(),
+        run.debug_output.clone(),
+        run.logs.clone(),
+    );
     drop(reg);
-    if output.is_none() && marks.is_empty() {
+    let (dbg_lines, dbg_dropped) = {
+        let dbg = debug_output.lock().unwrap_or_else(|e| e.into_inner());
+        (dbg.tail(tail_lines), dbg.dropped)
+    };
+    if output.is_none() && marks.is_empty() && dbg_lines.is_empty() {
         bail!(
-            "Run {run_id} was launched without capture_output and without log files, so nothing it wrote was kept"
+            "Run {run_id} was launched without capture_output and without log files, and emitted no OutputDebugString output"
         );
     }
     let mut res = RunOutput {
         run_id: run_id.to_string(),
         output_captured: output.is_some(),
+        debug_output: dbg_lines,
+        truncated: dbg_dropped,
         logs: marks
             .iter()
             .map(|m| crate::profile::lines_since_mark(m, tail_lines))
@@ -714,7 +918,45 @@ pub fn output(run_id: &str, tail_lines: usize) -> Result<RunOutput> {
         let stderr = out.stderr.lock().unwrap_or_else(|e| e.into_inner());
         res.stdout = stdout.tail(tail_lines);
         res.stderr = stderr.tail(tail_lines);
-        res.truncated = stdout.dropped || stderr.dropped;
+        res.truncated = res.truncated || stdout.dropped || stderr.dropped;
+    }
+    Ok(res)
+}
+
+/// Non-failing version of `output` used by `health` when a run has no captured
+/// streams or log files yet.
+pub fn output_best_effort(run_id: &str, tail_lines: usize) -> Result<RunOutput> {
+    let mut reg = registry();
+    let run = reg.get(run_id)?;
+    run.refresh();
+    run.close_logs();
+    let (output, debug_output, marks) = (
+        run.output.clone(),
+        run.debug_output.clone(),
+        run.logs.clone(),
+    );
+    drop(reg);
+    let (dbg_lines, dbg_dropped) = {
+        let dbg = debug_output.lock().unwrap_or_else(|e| e.into_inner());
+        (dbg.tail(tail_lines), dbg.dropped)
+    };
+    let mut res = RunOutput {
+        run_id: run_id.to_string(),
+        output_captured: output.is_some(),
+        debug_output: dbg_lines,
+        truncated: dbg_dropped,
+        logs: marks
+            .iter()
+            .map(|m| crate::profile::lines_since_mark(m, tail_lines))
+            .collect(),
+        ..Default::default()
+    };
+    if let Some(out) = output {
+        let stdout = out.stdout.lock().unwrap_or_else(|e| e.into_inner());
+        let stderr = out.stderr.lock().unwrap_or_else(|e| e.into_inner());
+        res.stdout = stdout.tail(tail_lines);
+        res.stderr = stderr.tail(tail_lines);
+        res.truncated = res.truncated || stdout.dropped || stderr.dropped;
     }
     Ok(res)
 }

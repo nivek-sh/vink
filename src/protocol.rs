@@ -87,6 +87,11 @@ pub enum AgentRequest {
         /// gain from the launch on.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         log_files: Vec<String>,
+        /// Attach vink's in-agent mini-debugger for crash forensics (minidump,
+        /// `<module>+0x<offset>`, last frame). Default true; set false for
+        /// apps with anti-debug checks.
+        #[serde(default = "default_true", skip_serializing_if = "is_true")]
+        crash_monitor: bool,
     },
     Exec {
         command: String,
@@ -439,6 +444,38 @@ pub enum AgentRequest {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         release_on_disconnect: bool,
     },
+    /// Performance snapshot of a run: FPS, 1% low, frametime percentiles,
+    /// stalls, GPU/VRAM (PDH), and present-vs-capture correlation.
+    RunPerf {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        run_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        label: Option<String>,
+        /// Only include frame samples from the last N ms (default: all kept).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        window_ms: Option<u64>,
+        /// Clear collected frame timing samples before returning (used at the
+        /// start of a benchmark measurement window).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        reset: bool,
+    },
+    /// Full health summary of a run: alive, hung, crashed (minidump +
+    /// module+offset), FPS/VRAM, present-vs-capture correlation, recent output
+    /// lines, and optionally the last frame as a binary attachment.
+    RunHealth {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        run_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        label: Option<String>,
+        #[serde(default = "default_health_tail_lines")]
+        tail_lines: usize,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        include_frame: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_width: Option<u32>,
+        #[serde(default)]
+        format: ImageFormat,
+    },
 }
 
 /// One step of a virtual XInput gamepad input sequence.
@@ -570,6 +607,10 @@ fn default_true() -> bool {
     true
 }
 
+fn is_true(v: &bool) -> bool {
+    *v
+}
+
 fn default_quiet_ms() -> u64 {
     500
 }
@@ -604,6 +645,10 @@ fn default_gamepad_hold_ms() -> u64 {
 
 fn default_gamepad_delay_ms() -> u64 {
     60
+}
+
+fn default_health_tail_lines() -> usize {
+    20
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
@@ -869,6 +914,7 @@ mod tests {
                 capture_output: true,
                 label: Some("np".into()),
                 log_files: vec![r"C:\Temp\np.log".into()],
+                crash_monitor: false,
             },
             AgentRequest::Exec {
                 command: "echo hi".into(),
@@ -1079,6 +1125,20 @@ mod tests {
                 disconnect: false,
                 release_on_disconnect: true,
             },
+            AgentRequest::RunPerf {
+                run_id: Some("r1-2".into()),
+                label: Some("dx11".into()),
+                window_ms: Some(10_000),
+                reset: true,
+            },
+            AgentRequest::RunHealth {
+                run_id: Some("r1-2".into()),
+                label: Some("dx11".into()),
+                tail_lines: 25,
+                include_frame: true,
+                max_width: Some(1024),
+                format: ImageFormat::Jpeg,
+            },
         ]
     }
 
@@ -1141,7 +1201,7 @@ mod tests {
     #[test]
     fn every_request_round_trips_through_the_envelope() {
         let reqs = all_requests();
-        assert_eq!(reqs.len(), 33, "add new request kinds to all_requests()");
+        assert_eq!(reqs.len(), 35, "add new request kinds to all_requests()");
         for req in reqs {
             let sent = wire(&req);
             assert_eq!(sent["seq"], 7);
@@ -1193,7 +1253,9 @@ mod tests {
                 "key_down",
                 "key_up",
                 "mouse_move_relative",
-                "gamepad"
+                "gamepad",
+                "run_perf",
+                "run_health"
             ]
         );
     }

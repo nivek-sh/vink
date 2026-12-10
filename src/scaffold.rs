@@ -153,6 +153,7 @@ fn detect_target_process(port: u16, exe: &Path, timeout: Duration) -> Result<Str
             capture_output: false,
             label: None,
             log_files: Vec::new(),
+            crash_monitor: true,
         },
     )?;
     if let AgentResponse::Error { message, .. } = launch {

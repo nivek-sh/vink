@@ -434,6 +434,7 @@ impl Runner<'_> {
                         capture_output: false,
                         label: None,
                         log_files: Vec::new(),
+                        crash_monitor: true,
                     },
                 )?;
             }

@@ -259,6 +259,8 @@ pub fn run_agent_server(config: AgentConfig) -> Result<()> {
     // Cached COM objects (captures, OCR) outlive the request threads.
     crate::wgc::keep_mta_alive();
     crate::events::start();
+    crate::dbwin::start();
+    crate::perf::start();
 
     let status = build_agent_status();
     eprintln!(
@@ -742,6 +744,24 @@ fn handle_request(
             };
             (resp, Vec::new())
         }
+        AgentRequest::RunHealth {
+            run_id,
+            label,
+            tail_lines,
+            include_frame,
+            max_width,
+            format,
+        } => match crate::health::build(
+            run_id.as_deref(),
+            label.as_deref(),
+            tail_lines,
+            include_frame,
+            max_width,
+            format,
+        ) {
+            Ok((report, frame)) => (AgentResponse::ok(report), frame),
+            Err(e) => (AgentResponse::err(format!("{e:#}")), Vec::new()),
+        },
         req => (act(req, config, conn_id), Vec::new()),
     }
 }
@@ -773,6 +793,7 @@ fn act(req: AgentRequest, config: &AgentConfig, conn_id: u64) -> AgentResponse {
             capture_output,
             label,
             log_files,
+            crash_monitor,
         } => {
             // Held until the process exists, so the checked file is the one launched.
             let guard = if config.restrict_launch {
@@ -804,6 +825,7 @@ fn act(req: AgentRequest, config: &AgentConfig, conn_id: u64) -> AgentResponse {
                 gamepad,
                 capture_output,
                 label,
+                crash_monitor,
             }) {
                 Ok(res) => {
                     if let Some(run_id) = &res.run_id
@@ -894,7 +916,8 @@ fn act(req: AgentRequest, config: &AgentConfig, conn_id: u64) -> AgentResponse {
         AgentRequest::Screenshot { .. }
         | AgentRequest::Batch { .. }
         | AgentRequest::ClipboardGet { .. }
-        | AgentRequest::ClipboardSet { .. } => {
+        | AgentRequest::ClipboardSet { .. }
+        | AgentRequest::RunHealth { .. } => {
             AgentResponse::err("this request is answered by handle_request")
         }
         AgentRequest::Key {
@@ -911,7 +934,12 @@ fn act(req: AgentRequest, config: &AgentConfig, conn_id: u64) -> AgentResponse {
                 return action_error(e);
             }
             match send_key_sequence(&keys, hold_ms, delay_ms) {
-                Ok(()) => AgentResponse::ok(serde_json::json!({ "sent": keys })),
+                Ok(()) => {
+                    if let Some(p) = focus_process.as_deref() {
+                        crate::perf::note_input_for_process(p);
+                    }
+                    AgentResponse::ok(serde_json::json!({ "sent": keys }))
+                }
                 Err(e) => AgentResponse::err(format!("{e:#}")),
             }
         }
@@ -929,7 +957,12 @@ fn act(req: AgentRequest, config: &AgentConfig, conn_id: u64) -> AgentResponse {
                 return action_error(e);
             }
             match send_unicode_text(&text, hold_ms, delay_ms) {
-                Ok(chars) => AgentResponse::ok(serde_json::json!({ "typed_chars": chars })),
+                Ok(chars) => {
+                    if let Some(p) = focus_process.as_deref() {
+                        crate::perf::note_input_for_process(p);
+                    }
+                    AgentResponse::ok(serde_json::json!({ "typed_chars": chars }))
+                }
                 Err(e) => AgentResponse::err(format!("{e:#}")),
             }
         }
@@ -987,10 +1020,21 @@ fn act(req: AgentRequest, config: &AgentConfig, conn_id: u64) -> AgentResponse {
                 Err(e) => return action_error(e),
             };
             match send_mouse_click(points[0].0, points[0].1, button, double, rect, hold_ms) {
-                Ok((sx, sy)) => with_frame(
-                    serde_json::json!({ "screen_x": sx, "screen_y": sy }),
-                    checked.as_ref(),
-                ),
+                Ok((sx, sy)) => {
+                    if let Some(h) = checked
+                        .as_ref()
+                        .and_then(|c| c.record.info.hwnd)
+                        .or(relative_to_hwnd)
+                    {
+                        crate::perf::note_input_for_hwnd(h);
+                    } else if let Some(p) = relative_to_process.as_deref() {
+                        crate::perf::note_input_for_process(p);
+                    }
+                    with_frame(
+                        serde_json::json!({ "screen_x": sx, "screen_y": sy }),
+                        checked.as_ref(),
+                    )
+                }
                 Err(e) => AgentResponse::err(format!("{e:#}")),
             }
         }
@@ -1260,6 +1304,44 @@ fn act(req: AgentRequest, config: &AgentConfig, conn_id: u64) -> AgentResponse {
                 Ok(data) => AgentResponse::ok(data),
                 Err(e) => AgentResponse::err(format!("{e:#}")),
             }
+        }
+        AgentRequest::RunPerf {
+            run_id,
+            label,
+            window_ms,
+            reset,
+        } => {
+            let resolved_id = match run_id {
+                Some(id) => id,
+                None => match crate::runs::newest_run_id(label.as_deref()) {
+                    Some(id) => id,
+                    None => {
+                        return AgentResponse::err(match label {
+                            Some(l) => format!("No run with label '{l}' is known to this agent"),
+                            None => "No runs are known to this agent".into(),
+                        });
+                    }
+                },
+            };
+            let info = match crate::runs::info(&resolved_id) {
+                Ok(i) => i,
+                Err(e) => return AgentResponse::err(format!("{e:#}")),
+            };
+            let pids = crate::runs::pids_of(&resolved_id);
+            if reset {
+                crate::perf::reset_for_pids(&pids);
+            }
+            let window = window_ms.map(Duration::from_millis);
+            let perf =
+                crate::perf::snapshot_for_run(&resolved_id, &pids, info.running, info.hung, window);
+            AgentResponse::ok(serde_json::json!({
+                "run_id": resolved_id,
+                "label": info.label,
+                "running": info.running,
+                "hung": info.hung,
+                "crashed": info.crash.is_some(),
+                "perf": perf,
+            }))
         }
     }
 }
