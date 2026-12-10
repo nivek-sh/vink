@@ -11,7 +11,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, Once};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
@@ -33,6 +33,7 @@ use windows::Win32::Graphics::Dwm::{DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAtt
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Dxgi::IDXGIDevice;
 use windows::Win32::Graphics::Gdi::{MONITOR_DEFAULTTOPRIMARY, MonitorFromPoint};
+use windows::Win32::System::Com::CoIncrementMTAUsage;
 use windows::Win32::System::WinRT::Direct3D11::{
     CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess,
 };
@@ -566,6 +567,21 @@ impl Engine {
 
 static ENGINE: Mutex<Option<Engine>> = Mutex::new(None);
 
+/// Keeps the process's multithreaded COM apartment alive until it exits.
+///
+/// Request threads join the MTA (WIC, UI Automation, OCR) and end. When the
+/// last one ends, COM tears the MTA down and unloads the DLLs loaded in it,
+/// GraphicsCapture.dll among them, while long-lived objects such as the
+/// captures here still point into it: the next frame callback or `Close`
+/// then crashes the agent. Holding one MTA usage for good prevents that.
+pub(crate) fn keep_mta_alive() {
+    static ONCE: Once = Once::new();
+    ONCE.call_once(|| {
+        // The cookie is never released on purpose.
+        let _ = unsafe { CoIncrementMTAUsage() };
+    });
+}
+
 /// Captures the newest frame of `hwnd` (or the primary monitor when `None`).
 /// The image's `content_seq` counts the frames the target has presented
 /// since vink began capturing it, which grows only when its content
@@ -575,6 +591,7 @@ pub fn capture(hwnd: Option<isize>, client_area: bool, since: Option<u64>) -> Re
     if !is_supported() {
         bail!("Windows.Graphics.Capture is not supported on this system");
     }
+    keep_mta_alive();
     let target = hwnd.map_or(Target::Monitor, Target::Window);
     let mut engine = ENGINE.lock().unwrap_or_else(|e| e.into_inner());
     engine
