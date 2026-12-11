@@ -42,6 +42,7 @@ Microsoft documents the APIs and graphics support vink uses. [Windows Child Sess
 
    ```powershell
    vink allow add fl27                           # a profile: its launch_exe, args and working_dir
+   vink allow add fl27 --instance b              # also the copy b, with the profile's [instances] args
    vink allow add "C:\Tools\tool.exe"            # an executable, without arguments
    vink allow list                               # what is allowed, and what changed since
    vink allow remove fl27
@@ -189,7 +190,7 @@ Launchers that hand off to another process, such as a game launcher that starts 
 
 ### Run health, crash forensics and benchmarks
 
-`vink health` returns a single diagnostic snapshot of a run: whether it is alive, hung (`IsHungAppWindow`), or crashed; crash forensics (exception code, `<module>+0x<offset>`, minidump path under `%LOCALAPPDATA%\vink\dumps`, and the last frame captured before the crash); FPS, frametime percentiles, stalls, per-process VRAM and GPU usage (PDH); present-vs-capture correlation (`presenting`, `app_hung`, `app_stopped_presenting`, `capture_stalled`); and the last stdout/stderr/`OutputDebugString`/log lines.
+`vink health` returns a single diagnostic snapshot of a run: whether it is alive, hung (`IsHungAppWindow`), or crashed; crash forensics (exception code, `<module>+0x<offset>`, minidump path under `%LOCALAPPDATA%\vink\dumps`, and the last frame captured before the crash); FPS, frametime percentiles, stalls, per-process VRAM and GPU usage plus adapter total and free VRAM (DXGI + PDH); present-vs-capture correlation (`presenting`, `app_hung`, `app_stopped_presenting`, `capture_stalled`); and the last stdout/stderr/`OutputDebugString`/log lines.
 
 ```powershell
 vink health --profile fl27 --out last-frame.png
@@ -327,9 +328,30 @@ vink launch "C:\Games\MyGame\game.exe"
 vink launch "C:\Games\MyGame\game.exe" --instance b --instance-object "MyGame Boot"
 ```
 
-An app finds its other copies by a window or by a named object, usually a mutex. vink hides the windows of other copies by itself. A copy launched without `--instance` only gets this when `hide_rdp` is on; otherwise start it before the others, or give every copy a name. The objects depend on the app, so name them with `--instance-object` (repeatable, `*` matches any text), or in the profile's `[instances]` section and then use `vink run --profile mygame --instance b`. Each copy is its own run: act on it with its `run_id`. `vink run --instance b --restart` restarts only that copy, and `vink stop --profile mygame` stops them all.
+An app finds its other copies by a window or by a named object, usually a mutex. vink hides the windows of other copies by itself. A copy launched without `--instance` only gets this when `hide_rdp` is on; otherwise start it before the others, or give every copy a name. The objects depend on the app, so name them with `--instance-object` (repeatable, `*` matches any text), or in the profile's `[instances]` section and then use `vink run --profile mygame --instance b`.
 
-**By default the copies share their files:** install folder, settings and saved games, so do not save in two of them at once. To keep them apart, list the folders each instance gets its own version of. This runs two builds of a mod side by side, from one installation:
+Each copy is its own run (`vink windows` reports each window's `run_id` and `run_label`). Every command that targets a window (`screenshot`, `key`, `type`, `click`, `drag`, `scroll`, `mouse-move`, `mouse-move-relative`, `key-down`, `key-up`, `focus`, `wait-window`, `wait-visual`, `ocr`, `ui-tree`, `ui-act`, `act`, `clipboard set --paste`, `gamepad`, `events`, and their MCP tools) accepts `--run <id>` (`run_id`) or `--profile <name> --instance <name>` (`profile` + `instance`) without needing an HWND:
+
+```powershell
+vink key --profile mygame --instance b Return
+vink screenshot --profile mygame --instance b --out copy-b.png
+vink screenshot --run r1234-2 --out copy-b.png
+vink verify --profile mygame --instance b --out copy-b.png
+```
+
+When you pass `--profile` alone and the agent knows running copies of that profile: one running copy → vink uses it; several → vink uses the copy without an instance name; if only named instances are running, vink fails and lists them so you can pass `--instance` (it never picks one silently). When no run of that profile is known (the app was started outside vink), vink falls back to matching by process name. `vink run --instance b --restart` restarts only that copy, `vink stop --profile mygame --instance b` stops only that copy, and `vink stop --profile mygame` stops them all.
+
+**When the app has its own flag or environment variable to keep copies apart** (for example `-userpath <dir>` or `--user-data-dir=<dir>`), **use that first** — it is the preferred way because the app itself keeps its data apart, without file-system redirection. Put those extra arguments and environment variables under `[instances]`; they are only applied when launched with `--instance`:
+
+```toml
+[instances]
+args = ["-userpath", "{instance_dir}/user"]
+env = { MYGAME_PROFILE = "{instance}" }
+```
+
+`args` are added after `[app].args`, and `env` overrides the profile's own environment for the same variable name. Templates accept `{instance}` (the instance name), `{instance_dir}` (a per-app, per-instance folder created before launch under `%LOCALAPPDATA%\vink\instances\<app>\<instance>\data`, deleted by `--fresh`), and `{app_dir}`, `{documents}`, `{appdata}`, `{localappdata}`, `{locallow}`, `{saved_games}`, `{user}`.
+
+**By default the copies share their files:** install folder, settings and saved games, so do not save in two of them at once. When the app has no flag of its own to keep them apart, list the folders each instance gets its own version of. This runs two builds of a mod side by side, from one installation:
 
 ```toml
 [instances]
@@ -344,16 +366,32 @@ to = "{app_dir}/mods"
 ```powershell
 vink run --profile mygame                        # the installed build
 vink run --profile mygame --instance b --deploy  # build b, next to it
+vink compare --profile mygame --instance b --out side-by-side.png --highlight
+vink compare --profile mygame --instance a --instance b --seconds 5
+vink compare --run r1234-1 --run r1234-2 --no-image
 ```
 
+`vink compare` (MCP tool `vink_compare`) checks two running copies in one call: it captures both windows back to back, computes the pixel diff and changed region when their sizes match (or reports both sizes and skips pixel diffing without scaling), saves or returns a side-by-side image (`--highlight` adds a third panel with changed pixels in red), and compares health state, FPS/VRAM deltas (`--seconds <n>` samples over a window instead of taking an instantaneous snapshot), and error-like log lines that appear on one side only. Pass `--no-image` (`image: false` in MCP) for the numbers only.
+
 Nothing is copied up front, whatever the size of the game. The instance reads the original files, and those it changes, creates or deletes are kept in `%LOCALAPPDATA%\vink\instances` (`instance_files` in the output). The originals never change. An instance keeps its files between runs; `--fresh` starts it from the originals again. Without a profile, use `--instance-folder` (repeatable). Folders can start with `{app_dir}`, `{documents}`, `{appdata}`, `{localappdata}`, `{locallow}`, `{saved_games}` or `{user}`.
+
+To see what stores are on disk and clean up old ones:
+
+```powershell
+vink instances                                # app, profile, instance, size, files, last used, running
+vink instances rm mygame b                    # remove one stopped instance store
+vink instances rm --older-than 7 --dry-run    # preview stores unused for 7+ days and space freed
+vink instances rm --all                       # remove every stopped store (running ones are skipped)
+```
+
+`vink instances rm` refuses to remove a running instance; stop it first with `vink stop`. When all stores together pass 5 GiB (`VINK_INSTANCES_WARN_MB`, in MiB; set to `0` to disable, or override per call with `--warn-mb`), `vink instances` and `vink run --instance` print a warning naming the cleanup command. MCP clients have `vink_instances` (`action: "list"` or `"remove"`).
 
 Some limits:
 
 - Instances share the registry, and the programs (`.exe`) of the original folder.
 - 32-bit programs always use the original folders.
 - A `[[deploy]]` command only changes the instance if it installs to `{app_dir}`. A path written in the script is the original one. Pass the folder to the script: `run = '& "C:/mods/my_mod/install.ps1" -GameDir "{app_dir}"'`. vink warns about commands that do not use `{app_dir}`.
-- Both copies must fit in your GPU's memory.
+- Both copies must fit in your GPU's memory. Before starting another copy of a profile, `vink run` checks free dedicated VRAM against `[instances] vram_mb` (or the largest running copy of that profile) plus `[instances] vram_margin_mb` (default 512 MB). By default it warns (`[instances] vram = "warn"`); set `vram = "refuse"` or `"off"`, or override for one launch with `--vram warn|refuse|off`. Set `[instances] max = N` to cap how many live copies of the profile can run at once. If a second copy exits with code 0 within `[instances] handover_ms` (default 5000 ms, override with `--handover-ms`, `0` disables) without showing a window while another copy is running, `vink run` warns that the app probably handed the launch over to the running copy.
 - This uses `vink_shim.dll`, so do not use it with online games that have anti-cheat.
 
 ## Connect an MCP client
@@ -397,7 +435,7 @@ vink also offers MCP resources, which a client can read or watch instead of poll
 
 A client that opens `subscriptions/listen` with `resourceSubscriptions` gets `notifications/resources/updated` when one changes. Window changes come from the agent's events, a run's logs from new lines in its log files, and the status from runs ending or the session going down. Changes closer together than 250 ms are announced once.
 
-To cut tool calls, `vink_act` runs a plan of input and waits in one call, `vink_wait_visual` replaces fixed sleeps, `vink_clipboard` pastes long text, `vink_verify_change` restarts, deploys, launches and checks an app in one call, `vink_health` summarizes run status, crash forensics, FPS/VRAM, logs and the last frame, and `vink_bench` exports and compares JSON performance reports (see the sections above).
+To cut tool calls, `vink_act` runs a plan of input and waits in one call, `vink_wait_visual` replaces fixed sleeps, `vink_clipboard` pastes long text, `vink_verify_change` restarts, deploys, launches and checks an app in one call, `vink_health` summarizes run status, crash forensics, FPS/VRAM, logs and the last frame, `vink_bench` exports and compares JSON performance reports, and `vink_compare` captures and compares two running copies side by side with pixel diff, FPS/VRAM deltas and one-sided log errors (see the sections above).
 
 ## Automated tests
 

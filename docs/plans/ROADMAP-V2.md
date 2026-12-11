@@ -17,6 +17,67 @@ El 9/10 sale de lo que **solo vink puede hacer** porque controla el proceso desd
 
 **Posicionamiento (3 de 4 modelos llegaron a lo mismo):** *"Playwright + DevTools para apps y juegos de Windows con GPU: un segundo escritorio donde tu agente ejecuta, depura y verifica lo que acaba de compilar, sin quitarte el ratón."*
 
+## Estado y orden de trabajo (11-dic-2026)
+
+Esta sección manda: dice qué está hecho, qué toca ahora y en qué orden. Se actualiza en el mismo PR que cierra o añade un punto.
+
+### Dónde estamos
+
+| Bloque | Estado |
+|---|---|
+| E0–E5 | Hechas y publicadas. |
+| Backends de sesión, fase 0 (investigación) | Hecha. |
+| Backends, fase 2c (varias copias de la misma app) | **Casi cerrada.** Lo principal salió en `v0.1.0-alpha.15`. 2c.1–2c.5 están en `main` (PR #34), sin publicar. Quedan las pruebas de 2c.6, y 2c.7 y 2c.8 cuando hagan falta. |
+| Backends, fases 1, 2, 2b, 3 y 4 | Sin empezar. |
+| E6, E7 y E8 | Sin empezar. |
+| Control del tiempo y NDP | Sin empezar, tampoco su investigación. |
+
+### Qué se hizo fuera de orden
+
+Después de E5 tocaba E6, o las fases 1 y 2 de los backends. Se hizo antes la fase 2c (dos builds de un mod a la vez), porque el spike dio que no dependía de la fase 2. De paso salieron dos arreglos que no estaban en el plan: el puente a Steam y los procesos que salen del Job.
+
+Esto dejó tres huecos:
+
+- ~~No se puede elegir la copia.~~ Resuelto: `--instance` y `--run` (2c.1).
+- **No se ven lado a lado.** El agente ya las compara con `vink compare` (2c.3); la persona solo ve el escritorio entero (fase 2b).
+- **Las copias se turnan el teclado y el ratón.** Van a la ventana en primer plano. Para manejar dos a la vez hace falta la entrada por proceso (fase 2).
+
+Y cambia dos etapas que venían después:
+
+- **E6 se abarata.** Las carpetas por instancia ya dan un estado limpio por ejecución y un deploy que no toca el original. E6.1 y E6.2 se replantean encima de eso.
+- **La fase 1 de los backends se recorta.** El trait completo solo hace falta cuando exista un segundo backend.
+
+### Orden de trabajo
+
+| # | Qué | Punto del plan | Tamaño |
+|---|---|---|---|
+| 1 | ✅ Publicar lo que ya está en `main` (alpha.15) | PR #25–#28 | S |
+| 2 | ✅ (quedan pruebas de 2c.6) Cerrar las instancias: elegir la copia, verlas y limpiarlas, compararlas, avisos, argumentos y entorno, pruebas que faltan | [Backends 2c.1–2c.6](PLAN-SESSION-BACKENDS.md#para-cerrarla-en-este-orden) | M, ~2 semanas |
+| 3 | Vistas de solo lectura: menú por app, espejo de una ventana y mosaico lado a lado | [Backends fase 2b](PLAN-SESSION-BACKENDS.md#fase-2b--ver-una-app-o-un-escritorio-desde-el-tray-m-23-semanas-tras-la-fase-2), los puntos que no piden la fase 2 | M, ~2 semanas |
+| 4 | Entrada por proceso: dos copias reciben teclado y ratón a la vez. Después, input desde el espejo | [Backends fase 2](PLAN-SESSION-BACKENDS.md#fase-2--input-por-proceso-y-escritorio-por-agente-ml-57-semanas-tras-e40), primera mitad, y el resto de la 2b | M–L, 4–5 semanas |
+| 5 | Reproducibilidad sobre las instancias | E6 | M, 2–3 semanas |
+| 6 | Antes de la versión estable: firma, demo, matriz de compatibilidad, congelar protocolo | E8.1, E8.4, E8.7, E8.8 | M |
+| 7 | Después, a elegir entonces: control del tiempo, escritorio oculto y Windows Home (fase 2, segunda mitad), E7, VM con GPU-PV, NDP | planes aparte | L |
+
+Los pasos 2, 3 y 4 juntos entregan el objetivo que motivó la fase 2c: abrir dos builds, verlas lado a lado y manejarlas a la vez. Van de menor a mayor riesgo, y cada uno entrega algo que se puede usar:
+
+- Tras el paso 2, un agente compara dos builds por turnos, eligiendo la copia por su nombre.
+- Tras el paso 3, la persona las ve lado a lado.
+- Tras el paso 4, las dos reciben teclado y ratón a la vez. Es el paso con más incertidumbre (empieza con un spike), por eso va el último de los tres.
+
+El paso 6 puede avanzar en paralelo desde ya, porque no toca el mismo código.
+
+### Regla de trabajo
+
+- Cada PR nombra el punto del plan que cierra (`2c.1`, `E6.1`…).
+- Una idea nueva se apunta primero en el plan, con tamaño y criterio de «hecho», en su fase o en «Sin planificar». No se programa antes.
+- Nada se escribe para una app concreta. Lo que dependa de la app va en el perfil o en un flag.
+- Al cerrar un punto se marca la casilla y se escribe qué se probó y qué no.
+
+### Sin planificar
+
+Ideas apuntadas que todavía no tienen fase. Vacío por ahora.
+
 ## Mapa de etapas
 
 ```
@@ -26,7 +87,7 @@ E0 Reconciliación ─► E1 Confianza ─► E2 Cimientos ─┬─► E3 Bucle
 Planes aparte:  PLAN-TIME-CONTROL (tras E2 + E4.0)   PLAN-SESSION-BACKENDS (tras E2.3)   PLAN-NDP (investigación desde ya; diseño tras E5)
 ```
 
-Cada etapa termina en una versión publicable. E3, E4 y E5 pueden avanzar en paralelo.
+Cada etapa termina en una versión publicable. E3, E4 y E5 pueden avanzar en paralelo. E0–E5 están hechas; el orden de lo que queda está en [Estado y orden de trabajo](#estado-y-orden-de-trabajo-11-dic-2026).
 
 ---
 
@@ -244,11 +305,18 @@ Lo que convierte a vink en herramienta de diagnóstico y habilita la demo viral.
 
 ---
 
-## E6 — Reproducibilidad (M, 3–4 semanas)
+## E6 — Reproducibilidad (M, 2–3 semanas)
 
-- [ ] **6.1 Estado hermético**: sección `[state]` en el perfil (saves, `.ini`, cachés, claves `HKCU`) con `vink state save/restore` y `vink run --clean-state`. Snapshot forense automático si el run falla. Opción de redirigir `APPDATA/LOCALAPPDATA` por run vía bloque de entorno. Evaluar clonado de bloques en Dev Drive.
-- [ ] **6.2 Deploy por generaciones**: manifiesto SHA-256 de binarios, assets y config; cada generación en su directorio; promoción con `ReplaceFileW` y diario recuperable para apps de ruta fija; `vink rollback <gen>`. Cada run registra qué generación probó.
-- [ ] **6.3 Paquete de caso**: exportar un run (generación + estado inicial + timeline de acciones + frames + oráculos) que otro desarrollador puede abrir y repetir.
+**Replanteada el 11-dic-2026.** Las carpetas por instancia (backends, fase 2c) ya hacen parte de esto: una instancia lee los originales, guarda aparte lo que crea, cambia o borra, y `--fresh` la devuelve al original. El diseño de cada punto se confirma al empezar la etapa.
+
+- [ ] **6.1 Estado hermético**: sección `[state]` en el perfil (saves, `.ini`, cachés, claves `HKCU`) con `vink state save/restore` y `vink run --clean-state`. Snapshot forense automático si el run falla.
+  - *Ya hecho:* el estado limpio por ejecución (`--instance x --fresh` con `[instances] folders`).
+  - *Falta:* guardar y restaurar el estado con nombre (una copia de los archivos de la instancia, que solo tiene lo cambiado), el snapshot automático cuando el run falla, y las claves `HKCU` (depende del registro por instancia, 2c.8).
+  - *Sobra:* redirigir `APPDATA/LOCALAPPDATA` por entorno y el clonado de bloques en Dev Drive. Las carpetas por instancia lo cubren sin copiar nada.
+- [ ] **6.2 Deploy por generaciones**: manifiesto SHA-256 de binarios, assets y config; `vink rollback <gen>`. Cada run registra qué generación probó.
+  - *Propuesta:* cada generación es una instancia. El deploy va a sus archivos y el original no cambia, así que volver atrás es lanzar la generación anterior.
+  - `ReplaceFileW` y el diario recuperable quedan solo para las apps que no admiten el shim (anti-cheat, 32 bits).
+- [ ] **6.3 Paquete de caso**: exportar un run (generación + estado inicial + timeline de acciones + frames + oráculos) que otro desarrollador puede abrir y repetir. Con 6.1 y 6.2 así, el estado y la generación son dos carpetas pequeñas, sin la instalación del juego.
 
 **Hecho cuando:** un segundo desarrollador reproduce un fallo con el paquete de caso, sin reconstruir el entorno a mano.
 
@@ -259,7 +327,7 @@ Lo que convierte a vink en herramienta de diagnóstico y habilita la demo viral.
 Cada punto empieza con un **spike de investigación** (¿existe ya? ¿se puede reutilizar?) y una decisión go/no-go.
 
 - [ ] **7.1 Compilador de determinismo** (Gemini). Un LLM explora una vez; `vink compile-trace` convierte el journal (record del v1) en un test sin LLM con anclas híbridas (UIA, OCR, template matching NCC en Rust, hashes perceptuales) y aserciones de oráculo. `--heal` invoca al LLM solo en el paso roto. *Spike:* AltTester AI, codegen de Playwright, enfoques *self-healing*.
-- [ ] **7.2 Aislar el cambio que rompe** (Codex). Con dos generaciones (E6.2), aplicar *delta debugging* (ddmin) sobre grupos de archivos declarados en el perfil hasta encontrar la combinación mínima que falla. Oráculo: crash, sin presents, condición visual. *Spike:* implementaciones ddmin existentes.
+- [ ] **7.2 Aislar el cambio que rompe** (Codex). Con dos generaciones (E6.2), aplicar *delta debugging* (ddmin) sobre grupos de archivos declarados en el perfil hasta encontrar la combinación mínima que falla. Oráculo: crash, sin presents, condición visual. Con instancias, cada candidato es una copia con sus archivos, y varias corren a la vez. *Spike:* implementaciones ddmin existentes.
 - [ ] **7.3 Perfiles como paquetes de habilidades** (Fable). `[[tool]]` y `[[screen]]` en el TOML: verbos de alto nivel ("iniciar partido de exhibición") y un grafo de pantallas, expuestos como herramientas MCP dinámicas (`tools/list_changed`). El agente puede proponerlos tras explorar.
 - [ ] **7.4 Reflejos en el agente (`vink_script`)** (Fable). Guion pequeño (Rhai o Lua) que corre dentro del agente a ritmo de frame: esperar región, buscar plantilla, pulsar, con timeouts. Devuelve traza y frames clave.
 - [ ] **7.5 Procedencia de píxel** (Fable). Integrar la API in-app de **RenderDoc** (MIT): `TriggerCapture` al fallar un test, `vink_pixel_why(x, y)` vía `PixelHistory`, `vink_drawcalls`. Solo builds propios/mods.
@@ -272,19 +340,21 @@ Cada punto empieza con un **spike de investigación** (¿existe ya? ¿se puede r
 - [ ] **8.1** Grabar la demo de 60 s (E5) y publicar con el nuevo posicionamiento.
 - [ ] **8.2** Página de comparación honesta: Anode, UiPath PiP, Power Automate PiP, Microsoft HCU, Agent Workspace, Cua.
 - [ ] **8.3** Empaquetar como conector del registro de agentes de Windows (ODR / `.mcpb`) para que los agentes del sistema puedan usar vink.
-- [ ] **8.4** Matriz de compatibilidad con 20 apps verificadas (ampliar `COMPATIBILITY.md` del v1).
+- [ ] **8.4** Matriz de compatibilidad con 20 apps verificadas (ampliar `COMPATIBILITY.md` del v1). Punto de partida: las 10 apps del [spike de instancias](../research/instance-spike.md), que hoy no están en `COMPATIBILITY.md`, con una columna para «dos copias a la vez».
 - [ ] **8.5** Dos pilotos: un estudio indie/AA y un equipo de app nativa (CAD, audio o vídeo). Medir tiempo de diagnóstico antes/después.
 - [ ] **8.6** Comunidad de mods como canal de distribución (galería de perfiles y paquetes de habilidades de E7.3).
+- [ ] **8.7** Firmar los binarios con Authenticode y enviar a Microsoft los falsos positivos de Defender. Defender marcó el `vink.exe` sin firmar al inyectar en un juego con DRM de Steam. Venía del roadmap v1 («signed releases») y no tenía casilla aquí. Requisito de la versión estable.
+- [ ] **8.8** Versión estable 0.1.0: congelar el protocolo 3 y los nombres de las herramientas MCP, y publicar en Scoop y winget (solo a partir de la estable). También venía del roadmap v1.
 
 ---
 
 ## Planes separados
 
-| Plan | Por qué va aparte | Cuándo |
-|---|---|---|
-| [PLAN-TIME-CONTROL.md](PLAN-TIME-CONTROL.md) | Congelar/avanzar el reloj de la app. La idea con más potencial y más riesgo técnico; hay prior art (Hourglass) que estudiar. | Tras E2 y E4.0 |
-| [PLAN-SESSION-BACKENDS.md](PLAN-SESSION-BACKENDS.md) | Agent Workspace/MXC, cuentas dedicadas, Windows Home, passwordless, multi-sesión. Mucha incertidumbre de plataforma y licencias. | Tras E2.3 |
-| [PLAN-NDP.md](PLAN-NDP.md) | "Native DevTools Protocol". Antes de inventar, comprobar si WebDriver BiDi, MCP, HCU u otro ya lo cubren. | Investigación ya; diseño tras E5 |
+| Plan | Por qué va aparte | Cuándo | Estado (11-dic-2026) |
+|---|---|---|---|
+| [PLAN-TIME-CONTROL.md](PLAN-TIME-CONTROL.md) | Congelar/avanzar el reloj de la app. La idea con más potencial y más riesgo técnico; hay prior art (Hourglass) que estudiar. | Tras E2 y E4.0 | Desbloqueado y sin empezar. Paso 7 del orden de trabajo. |
+| [PLAN-SESSION-BACKENDS.md](PLAN-SESSION-BACKENDS.md) | Agent Workspace/MXC, cuentas dedicadas, Windows Home, passwordless, multi-sesión. Mucha incertidumbre de plataforma y licencias. | Tras E2.3 | Fase 0 hecha y fase 2c adelantada. Es el plan activo (pasos 2–4). |
+| [PLAN-NDP.md](PLAN-NDP.md) | "Native DevTools Protocol". Antes de inventar, comprobar si WebDriver BiDi, MCP, HCU u otro ya lo cubren. | Investigación ya; diseño tras E5 | Sin empezar. Paso 7. |
 
 ## Correcciones a la revisión
 

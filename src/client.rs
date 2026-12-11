@@ -114,6 +114,18 @@ impl Connection {
         self.features.iter().any(|f| f == feature)
     }
 
+    /// Fails with a clear message when the connected agent lacks `feature`.
+    pub fn require(&self, feature: &str) -> Result<()> {
+        if !self.has(feature) {
+            bail!(
+                "The running vink-agent ({}) does not support {feature}. Update the agent and restart the session with `vink shutdown` and `vink up` so it runs this vink ({}).",
+                self.agent_version,
+                env!("CARGO_PKG_VERSION")
+            );
+        }
+        Ok(())
+    }
+
     /// Stops the reader, so the pipe closes once the last handle to this
     /// connection is dropped.
     #[cfg(test)]
@@ -300,14 +312,21 @@ pub fn connection(port: u16, connect_timeout: Duration) -> Result<(Arc<Connectio
 /// it runs an older vink of the same protocol.
 pub fn require(port: u16, feature: &str) -> Result<()> {
     let (conn, _) = connection(port, Duration::from_secs(3))?;
-    if !conn.has(feature) {
-        bail!(
-            "The running vink-agent ({}) does not support {feature}. Restart the session with `vink shutdown` and `vink up` so it runs this vink ({}).",
-            conn.agent_version,
-            env!("CARGO_PKG_VERSION")
-        );
-    }
-    Ok(())
+    conn.require(feature)
+}
+
+/// Whether the agent on `port` offers `feature`. `false` when the agent is not
+/// reachable or runs an older vink without it.
+pub fn has_feature(port: u16, feature: &str) -> bool {
+    connection(port, Duration::from_secs(3))
+        .map(|(conn, _)| conn.has(feature))
+        .unwrap_or(false)
+}
+
+/// Whether the running agent on `port` announced `feature` in its hello.
+pub fn supports(port: u16, feature: &str) -> Result<bool> {
+    let (conn, _) = connection(port, Duration::from_secs(3))?;
+    Ok(conn.has(feature))
 }
 
 /// How long an input or exec request may wait for its lane before the agent
@@ -448,4 +467,47 @@ pub fn request_with(
         resp,
         attachment: incoming.bin,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::transport::{PipeAccess, PipeListener};
+
+    #[test]
+    fn missing_feature_in_agent_hello_fails_with_update_message() {
+        let name = format!(r"\\.\pipe\vink-test-feat-{}", std::process::id());
+        let mut listener = PipeListener::bind(&name, PipeAccess::CurrentUser).unwrap();
+        let server = std::thread::spawn(move || {
+            let pipe = listener.accept().unwrap();
+            let mut magic = [0u8; wire::MAGIC.len()];
+            pipe.read_exact(&mut magic, Some(Duration::from_secs(5)))
+                .unwrap();
+            let _ = wire::read_frame(&pipe, Some(Duration::from_secs(5))).unwrap();
+            let old_hello = wire::Hello {
+                protocol: crate::protocol::PROTOCOL_VERSION,
+                vink_version: "0.1.0-alpha.14".into(),
+                features: vec!["receipts".into(), "attachments".into()],
+            };
+            wire::write_frame(
+                &pipe,
+                &serde_json::json!({ "hello": old_hello }),
+                &[],
+                Some(Duration::from_secs(5)),
+            )
+            .unwrap();
+            let _ = wire::read_frame(&pipe, Some(Duration::from_secs(2)));
+        });
+
+        let conn = Connection::open(&name, Duration::from_secs(5)).unwrap();
+        assert!(conn.has("attachments"));
+        assert!(!conn.has("run_target"));
+        let err = conn.require("run_target").unwrap_err().to_string();
+        assert!(err.contains("run_target"), "{err}");
+        assert!(err.contains("0.1.0-alpha.14"), "{err}");
+        assert!(err.contains("Update the agent"), "{err}");
+        conn.close();
+        drop(conn);
+        server.join().unwrap();
+    }
 }

@@ -37,9 +37,39 @@ fn resolve(target: &str) -> Result<Target> {
         spec: LaunchSpec {
             args: prof.app.args.clone(),
             working_dir: prof.app.working_dir.clone(),
+            instance: None,
         },
         profile: Some(prof.app.name),
     })
+}
+
+/// The target itself and, for each name in `instances`, its copy with the
+/// profile's `[instances] args`.
+fn resolve_with_copies(target: &str, instances: &[String]) -> Result<Vec<Target>> {
+    let base = resolve(target)?;
+    let mut out = Vec::new();
+    if !instances.is_empty() {
+        if base.profile.is_none() {
+            bail!(
+                "--instance needs a profile: {target} is an executable, so it has no [instances] args"
+            );
+        }
+        let (_, prof) = crate::profile::load_profile(target)?;
+        for name in instances {
+            let launch = prof.resolve_launch(Some(name))?;
+            out.push(Target {
+                exe: base.exe.clone(),
+                spec: LaunchSpec {
+                    args: launch.args,
+                    working_dir: base.spec.working_dir.clone(),
+                    instance: Some(name.clone()),
+                },
+                profile: base.profile.clone(),
+            });
+        }
+    }
+    out.insert(0, base);
+    Ok(out)
 }
 
 /// An allowed app as `vink allow list` shows it.
@@ -49,6 +79,9 @@ pub struct Entry {
     /// A profile that launches it, if there is one.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub profile: Option<String>,
+    /// The named copy of the profile these arguments are for.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub instance: Option<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub args: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -95,6 +128,7 @@ pub fn entries() -> Vec<Entry> {
             Entry {
                 path: display_path(&app.path),
                 profile,
+                instance: app.instance,
                 args: app.args.unwrap_or_default(),
                 working_dir: app.working_dir.map(|d| display_path(&d)),
                 sha256: app.sha256,
@@ -106,11 +140,13 @@ pub fn entries() -> Vec<Entry> {
 
 /// `vink allow add <names>` for the apps that changed since they were allowed.
 pub fn reallow_command(entries: &[Entry]) -> Option<String> {
-    let changed: Vec<String> = entries
-        .iter()
-        .filter(|e| e.changed)
-        .map(Entry::target)
-        .collect();
+    // Allowing an app again covers its copies, so each one is named once.
+    let mut changed: Vec<String> = Vec::new();
+    for target in entries.iter().filter(|e| e.changed).map(Entry::target) {
+        if !changed.contains(&target) {
+            changed.push(target);
+        }
+    }
     (!changed.is_empty()).then(|| format!("vink allow add {}", changed.join(" ")))
 }
 
@@ -137,11 +173,12 @@ fn exe_to_remove(target: &str) -> Result<PathBuf> {
 pub fn precheck(action: &crate::cli::AllowCommand) -> Result<()> {
     use crate::cli::AllowCommand;
     match action {
-        AllowCommand::Add { targets } => {
+        AllowCommand::Add { targets, instance } => {
             for target in targets {
-                let t = resolve(target)?;
-                if !t.exe.is_file() {
-                    bail!("{} does not exist", t.exe.display());
+                for t in resolve_with_copies(target, instance)? {
+                    if !t.exe.is_file() {
+                        bail!("{} does not exist", t.exe.display());
+                    }
                 }
             }
         }
@@ -163,17 +200,18 @@ pub fn precheck(action: &crate::cli::AllowCommand) -> Result<()> {
     Ok(())
 }
 
-pub fn add(targets: &[String]) -> Result<serde_json::Value> {
+pub fn add(targets: &[String], instances: &[String]) -> Result<serde_json::Value> {
     // Resolve everything first, so a typo changes nothing.
     let resolved = targets
         .iter()
-        .map(|t| resolve(t))
+        .map(|t| resolve_with_copies(t, instances))
         .collect::<Result<Vec<_>>>()?;
     let mut allowed = Vec::new();
-    for t in resolved {
+    for t in resolved.into_iter().flatten() {
         let entry = policy::allow_app(&t.exe, &t.spec)?;
         allowed.push(serde_json::json!({
             "profile": t.profile,
+            "instance": entry.instance,
             "path": display_path(&entry.path),
             "args": entry.args.unwrap_or_default(),
             "working_dir": entry.working_dir.map(|d| display_path(&d)),
@@ -228,6 +266,7 @@ mod tests {
         Entry {
             path: path.into(),
             profile: profile.map(Into::into),
+            instance: None,
             args: Vec::new(),
             working_dir: None,
             sha256: String::new(),
@@ -239,6 +278,8 @@ mod tests {
     fn reallow_names_changed_apps_by_profile_or_path() {
         let entries = [
             entry(Some("fl27"), r"C:\Games\FL\start.exe", true),
+            // A copy of the same profile.
+            entry(Some("fl27"), r"C:\Games\FL\start.exe", true),
             entry(None, r"C:\Tools\tool.exe", true),
             entry(Some("notepad"), r"C:\Windows\notepad.exe", false),
         ];
@@ -246,7 +287,7 @@ mod tests {
             reallow_command(&entries).unwrap(),
             r#"vink allow add fl27 "C:\Tools\tool.exe""#
         );
-        assert_eq!(reallow_command(&entries[2..]), None);
+        assert_eq!(reallow_command(&entries[3..]), None);
     }
 
     #[test]
@@ -255,5 +296,35 @@ mod tests {
         assert!(t.profile.is_none());
         assert!(t.spec.args.is_empty());
         assert!(resolve("no-such-profile-xyz").is_err());
+    }
+
+    #[test]
+    fn copies_are_allowed_with_their_own_arguments() {
+        let dir = std::env::temp_dir().join(format!("vink-allow-copies-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let profile = dir.join("game.toml");
+        std::fs::write(
+            &profile,
+            r#"
+[app]
+name = "game"
+launch_exe = 'C:\Games\game.exe'
+args = ["-windowed"]
+
+[instances]
+args = ["-save={instance}"]
+"#,
+        )
+        .unwrap();
+        let spec = profile.display().to_string();
+        let found = resolve_with_copies(&spec, &["b".into()]).unwrap();
+        assert_eq!(found.len(), 2);
+        assert_eq!(found[0].spec.args, ["-windowed"]);
+        assert_eq!(found[0].spec.instance, None);
+        assert_eq!(found[1].spec.args, ["-windowed", "-save=b"]);
+        assert_eq!(found[1].spec.instance.as_deref(), Some("b"));
+        assert!(resolve_with_copies(&spec, &["../x".into()]).is_err());
+        assert!(resolve_with_copies(r"C:\Games\game.exe", &["b".into()]).is_err());
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

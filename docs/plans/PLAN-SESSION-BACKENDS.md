@@ -4,6 +4,20 @@
 > **Propuesto por:** Codex, Gemini y Fable.
 > **Por qué:** hoy vink depende de un único mecanismo (Child Session de Windows Pro con contraseña). Esto limita el mercado (Windows Home, cuentas sin contraseña), impide el paralelismo (una Child Session conectada por equipo) y deja a vink expuesto si Microsoft convierte Agent Workspace en el estándar. La defensa es que vink sea la capa de encima: **usar** la sesión de Microsoft como un backend más.
 
+## Estado (11-dic-2026)
+
+| Fase | Estado |
+|---|---|
+| 0 — Investigación | Hecha. |
+| 1 — Abstracción `SessionBackend` | Sin empezar. Recortada: ahora solo lo que piden las fases 2b y 2. |
+| 2 — Input por proceso y escritorio por agente | Sin empezar. La primera mitad (teclado y ratón por proceso) va después de las vistas de solo lectura. |
+| 2b — Vistas por app y por escritorio | Sin empezar. Las vistas de solo lectura son lo siguiente después de cerrar la 2c. |
+| 2c — Varias copias de la misma app | **Adelantada.** Lo principal está hecho; quedan 2c.1–2c.8. |
+| 3 — VM con GPU-PV | Sin empezar. Falta medir. |
+| 4 — Runners de CI | Sin empezar. |
+
+El orden real fue 0 → 2c, en vez de 0 → 1 → 2 → 2b → 2c. Por eso las copias ya se abren con sus propios archivos, pero aún no se puede elegir una al enviar teclas o capturar (2c.1), no se ven lado a lado (2c.3 para el agente, fase 2b para la persona) y no reciben teclado y ratón a la vez (fase 2). El orden que queda es 2c.1–2c.6 → 2b de solo lectura → 2 (primera mitad) → resto de la 2b. El orden entre este plan y el resto está en [ROADMAP-V2](ROADMAP-V2.md#estado-y-orden-de-trabajo-11-dic-2026).
+
 ## Fase 0 — Investigación ✅ (10-dic-2026)
 
 Resultado en [`docs/research/session-backends.md`](../research/session-backends.md). Cada pregunta termina en "sí / no / con condiciones" y una fuente.
@@ -20,6 +34,8 @@ Resultado en [`docs/research/session-backends.md`](../research/session-backends.
 
 ## Fase 1 — Abstracción `SessionBackend` (M, 2–3 semanas)
 
+**Recorte (11-dic-2026).** El trait completo solo hace falta cuando exista un segundo backend (escritorio oculto o VM). Antes de la 2b se hace solo permitir varias ventanas del host (parte del cuarto punto). Antes de la fase 2, el segundo punto: separar dónde viven las ventanas de por dónde entra el input. Lo demás espera a la segunda mitad de la fase 2 o a la fase 3.
+
 - [ ] Extraer de `ops.rs` y `host/` un trait con: arrancar, comprobar identidad, importar artefactos, lanzar, controlar, capturar, cerrar.
 - [ ] Separar dos ejes que hoy van juntos: **dónde viven las ventanas** (Child Session, escritorio oculto, VM) y **por dónde entra el input** (`SendInput` o shim por PID).
 - [ ] Cada backend **declara capacidades verificadas** (GPU, input aislado, audio, portapapeles, paralelismo). Un perfil puede exigir capacidades (`requires = ["gpu", "isolated_input"]`).
@@ -29,6 +45,13 @@ Resultado en [`docs/research/session-backends.md`](../research/session-backends.
 ## Fase 2 — Input por proceso y escritorio por agente (M–L, 5–7 semanas; tras E4.0)
 
 La vía propia de vink: varias apps con GPU real en paralelo, sin admin ni licencias. Comparte los hooks con E4.2.
+
+**Con las copias ya hechas (2c), esta fase es la que permite manejar dos a la vez.** Hoy el teclado y el ratón van a la ventana en primer plano, así que dos copias se turnan. El mando virtual ya se envía por proceso (E4.2); falta comprobar que una copia sin foco lo atiende.
+
+Se hace en dos mitades:
+
+- **Primera mitad (M, 3–4 semanas): teclado y ratón por proceso.** Los cinco primeros puntos. El objetivo `--instance`/`--run` de 2c.1 es el que elige a qué proceso va cada orden. **Hecho cuando** dos copias del mismo juego reciben teclas y ratón distintos a la vez, sin cambiar el foco, y lo mismo con dos dx11-spin en un test.
+- **Segunda mitad (M, 2–3 semanas): escritorio oculto por run y modo sin Child Session.** Los puntos de `CreateDesktop` y Windows Home. Nada de lo anterior la necesita, así que se decide después (paso 7 del orden de trabajo).
 
 - [ ] *Spike (1 semana)*: hooks de `GetAsyncKeyState`/`GetKeyState`/`GetKeyboardState`, `GetCursorPos`, `GetForegroundWindow`/`GetActiveWindow`/`GetFocus`, más `PostMessage` de `WM_KEY*`/`WM_MOUSE*`. **Hecho cuando** dos dx11-spin en la misma Child Session reciben input distinto a la vez. Después, probar SDL3, Unity y Unreal.
 - [ ] Estado de input por PID en memoria compartida (`Local\vink-input-<pid>`, junto a `vink-xinput-<pid>` de E4.2).
@@ -55,6 +78,8 @@ Escritorio completo (vista RDP actual)
 Apagar
 ```
 
+**Con copias (2c):** el menú muestra cada copia con su nombre (`fl27`, `fl27@b`), y el mosaico de dos copias es la comparación lado a lado. Orden: menú → espejo de solo lectura → mosaico → input en el espejo. Los tres primeros no dependen de la fase 2 y van antes que ella; el input en el espejo va después, porque usa la entrada por proceso. Las vistas de escritorios ocultos esperan a la segunda mitad de la fase 2.
+
 - [ ] **Menú por escritorio**: el host pide las ventanas al agente (`windows`) y se actualiza con los eventos de ventana de E2. Hasta que existan los escritorios por agente, una sola lista con las apps de la sesión. Unos 2–3 días.
 - [ ] **Vista de una app (espejo de ventana)**: el agente captura la ventana con WGC/`PrintWindow` y envía los frames al host, que los pinta en una ventana propia con el título y el tamaño de la app. Es la vía principal porque funciona con cualquier app y es la única que llega a escritorios ocultos, que RDP no puede mostrar.
   - Primero solo lectura (~1 semana): solo regiones cambiadas (`changed_region`); 30 FPS por defecto y 60 si da el ancho de banda (720p sin comprimir ≈ 220 MB/s por el pipe local).
@@ -68,41 +93,52 @@ Apagar
 - [ ] *Spike RemoteApp (RAIL), 1–2 días*: MsTscAx puede mostrar cada ventana remota como una ventana nativa del escritorio del usuario (modo RemoteProgram), con calidad RDP. Hay que comprobar si la Child Session lo soporta (en Windows cliente RemoteApp no es oficial). Aun así, solo cubre el escritorio activo de la sesión, no los ocultos: sería una mejora para «Desktop 1», no un sustituto del espejo.
 - [ ] Ventanas del host por app: hoy la clase de ventana del host es singleton (ver la fase 1), así que hace falta permitir varias ventanas de vista a la vez.
 
-## Fase 2c — Instancias paralelas de la misma app (M, 3–4 semanas; tras la fase 2; decide un spike)
+## Fase 2c — Varias copias de la misma app (adelantada; quedan 2c.1–2c.8)
 
-Caso de uso: abrir la misma app o juego dos o más veces a la vez, cada instancia con su build (de un mod, de un plugin, de la propia app), su configuración y sus datos, sin que se pisen. Por ejemplo, comparar la build A y la build B de un mod lado a lado, o lanzar N pruebas de la misma app en paralelo. Debe servir para cualquier app; FL27 es solo el primer caso real.
+Caso de uso: abrir la misma app o juego dos o más veces a la vez, cada copia (instancia) con su build (de un mod, de un plugin, de la propia app), su configuración y sus datos, sin que se pisen. Por ejemplo, comparar la build A y la build B de un mod lado a lado, o lanzar N pruebas de la misma app en paralelo. Debe servir para cualquier app; FL27 es solo el primer caso real.
 
-Al abrir la misma app dos veces choca esto (los Job Objects de E2 aíslan la vida de los procesos, no sus datos):
+Se hizo antes que las fases 1 y 2, porque el [spike](../research/instance-spike.md) dio que no dependía de ellas.
 
-| Choque | Ejemplos | Solución propuesta |
+Qué choca al abrir la misma app dos veces, y cómo quedó cada cosa:
+
+| Choque | Ejemplos | Cómo quedó |
 |---|---|---|
-| Instancia única | mutex con nombre, `FindWindow` de su propia clase, launchers que detectan otra copia | el shim añade un sufijo por instancia a los nombres de mutex, eventos y mapeos (`CreateMutex`/`OpenMutex`/`CreateEvent`/`CreateFileMapping`), y filtra `FindWindow`/`EnumWindows` |
-| Carpeta de instalación compartida | archivos del mod, plugins, `.ini` junto al exe | **overlay por instancia**: árbol de enlaces duros (segundos aunque ocupe decenas de GB; sin copiar datos) más copias reales de lo que cambia (el `deploy` de la build) y de lo que la app escribe |
-| Escrituras en archivos enlazados | logs, configs y cachés dentro de la instalación | *copy-on-write* en el shim: si `CreateFile` abre un archivo enlazado para escribir, se rompe el enlace y se copia antes |
-| Datos del usuario | partidas, configuración en Documentos/AppData | el shim redirige `SHGetKnownFolderPath`/`SHGetFolderPath` y las variables `APPDATA`, `LOCALAPPDATA` y `USERPROFILE` a carpetas de la instancia |
-| Registro | ajustes en `HKCU\Software\<app>` | opcional: redirigir `RegOpenKeyEx`/`RegCreateKeyEx` de las claves configuradas a una rama por instancia |
-| Input y ventanas | dos ventanas iguales | entrada por proceso y escritorio por agente (fase 2); vistas por app (fase 2b) |
-| GPU y VRAM | dos juegos en 8 GB | medir; `vink health` (E5) informa de la VRAM por instancia |
+| Instancia única | mutex con nombre, `FindWindow` de su propia clase | **Hecho.** El shim renombra los objetos de `[instances] objects` y oculta a cada copia las ventanas de las otras. |
+| Carpeta de instalación compartida | archivos del mod, plugins, `.ini` y logs junto al exe | **Hecho**, sin overlay en disco. `[instances] folders`: la copia lee los originales y guarda aparte lo que crea, cambia o borra. |
+| Datos del usuario | partidas y configuración en Documentos o AppData | **Hecho.** `{documents}`, `{appdata}`, `{localappdata}`, `{locallow}`, `{saved_games}` y `{user}` en `folders`. |
+| Build por copia | dos builds de un mod | **Hecho.** `{instance}` y `{app_dir}` en `[[deploy]]`. |
+| Registro | ajustes en `HKCU\Software\<app>` | Pendiente y opcional (2c.8). |
+| Argumentos y entorno propios | `-userpath`, `--user-data-dir` | Pendiente (2c.5). |
+| Ventanas | dos ventanas iguales | **Pendiente.** Elegir la copia en cada orden (2c.1), compararlas (2c.3) y verlas (fase 2b). |
+| Input | teclado y ratón van al primer plano | **Pendiente.** Entrada por proceso (fase 2). |
+| GPU y VRAM | dos juegos en 8 GB | Medido a mano (dos FL27 en el menú: ~2,2 GB). Falta comprobarlo antes de lanzar (2c.4). |
 
-**Ultra configurable desde el perfil.** Ningún comportamiento se escribe para una app concreta: cada choque es una opción, con valores por defecto prudentes y un modo `auto` que propone una configuración. Esbozo:
+**Todo se configura en el perfil o con flags.** Nada se escribe para una app concreta. El perfil de hoy:
 
 ```toml
 [instances]
-max = 2                                # cuántas a la vez
-install = "overlay"                    # overlay | copy | shared
-writable = ["*.ini", "logs/**", "SiderAddons/*.log"]   # se copian, no se enlazan
-single_instance = "rename"             # rename | ignore
-user_data = ["Documents/KONAMI", "AppData/Local/FL27"] # redirigidos por instancia
-registry = ["HKCU/Software/MyGame"]    # opcional
+objects = ["MyGame Boot"]                        # mutex u otros objetos con nombre
+folders = ["{app_dir}", "{documents}/My Game"]   # cada copia tiene su versión
 
-[builds.a]                             # cada build es un deploy propio
-deploy = [{ from = "C:/mods/my_mod/build-a", to = "SiderAddons/modules" }]
-
-[builds.b]
-deploy = [{ from = "C:/mods/my_mod/build-b", to = "SiderAddons/modules" }]
+[[deploy]]
+from = "C:/mods/my_mod/build-{instance}"         # build-b para --instance b
+to = "{app_dir}/mods"
 ```
 
-`vink run fl27 --build a` y `vink run fl27 --build b` (y `vink_run` con `build`) lanzan cada instancia en su overlay y su run. `vink diff`/`vink_verify_change` comparan las dos lado a lado.
+`vink run -P mygame` abre la build instalada y `vink run -P mygame --instance b --deploy` abre la build b a su lado. `--fresh` devuelve una copia a los originales. Sin perfil: `vink launch --instance b --instance-object X --instance-folder "{app_dir}"`.
+
+Lo que se añadirá (los nombres son provisionales):
+
+```toml
+[instances]
+max = 2                                          # 2c.4
+min_free_vram_mb = 1500                          # 2c.4
+args = ["-userpath", "{instance_dir}/user"]      # 2c.5
+env = { MYGAME_PROFILE = "{instance}" }          # 2c.5
+registry = ["HKCU/Software/MyGame"]              # 2c.8, opcional
+```
+
+### Hecho
 
 - [x] **Spike de descubrimiento (3–4 días): ¿aporta valor real?** ✅ 10-dic-2026, [resultados](../research/instance-spike.md). **Se sigue.** 6 de 10 apps corren dos instancias solo con configuración. FL27, KCD y Little Nightmares se bloquean por un mutex con nombre ya identificado, y Skyrim por `FindWindow`. Cambios al diseño: overlay híbrido (junctions más enlaces duros; FL27 pasa de 215 s a ~0,3 s), copy-on-write obligatorio desde el primer día, argumentos y entorno por instancia con plantillas, puente al Steam del escritorio y control de VRAM. Plan original del spike:
   - **FL27** (juego con launcher y Sider): ¿abre una segunda instancia? ¿Qué mutex o comprobación usa? ¿Aguanta Sider dos instancias?
@@ -115,16 +151,48 @@ deploy = [{ from = "C:/mods/my_mod/build-b", to = "SiderAddons/modules" }]
 - [x] ~~Overlay por instancia híbrido~~ (sustituido por lo anterior): junction para cada carpeta que la app no escribe, enlaces duros solo en el camino de lo que escribe, copias reales de `writable` y del `deploy` de la build. Limpieza al terminar el run (o conservarlo con `--keep`, para inspeccionar). Objetivo: < 1 s para FL27.
 - [x] **Hook 1: varias copias a la vez** (`vink launch --instance b --instance-object X`, `[instances] objects` y `vink run --instance b`). Renombra los objetos con nombre de la lista y oculta en `FindWindow` las ventanas de las otras copias. Probado: dos KCD y dos Skyrim en su menú a la vez. Little Nightmares pasa su mutex, pero la segunda copia falla después (`0xC0000409`, causa sin encontrar; no es `LibpadOutput` ni la carpeta). Dos FL27 en su menú a la vez, a 66 fps cada uno.
 - [x] Copy-on-write y carpetas conocidas (`{documents}`, `{appdata}`…): incluidos en las carpetas por instancia.
-- [ ] Registro por instancia (opcional): redirigir las claves configuradas.
-- [ ] Argumentos y entorno por instancia con plantillas (`args = ["-userpath", "{instance_dir}/user"]`, `env`). Es la vía preferida cuando la app tiene la opción (BeamNG `-userpath`, apps Chromium `--user-data-dir`).
 - [x] **Puente a Steam** (hecho como `steam = true` y `vink launch --steam`): los juegos de la Child Session usan el Steam que el usuario tiene abierto en su escritorio, sin cerrarlo. El agente enlaza 5 objetos con nombre entre sesiones, sin admin ni inyección. Probado con The Executive, Skyrim, KCD y Little Nightmares ([detalle](../research/instance-spike.md#puente-a-steam-usar-el-steam-del-escritorio-desde-la-child-session)). Sirve también sin instancias. Falta probar el overlay de Steam y Steam Input.
-- [ ] Detectar el aviso del Firewall de Windows (sale con cada ruta de exe nueva) y explicarlo en `vink run`/`vink verify`, sin aceptarlo.
 - [x] **Arreglado**: el Job Object de los runs rechaza `CREATE_BREAKAWAY_FROM_JOB` y Mod Organizer 2 no puede lanzar nada. Permitirlo sin que el run pierda el proceso.
-- [ ] Comprobar que corre la instancia pedida: avisar si la app pasa la orden a otra instancia y sale (MO2 sin `--multiple`).
-- [ ] Control de VRAM antes de lanzar otra instancia (E5): aviso o rechazo por encima de un umbral configurable. Dos juegos AAA en partida no caben en 8 GB.
 - [x] Elegir la build por instancia: `{instance}` en `[[deploy]]`, en lugar de `[builds.*]` y `--build`. Cada instancia es un run con su `run_id`, sus logs (E3.5) y su salud (E5).
-- [ ] `vink instances discover <perfil>`: el modo descubrimiento como comando, que propone el bloque `[instances]`.
-- [ ] Limitaciones documentadas: anti-cheat de kernel, DRM que comprueba la instalación, apps que validan sus archivos con hash, servicios o drivers propios. Esos casos van a la VM.
+
+### Para cerrarla (en este orden)
+
+2c.1–2c.5 son el paso 2 del [orden de trabajo](ROADMAP-V2.md#orden-de-trabajo). 2c.6 se hace a la vez, porque casi no pide código. 2c.7 y 2c.8 esperan a que alguien los necesite.
+
+- [x] **2c.1 Elegir la copia en cada orden** (S, 2–3 días). Hoy las órdenes buscan la ventana por nombre de proceso y toman la más grande, así que con dos copias solo `--hwnd` las distingue.
+  - Objetivo nuevo `--run <id>` y `--instance <nombre>` (este junto a `--profile`) en todas las órdenes que apuntan a una ventana: capturas, teclado, ratón, foco, esperas, OCR, UI Automation, planes (`act`), mando, eventos y `verify`. En MCP, `run_id` e `instance` en las mismas herramientas.
+  - El agente busca la ventana entre los procesos del run, no por nombre. Sirve para cualquier app.
+  - `vink windows` dice de qué run y de qué copia es cada ventana.
+  - Con `--profile` y varias copias abiertas, sin `--instance` se toma la copia sin nombre. Si no la hay, error con la lista de copias. Nunca se elige una al azar.
+  - **Hecho cuando:** con dos FL27 abiertos, `vink key -P fl27 --instance b Enter` y `vink screenshot -P fl27 --instance b` actúan sobre la copia pedida sin usar HWND, y un test lo repite con dos dx11-spin.
+  - ✅ 11-dic-2026 (PR #34). Probado a mano con el agente elevado: dos dx11-spin (teclado, ratón y mando, cada uno a su copia) y dos FL27 (teclado a `b`). `vink stop --profile X --instance b` para solo esa copia. El test automático queda en 2c.6.
+- [x] **2c.2 Ver y limpiar las copias** (S, 1–2 días). `vink instances` lista app, copia, tamaño de sus archivos, último uso y si está abierta. `vink instances rm` borra las que no corren. Hoy los archivos se quedan en `%LOCALAPPDATA%\vink\instances` hasta un `--fresh`. **Hecho cuando** no hace falta abrir esa carpeta a mano.
+  - ✅ 11-dic-2026 (PR #34). También avisa cuando las copias ocupan más de `VINK_INSTANCES_WARN_MB`. Probado con FL27: no borra la copia abierta y, ya parada, borró sus 26 archivos (8,7 MB).
+- [x] **2c.3 Comparar dos copias en una llamada** (S–M, 3–5 días). `vink compare -P mygame --instance a --instance b` y `vink_compare`: captura de las dos en una imagen lado a lado, cuánto difieren, y las diferencias de FPS, VRAM y errores del log. Reutiliza `diff`, `health` y `bench --compare`. También `vink verify --instance`, para el ciclo «cambio → comprobación» por copia. Es la entrega del caso de uso para el agente (el plan original decía «comparan las dos lado a lado»); la vista para la persona es la fase 2b.
+  - ✅ 11-dic-2026 (PR #34 y #35). Probado con dos dx11-spin (CLI, MCP y `verify --instance`) y dos FL27 (CLI).
+- [x] **2c.4 Avisar antes de que falle** (S, 3–4 días).
+  - VRAM libre antes de lanzar otra copia (E5): aviso o rechazo según un umbral del perfil o un flag. Dos juegos AAA en partida no caben en 8 GB.
+  - Máximo de copias por perfil.
+  - La app pasó la orden a otra copia y salió (MO2 sin `--multiple`): avisar que no corre la copia pedida.
+  - Aviso del Firewall de Windows (sale con cada ruta de exe nueva): detectarlo y explicarlo en `vink run` y `vink verify`, sin aceptarlo.
+  - ✅ 11-dic-2026 (PR #34). El del Firewall se hizo general: `covered_by` en `vink health` y `vink runs`, y un aviso en `run` y `verify`, para cualquier ventana de un proceso ajeno que tape la app. Se comprobó con el cuadro Ejecutar de Windows, **no con un aviso real del Firewall**. La orden pasada a otra copia se comprobó con Notepad (la copia `b` abre su ventana en la primera); el caso de la app que sale (MO2) solo tiene tests.
+- [x] **2c.5 Argumentos y entorno por copia** (S, 2 días). Plantillas en el perfil (`args = ["-userpath", "{instance_dir}/user"]`, `env`). Es la vía preferida cuando la app tiene la opción (BeamNG `-userpath`, apps Chromium `--user-data-dir`), porque no necesita el shim.
+  - ✅ 11-dic-2026 (PR #34). Con el agente elevado, los argumentos de cada copia se permiten con `vink allow add X --instance b`; probado con dx11-spin. `env` no se acepta en el agente elevado desde clientes estándar (hace falta `--admin-clients-only`) y solo tiene tests. Falta probarlo con una app que use `{instance_dir}`.
+- [ ] **2c.6 Pruebas que faltan** (S).
+  - **Hecho el 11-dic-2026:** dos FL27 a la vez con Sider. La copia `b` llegó hasta las alineaciones de un partido rápido, con 2375 MB de VRAM de pico; la otra siguió a 66 fps. Los guardados de `Documents/SPGAME` no cambiaron. No se llegó a jugar.
+  - Un partido en FL27 con dos copias, y el deploy real del mod (con compilación) en una copia.
+  - Carpetas separadas en KCD, Skyrim, un juego Unity y uno Unreal. Hasta ahora solo se probaron en FL27 y en la app de prueba.
+  - Test e2e opcional con dos dx11-spin; `tests/e2e.rs` no cubre las copias.
+  - Overlay de Steam y Steam Input con el puente.
+  - Little Nightmares (`0xC0000409` en la segunda copia): encontrar la causa o anotarlo como no compatible.
+  - Los resultados van a `COMPATIBILITY.md` (E8.4).
+- [ ] **2c.7 `vink instances discover <perfil>`** (M, ~1 semana). El modo descubrimiento como comando; hoy es `docs/research/scripts/instance-discovery.ps1`. Lanza la app registrando los mutex, las rutas que escribe y las claves de registro que toca, y propone el bloque `[instances]`.
+- [ ] **2c.8 Límites: decidir o documentar.**
+  - Procesos de 32 bits: usan los originales. Decidir un `vink_shim32.dll` según cuántas apps reales lo pidan (decisión WoW64 de E4.0).
+  - Registro por copia (opcional): redirigir las claves configuradas.
+  - Los `.exe` se comparten, y un archivo enorme se copia entero la primera vez que se escribe.
+  - Lo que va a la VM (fase 3): anti-cheat de kernel, DRM que comprueba la instalación, apps que validan sus archivos con hash, servicios o drivers propios.
+
 
 ## Fase 3 — Backend de VM con GPU-PV (L, 4–6 semanas; tras medir)
 
@@ -150,5 +218,5 @@ deploy = [{ from = "C:/mods/my_mod/build-b", to = "SiderAddons/modules" }]
 - Microsoft puede cambiar o no publicar las APIs de Agent Workspace/MXC: mantener Child Session como backend de referencia.
 - Licencias de Windows para multi-sesión: resuelto en la fase 0. Hace falta una licencia por VM invitada; Server + RDS necesita CAL; RDPWrap queda excluido.
 - El input por shim depende de inyectar y enganchar: falla con anti-cheat y procesos protegidos, y hay que mantener la cobertura por motor.
-- Los antivirus marcan la inyección: Defender detectó `Trojan:Win32/Bearfoos.A!ml` en el `vink.exe` sin firmar al inyectar en un juego con DRM de Steam (spike de la fase 2c). Hace falta firmar con Authenticode antes de la versión estable y enviar los falsos positivos a Microsoft.
+- Los antivirus marcan la inyección: Defender detectó `Trojan:Win32/Bearfoos.A!ml` en el `vink.exe` sin firmar al inyectar en un juego con DRM de Steam (spike de la fase 2c). Hace falta firmar con Authenticode antes de la versión estable y enviar los falsos positivos a Microsoft (ROADMAP-V2 E8.7).
 - GPU-PV en cliente no es una configuración documentada por Microsoft y puede romperse con una actualización del controlador.

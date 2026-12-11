@@ -24,6 +24,8 @@ export interface StartOptions {
 /** Window targeting shared by most tools. */
 export interface Target {
   profile?: string;
+  instance?: string;
+  run_id?: string;
   process?: string;
   title?: string;
   hwnd?: number;
@@ -158,7 +160,17 @@ export class Vink {
   up(args: { profile?: string; width?: number; height?: number; repair?: boolean } = {}) {
     return this.call("vink_up", args);
   }
-  run(profile: string, args: { restart?: boolean; deploy?: boolean; instance?: string; fresh?: boolean } = {}) {
+  run(
+    profile: string,
+    args: {
+      restart?: boolean;
+      deploy?: boolean;
+      instance?: string;
+      fresh?: boolean;
+      vram?: "warn" | "refuse" | "off";
+      handover_ms?: number;
+    } = {},
+  ) {
     return this.call("vink_run", { profile, ...args });
   }
   stop(profile: string) {

@@ -129,6 +129,8 @@ struct RunArgs {
     no_hide_rdp: Option<bool>,
     instance: Option<String>,
     fresh: Option<bool>,
+    vram: Option<crate::profile::VramPolicy>,
+    handover_ms: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -152,6 +154,7 @@ struct LogsArgs {
 struct StopArgs {
     profile: Option<String>,
     run_id: Option<String>,
+    instance: Option<String>,
     grace_ms: Option<u64>,
 }
 
@@ -222,6 +225,7 @@ struct ObserveToolArgs {
 #[derive(Deserialize)]
 struct VerifyArgs {
     profile: String,
+    instance: Option<String>,
     deploy: Option<bool>,
     force_deploy: Option<bool>,
     wait: Option<bool>,
@@ -282,7 +286,6 @@ struct WaitVisualArgs {
 struct WaitEventArgs {
     #[serde(flatten)]
     target: Target,
-    run_id: Option<String>,
     #[serde(default)]
     kinds: Vec<crate::protocol::EventKind>,
     #[serde(default)]
@@ -300,7 +303,6 @@ struct ProcessStatusArgs {
     #[serde(flatten)]
     target: Target,
     pid: Option<u32>,
-    run_id: Option<String>,
     label: Option<String>,
 }
 
@@ -571,6 +573,49 @@ struct BenchArgs {
     compare_path: Option<String>,
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum InstancesAction {
+    List,
+    Remove,
+}
+
+#[derive(Deserialize)]
+struct InstancesArgs {
+    action: InstancesAction,
+    target: Option<String>,
+    instance: Option<String>,
+    all: Option<bool>,
+    older_than_days: Option<u64>,
+    dry_run: Option<bool>,
+    warn_mb: Option<u64>,
+}
+
+#[derive(Deserialize)]
+struct CompareArgs {
+    profile: Option<String>,
+    #[serde(default)]
+    instances: Vec<String>,
+    #[serde(default)]
+    run_ids: Vec<String>,
+    seconds: Option<u64>,
+    tail: Option<usize>,
+    image: Option<bool>,
+    highlight: Option<bool>,
+    threshold: Option<u8>,
+    #[serde(default)]
+    masks: Vec<String>,
+    max_ratio: Option<f64>,
+    client_area: Option<bool>,
+    max_width: Option<u32>,
+    #[serde(default)]
+    format: ImageFormat,
+    quality: Option<u8>,
+    #[serde(default)]
+    method: CaptureMethod,
+    out_path: Option<String>,
+}
+
 // ---------------------------------------------------------------------------
 // Handlers
 // ---------------------------------------------------------------------------
@@ -623,6 +668,8 @@ fn run(args: Value, ctx: &Ctx) -> Result<Value> {
             no_hide_rdp: a.no_hide_rdp.unwrap_or(false),
             instance: a.instance,
             fresh: a.fresh.unwrap_or(false),
+            vram: a.vram,
+            handover_ms: a.handover_ms,
         },
     )?;
     Ok(text_result(res))
@@ -631,6 +678,9 @@ fn run(args: Value, ctx: &Ctx) -> Result<Value> {
 fn stop(args: Value, ctx: &Ctx) -> Result<Value> {
     let a: StopArgs = parse(args)?;
     let grace_ms = a.grace_ms.unwrap_or(3000);
+    if a.instance.is_some() && (a.profile.is_none() || a.run_id.is_some()) {
+        anyhow::bail!("instance goes with profile, not with run_id");
+    }
     match (a.run_id, a.profile) {
         (Some(run_id), _) => agent(
             ctx.default_port,
@@ -643,6 +693,7 @@ fn stop(args: Value, ctx: &Ctx) -> Result<Value> {
         (None, Some(profile)) => Ok(text_result(stop_profile(
             ctx.default_port,
             &profile,
+            a.instance.as_deref(),
             std::time::Duration::from_millis(grace_ms),
         )?)),
         (None, None) => anyhow::bail!("vink_stop needs a profile or a run_id"),
@@ -684,6 +735,7 @@ fn launch(args: Value, ctx: &Ctx) -> Result<Value> {
         AgentRequest::Launch {
             exe: a.exe,
             args: a.args,
+            env: Default::default(),
             working_dir: a.cwd,
             wait_process: a.wait_process,
             timeout_ms: a.timeout_ms.unwrap_or(30_000),
@@ -700,6 +752,7 @@ fn launch(args: Value, ctx: &Ctx) -> Result<Value> {
             label: a.label,
             log_files: a.log_files,
             crash_monitor: a.crash_monitor.unwrap_or(false),
+            handover_ms: None,
         },
     )
 }
@@ -736,6 +789,7 @@ fn focus(args: Value, ctx: &Ctx) -> Result<Value> {
             hwnd: t.hwnd,
             process_name: t.process,
             title_contains: t.title,
+            run_id: t.run_id,
         },
     )
 }
@@ -748,6 +802,7 @@ fn wait_window(args: Value, ctx: &Ctx) -> Result<Value> {
         AgentRequest::WaitWindow {
             process_name: t.process,
             title_contains: t.title,
+            run_id: t.run_id,
             gone: a.gone.unwrap_or(false),
             timeout_ms: a.timeout_ms.unwrap_or(15_000),
         },
@@ -780,6 +835,7 @@ fn verify_change(args: Value, ctx: &Ctx) -> Result<Value> {
             quiet_ms: a.quiet_ms.unwrap_or(1_000),
             timeout_ms: a.timeout_ms.unwrap_or(30_000),
             tail: a.tail.unwrap_or(40),
+            instance: a.instance,
         },
     )?;
     let mut result = text_result(report);
@@ -890,6 +946,7 @@ fn wait_visual(args: Value, ctx: &Ctx) -> Result<Value> {
         hwnd: t.hwnd,
         process_name: t.process.clone(),
         title_contains: t.title.clone(),
+        run_id: t.run_id.clone(),
         condition: a.condition,
         quiet_ms: a.quiet_ms.unwrap_or(500),
         threshold: a.threshold,
@@ -921,7 +978,7 @@ fn wait_event(args: Value, ctx: &Ctx) -> Result<Value> {
             kinds: a.kinds,
             process_name: t.process,
             title_contains: t.title,
-            run_id: a.run_id,
+            run_id: t.run_id,
             log_paths: a.log_paths,
             contains: a.contains,
             quiet_ms: a.quiet_ms,
@@ -956,19 +1013,31 @@ fn process_status(args: Value, ctx: &Ctx) -> Result<Value> {
     let a: ProcessStatusArgs = parse(args)?;
     let no_target = a.pid.is_none()
         && a.target.profile.is_none()
+        && a.target.instance.is_none()
+        && a.target.run_id.is_none()
         && a.target.process.is_none()
         && a.target.title.is_none()
         && a.target.hwnd.is_none();
-    if a.run_id.is_some() || no_target {
+    if a.target.run_id.is_some() || no_target {
         return agent(
             ctx.default_port,
             AgentRequest::Runs {
-                run_id: a.run_id,
+                run_id: a.target.run_id,
                 label: a.label,
             },
         );
     }
+    let by_instance = a.target.instance.is_some();
     let t = a.target.resolve(ctx.default_port)?;
+    if by_instance && a.pid.is_none() {
+        return agent(
+            t.port,
+            AgentRequest::Runs {
+                run_id: t.run_id,
+                label: None,
+            },
+        );
+    }
     agent(
         t.port,
         AgentRequest::ProcessStatus {
@@ -1014,6 +1083,7 @@ fn key(args: Value, ctx: &Ctx) -> Result<Value> {
         hold_ms: a.hold_ms.unwrap_or(80),
         delay_ms: a.delay_ms.unwrap_or(80),
         focus_process: t.process.clone(),
+        run_id: t.run_id.clone(),
         frame_id: a.frame_id,
     };
     input(t, &a.observe, req)
@@ -1027,6 +1097,7 @@ fn type_text(args: Value, ctx: &Ctx) -> Result<Value> {
         hold_ms: a.hold_ms.unwrap_or(20),
         delay_ms: a.delay_ms.unwrap_or(25),
         focus_process: t.process.clone(),
+        run_id: t.run_id.clone(),
         frame_id: a.frame_id,
     };
     input(t, &a.observe, req)
@@ -1046,12 +1117,13 @@ fn frame_for(
     let key = crate::frames::target_key(
         t.port,
         t.hwnd,
+        t.run_id.as_deref(),
         t.process.as_deref(),
         t.title.as_deref(),
         t.client_area,
     );
     crate::frames::last_frame_id(&key).map(Some).context(
-        "coord_space \"image\" needs a vink_screenshot of the same target (same profile/process/hwnd and client_area) first, or a frame_id",
+        "coord_space \"image\" needs a vink_screenshot of the same target (same profile/instance/run_id/process/hwnd and client_area) first, or a frame_id",
     )
 }
 
@@ -1064,6 +1136,7 @@ fn mouse_move(args: Value, ctx: &Ctx) -> Result<Value> {
         y: a.y,
         relative_to_process: t.process.clone(),
         relative_to_hwnd: t.hwnd,
+        run_id: t.run_id.clone(),
         client_area: t.client_area,
         frame_id,
     };
@@ -1081,6 +1154,7 @@ fn click(args: Value, ctx: &Ctx) -> Result<Value> {
         double: a.double.unwrap_or(false),
         relative_to_process: t.process.clone(),
         relative_to_hwnd: t.hwnd,
+        run_id: t.run_id.clone(),
         client_area: t.client_area,
         hold_ms: a.hold_ms.unwrap_or(60),
         frame_id,
@@ -1102,6 +1176,7 @@ fn drag(args: Value, ctx: &Ctx) -> Result<Value> {
         duration_ms: a.duration_ms.unwrap_or(250),
         relative_to_process: t.process.clone(),
         relative_to_hwnd: t.hwnd,
+        run_id: t.run_id.clone(),
         client_area: t.client_area,
         frame_id,
     };
@@ -1123,6 +1198,7 @@ fn scroll(args: Value, ctx: &Ctx) -> Result<Value> {
         y: a.y,
         relative_to_process: t.process.clone(),
         relative_to_hwnd: t.hwnd,
+        run_id: t.run_id.clone(),
         client_area: t.client_area,
         frame_id,
     };
@@ -1217,6 +1293,7 @@ fn ui_tree(args: Value, ctx: &Ctx) -> Result<Value> {
             hwnd: t.hwnd,
             process_name: t.process,
             title_contains: t.title,
+            run_id: t.run_id,
             name: a.name,
             control_type: a.control_type,
             max_depth: a.max_depth.unwrap_or(12),
@@ -1232,6 +1309,7 @@ fn ui_act(args: Value, ctx: &Ctx) -> Result<Value> {
         hwnd: t.hwnd,
         process_name: t.process.clone(),
         title_contains: t.title.clone(),
+        run_id: t.run_id.clone(),
         name: a.name,
         control_type: a.control_type,
         exact: a.exact.unwrap_or(false),
@@ -1251,6 +1329,7 @@ fn key_down(args: Value, ctx: &Ctx) -> Result<Value> {
         keys: a.keys,
         lease_ms: a.lease_ms.unwrap_or(crate::keys::DEFAULT_LEASE_MS),
         focus_process: t.process.clone(),
+        run_id: t.run_id.clone(),
         frame_id: a.frame_id,
         release_on_disconnect: true,
     };
@@ -1273,6 +1352,7 @@ fn mouse_move_relative(args: Value, ctx: &Ctx) -> Result<Value> {
         steps: a.steps.unwrap_or(1),
         duration_ms: a.duration_ms.unwrap_or(0),
         focus_process: t.process.clone(),
+        run_id: t.run_id.clone(),
         frame_id: a.frame_id,
     };
     input(t, &a.observe, req)
@@ -1305,6 +1385,7 @@ fn gamepad(args: Value, ctx: &Ctx) -> Result<Value> {
         process_name: t.process.clone(),
         title_contains: t.title.clone(),
         hwnd: t.hwnd,
+        run_id: t.run_id.clone(),
         slot: a.slot.unwrap_or(0),
         steps,
         hold: a.hold.unwrap_or(false),
@@ -1359,6 +1440,84 @@ fn bench(args: Value, ctx: &Ctx) -> Result<Value> {
         },
     )?;
     Ok(text_result(report))
+}
+
+fn instances(args: Value, ctx: &Ctx) -> Result<Value> {
+    let a: InstancesArgs = parse(args)?;
+    match a.action {
+        InstancesAction::List => {
+            let report = crate::instances::list_stores(ctx.default_port, a.warn_mb)?;
+            Ok(text_result(serde_json::to_value(report)?))
+        }
+        InstancesAction::Remove => {
+            let selector = crate::instances::resolve_remove_selector(
+                a.target,
+                a.instance,
+                a.all.unwrap_or(false),
+                a.older_than_days,
+            )?;
+            let report = crate::instances::remove_stores(
+                ctx.default_port,
+                &selector,
+                a.dry_run.unwrap_or(false),
+            )?;
+            Ok(text_result(serde_json::to_value(report)?))
+        }
+    }
+}
+
+fn compare(args: Value, ctx: &Ctx) -> Result<Value> {
+    let a: CompareArgs = parse(args)?;
+    let masks = a
+        .masks
+        .iter()
+        .map(|m| {
+            m.parse::<crate::imagediff::Rect>()
+                .map_err(anyhow::Error::msg)
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let want_image = a.image.unwrap_or(true);
+    let prof_max_width = a
+        .profile
+        .as_deref()
+        .and_then(|spec| load_profile(spec).ok())
+        .and_then(|(_, p)| p.capture.max_width);
+    let max_width = a.max_width.or(prof_max_width).or(Some(1024));
+    let outcome = crate::compare::run(
+        ctx.default_port,
+        &crate::compare::CompareOptions {
+            profile: a.profile,
+            instances: a.instances,
+            runs: a.run_ids,
+            seconds: a.seconds.unwrap_or(0),
+            tail: a.tail.unwrap_or(20),
+            no_image: !want_image,
+            highlight: a.highlight.unwrap_or(false),
+            threshold: a.threshold.unwrap_or(8),
+            masks,
+            max_ratio: a.max_ratio.unwrap_or(0.0),
+            client_area: a.client_area,
+            max_width,
+            method: a.method,
+            format: a.format,
+            quality: a.quality,
+            out_path: a.out_path,
+            encode_image: want_image,
+        },
+    )?;
+    let mut result = text_result(serde_json::to_value(&outcome.report)?);
+    if want_image
+        && let Some(bytes) = outcome.image_bytes
+        && !bytes.is_empty()
+        && let Some(content) = result["content"].as_array_mut()
+    {
+        content.push(json!({
+            "type": "image",
+            "data": crate::base64::encode(&bytes),
+            "mimeType": outcome.image_format.mime(),
+        }));
+    }
+    Ok(result)
 }
 
 // ---------------------------------------------------------------------------
@@ -1433,8 +1592,10 @@ pub static TOOLS: &[Tool] = &[
             "force_deploy": { "type": "boolean", "description": "Like deploy, but copy files even if unchanged" },
             "restart": { "type": "boolean", "description": "Stop existing profile processes before launching" },
             "no_hide_rdp": { "type": "boolean", "description": "Do not inject vink_shim.dll even if the profile sets hide_rdp = true" },
-            "instance": { "type": "string", "description": "Start another copy of the app as this instance (e.g. 'b'), next to the ones already running. restart then stops only this instance, and deploy only changes its own folders ([instances] folders in the profile). Act on it with its run_id." },
-            "fresh": { "type": "boolean", "description": "With instance: stop it and delete its own version of those folders, so it starts from the originals (default false)" }
+            "instance": { "type": "string", "description": "Start another copy of the app as this instance (e.g. 'b'), next to the ones already running. Applies the profile's [instances] args, env, objects and folders (expanding {instance} and {instance_dir}). restart then stops only this instance, and deploy only changes its own folders. Target it afterwards with profile + instance or its run_id." },
+            "fresh": { "type": "boolean", "description": "With instance: stop it and delete its own files ([instances] folders and {instance_dir}), so it starts clean (default false)" },
+            "vram": { "type": "string", "enum": ["warn", "refuse", "off"], "description": "Override [instances] vram for this launch: warn (default), refuse, or off" },
+            "handover_ms": { "type": "integer", "description": "Override [instances] handover_ms: warn if another copy exits with code 0 within this many ms without showing a window (default 5000, 0 disables)" }
         }
     ),
     tool!(
@@ -1446,6 +1607,7 @@ pub static TOOLS: &[Tool] = &[
         {
             "profile": { "type": "string", "description": "Profile name (e.g. 'fl27') or path to .toml" },
             "run_id": { "type": "string", "description": "Run id returned by vink_launch or vink_run" },
+            "instance": { "type": "string", "description": "With profile: stop only this named copy (e.g. 'b'), not the others" },
             "grace_ms": { "type": "integer", "description": "Ms to wait after WM_CLOSE before terminating (default 3000)" }
         }
     ),
@@ -1518,7 +1680,7 @@ pub static TOOLS: &[Tool] = &[
         "vink_windows",
         WindowsArgs,
         windows,
-        "List active windows inside the Child Session with HWND, PID, process_name, title, outer rect, and client-area rect.",
+        "List active windows inside the Child Session with HWND, PID, process_name, title, outer rect, client-area rect, and (when owned by a known run) run_id and run_label.",
         [],
         {
             "all": { "type": "boolean", "description": "Include hidden/untitled windows (default false)" }
@@ -1532,6 +1694,8 @@ pub static TOOLS: &[Tool] = &[
         [],
         {
             "profile": { "type": "string" },
+            "instance": { "type": "string", "description": "With profile: act on the running copy launched as this instance (e.g. 'b')" },
+            "run_id": { "type": "string", "description": "Only consider windows belonging to this run (from vink_launch or vink_run)" },
             "process": { "type": "string" },
             "title": { "type": "string" },
             "hwnd": { "type": "integer" }
@@ -1545,6 +1709,8 @@ pub static TOOLS: &[Tool] = &[
         [],
         {
             "profile": { "type": "string" },
+            "instance": { "type": "string", "description": "With profile: wait on the running copy launched as this instance (e.g. 'b')" },
+            "run_id": { "type": "string", "description": "Only consider windows belonging to this run (from vink_launch or vink_run)" },
             "process": { "type": "string" },
             "title": { "type": "string" },
             "gone": { "type": "boolean" },
@@ -1559,6 +1725,8 @@ pub static TOOLS: &[Tool] = &[
         [],
         {
             "profile": { "type": "string", "description": "Optional profile name (applies target_process)" },
+            "instance": { "type": "string", "description": "With profile: observe the running copy launched as this instance (e.g. 'b')" },
+            "run_id": { "type": "string", "description": "Only consider windows belonging to this run (from vink_launch or vink_run)" },
             "process": { "type": "string" },
             "title": { "type": "string" },
             "hwnd": { "type": "integer" },
@@ -1577,6 +1745,7 @@ pub static TOOLS: &[Tool] = &[
         ["profile"],
         {
             "profile": { "type": "string", "description": "Profile name (e.g. 'fl27') or path to .toml" },
+            "instance": { "type": "string", "description": "Verify this instance of the profile (e.g. 'b'); stops, deploys and checks only this copy" },
             "deploy": { "type": "boolean", "description": "Run the profile's deploy steps first (default true)" },
             "force_deploy": { "type": "boolean", "description": "Copy every deploy file even when unchanged" },
             "wait": { "type": "boolean", "description": "Wait for the window to show something and settle (default true)" },
@@ -1641,6 +1810,8 @@ pub static TOOLS: &[Tool] = &[
                 "disconnect": { "type": "boolean", "description": "gamepad: disconnect virtual controller" }
             } } },
             "profile": { "type": "string", "description": "Optional profile name (applies target_process, client_area)" },
+            "instance": { "type": "string", "description": "With profile: act on the running copy launched as this instance (e.g. 'b')" },
+            "run_id": { "type": "string", "description": "Only consider windows belonging to this run (from vink_launch or vink_run)" },
             "process": { "type": "string", "description": "The window every step acts on, e.g. notepad.exe" },
             "title": { "type": "string" },
             "hwnd": { "type": "integer" },
@@ -1664,6 +1835,8 @@ pub static TOOLS: &[Tool] = &[
             "image": { "type": "boolean", "description": "get: also return the clipboard's image inline" },
             "paste": { "type": "boolean", "description": "set: then press Ctrl+V in the target window (default false)" },
             "profile": { "type": "string", "description": "Optional profile name (applies target_process)" },
+            "instance": { "type": "string", "description": "With profile: paste into the running copy launched as this instance (e.g. 'b')" },
+            "run_id": { "type": "string", "description": "set with paste: paste into a window belonging to this run" },
             "process": { "type": "string", "description": "set with paste: window to paste into (focused first)" }
         }
     ),
@@ -1676,6 +1849,8 @@ pub static TOOLS: &[Tool] = &[
         {
             "condition": { "type": "string", "enum": ["stable", "changed", "non_black"] },
             "profile": { "type": "string", "description": "Optional profile name (applies target_process)" },
+            "instance": { "type": "string", "description": "With profile: wait on the running copy launched as this instance (e.g. 'b')" },
+            "run_id": { "type": "string", "description": "Only consider windows belonging to this run (from vink_launch or vink_run)" },
             "process": { "type": "string", "description": "Window of this process; waits for it to appear. Without a target, the whole screen" },
             "title": { "type": "string" },
             "hwnd": { "type": "integer" },
@@ -1691,13 +1866,14 @@ pub static TOOLS: &[Tool] = &[
         "vink_wait_event",
         WaitEventArgs,
         wait_event,
-        "Wait for the next event in the Child Session and return it: a window shown, closed or brought to the front (window, foreground), a run's process exiting or the run ending (process), a new line in a log file (log, with log_paths), or the screen or a window staying unchanged for quiet_ms (screen). Filter by profile/process/title, run_id and types such as window_shown, run_ended, log_line or screen_stable. To miss nothing between calls, pass the after_seq of the previous result: kept window and process events after it are replayed first.",
+        "Wait for the next event in the Child Session and return it: a window shown, closed or brought to the front (window, foreground), a run's process exiting or the run ending (process), a new line in a log file (log, with log_paths), or the screen or a window staying unchanged for quiet_ms (screen). Filter by profile/instance/process/title, run_id and types such as window_shown, run_ended, log_line or screen_stable. To miss nothing between calls, pass the after_seq of the previous result: kept window and process events after it are replayed first.",
         [],
         {
             "profile": { "type": "string" },
+            "instance": { "type": "string", "description": "With profile: filter to the running copy launched as this instance (e.g. 'b')" },
             "process": { "type": "string", "description": "Only windows and processes of this process; for screen events, the window to watch" },
             "title": { "type": "string", "description": "Only windows whose title contains this" },
-            "run_id": { "type": "string", "description": "Only process events of this run" },
+            "run_id": { "type": "string", "description": "Only window, foreground, process and screen events of this run" },
             "kinds": { "type": "array", "items": { "type": "string", "enum": ["window", "foreground", "process", "log", "screen"] }, "description": "Default: window, foreground and process, plus log and screen when log_paths or quiet_ms is given" },
             "types": { "type": "array", "items": { "type": "string" }, "description": "Only these event types: window_shown, window_closed, foreground, process_exited, run_ended, log_line, screen_stable, screen_changed" },
             "log_paths": { "type": "array", "items": { "type": "string" }, "description": "Absolute paths of files whose new lines to watch" },
@@ -1711,13 +1887,14 @@ pub static TOOLS: &[Tool] = &[
         "vink_process_status",
         ProcessStatusArgs,
         process_status,
-        "Check if a process is still running inside the Child Session or retrieve its exit_code if it exited/crashed. With run_id, report that run: state, real exit code and process tree. With no arguments (or only label), list the runs.",
+        "Check if a process is still running inside the Child Session or retrieve its exit_code if it exited/crashed. With run_id (or profile + instance), report that run: state, real exit code and process tree. With no arguments (or only label), list the runs.",
         [],
         {
             "profile": { "type": "string" },
+            "instance": { "type": "string", "description": "With profile: inspect the running copy launched as this instance (e.g. 'b')" },
             "pid": { "type": "integer" },
             "process": { "type": "string" },
-            "run_id": { "type": "string" },
+            "run_id": { "type": "string", "description": "Report status of this run (from vink_launch or vink_run)" },
             "label": { "type": "string", "description": "List only runs with this label" }
         }
     ),
@@ -1729,6 +1906,8 @@ pub static TOOLS: &[Tool] = &[
         [],
         {
             "profile": { "type": "string", "description": "Optional profile name (applies target_process, client_area, max_width)" },
+            "instance": { "type": "string", "description": "With profile: capture the running copy launched as this instance (e.g. 'b')" },
+            "run_id": { "type": "string", "description": "Only consider windows belonging to this run (from vink_launch or vink_run)" },
             "process": { "type": "string", "description": "Process name to capture (e.g. FL_2027.exe)" },
             "title": { "type": "string" },
             "hwnd": { "type": "integer" },
@@ -1750,6 +1929,8 @@ pub static TOOLS: &[Tool] = &[
         {
             "keys": { "type": "array", "items": { "type": "string" }, "description": "Sequence of key names/combos (Return, Escape, Up, Down, Left, Right, Space, F1-F12, A-Z, 0-9, Alt+Return, 0x1C)" },
             "profile": { "type": "string" },
+            "instance": { "type": "string", "description": "With profile: focus and send keys to the running copy launched as this instance (e.g. 'b')" },
+            "run_id": { "type": "string", "description": "Focus a window belonging to this run before sending keys" },
             "process": { "type": "string", "description": "Optional process to focus before sending keys" },
             "frame_id": { "type": "string", "description": "capture.frame.id of a vink_screenshot: its window is focused and gets the input. If that window changed or another window is in front, vink sends nothing and returns a stale_frame error" },
             "hold_ms": { "type": "integer", "description": "Key hold duration in ms (default 80; games need ~60-100ms)" },
@@ -1767,6 +1948,8 @@ pub static TOOLS: &[Tool] = &[
         {
             "text": { "type": "string" },
             "profile": { "type": "string" },
+            "instance": { "type": "string", "description": "With profile: focus and type into the running copy launched as this instance (e.g. 'b')" },
+            "run_id": { "type": "string", "description": "Focus a window belonging to this run before typing" },
             "process": { "type": "string" },
             "frame_id": { "type": "string", "description": "capture.frame.id of a vink_screenshot: its window is focused and gets the input. If that window changed or another window is in front, vink sends nothing and returns a stale_frame error" },
             "hold_ms": { "type": "integer" },
@@ -1787,6 +1970,8 @@ pub static TOOLS: &[Tool] = &[
             "coord_space": { "type": "string", "enum": ["window", "image"], "description": "window (default): x/y are pixels of the target window (its client area with client_area), as vink_ui_tree and vink_ocr report them. image: x/y are pixels of the last vink_screenshot of the same target (like passing its frame_id)" },
             "frame_id": { "type": "string", "description": "capture.frame.id of a vink_screenshot: x/y are pixels of that image. Before sending input vink checks that the window is still the captured one, in the same place and size, focused and not covered at the point; if not, it sends nothing and returns a stale_frame error, so take a new screenshot" },
             "profile": { "type": "string" },
+            "instance": { "type": "string", "description": "With profile: target the running copy launched as this instance (e.g. 'b')" },
+            "run_id": { "type": "string", "description": "Only consider windows belonging to this run (from vink_launch or vink_run)" },
             "process": { "type": "string" },
             "hwnd": { "type": "integer" },
             "client_area": { "type": "boolean" },
@@ -1808,6 +1993,8 @@ pub static TOOLS: &[Tool] = &[
             "coord_space": { "type": "string", "enum": ["window", "image"], "description": "window (default): x/y are pixels of the target window (its client area with client_area), as vink_ui_tree and vink_ocr report them. image: x/y are pixels of the last vink_screenshot of the same target (like passing its frame_id)" },
             "frame_id": { "type": "string", "description": "capture.frame.id of a vink_screenshot: x/y are pixels of that image. Before sending input vink checks that the window is still the captured one, in the same place and size, focused and not covered at the point; if not, it sends nothing and returns a stale_frame error, so take a new screenshot" },
             "profile": { "type": "string" },
+            "instance": { "type": "string", "description": "With profile: click inside the running copy launched as this instance (e.g. 'b')" },
+            "run_id": { "type": "string", "description": "Only consider windows belonging to this run (from vink_launch or vink_run)" },
             "process": { "type": "string" },
             "hwnd": { "type": "integer" },
             "client_area": { "type": "boolean" },
@@ -1833,6 +2020,8 @@ pub static TOOLS: &[Tool] = &[
             "coord_space": { "type": "string", "enum": ["window", "image"], "description": "window (default): x/y are pixels of the target window (its client area with client_area), as vink_ui_tree and vink_ocr report them. image: x/y are pixels of the last vink_screenshot of the same target (like passing its frame_id)" },
             "frame_id": { "type": "string", "description": "capture.frame.id of a vink_screenshot: x/y are pixels of that image. Before sending input vink checks that the window is still the captured one, in the same place and size, focused and not covered at the point; if not, it sends nothing and returns a stale_frame error, so take a new screenshot" },
             "profile": { "type": "string" },
+            "instance": { "type": "string", "description": "With profile: drag inside the running copy launched as this instance (e.g. 'b')" },
+            "run_id": { "type": "string", "description": "Only consider windows belonging to this run (from vink_launch or vink_run)" },
             "process": { "type": "string" },
             "hwnd": { "type": "integer" },
             "client_area": { "type": "boolean" },
@@ -1854,6 +2043,8 @@ pub static TOOLS: &[Tool] = &[
             "coord_space": { "type": "string", "enum": ["window", "image"], "description": "window (default): x/y are pixels of the target window (its client area with client_area), as vink_ui_tree and vink_ocr report them. image: x/y are pixels of the last vink_screenshot of the same target (like passing its frame_id)" },
             "frame_id": { "type": "string", "description": "capture.frame.id of a vink_screenshot: x/y are pixels of that image. Before sending input vink checks that the window is still the captured one, in the same place and size, focused and not covered at the point; if not, it sends nothing and returns a stale_frame error, so take a new screenshot" },
             "profile": { "type": "string" },
+            "instance": { "type": "string", "description": "With profile: scroll inside the running copy launched as this instance (e.g. 'b')" },
+            "run_id": { "type": "string", "description": "Only consider windows belonging to this run (from vink_launch or vink_run)" },
             "process": { "type": "string" },
             "hwnd": { "type": "integer" },
             "client_area": { "type": "boolean" },
@@ -1891,6 +2082,8 @@ pub static TOOLS: &[Tool] = &[
         [],
         {
             "profile": { "type": "string" },
+            "instance": { "type": "string", "description": "With profile: inspect the running copy launched as this instance (e.g. 'b')" },
+            "run_id": { "type": "string", "description": "Only consider windows belonging to this run (from vink_launch or vink_run)" },
             "process": { "type": "string" },
             "title": { "type": "string" },
             "hwnd": { "type": "integer" },
@@ -1908,6 +2101,8 @@ pub static TOOLS: &[Tool] = &[
         [],
         {
             "profile": { "type": "string" },
+            "instance": { "type": "string", "description": "With profile: act on the running copy launched as this instance (e.g. 'b')" },
+            "run_id": { "type": "string", "description": "Only consider windows belonging to this run (from vink_launch or vink_run)" },
             "process": { "type": "string" },
             "title": { "type": "string" },
             "hwnd": { "type": "integer" },
@@ -1928,6 +2123,8 @@ pub static TOOLS: &[Tool] = &[
         [],
         {
             "profile": { "type": "string" },
+            "instance": { "type": "string", "description": "With profile: capture the running copy launched as this instance (e.g. 'b')" },
+            "run_id": { "type": "string", "description": "Only consider windows belonging to this run (from vink_launch or vink_run)" },
             "process": { "type": "string" },
             "title": { "type": "string" },
             "hwnd": { "type": "integer" },
@@ -1972,6 +2169,8 @@ pub static TOOLS: &[Tool] = &[
             "keys": { "type": "array", "items": { "type": "string" }, "description": "Keys or combos to hold down (e.g. ['W', 'Shift'], Numpad0-9, punctuation, 0x1C, 0xE048)" },
             "lease_ms": { "type": "integer", "description": "Auto-release lease in ms if vink_key_up is not called (100..=60000, default 5000)" },
             "profile": { "type": "string" },
+            "instance": { "type": "string", "description": "With profile: focus and hold keys on the running copy launched as this instance (e.g. 'b')" },
+            "run_id": { "type": "string", "description": "Focus a window belonging to this run before holding keys" },
             "process": { "type": "string", "description": "Optional process to focus before holding keys" },
             "frame_id": { "type": "string", "description": "capture.frame.id of a vink_screenshot to verify and focus before holding keys" },
             "observe": { "type": "boolean" },
@@ -1987,6 +2186,8 @@ pub static TOOLS: &[Tool] = &[
         {
             "keys": { "type": "array", "items": { "type": "string" }, "description": "Keys to release; empty or omitted releases all held keys" },
             "profile": { "type": "string" },
+            "instance": { "type": "string", "description": "With profile: select the running copy launched as this instance (e.g. 'b')" },
+            "run_id": { "type": "string", "description": "Target run for observe (from vink_launch or vink_run)" },
             "process": { "type": "string" },
             "observe": { "type": "boolean" },
             "observe_ms": { "type": "integer" }
@@ -2004,6 +2205,8 @@ pub static TOOLS: &[Tool] = &[
             "steps": { "type": "integer", "description": "Split the delta across this many steps (default 1)" },
             "duration_ms": { "type": "integer", "description": "Duration across multi-step moves in ms (default 0)" },
             "profile": { "type": "string" },
+            "instance": { "type": "string", "description": "With profile: focus the running copy launched as this instance (e.g. 'b')" },
+            "run_id": { "type": "string", "description": "Focus a window belonging to this run before moving" },
             "process": { "type": "string", "description": "Optional process to focus before moving" },
             "frame_id": { "type": "string", "description": "capture.frame.id of a vink_screenshot to verify and focus before moving" },
             "observe": { "type": "boolean" },
@@ -2018,6 +2221,8 @@ pub static TOOLS: &[Tool] = &[
         [],
         {
             "profile": { "type": "string", "description": "Optional profile name (applies target_process)" },
+            "instance": { "type": "string", "description": "With profile: drive the running copy launched as this instance (e.g. 'b')" },
+            "run_id": { "type": "string", "description": "Only consider processes/windows belonging to this run (from vink_launch or vink_run)" },
             "process": { "type": "string", "description": "Target process name (e.g. FL_2027.exe or dx11-spin.exe)" },
             "title": { "type": "string" },
             "hwnd": { "type": "integer" },
@@ -2055,7 +2260,7 @@ pub static TOOLS: &[Tool] = &[
         "vink_health",
         HealthArgs,
         health,
-        "Summarize a run's health in one call: alive, hung (IsHungAppWindow), crashed (minidump path and module+offset), FPS/frametimes/stalls, GPU/VRAM (PDH), present-vs-capture diagnosis, recent stdout/stderr/OutputDebugString/log lines, and the last frame (pre-crash frame if crashed, else live frame).",
+        "Summarize a run's health in one call: alive, hung (IsHungAppWindow), crashed (minidump path and module+offset), FPS/frametimes/stalls, GPU/VRAM (PDH), present-vs-capture diagnosis, windows of other processes on top of the app (covered_by, e.g. a Windows Firewall prompt), recent stdout/stderr/OutputDebugString/log lines, and the last frame (pre-crash frame if crashed, else live frame).",
         [],
         {
             "run_id": { "type": "string", "description": "Run id from vink_launch or vink_run (default: newest run, or newest run of profile)" },
@@ -2082,6 +2287,47 @@ pub static TOOLS: &[Tool] = &[
             "keep_running": { "type": "boolean", "description": "Leave the launched profile running afterwards" },
             "out_path": { "type": "string", "description": "Optional path to write the benchmark JSON report" },
             "compare_path": { "type": "string", "description": "Optional path to a previous benchmark JSON to compute FPS/VRAM deltas" }
+        }
+    ),
+    tool!(
+        "vink_instances",
+        InstancesArgs,
+        instances,
+        "List or remove per-instance file stores (%LOCALAPPDATA%\\vink\\instances). list returns every store with its app, profile, instance name, size, file count, last-used time, and whether it is running now (with a note if the agent is not running, and a warning when total size passes VINK_INSTANCES_WARN_MB). remove deletes stopped stores (by target + instance, all: true, or older_than_days), refuses running instances, and supports dry_run.",
+        ["action"],
+        {
+            "action": { "type": "string", "enum": ["list", "remove"], "description": "list stores or remove stopped stores" },
+            "target": { "type": "string", "description": "remove: profile name, executable path, or app store key (e.g. 'fl27' or 'game-1a2b3c4d')" },
+            "instance": { "type": "string", "description": "remove: instance name to remove (used with target)" },
+            "all": { "type": "boolean", "description": "remove: remove every stopped instance store" },
+            "older_than_days": { "type": "integer", "description": "remove: remove stopped stores not used for at least this many days" },
+            "dry_run": { "type": "boolean", "description": "remove: report what would be removed and how many bytes would be freed without deleting anything" },
+            "warn_mb": { "type": "integer", "description": "list: override the total size warning limit in MiB (0 disables; default from VINK_INSTANCES_WARN_MB or 5120)" }
+        }
+    ),
+    tool!(
+        "vink_compare",
+        CompareArgs,
+        compare,
+        "Compare two running copies side by side in one call: capture both windows back to back, compute pixel diff when sizes match (skipping without scaling when they differ), attach a side-by-side image (with optional red diff highlight panel), and return each side's health summary, FPS/VRAM deltas, state differences, and error-like log lines present on one side only. Select exactly two copies with profile + instances (['b'] for unnamed vs b, or ['a', 'b'] for a vs b), or run_ids (['r1-1', 'r1-2'], with or without profile).",
+        [],
+        {
+            "profile": { "type": "string", "description": "Profile name or path (required with instances; optional with run_ids for capture defaults)" },
+            "instances": { "type": "array", "items": { "type": "string" }, "description": "With profile: 1 instance name (['b']) to compare the unnamed copy against b, or 2 (['a', 'b']) to compare a against b" },
+            "run_ids": { "type": "array", "items": { "type": "string" }, "description": "Exactly 2 run ids to compare (e.g. ['r1-1', 'r1-2']), with or without profile" },
+            "seconds": { "type": "integer", "description": "Sample FPS and VRAM over this many seconds before reporting (default 0: instantaneous health snapshot)" },
+            "tail": { "type": "integer", "description": "Trailing lines per output stream and log file inspected for error lines (default 20)" },
+            "image": { "type": "boolean", "description": "Capture windows, compute visual diff, and attach the side-by-side image inline (default true; false for numbers only)" },
+            "highlight": { "type": "boolean", "description": "Add a third panel highlighting changed pixels in red when window sizes match (default false)" },
+            "threshold": { "type": "integer", "description": "Largest per-channel pixel difference (0-255) still counted as equal (default 8)" },
+            "masks": { "type": "array", "items": { "type": "string" }, "description": "Regions to ignore during pixel comparison, each 'x,y,width,height'" },
+            "max_ratio": { "type": "number", "description": "Largest share of changed pixels (0.0-1.0) that still counts as a visual match (default 0)" },
+            "client_area": { "type": "boolean", "description": "Capture only each window's client area (default: from profile, else false)" },
+            "max_width": { "type": "integer", "description": "Downscale the side-by-side image proportionally to at most this width (default: from profile, else 1024)" },
+            "format": { "type": "string", "enum": ["png", "jpeg"], "description": "Image format for the side-by-side image (default png)" },
+            "quality": { "type": "integer", "description": "JPEG quality 1-100 (default 85)" },
+            "method": { "type": "string", "enum": ["auto", "dxgi", "print_window", "gdi", "wgc"], "description": "Window capture method (default auto)" },
+            "out_path": { "type": "string", "description": "Optional file path to also save the side-by-side image" }
         }
     ),
 ];
@@ -2200,6 +2446,7 @@ mod tests {
     fn image_coordinates_need_a_screenshot_of_the_same_target() {
         let t = ResolvedTarget {
             port: 65000,
+            run_id: None,
             process: Some("never-captured.exe".into()),
             title: None,
             hwnd: None,
@@ -2230,5 +2477,36 @@ mod tests {
     #[test]
     fn null_arguments_are_treated_as_empty() {
         assert!(check::<WindowsArgs>(Value::Null).is_ok());
+    }
+
+    #[test]
+    fn vink_compare_validates_arguments_before_contacting_agent() {
+        let err = call("vink_compare", json!({}), 47291)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("--profile") || err.contains("--run"), "{err}");
+
+        let err = call("vink_compare", json!({ "instances": ["b"] }), 47291)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("--profile"), "{err}");
+
+        let err = call(
+            "vink_compare",
+            json!({ "profile": "mygame", "instances": ["a", "b", "c"] }),
+            47291,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("got 3"), "{err}");
+
+        let err = call(
+            "vink_compare",
+            json!({ "run_ids": ["r1-1", "r1-2"], "image": false, "out_path": "x.png" }),
+            47291,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("--no-image"), "{err}");
     }
 }

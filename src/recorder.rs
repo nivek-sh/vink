@@ -87,6 +87,7 @@ fn retarget(
     screen: Vec<(i32, i32)>,
     process: &mut Option<String>,
     hwnd: &mut Option<isize>,
+    run_id: &mut Option<String>,
     client_area: &mut bool,
 ) -> Vec<(i32, i32)> {
     let window: Vec<(i32, i32)> = data["window_points"]
@@ -94,6 +95,8 @@ fn retarget(
         .map(|a| a.iter().filter_map(point).collect())
         .unwrap_or_default();
     *hwnd = None;
+    // A run id from the recorded session will not exist at replay time.
+    *run_id = None;
     if process.is_some() && window.len() == screen.len() && !window.is_empty() {
         *client_area = data["client_area"].as_bool().unwrap_or(false);
         window
@@ -124,6 +127,7 @@ fn replayable(req: &AgentRequest, data: &serde_json::Value) -> AgentRequest {
             y,
             relative_to_process,
             relative_to_hwnd,
+            run_id,
             client_area,
             frame_id,
         }
@@ -132,6 +136,7 @@ fn replayable(req: &AgentRequest, data: &serde_json::Value) -> AgentRequest {
             y,
             relative_to_process,
             relative_to_hwnd,
+            run_id,
             client_area,
             frame_id,
             ..
@@ -143,6 +148,7 @@ fn replayable(req: &AgentRequest, data: &serde_json::Value) -> AgentRequest {
                 screen,
                 relative_to_process,
                 relative_to_hwnd,
+                run_id,
                 client_area,
             );
             if let Some(&(px, py)) = p.first() {
@@ -156,6 +162,7 @@ fn replayable(req: &AgentRequest, data: &serde_json::Value) -> AgentRequest {
             y2,
             relative_to_process,
             relative_to_hwnd,
+            run_id,
             client_area,
             frame_id,
             ..
@@ -170,6 +177,7 @@ fn replayable(req: &AgentRequest, data: &serde_json::Value) -> AgentRequest {
                 screen,
                 relative_to_process,
                 relative_to_hwnd,
+                run_id,
                 client_area,
             );
             if let [(a, b), (c, d)] = p[..] {
@@ -181,6 +189,7 @@ fn replayable(req: &AgentRequest, data: &serde_json::Value) -> AgentRequest {
             y,
             relative_to_process,
             relative_to_hwnd,
+            run_id,
             client_area,
             frame_id,
             ..
@@ -192,6 +201,7 @@ fn replayable(req: &AgentRequest, data: &serde_json::Value) -> AgentRequest {
                 screen,
                 relative_to_process,
                 relative_to_hwnd,
+                run_id,
                 client_area,
             );
             if let Some(&(px, py)) = p.first() {
@@ -388,6 +398,7 @@ mod tests {
             hold_ms: 1,
             delay_ms: 1,
             focus_process: None,
+            run_id: None,
             frame_id: None,
         }));
     }
@@ -401,6 +412,7 @@ mod tests {
             double: false,
             relative_to_process: process.map(str::to_string),
             relative_to_hwnd: Some(99),
+            run_id: Some("r1-1".into()),
             client_area: false,
             hold_ms: 60,
             frame_id: Some("1-2".into()),
@@ -447,6 +459,7 @@ mod tests {
             duration_ms: 3,
             relative_to_process: None,
             relative_to_hwnd: None,
+            run_id: None,
             client_area: false,
             frame_id: Some("1-2".into()),
         };
@@ -488,6 +501,7 @@ mod tests {
                     hold_ms: 80,
                     delay_ms: 80,
                     focus_process: Some("a.exe".into()),
+                    run_id: None,
                     frame_id: None,
                 },
             },

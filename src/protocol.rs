@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 
 /// Default agent instance number. It selects the agent's named pipe; the name
@@ -66,16 +68,21 @@ pub struct Instance {
     pub folders: Vec<String>,
 }
 
+/// Validates an instance name before it becomes part of object names,
+/// folder paths, or run labels.
+pub fn check_instance_name(name: &str) -> anyhow::Result<()> {
+    let ok = |c: char| c.is_ascii_alphanumeric() || c == '-' || c == '_';
+    anyhow::ensure!(
+        (1..=32).contains(&name.len()) && name.chars().all(ok),
+        "Instance name {name:?} is not valid: use 1 to 32 letters, digits, - or _"
+    );
+    Ok(())
+}
+
 impl Instance {
     /// The instance's name becomes part of object names and run labels.
     pub fn check(&self) -> anyhow::Result<()> {
-        let ok = |c: char| c.is_ascii_alphanumeric() || c == '-' || c == '_';
-        anyhow::ensure!(
-            (1..=32).contains(&self.name.len()) && self.name.chars().all(ok),
-            "Instance name {:?} is not valid: use 1 to 32 letters, digits, - or _",
-            self.name
-        );
-        Ok(())
+        check_instance_name(&self.name)
     }
 }
 
@@ -92,6 +99,9 @@ pub enum AgentRequest {
         exe: String,
         #[serde(default)]
         args: Vec<String>,
+        /// Extra environment variables for the launched process.
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        env: BTreeMap<String, String>,
         #[serde(default)]
         working_dir: Option<String>,
         #[serde(default)]
@@ -127,6 +137,11 @@ pub enum AgentRequest {
         /// a debugger changes how some apps behave.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         crash_monitor: bool,
+        /// Window (ms) for detecting that a second copy handed over to a
+        /// running copy and exited with code 0 without showing a window.
+        /// `None` uses the default; `Some(0)` disables the check.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        handover_ms: Option<u64>,
     },
     Exec {
         command: String,
@@ -144,12 +159,18 @@ pub enum AgentRequest {
         process_name: Option<String>,
         #[serde(default)]
         title_contains: Option<String>,
+        /// Only consider windows belonging to this run.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        run_id: Option<String>,
     },
     WaitWindow {
         #[serde(default)]
         process_name: Option<String>,
         #[serde(default)]
         title_contains: Option<String>,
+        /// Only consider windows belonging to this run.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        run_id: Option<String>,
         #[serde(default)]
         gone: bool,
         #[serde(default = "default_timeout_ms")]
@@ -164,6 +185,9 @@ pub enum AgentRequest {
         process_name: Option<String>,
         #[serde(default)]
         title_contains: Option<String>,
+        /// Only consider windows belonging to this run.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        run_id: Option<String>,
         condition: VisualCondition,
         /// For `stable`: how long nothing may change.
         #[serde(default = "default_quiet_ms")]
@@ -190,6 +214,9 @@ pub enum AgentRequest {
         process_name: Option<String>,
         #[serde(default)]
         title_contains: Option<String>,
+        /// Only consider windows belonging to this run.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        run_id: Option<String>,
         #[serde(default)]
         client_area: bool,
         #[serde(default)]
@@ -239,6 +266,9 @@ pub enum AgentRequest {
         delay_ms: u64,
         #[serde(default)]
         focus_process: Option<String>,
+        /// Only focus windows belonging to this run.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        run_id: Option<String>,
         /// A frame this agent captured: the target window must still be the
         /// one in it (else `stale_frame`), and it is focused before typing.
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -252,6 +282,9 @@ pub enum AgentRequest {
         delay_ms: u64,
         #[serde(default)]
         focus_process: Option<String>,
+        /// Only focus windows belonging to this run.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        run_id: Option<String>,
         /// See `Key::frame_id`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         frame_id: Option<String>,
@@ -263,6 +296,9 @@ pub enum AgentRequest {
         relative_to_process: Option<String>,
         #[serde(default)]
         relative_to_hwnd: Option<isize>,
+        /// Only consider windows belonging to this run.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        run_id: Option<String>,
         #[serde(default)]
         client_area: bool,
         /// A frame this agent captured: x/y are pixels of that image, and
@@ -281,6 +317,9 @@ pub enum AgentRequest {
         relative_to_process: Option<String>,
         #[serde(default)]
         relative_to_hwnd: Option<isize>,
+        /// Only consider windows belonging to this run.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        run_id: Option<String>,
         #[serde(default)]
         client_area: bool,
         #[serde(default = "default_hold_ms")]
@@ -304,6 +343,9 @@ pub enum AgentRequest {
         relative_to_process: Option<String>,
         #[serde(default)]
         relative_to_hwnd: Option<isize>,
+        /// Only consider windows belonging to this run.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        run_id: Option<String>,
         #[serde(default)]
         client_area: bool,
         /// See `MouseMove::frame_id`.
@@ -322,6 +364,9 @@ pub enum AgentRequest {
         relative_to_process: Option<String>,
         #[serde(default)]
         relative_to_hwnd: Option<isize>,
+        /// Only consider windows belonging to this run.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        run_id: Option<String>,
         #[serde(default)]
         client_area: bool,
         /// See `MouseMove::frame_id`.
@@ -369,6 +414,9 @@ pub enum AgentRequest {
         process_name: Option<String>,
         #[serde(default)]
         title_contains: Option<String>,
+        /// Only consider windows belonging to this run.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        run_id: Option<String>,
         #[serde(default)]
         name: Option<String>,
         #[serde(default)]
@@ -386,6 +434,9 @@ pub enum AgentRequest {
         process_name: Option<String>,
         #[serde(default)]
         title_contains: Option<String>,
+        /// Only consider windows belonging to this run.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        run_id: Option<String>,
         #[serde(default)]
         name: Option<String>,
         #[serde(default)]
@@ -420,6 +471,9 @@ pub enum AgentRequest {
         lease_ms: u64,
         #[serde(default)]
         focus_process: Option<String>,
+        /// Only focus windows belonging to this run.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        run_id: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         frame_id: Option<String>,
         /// Also release the keys immediately if this client's pipe disconnects
@@ -443,6 +497,9 @@ pub enum AgentRequest {
         duration_ms: u64,
         #[serde(default)]
         focus_process: Option<String>,
+        /// Only focus windows belonging to this run.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        run_id: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         frame_id: Option<String>,
     },
@@ -457,6 +514,9 @@ pub enum AgentRequest {
         title_contains: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         hwnd: Option<isize>,
+        /// Only consider processes/windows belonging to this run.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        run_id: Option<String>,
         /// XInput user index 0..=3 (default 0).
         #[serde(default)]
         slot: u8,
@@ -511,6 +571,9 @@ pub enum AgentRequest {
         #[serde(default)]
         format: ImageFormat,
     },
+    /// Dedicated GPU memory of the adapter this session renders on: total,
+    /// system-wide usage, free, and usage per live run (feature `gpu_memory`).
+    GpuMemory,
 }
 
 /// One step of a virtual XInput gamepad input sequence.
@@ -587,7 +650,7 @@ pub struct EventFilter {
     /// Only windows whose title contains this (any case).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title_contains: Option<String>,
-    /// Only process events of this run.
+    /// Only events (window, foreground, process, and screen) of this run.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run_id: Option<String>,
     /// Files whose new lines to stream, from their end when subscribing.
@@ -748,6 +811,12 @@ pub struct WindowInfo {
     pub client_top: i32,
     pub client_width: i32,
     pub client_height: i32,
+    /// Run id whose process owns this window, when known to the agent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<String>,
+    /// Label of that run (profile name or `<profile>@<instance>`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_label: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -844,6 +913,12 @@ pub struct LaunchResult {
     /// handed it off outside the run's job).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target_ownership: Option<crate::runs::Ownership>,
+    /// Final arguments passed to the launched process.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub args: Vec<String>,
+    /// Extra environment variables set for the launch (only those requested).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub env: BTreeMap<String, String>,
     /// Where the instance keeps its version of the separated folders.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub instance_files: Option<String>,
@@ -939,6 +1014,7 @@ mod tests {
             AgentRequest::Launch {
                 exe: r"C:\Windows\notepad.exe".into(),
                 args: vec!["a b".into(), "c".into()],
+                env: BTreeMap::from([("MYGAME_PROFILE".into(), "b".into())]),
                 working_dir: Some(r"C:\Temp".into()),
                 wait_process: Some("notepad.exe".into()),
                 timeout_ms: 1_000,
@@ -955,6 +1031,7 @@ mod tests {
                 label: Some("np".into()),
                 log_files: vec![r"C:\Temp\np.log".into()],
                 crash_monitor: false,
+                handover_ms: Some(5_000),
             },
             AgentRequest::Exec {
                 command: "echo hi".into(),
@@ -966,10 +1043,12 @@ mod tests {
                 hwnd: Some(42),
                 process_name: Some("a.exe".into()),
                 title_contains: Some("Title".into()),
+                run_id: Some("r1-2".into()),
             },
             AgentRequest::WaitWindow {
                 process_name: Some("a.exe".into()),
                 title_contains: Some("T".into()),
+                run_id: Some("r1-2".into()),
                 gone: true,
                 timeout_ms: 3_000,
             },
@@ -981,6 +1060,7 @@ mod tests {
                 hwnd: Some(1),
                 process_name: Some("a.exe".into()),
                 title_contains: Some("T".into()),
+                run_id: Some("r1-2".into()),
                 client_area: true,
                 max_width: Some(640),
                 method: CaptureMethod::PrintWindow,
@@ -992,6 +1072,7 @@ mod tests {
                 hwnd: Some(1),
                 process_name: Some("a.exe".into()),
                 title_contains: Some("T".into()),
+                run_id: Some("r1-2".into()),
                 condition: VisualCondition::NonBlack,
                 quiet_ms: 300,
                 threshold: Some(0.01),
@@ -1003,12 +1084,14 @@ mod tests {
                         hwnd: None,
                         process_name: Some("a.exe".into()),
                         title_contains: None,
+                        run_id: Some("r1-2".into()),
                     },
                     AgentRequest::Key {
                         keys: vec!["Return".into()],
                         hold_ms: 80,
                         delay_ms: 60,
                         focus_process: None,
+                        run_id: Some("r1-2".into()),
                         frame_id: None,
                     },
                 ],
@@ -1024,6 +1107,7 @@ mod tests {
                 hold_ms: 1,
                 delay_ms: 2,
                 focus_process: Some("a.exe".into()),
+                run_id: Some("r1-2".into()),
                 frame_id: None,
             },
             AgentRequest::TypeText {
@@ -1031,6 +1115,7 @@ mod tests {
                 hold_ms: 1,
                 delay_ms: 2,
                 focus_process: None,
+                run_id: Some("r1-2".into()),
                 frame_id: Some("1-3".into()),
             },
             AgentRequest::MouseMove {
@@ -1038,6 +1123,7 @@ mod tests {
                 y: 10,
                 relative_to_process: Some("a.exe".into()),
                 relative_to_hwnd: Some(3),
+                run_id: Some("r1-2".into()),
                 client_area: true,
                 frame_id: None,
             },
@@ -1048,6 +1134,7 @@ mod tests {
                 double: true,
                 relative_to_process: None,
                 relative_to_hwnd: Some(3),
+                run_id: Some("r1-2".into()),
                 client_area: false,
                 hold_ms: 9,
                 frame_id: Some("1-4".into()),
@@ -1062,6 +1149,7 @@ mod tests {
                 duration_ms: 6,
                 relative_to_process: Some("a.exe".into()),
                 relative_to_hwnd: None,
+                run_id: Some("r1-2".into()),
                 client_area: true,
                 frame_id: None,
             },
@@ -1072,6 +1160,7 @@ mod tests {
                 y: Some(2),
                 relative_to_process: None,
                 relative_to_hwnd: None,
+                run_id: Some("r1-2".into()),
                 client_area: false,
                 frame_id: Some("1-5".into()),
             },
@@ -1097,6 +1186,7 @@ mod tests {
                 hwnd: Some(5),
                 process_name: Some("a.exe".into()),
                 title_contains: Some("T".into()),
+                run_id: Some("r1-2".into()),
                 name: Some("Save".into()),
                 control_type: Some("button".into()),
                 max_depth: 3,
@@ -1106,6 +1196,7 @@ mod tests {
                 hwnd: None,
                 process_name: Some("a.exe".into()),
                 title_contains: None,
+                run_id: Some("r1-2".into()),
                 name: Some("Text".into()),
                 control_type: Some("edit".into()),
                 exact: true,
@@ -1128,6 +1219,7 @@ mod tests {
                 keys: vec!["W".into(), "Shift".into()],
                 lease_ms: 4_000,
                 focus_process: Some("a.exe".into()),
+                run_id: Some("r1-2".into()),
                 frame_id: Some("1-6".into()),
                 release_on_disconnect: true,
             },
@@ -1140,6 +1232,7 @@ mod tests {
                 steps: 4,
                 duration_ms: 80,
                 focus_process: Some("a.exe".into()),
+                run_id: Some("r1-2".into()),
                 frame_id: Some("1-7".into()),
             },
             AgentRequest::Gamepad {
@@ -1147,6 +1240,7 @@ mod tests {
                 process_name: Some("game.exe".into()),
                 title_contains: Some("Game".into()),
                 hwnd: Some(9),
+                run_id: Some("r1-2".into()),
                 slot: 1,
                 steps: vec![GamepadStep {
                     buttons: vec!["a".into(), "rb".into()],
@@ -1179,6 +1273,7 @@ mod tests {
                 max_width: Some(1024),
                 format: ImageFormat::Jpeg,
             },
+            AgentRequest::GpuMemory,
         ]
     }
 
@@ -1241,7 +1336,7 @@ mod tests {
     #[test]
     fn every_request_round_trips_through_the_envelope() {
         let reqs = all_requests();
-        assert_eq!(reqs.len(), 35, "add new request kinds to all_requests()");
+        assert_eq!(reqs.len(), 36, "add new request kinds to all_requests()");
         for req in reqs {
             let sent = wire(&req);
             assert_eq!(sent["seq"], 7);
@@ -1295,7 +1390,8 @@ mod tests {
                 "mouse_move_relative",
                 "gamepad",
                 "run_perf",
-                "run_health"
+                "run_health",
+                "gpu_memory"
             ]
         );
     }
@@ -1374,5 +1470,90 @@ mod tests {
         .unwrap();
         assert_eq!(status.protocol_version, 0);
         assert!(status.exec_enabled.is_none());
+    }
+
+    #[test]
+    fn run_id_is_optional_for_older_clients_and_omitted_when_none() {
+        for raw in [
+            json!({"op": "focus", "process_name": "a.exe"}),
+            json!({"op": "wait_window", "process_name": "a.exe"}),
+            json!({"op": "wait_visual", "condition": "stable"}),
+            json!({"op": "screenshot", "process_name": "a.exe"}),
+            json!({"op": "key", "keys": ["Return"]}),
+            json!({"op": "type_text", "text": "hi"}),
+            json!({"op": "mouse_move", "x": 1, "y": 2}),
+            json!({"op": "click", "x": 1, "y": 2}),
+            json!({"op": "drag", "x1": 1, "y1": 2, "x2": 3, "y2": 4}),
+            json!({"op": "scroll", "delta": -120}),
+            json!({"op": "ui_tree", "process_name": "a.exe"}),
+            json!({"op": "ui_act", "process_name": "a.exe"}),
+            json!({"op": "key_down", "keys": ["W"]}),
+            json!({"op": "mouse_move_relative", "dx": 10, "dy": -5}),
+            json!({"op": "gamepad", "process_name": "game.exe", "reset": true}),
+        ] {
+            let env: RequestEnvelope = serde_json::from_value(raw).unwrap();
+            let back = wire(&env.req);
+            assert!(back.get("run_id").is_none(), "expected no run_id: {back}");
+        }
+    }
+
+    #[test]
+    fn window_info_run_fields_are_optional_and_omitted_when_none() {
+        let bare: WindowInfo = serde_json::from_value(json!({
+            "hwnd": 10, "pid": 42, "process_name": "game.exe", "title": "Game",
+            "visible": true, "left": 0, "top": 0, "width": 800, "height": 600,
+            "client_left": 0, "client_top": 0, "client_width": 800, "client_height": 600
+        }))
+        .unwrap();
+        assert_eq!(bare.run_id, None);
+        assert_eq!(bare.run_label, None);
+        let v = serde_json::to_value(&bare).unwrap();
+        assert!(v.get("run_id").is_none());
+        assert!(v.get("run_label").is_none());
+
+        let tagged = WindowInfo {
+            run_id: Some("r1-2".into()),
+            run_label: Some("game@b".into()),
+            ..bare
+        };
+        let v = serde_json::to_value(&tagged).unwrap();
+        assert_eq!(v["run_id"], "r1-2");
+        assert_eq!(v["run_label"], "game@b");
+        let back: WindowInfo = serde_json::from_value(v).unwrap();
+        assert_eq!(back.run_id.as_deref(), Some("r1-2"));
+        assert_eq!(back.run_label.as_deref(), Some("game@b"));
+    }
+
+    #[test]
+    fn gpu_memory_request_and_report_round_trip() {
+        let sent = wire(&AgentRequest::GpuMemory);
+        assert_eq!(sent, json!({"seq": 7, "op": "gpu_memory"}));
+        let env: RequestEnvelope = serde_json::from_value(sent).unwrap();
+        assert!(matches!(env.req, AgentRequest::GpuMemory));
+
+        let report = crate::perf::GpuMemoryReport {
+            adapter: Some("RTX Test".into()),
+            source: "dxgi+pdh".into(),
+            total_mb: Some(8192.0),
+            used_mb: Some(4500.0),
+            free_mb: Some(3692.0),
+            runs: vec![crate::perf::RunGpuMemory {
+                run_id: "r1-1".into(),
+                label: Some("mygame".into()),
+                dedicated_mb: Some(4100.0),
+            }],
+            note: None,
+        };
+        let encoded = serde_json::to_value(&report).unwrap();
+        assert!(encoded.get("note").is_none());
+        let decoded: crate::perf::GpuMemoryReport = serde_json::from_value(encoded).unwrap();
+        assert_eq!(decoded, report);
+
+        let unknown: crate::perf::GpuMemoryReport =
+            serde_json::from_value(json!({"source": "unknown", "note": "no GPU"})).unwrap();
+        assert_eq!(unknown.source, "unknown");
+        assert!(unknown.total_mb.is_none());
+        assert!(unknown.free_mb.is_none());
+        assert!(unknown.runs.is_empty());
     }
 }

@@ -17,7 +17,7 @@
 //! process exit, job empty). With `capture_output`, stdout and stderr go to
 //! ring buffers.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -109,11 +109,20 @@ pub struct RunInfo {
     pub run_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
+    /// Instance name when launched with `--instance`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instance: Option<String>,
     pub exe: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub args: Vec<String>,
+    /// Extra environment variables requested for the launch.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub env: BTreeMap<String, String>,
     /// Milliseconds since the Unix epoch.
     pub started_ms: u64,
+    /// When the last process of the run exited (ms since Unix epoch).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended_ms: Option<u64>,
     /// Some process of the run is still running.
     pub running: bool,
     /// Exit code of the launched process, once it exited.
@@ -136,6 +145,9 @@ pub struct RunInfo {
     pub hung: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub hung_windows: Vec<crate::crash::HungWindow>,
+    /// Windows of processes outside every run that are on top of the app.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub covered_by: Vec<crate::cover::CoveringWindow>,
 }
 
 /// What a run wrote, newest last: its captured output and the lines its log
@@ -274,9 +286,12 @@ struct Run {
     id: String,
     key: usize,
     label: Option<String>,
+    instance: Option<String>,
     exe: String,
     args: Vec<String>,
+    env: BTreeMap<String, String>,
     started_ms: u64,
+    ended_ms: Option<u64>,
     /// When the launch began (FILETIME), to tell processes started after it.
     started_ft: u64,
     job: Option<Handle>,
@@ -301,6 +316,9 @@ impl Run {
     fn refresh(&mut self) {
         for p in &mut self.procs {
             p.refresh();
+        }
+        if !self.running() && self.ended_ms.is_none() {
+            self.ended_ms = Some(now_ms());
         }
     }
 
@@ -328,9 +346,12 @@ impl Run {
         RunInfo {
             run_id: self.id.clone(),
             label: self.label.clone(),
+            instance: self.instance.clone(),
             exe: self.exe.clone(),
             args: self.args.clone(),
+            env: self.env.clone(),
             started_ms: self.started_ms,
+            ended_ms: self.ended_ms,
             running: self.running(),
             exit_code: self.procs.first().and_then(|p| p.exit_code),
             processes: self.procs.iter().map(Proc::report).collect(),
@@ -340,6 +361,7 @@ impl Run {
             crash: self.crash.clone(),
             hung: false,
             hung_windows: Vec::new(),
+            covered_by: Vec::new(),
         }
     }
 
@@ -579,7 +601,9 @@ pub struct NewProcess<'a> {
     pub pid: u32,
     pub exe: &'a str,
     pub args: &'a [String],
+    pub env: &'a BTreeMap<String, String>,
     pub label: Option<String>,
+    pub instance: Option<String>,
     /// Read ends of the stdout and stderr pipes, when output is captured.
     pub output: Option<(HANDLE, HANDLE)>,
     /// When the launch began (FILETIME).
@@ -669,9 +693,12 @@ pub fn register(p: NewProcess) -> String {
         id: id.clone(),
         key,
         label: p.label,
+        instance: p.instance,
         exe: p.exe.to_string(),
         args: p.args.to_vec(),
+        env: p.env.clone(),
         started_ms: now_ms(),
+        ended_ms: None,
         started_ft: p.started_ft,
         job,
         procs: vec![root],
@@ -706,6 +733,16 @@ pub fn set_log_marks(run_id: &str, marks: Vec<crate::profile::LogMark>) -> Resul
 /// belongs to the run, or `None` with a warning when it was running before
 /// the launch.
 pub fn adopt(run_id: &str, pid: u32) -> Option<Ownership> {
+    // Taking a process of another run would make stopping this one close it.
+    if let Some((owner, label)) = other_owner(run_id, pid) {
+        let mut reg = registry();
+        let run = reg.get(run_id).ok()?;
+        run.warnings.push(format!(
+            "pid {pid} belongs to {}; it is not part of this run",
+            describe(&owner, label.as_deref())
+        ));
+        return None;
+    }
     let mut reg = registry();
     let run = reg.get(run_id).ok()?;
     let in_job = run.job.as_ref().is_some_and(|job| unsafe {
@@ -759,7 +796,7 @@ fn usage(process: HANDLE) -> (Option<f64>, Option<u64>) {
     (memory, cpu)
 }
 
-fn populate_hung(info: &mut RunInfo) {
+fn populate_windows(info: &mut RunInfo) {
     if !info.running || info.crash.is_some() {
         return;
     }
@@ -772,11 +809,12 @@ fn populate_hung(info: &mut RunInfo) {
     let hung = crate::crash::hung_windows_for_pids(&live);
     info.hung = !hung.is_empty();
     info.hung_windows = hung;
+    info.covered_by = crate::cover::covering_windows(&live);
 }
 
 pub fn info(run_id: &str) -> Result<RunInfo> {
     let mut info = registry().get(run_id)?.info();
-    populate_hung(&mut info);
+    populate_windows(&mut info);
     Ok(info)
 }
 
@@ -789,7 +827,7 @@ pub fn list(label: Option<&str>) -> Vec<RunInfo> {
         .map(Run::info)
         .collect();
     for info in &mut infos {
-        populate_hung(info);
+        populate_windows(info);
     }
     infos
 }
@@ -816,14 +854,144 @@ pub fn pids_of(run_id: &str) -> Vec<u32> {
     run.procs.iter().map(|p| p.pid).collect()
 }
 
+/// Live PIDs belonging to `run_id` (its job's processes plus inferred ones).
+/// Fails when `run_id` is unknown to this agent.
+pub fn run_pids(run_id: &str) -> Result<Vec<u32>> {
+    let mut reg = registry();
+    let run = reg.get(run_id)?;
+    let job_pids = run.job_pids();
+    for &pid in &job_pids {
+        run.track(pid, Ownership::Job);
+    }
+    run.refresh();
+    let mut pids: Vec<u32> = run
+        .procs
+        .iter()
+        .filter(|p| p.running() || job_pids.contains(&p.pid))
+        .map(|p| p.pid)
+        .collect();
+    pids.sort_unstable();
+    pids.dedup();
+    Ok(pids)
+}
+
+/// `(run_id, label, live_pids)` for every run that still has live processes.
+pub fn live_runs_pids() -> Vec<(String, Option<String>, Vec<u32>)> {
+    let mut reg = registry();
+    let mut out = Vec::new();
+    for run in &mut reg.runs {
+        let pids = live_pids(run);
+        if !pids.is_empty() {
+            out.push((run.id.clone(), run.label.clone(), pids));
+        }
+    }
+    out
+}
+
+/// How long an ended run lived in milliseconds, using the kernel process
+/// creation/exit timestamps when available and falling back to wall clock.
+pub fn duration_ms(run_id: &str) -> Option<u64> {
+    let mut reg = registry();
+    let run = reg.get(run_id).ok()?;
+    run.refresh();
+    if run.running() {
+        return None;
+    }
+    let ft = |f: FILETIME| ((f.dwHighDateTime as u64) << 32) | f.dwLowDateTime as u64;
+    let mut min_created = u64::MAX;
+    let mut max_exited = 0u64;
+    for p in &run.procs {
+        if let Some(h) = &p.handle {
+            let (mut created, mut exited, mut kernel, mut user) = Default::default();
+            if unsafe { GetProcessTimes(h.0, &mut created, &mut exited, &mut kernel, &mut user) }
+                .is_ok()
+            {
+                let c = ft(created);
+                let e = ft(exited);
+                if c > 0 && e >= c {
+                    min_created = min_created.min(c);
+                    max_exited = max_exited.max(e);
+                }
+            }
+        }
+    }
+    if min_created < u64::MAX && max_exited >= min_created {
+        return Some((max_exited - min_created) / 10_000);
+    }
+    run.ended_ms.map(|e| e.saturating_sub(run.started_ms))
+}
+
 /// Run id owning `pid` (newest matching run).
 pub fn run_id_for_pid(pid: u32) -> Option<String> {
-    let reg = registry();
+    run_for_pid(pid).map(|(id, _)| id)
+}
+
+/// The live run other than `run_id` that owns `pid`, with its label.
+pub fn other_owner(run_id: &str, pid: u32) -> Option<(String, Option<String>)> {
+    let mut reg = registry();
+    reg.runs
+        .iter_mut()
+        .filter(|r| r.id != run_id && r.running())
+        .find(|r| {
+            r.job_pids().contains(&pid) || r.procs.iter().any(|p| p.pid == pid && p.running())
+        })
+        .map(|r| (r.id.clone(), r.label.clone()))
+}
+
+/// A run as messages name it: its label, when it has one, and its id.
+pub fn describe(run_id: &str, label: Option<&str>) -> String {
+    match label {
+        Some(label) => format!("{label} ({run_id})"),
+        None => format!("run {run_id}"),
+    }
+}
+
+/// `(run_id, label)` of the newest live run owning `pid` (falling back to any
+/// tracked run that recorded `pid` if none is still live).
+pub fn run_for_pid(pid: u32) -> Option<(String, Option<String>)> {
+    let mut reg = registry();
+    // Refresh running runs' jobs so a brand-new child window is attributed
+    // before its MSG_NEW_PROCESS event arrives.
+    for r in reg.runs.iter_mut().rev() {
+        if r.running() {
+            let job_pids = r.job_pids();
+            if job_pids.contains(&pid) {
+                r.track(pid, Ownership::Job);
+                return Some((r.id.clone(), r.label.clone()));
+            }
+            if r.procs.iter().any(|p| p.pid == pid && p.running()) {
+                return Some((r.id.clone(), r.label.clone()));
+            }
+        }
+    }
     reg.runs
         .iter()
         .rev()
         .find(|r| r.procs.iter().any(|p| p.pid == pid))
-        .map(|r| r.id.clone())
+        .map(|r| (r.id.clone(), r.label.clone()))
+}
+
+/// Map from live PID to `(run_id, label)` across all running runs. Newest run
+/// wins when Windows reuses a PID.
+pub fn pid_run_map() -> HashMap<u32, (String, Option<String>)> {
+    let mut reg = registry();
+    let mut map = HashMap::new();
+    for r in &mut reg.runs {
+        let job_pids = r.job_pids();
+        for &pid in &job_pids {
+            r.track(pid, Ownership::Job);
+        }
+        r.refresh();
+        if !r.running() && job_pids.is_empty() {
+            continue;
+        }
+        for p in &r.procs {
+            if p.running() || job_pids.contains(&p.pid) {
+                map.insert(p.pid, (r.id.clone(), r.label.clone()));
+            }
+        }
+    }
+    map
 }
 
 /// Stores a crash report on `run_id` (keeping a debugger report over a fallback
@@ -1136,6 +1304,52 @@ mod tests {
         assert!(r.dropped);
     }
 
+    #[test]
+    fn a_run_never_takes_a_process_of_another_run() {
+        use std::os::windows::io::IntoRawHandle;
+        let start = |label: &str| {
+            let child = std::process::Command::new("ping")
+                .args(["-n", "60", "127.0.0.1"])
+                .stdout(std::process::Stdio::null())
+                .spawn()
+                .unwrap();
+            let pid = child.id();
+            let id = register(NewProcess {
+                process: HANDLE(child.into_raw_handle()),
+                pid,
+                exe: "ping",
+                args: &[],
+                env: &BTreeMap::new(),
+                label: Some(label.into()),
+                instance: None,
+                output: None,
+                started_ft: launch_time(),
+            });
+            (id, pid)
+        };
+        let (first, first_pid) = start("app");
+        let (second, second_pid) = start("app@b");
+
+        // The first copy opened a window for the second one, right after
+        // starting: its start time alone does not tell them apart.
+        let adopted = adopt(&second, first_pid);
+        let pids = run_pids(&second).unwrap();
+        let warnings = info(&second).unwrap().warnings;
+        stop(&second, Duration::ZERO).unwrap();
+        let first_alive = info(&first).unwrap().running;
+        stop(&first, Duration::ZERO).unwrap();
+
+        assert_eq!(adopted, None);
+        assert_eq!(pids, [second_pid]);
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.contains(&format!("app ({first})"))),
+            "{warnings:?}"
+        );
+        assert!(first_alive, "stopping one copy closed the other");
+    }
+
     /// Set for the copy of this test binary that plays the launched app.
     const BREAKAWAY_ROLE: &str = "VINK_TEST_BREAKAWAY";
     const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
@@ -1176,7 +1390,9 @@ mod tests {
             pid,
             exe: "breakaway_parent",
             args: &[],
+            env: &BTreeMap::new(),
             label: None,
+            instance: None,
             output: None,
             started_ft: launch_time(),
         });

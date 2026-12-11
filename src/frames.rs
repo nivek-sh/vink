@@ -18,6 +18,7 @@ use crate::protocol::{AgentRequest, AgentResponse, CaptureMethod, ImageFormat};
 pub struct Shot {
     pub port: u16,
     pub hwnd: Option<isize>,
+    pub run_id: Option<String>,
     pub process: Option<String>,
     pub title: Option<String>,
     pub client_area: bool,
@@ -30,6 +31,7 @@ impl Shot {
         Self {
             port: t.port,
             hwnd: t.hwnd,
+            run_id: t.run_id.clone(),
             process: t.process.clone(),
             title: t.title.clone(),
             client_area: t.client_area,
@@ -46,6 +48,7 @@ impl Shot {
         target_key(
             self.port,
             self.hwnd,
+            self.run_id.as_deref(),
             self.process.as_deref(),
             self.title.as_deref(),
             self.client_area,
@@ -54,8 +57,14 @@ impl Shot {
 
     pub fn key(&self) -> String {
         format!(
-            "{}|{:?}|{:?}|{:?}|{}|{:?}",
-            self.port, self.hwnd, self.process, self.title, self.client_area, self.max_width
+            "{}|{:?}|{:?}|{:?}|{:?}|{}|{:?}",
+            self.port,
+            self.hwnd,
+            self.run_id,
+            self.process,
+            self.title,
+            self.client_area,
+            self.max_width
         )
     }
 }
@@ -99,12 +108,13 @@ impl FrameScale {
 pub fn target_key(
     port: u16,
     hwnd: Option<isize>,
+    run_id: Option<&str>,
     process: Option<&str>,
     title: Option<&str>,
     client_area: bool,
 ) -> String {
     format!(
-        "{port}|{hwnd:?}|{:?}|{:?}|{client_area}",
+        "{port}|{hwnd:?}|{run_id:?}|{:?}|{:?}|{client_area}",
         process.map(str::to_lowercase),
         title
     )
@@ -248,6 +258,7 @@ pub fn request(
             hwnd: shot.hwnd,
             process_name: shot.process.clone(),
             title_contains: shot.title.clone(),
+            run_id: shot.run_id.clone(),
             client_area: shot.client_area,
             max_width: shot.max_width,
             method: shot.method,
@@ -355,13 +366,24 @@ mod tests {
 
     #[test]
     fn frames_are_remembered_per_target() {
-        let key = target_key(1, None, Some("Notepad.EXE"), None, true);
-        assert_eq!(key, target_key(1, None, Some("notepad.exe"), None, true));
-        assert_ne!(key, target_key(1, None, Some("notepad.exe"), None, false));
+        let key = target_key(1, None, None, Some("Notepad.EXE"), None, true);
+        assert_eq!(
+            key,
+            target_key(1, None, None, Some("notepad.exe"), None, true)
+        );
+        assert_ne!(
+            key,
+            target_key(1, None, None, Some("notepad.exe"), None, false)
+        );
+        // Two runs of the same process do not share a frame cache slot.
+        let r1 = target_key(1, None, Some("r1-1"), Some("notepad.exe"), None, true);
+        let r2 = target_key(1, None, Some("r1-2"), Some("notepad.exe"), None, true);
+        assert_ne!(r1, r2);
+        assert_ne!(r1, key);
         remember_frame(key.clone(), "1-2".into());
         assert_eq!(last_frame_id(&key).as_deref(), Some("1-2"));
         assert_eq!(
-            last_frame_id(&target_key(2, None, Some("notepad.exe"), None, true)),
+            last_frame_id(&target_key(2, None, None, Some("notepad.exe"), None, true)),
             None
         );
     }

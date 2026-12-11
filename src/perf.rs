@@ -89,6 +89,42 @@ pub struct GpuUsage {
     pub gpu_util_pct: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pdh_note: Option<String>,
+    /// Total dedicated VRAM of the adapter the session renders on (MB).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub adapter_vram_total_mb: Option<f64>,
+    /// Free dedicated VRAM on that adapter now (MB).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub adapter_vram_free_mb: Option<f64>,
+}
+
+/// Dedicated VRAM currently used by one live run.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct RunGpuMemory {
+    pub run_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dedicated_mb: Option<f64>,
+}
+
+/// Dedicated memory of the GPU adapter the session renders on, system-wide
+/// usage, free memory, and usage per live run (protocol 3 `gpu_memory`).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct GpuMemoryReport {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub adapter: Option<String>,
+    /// `"dxgi+pdh"` when total and system-wide usage were read reliably, or `"unknown"`.
+    pub source: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_mb: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub used_mb: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub free_mb: Option<f64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub runs: Vec<RunGpuMemory>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -583,6 +619,7 @@ struct PdhHandles {
     dedicated: isize,
     shared: isize,
     engine: isize,
+    adapter_dedicated: isize,
     last_collect: Option<Instant>,
     primed: bool,
 }
@@ -603,6 +640,10 @@ struct PdhSampler {
     init_error: Option<String>,
     /// Cached per-PID GPU stats from the most recent collection.
     cached: HashMap<u32, PidGpuStats>,
+    /// Cached per-(PID, adapter LUID) dedicated VRAM in bytes.
+    cached_pid_luid_dedicated: HashMap<(u32, (i32, u32)), f64>,
+    /// Cached system-wide dedicated VRAM in bytes per adapter LUID (`\GPU Adapter Memory(*)\Dedicated Usage`).
+    cached_adapter_dedicated: HashMap<(i32, u32), f64>,
 }
 
 #[derive(Default, Clone, Copy)]
@@ -633,6 +674,7 @@ impl PdhSampler {
         let mut dedicated = PDH_HCOUNTER::default();
         let mut shared = PDH_HCOUNTER::default();
         let mut engine = PDH_HCOUNTER::default();
+        let mut adapter_dedicated = PDH_HCOUNTER::default();
         let s1 = unsafe {
             PdhAddEnglishCounterW(
                 query,
@@ -657,12 +699,24 @@ impl PdhSampler {
                 &mut engine,
             )
         };
-        if s1 != ERROR_SUCCESS.0 && s2 != ERROR_SUCCESS.0 && s3 != ERROR_SUCCESS.0 {
+        let s4 = unsafe {
+            PdhAddEnglishCounterW(
+                query,
+                w!(r"\GPU Adapter Memory(*)\Dedicated Usage"),
+                0,
+                &mut adapter_dedicated,
+            )
+        };
+        if s1 != ERROR_SUCCESS.0
+            && s2 != ERROR_SUCCESS.0
+            && s3 != ERROR_SUCCESS.0
+            && s4 != ERROR_SUCCESS.0
+        {
             unsafe {
                 let _ = PdhCloseQuery(query);
             }
             let msg = format!(
-                "PDH GPU counters unavailable (dedicated=0x{s1:08X}, shared=0x{s2:08X}, engine=0x{s3:08X})"
+                "PDH GPU counters unavailable (dedicated=0x{s1:08X}, shared=0x{s2:08X}, engine=0x{s3:08X}, adapter=0x{s4:08X})"
             );
             self.init_error = Some(msg.clone());
             return Err(msg);
@@ -681,6 +735,11 @@ impl PdhSampler {
             },
             engine: if s3 == ERROR_SUCCESS.0 {
                 engine.0 as isize
+            } else {
+                0
+            },
+            adapter_dedicated: if s4 == ERROR_SUCCESS.0 {
+                adapter_dedicated.0 as isize
             } else {
                 0
             },
@@ -703,7 +762,9 @@ impl PdhSampler {
         };
         let now = Instant::now();
         if let Some(last) = h.last_collect {
-            if now.saturating_duration_since(last) < PDH_MIN_INTERVAL && !self.cached.is_empty() {
+            if now.saturating_duration_since(last) < PDH_MIN_INTERVAL
+                && (!self.cached.is_empty() || !self.cached_adapter_dedicated.is_empty())
+            {
                 return Ok(());
             }
             if !h.primed {
@@ -723,10 +784,23 @@ impl PdhSampler {
         h.last_collect = Some(Instant::now());
 
         let mut per_pid: HashMap<u32, PidGpuStats> = HashMap::new();
+        let mut per_pid_luid: HashMap<(u32, (i32, u32)), f64> = HashMap::new();
+        let mut adapter_dedicated: HashMap<(i32, u32), f64> = HashMap::new();
         if h.dedicated != 0 {
             for (name, val) in read_pdh_array(h.dedicated) {
                 if let Some(pid) = parse_pdh_pid(&name) {
-                    per_pid.entry(pid).or_default().dedicated_bytes += val.max(0.0);
+                    let bytes = val.max(0.0);
+                    per_pid.entry(pid).or_default().dedicated_bytes += bytes;
+                    if let Some(luid) = parse_pdh_luid(&name) {
+                        *per_pid_luid.entry((pid, luid)).or_insert(0.0) += bytes;
+                    }
+                }
+            }
+        }
+        if h.adapter_dedicated != 0 {
+            for (name, val) in read_pdh_array(h.adapter_dedicated) {
+                if let Some(luid) = parse_pdh_luid(&name) {
+                    *adapter_dedicated.entry(luid).or_insert(0.0) += val.max(0.0);
                 }
             }
         }
@@ -753,6 +827,8 @@ impl PdhSampler {
             }
         }
         self.cached = per_pid;
+        self.cached_pid_luid_dedicated = per_pid_luid;
+        self.cached_adapter_dedicated = adapter_dedicated;
         Ok(())
     }
 }
@@ -810,6 +886,20 @@ pub(crate) fn parse_pdh_pid(instance: &str) -> Option<u32> {
     digits.parse().ok()
 }
 
+/// Parses the adapter LUID `(HighPart, LowPart)` from a Windows GPU PDH
+/// instance name such as `luid_0x00000000_0x00012A34_phys_0` or
+/// `pid_18420_luid_0x00000000_0x00012A34_phys_0`.
+pub(crate) fn parse_pdh_luid(instance: &str) -> Option<(i32, u32)> {
+    let lower = instance.to_ascii_lowercase();
+    let idx = lower.find("luid_")?;
+    let mut parts = lower[idx + "luid_".len()..].split('_');
+    let high_hex = parts.next()?.strip_prefix("0x")?;
+    let low_hex = parts.next()?.strip_prefix("0x")?;
+    let high = u32::from_str_radix(high_hex, 16).ok()? as i32;
+    let low = u32::from_str_radix(low_hex, 16).ok()?;
+    Some((high, low))
+}
+
 /// Parses the engine type from a `GPU Engine` instance name (`engtype_3D` -> `"3D"`).
 pub(crate) fn parse_pdh_engine_type(instance: &str) -> Option<String> {
     let lower = instance.to_ascii_lowercase();
@@ -817,15 +907,186 @@ pub(crate) fn parse_pdh_engine_type(instance: &str) -> Option<String> {
     Some(instance[idx + "engtype_".len()..].to_string())
 }
 
+struct RenderAdapter {
+    name: String,
+    luid: (i32, u32),
+    dedicated_bytes: u64,
+}
+
+/// The hardware GPU adapter this session renders on, via DXGI.
+/// Prefers the first non-software adapter with an attached output and dedicated
+/// video memory, falling back to the first non-software adapter with dedicated
+/// video memory.
+fn render_adapter_info() -> Option<RenderAdapter> {
+    use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory1};
+    let mut fallback: Option<RenderAdapter> = None;
+    unsafe {
+        let factory = CreateDXGIFactory1::<IDXGIFactory1>().ok()?;
+        let mut idx = 0u32;
+        while let Ok(adapter) = factory.EnumAdapters1(idx) {
+            if let Ok(desc) = adapter.GetDesc1() {
+                // DXGI_ADAPTER_FLAG_SOFTWARE = 2
+                let is_software = (desc.Flags & 2) != 0;
+                if !is_software && desc.DedicatedVideoMemory > 0 {
+                    let len = desc
+                        .Description
+                        .iter()
+                        .position(|&c| c == 0)
+                        .unwrap_or(desc.Description.len());
+                    let info = RenderAdapter {
+                        name: String::from_utf16_lossy(&desc.Description[..len]),
+                        luid: (desc.AdapterLuid.HighPart, desc.AdapterLuid.LowPart),
+                        dedicated_bytes: desc.DedicatedVideoMemory as u64,
+                    };
+                    if adapter.EnumOutputs(0).is_ok() {
+                        return Some(info);
+                    }
+                    if fallback.is_none() {
+                        fallback = Some(info);
+                    }
+                }
+            }
+            idx += 1;
+        }
+    }
+    fallback
+}
+
+/// Reads total and free dedicated VRAM for the session's render adapter using
+/// DXGI (`DedicatedVideoMemory`) and PDH (`\GPU Adapter Memory(*)\Dedicated Usage`).
+fn adapter_vram_from_sampler(
+    sampler: &PdhSampler,
+    adapter: &RenderAdapter,
+) -> (f64, Option<f64>, Option<f64>) {
+    let total_mb = round1(adapter.dedicated_bytes as f64 / 1_048_576.0);
+    match sampler.cached_adapter_dedicated.get(&adapter.luid) {
+        Some(&used_bytes) => {
+            let used_mb = round1(used_bytes / 1_048_576.0);
+            let free_mb = round1((total_mb - used_mb).max(0.0));
+            (total_mb, Some(used_mb), Some(free_mb))
+        }
+        None => (total_mb, None, None),
+    }
+}
+
+/// Dedicated VRAM report for the session's render adapter and every live run.
+/// Uses DXGI `DXGI_ADAPTER_DESC1::DedicatedVideoMemory` for the adapter total
+/// and PDH `\GPU Adapter Memory(*)\Dedicated Usage` (matched by adapter LUID)
+/// for system-wide usage, plus `\GPU Process Memory(*)\Dedicated Usage` per run.
+/// Neither requires administrator rights. Reports `"unknown"` when no reliable
+/// system-wide number is available.
+pub fn query_gpu_memory() -> GpuMemoryReport {
+    let live_runs = crate::runs::live_runs_pids();
+    let adapter = render_adapter_info();
+
+    let mut sampler = PDH_SAMPLER.lock().unwrap_or_else(|e| e.into_inner());
+    let pdh_res = sampler.collect();
+    let has_proc_counter =
+        pdh_res.is_ok() && sampler.handles.as_ref().is_some_and(|h| h.dedicated != 0);
+
+    let runs: Vec<RunGpuMemory> = live_runs
+        .into_iter()
+        .map(|(run_id, label, pids)| {
+            let dedicated_mb = if has_proc_counter {
+                let bytes: f64 = match &adapter {
+                    Some(a) if sampler.cached_adapter_dedicated.contains_key(&a.luid) => pids
+                        .iter()
+                        .filter_map(|&pid| sampler.cached_pid_luid_dedicated.get(&(pid, a.luid)))
+                        .sum(),
+                    _ => pids
+                        .iter()
+                        .filter_map(|pid| sampler.cached.get(pid).map(|s| s.dedicated_bytes))
+                        .sum(),
+                };
+                Some(round1(bytes / 1_048_576.0))
+            } else {
+                None
+            };
+            RunGpuMemory {
+                run_id,
+                label,
+                dedicated_mb,
+            }
+        })
+        .collect();
+
+    let Some(adapter) = adapter else {
+        return GpuMemoryReport {
+            adapter: None,
+            source: "unknown".into(),
+            total_mb: None,
+            used_mb: None,
+            free_mb: None,
+            runs,
+            note: Some("No hardware GPU adapter with dedicated video memory found via DXGI".into()),
+        };
+    };
+
+    if let Err(err) = pdh_res {
+        let total_mb = round1(adapter.dedicated_bytes as f64 / 1_048_576.0);
+        return GpuMemoryReport {
+            adapter: Some(adapter.name),
+            source: "unknown".into(),
+            total_mb: Some(total_mb),
+            used_mb: None,
+            free_mb: None,
+            runs,
+            note: Some(err),
+        };
+    }
+
+    let (total_mb, used_mb, free_mb) = adapter_vram_from_sampler(&sampler, &adapter);
+    if used_mb.is_some() && free_mb.is_some() {
+        GpuMemoryReport {
+            adapter: Some(adapter.name),
+            source: "dxgi+pdh".into(),
+            total_mb: Some(total_mb),
+            used_mb,
+            free_mb,
+            runs,
+            note: None,
+        }
+    } else {
+        GpuMemoryReport {
+            adapter: Some(adapter.name.clone()),
+            source: "unknown".into(),
+            total_mb: Some(total_mb),
+            used_mb: None,
+            free_mb: None,
+            runs,
+            note: Some(format!(
+                "PDH GPU Adapter Memory counter had no entry for {} (LUID 0x{:08x}_0x{:08x})",
+                adapter.name, adapter.luid.0 as u32, adapter.luid.1
+            )),
+        }
+    }
+}
+
 /// Samples VRAM and GPU utilization summed across `pids`.
 pub fn sample_gpu_for_pids(pids: &[u32]) -> GpuUsage {
-    if pids.is_empty() {
-        return GpuUsage::default();
-    }
+    let adapter = render_adapter_info();
     let mut sampler = PDH_SAMPLER.lock().unwrap_or_else(|e| e.into_inner());
-    if let Err(note) = sampler.collect() {
+    let collected = sampler.collect();
+    let (adapter_total, adapter_free) = match &adapter {
+        Some(a) if collected.is_ok() => {
+            let (total, _, free) = adapter_vram_from_sampler(&sampler, a);
+            (Some(total), free)
+        }
+        Some(a) => (Some(round1(a.dedicated_bytes as f64 / 1_048_576.0)), None),
+        None => (None, None),
+    };
+    if pids.is_empty() {
+        return GpuUsage {
+            adapter_vram_total_mb: adapter_total,
+            adapter_vram_free_mb: adapter_free,
+            ..Default::default()
+        };
+    }
+    if let Err(note) = collected {
         return GpuUsage {
             pdh_note: Some(note),
+            adapter_vram_total_mb: adapter_total,
+            adapter_vram_free_mb: adapter_free,
             ..Default::default()
         };
     }
@@ -847,6 +1108,8 @@ pub fn sample_gpu_for_pids(pids: &[u32]) -> GpuUsage {
             vram_shared_mb: Some(0.0),
             gpu_util_pct: Some(0.0),
             pdh_note: None,
+            adapter_vram_total_mb: adapter_total,
+            adapter_vram_free_mb: adapter_free,
         };
     }
     GpuUsage {
@@ -854,6 +1117,8 @@ pub fn sample_gpu_for_pids(pids: &[u32]) -> GpuUsage {
         vram_shared_mb: Some(round1(shr_bytes / 1_048_576.0)),
         gpu_util_pct: Some(round1(util)),
         pdh_note: None,
+        adapter_vram_total_mb: adapter_total,
+        adapter_vram_free_mb: adapter_free,
     }
 }
 
@@ -1225,5 +1490,42 @@ mod tests {
             usage.vram_dedicated_mb.is_some() || usage.pdh_note.is_some(),
             "unexpected gpu usage: {usage:?}"
         );
+    }
+
+    #[test]
+    fn parses_pdh_adapter_luids() {
+        assert_eq!(
+            parse_pdh_luid("luid_0x00000000_0x00012A34_phys_0"),
+            Some((0, 0x0001_2A34))
+        );
+        assert_eq!(
+            parse_pdh_luid("pid_18420_luid_0x00000000_0x00012a34_phys_0_eng_0_engtype_3D"),
+            Some((0, 0x0001_2A34))
+        );
+        assert_eq!(
+            parse_pdh_luid("luid_0xFFFFFFFF_0x00000001_phys_0"),
+            Some((-1, 1))
+        );
+        assert_eq!(parse_pdh_luid("_Total"), None);
+        assert_eq!(parse_pdh_luid("luid_bad_0x0001"), None);
+    }
+
+    #[test]
+    fn query_gpu_memory_does_not_fail_without_gpu_counters() {
+        let report = query_gpu_memory();
+        match report.source.as_str() {
+            "dxgi+pdh" => {
+                assert!(report.total_mb.is_some_and(|t| t > 0.0), "{report:?}");
+                assert!(report.used_mb.is_some_and(|u| u >= 0.0), "{report:?}");
+                assert!(report.free_mb.is_some_and(|f| f >= 0.0), "{report:?}");
+            }
+            "unknown" => {
+                assert!(
+                    report.note.is_some(),
+                    "unknown should explain why: {report:?}"
+                );
+            }
+            other => panic!("unexpected gpu_memory source {other:?}: {report:?}"),
+        }
     }
 }

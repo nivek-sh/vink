@@ -116,27 +116,39 @@ fn ensure_safe_for_input(allow_console_input: bool) -> Result<()> {
     Ok(())
 }
 
-/// Focuses the main window of `process` before keyboard input. Fails, so no
-/// keys are sent, when that window does not exist or cannot be focused.
-fn focus_process_window(process: &str) -> Result<()> {
-    let Some(win) = find_window(None, Some(process), None) else {
-        bail!("No window of process {process} found; keys were not sent");
+/// Focuses the main window of `process` and/or `run_id` before keyboard/mouse
+/// input. Fails, so no input is sent, when that window does not exist or cannot
+/// be focused.
+fn focus_target_window(process: Option<&str>, run_id: Option<&str>) -> Result<Option<isize>> {
+    if process.is_none() && run_id.is_none() {
+        return Ok(None);
+    }
+    let Some(win) = find_window(None, process, None, run_id)? else {
+        match (process, run_id) {
+            (Some(p), Some(r)) => {
+                bail!("No window of process {p} in run {r} found; input was not sent")
+            }
+            (None, Some(r)) => bail!("No window in run {r} found; input was not sent"),
+            (Some(p), None) => bail!("No window of process {p} found; keys were not sent"),
+            (None, None) => unreachable!(),
+        }
     };
     focus_window(win.hwnd)?;
     std::thread::sleep(Duration::from_millis(30));
-    Ok(())
+    Ok(Some(win.hwnd))
 }
 
 fn resolve_relative_rect(
     hwnd: Option<isize>,
     process_name: Option<&str>,
+    run_id: Option<&str>,
     client_area: bool,
     focus: bool,
-) -> Result<Option<RECT>> {
-    if hwnd.is_none() && process_name.is_none() {
+) -> Result<Option<(RECT, isize)>> {
+    if hwnd.is_none() && process_name.is_none() && run_id.is_none() {
         return Ok(None);
     }
-    let Some(win) = find_window(hwnd, process_name, None) else {
+    let Some(win) = find_window(hwnd, process_name, None, run_id)? else {
         bail!("Target window for relative mouse coordinates not found");
     };
     if focus {
@@ -152,12 +164,17 @@ fn resolve_relative_rect(
             r
         }
     };
-    Ok(Some(rect))
+    Ok(Some((rect, win.hwnd)))
 }
 
-/// A pointer action's points, the rectangle they are relative to, and the
-/// checked frame they came from.
-type Resolved = (Vec<(i32, i32)>, Option<RECT>, Option<Checked>);
+/// A pointer action's points, the rectangle they are relative to, the resolved
+/// window HWND (when any), and the checked frame they came from.
+type Resolved = (
+    Vec<(i32, i32)>,
+    Option<RECT>,
+    Option<isize>,
+    Option<Checked>,
+);
 
 /// Where a pointer action's x/y point: pixels of a captured frame, or of a
 /// window (or the screen) as legacy requests give them.
@@ -165,6 +182,7 @@ struct PointerTarget<'a> {
     frame_id: Option<&'a str>,
     relative_to_hwnd: Option<isize>,
     relative_to_process: Option<&'a str>,
+    run_id: Option<&'a str>,
     client_area: bool,
 }
 
@@ -180,31 +198,40 @@ impl PointerTarget<'_> {
                 hit_test,
                 focus,
             })?;
-            return Ok((checked.screen.clone(), None, Some(checked)));
+            let hwnd = checked.record.info.hwnd;
+            return Ok((checked.screen.clone(), None, hwnd, Some(checked)));
         }
-        let rect = resolve_relative_rect(
+        let resolved = resolve_relative_rect(
             self.relative_to_hwnd,
             self.relative_to_process,
+            self.run_id,
             self.client_area,
             focus,
         )?;
-        Ok((points.to_vec(), rect, None))
+        let (rect, hwnd) = match resolved {
+            Some((r, h)) => (Some(r), Some(h)),
+            None => (None, None),
+        };
+        Ok((points.to_vec(), rect, hwnd, None))
     }
 }
 
-/// Focuses the window keys go to: the frame's (checked), or the process's.
-fn focus_for_keys(frame_id: Option<&str>, focus_process: Option<&str>) -> Result<()> {
+/// Focuses the window keys go to: the frame's (checked), or the target's.
+fn focus_for_keys(
+    frame_id: Option<&str>,
+    focus_process: Option<&str>,
+    run_id: Option<&str>,
+) -> Result<Option<isize>> {
     if let Some(frame_id) = frame_id {
-        provenance::check(Plan {
+        let checked = provenance::check(Plan {
             frame_id,
             points: &[],
             hit_test: 0,
             focus: true,
         })?;
-    } else if let Some(name) = focus_process {
-        focus_process_window(name)?;
+        return Ok(checked.record.info.hwnd);
     }
-    Ok(())
+    focus_target_window(focus_process, run_id)
 }
 
 /// A failed action; a stale frame carries the `stale_frame` code.
@@ -661,6 +688,7 @@ fn handle_request(
             hwnd,
             process_name,
             title_contains,
+            run_id,
             client_area,
             max_width,
             method,
@@ -668,20 +696,29 @@ fn handle_request(
             quality,
             since_frame,
         } => {
-            let resolved_hwnd =
-                if hwnd.is_some() || process_name.is_some() || title_contains.is_some() {
-                    match find_window(hwnd, process_name.as_deref(), title_contains.as_deref()) {
-                        Some(w) => Some(w.hwnd),
-                        None => {
-                            return (
-                                AgentResponse::err("No matching window found for screenshot"),
-                                Vec::new(),
-                            );
-                        }
+            let resolved_hwnd = if hwnd.is_some()
+                || process_name.is_some()
+                || title_contains.is_some()
+                || run_id.is_some()
+            {
+                match find_window(
+                    hwnd,
+                    process_name.as_deref(),
+                    title_contains.as_deref(),
+                    run_id.as_deref(),
+                ) {
+                    Ok(Some(w)) => Some(w.hwnd),
+                    Ok(None) => {
+                        return (
+                            AgentResponse::err("No matching window found for screenshot"),
+                            Vec::new(),
+                        );
                     }
-                } else {
-                    None
-                };
+                    Err(e) => return (AgentResponse::err(format!("{e:#}")), Vec::new()),
+                }
+            } else {
+                None
+            };
             let req = CaptureRequest {
                 hwnd: resolved_hwnd,
                 client_area,
@@ -784,6 +821,7 @@ fn act(req: AgentRequest, config: &AgentConfig, conn_id: u64) -> AgentResponse {
         AgentRequest::Launch {
             exe,
             args,
+            env,
             working_dir,
             wait_process,
             timeout_ms,
@@ -796,7 +834,13 @@ fn act(req: AgentRequest, config: &AgentConfig, conn_id: u64) -> AgentResponse {
             label,
             log_files,
             crash_monitor,
+            handover_ms,
         } => {
+            if config.restrict_launch && !env.is_empty() {
+                return AgentResponse::err(
+                    "This elevated vink-agent does not accept custom environment variables from standard clients. Register it with `vink autostart install --elevated --admin-clients-only` if an elevated app needs [instances] env.",
+                );
+            }
             // Held until the process exists, so the checked file is the one launched.
             let guard = if config.restrict_launch {
                 match crate::policy::check_launch_allowed(
@@ -841,6 +885,7 @@ fn act(req: AgentRequest, config: &AgentConfig, conn_id: u64) -> AgentResponse {
             match launch_app(LaunchSpec {
                 exe,
                 args: &args,
+                env: &env,
                 working_dir: working_dir.as_deref(),
                 wait_process: wait_process.as_deref(),
                 timeout_ms,
@@ -852,6 +897,7 @@ fn act(req: AgentRequest, config: &AgentConfig, conn_id: u64) -> AgentResponse {
                 capture_output,
                 label,
                 crash_monitor,
+                handover_ms,
             }) {
                 Ok(res) => {
                     if let Some(run_id) = &res.run_id
@@ -886,13 +932,20 @@ fn act(req: AgentRequest, config: &AgentConfig, conn_id: u64) -> AgentResponse {
             hwnd,
             process_name,
             title_contains,
+            run_id,
         } => {
             if let Err(e) = ensure_safe_for_input(allow_console_input) {
                 return AgentResponse::err(format!("{e:#}"));
             }
-            let Some(win) = find_window(hwnd, process_name.as_deref(), title_contains.as_deref())
-            else {
-                return AgentResponse::err("No matching window found");
+            let win = match find_window(
+                hwnd,
+                process_name.as_deref(),
+                title_contains.as_deref(),
+                run_id.as_deref(),
+            ) {
+                Ok(Some(w)) => w,
+                Ok(None) => return AgentResponse::err("No matching window found"),
+                Err(e) => return AgentResponse::err(format!("{e:#}")),
             };
             match focus_window(win.hwnd) {
                 Ok(()) => AgentResponse::ok(win),
@@ -902,11 +955,13 @@ fn act(req: AgentRequest, config: &AgentConfig, conn_id: u64) -> AgentResponse {
         AgentRequest::WaitWindow {
             process_name,
             title_contains,
+            run_id,
             gone,
             timeout_ms,
         } => match wait_for_window(
             process_name.as_deref(),
             title_contains.as_deref(),
+            run_id.as_deref(),
             gone,
             timeout_ms,
         ) {
@@ -918,6 +973,7 @@ fn act(req: AgentRequest, config: &AgentConfig, conn_id: u64) -> AgentResponse {
             hwnd,
             process_name,
             title_contains,
+            run_id,
             condition,
             quiet_ms,
             threshold,
@@ -927,6 +983,7 @@ fn act(req: AgentRequest, config: &AgentConfig, conn_id: u64) -> AgentResponse {
                 hwnd,
                 process_name: process_name.as_deref(),
                 title_contains: title_contains.as_deref(),
+                run_id: run_id.as_deref(),
             };
             match crate::visual::wait(&target, condition, quiet_ms, threshold, timeout_ms) {
                 Ok(res) => AgentResponse::ok(res),
@@ -951,17 +1008,25 @@ fn act(req: AgentRequest, config: &AgentConfig, conn_id: u64) -> AgentResponse {
             hold_ms,
             delay_ms,
             focus_process,
+            run_id,
             frame_id,
         } => {
             if let Err(e) = ensure_safe_for_input(allow_console_input) {
                 return AgentResponse::err(format!("{e:#}"));
             }
-            if let Err(e) = focus_for_keys(frame_id.as_deref(), focus_process.as_deref()) {
-                return action_error(e);
-            }
+            let focused_hwnd = match focus_for_keys(
+                frame_id.as_deref(),
+                focus_process.as_deref(),
+                run_id.as_deref(),
+            ) {
+                Ok(h) => h,
+                Err(e) => return action_error(e),
+            };
             match send_key_sequence(&keys, hold_ms, delay_ms) {
                 Ok(()) => {
-                    if let Some(p) = focus_process.as_deref() {
+                    if let Some(h) = focused_hwnd {
+                        crate::perf::note_input_for_hwnd(h);
+                    } else if let Some(p) = focus_process.as_deref() {
                         crate::perf::note_input_for_process(p);
                     }
                     AgentResponse::ok(serde_json::json!({ "sent": keys }))
@@ -974,17 +1039,25 @@ fn act(req: AgentRequest, config: &AgentConfig, conn_id: u64) -> AgentResponse {
             hold_ms,
             delay_ms,
             focus_process,
+            run_id,
             frame_id,
         } => {
             if let Err(e) = ensure_safe_for_input(allow_console_input) {
                 return AgentResponse::err(format!("{e:#}"));
             }
-            if let Err(e) = focus_for_keys(frame_id.as_deref(), focus_process.as_deref()) {
-                return action_error(e);
-            }
+            let focused_hwnd = match focus_for_keys(
+                frame_id.as_deref(),
+                focus_process.as_deref(),
+                run_id.as_deref(),
+            ) {
+                Ok(h) => h,
+                Err(e) => return action_error(e),
+            };
             match send_unicode_text(&text, hold_ms, delay_ms) {
                 Ok(chars) => {
-                    if let Some(p) = focus_process.as_deref() {
+                    if let Some(h) = focused_hwnd {
+                        crate::perf::note_input_for_hwnd(h);
+                    } else if let Some(p) = focus_process.as_deref() {
                         crate::perf::note_input_for_process(p);
                     }
                     AgentResponse::ok(serde_json::json!({ "typed_chars": chars }))
@@ -997,6 +1070,7 @@ fn act(req: AgentRequest, config: &AgentConfig, conn_id: u64) -> AgentResponse {
             y,
             relative_to_process,
             relative_to_hwnd,
+            run_id,
             client_area,
             frame_id,
         } => {
@@ -1007,9 +1081,10 @@ fn act(req: AgentRequest, config: &AgentConfig, conn_id: u64) -> AgentResponse {
                 frame_id: frame_id.as_deref(),
                 relative_to_hwnd,
                 relative_to_process: relative_to_process.as_deref(),
+                run_id: run_id.as_deref(),
                 client_area,
             };
-            let (points, rect, checked) = match target.resolve(&[(x, y)], 1, false) {
+            let (points, rect, _, checked) = match target.resolve(&[(x, y)], 1, false) {
                 Ok(t) => t,
                 Err(e) => return action_error(e),
             };
@@ -1028,6 +1103,7 @@ fn act(req: AgentRequest, config: &AgentConfig, conn_id: u64) -> AgentResponse {
             double,
             relative_to_process,
             relative_to_hwnd,
+            run_id,
             client_area,
             hold_ms,
             frame_id,
@@ -1039,19 +1115,16 @@ fn act(req: AgentRequest, config: &AgentConfig, conn_id: u64) -> AgentResponse {
                 frame_id: frame_id.as_deref(),
                 relative_to_hwnd,
                 relative_to_process: relative_to_process.as_deref(),
+                run_id: run_id.as_deref(),
                 client_area,
             };
-            let (points, rect, checked) = match target.resolve(&[(x, y)], 1, true) {
+            let (points, rect, target_hwnd, checked) = match target.resolve(&[(x, y)], 1, true) {
                 Ok(t) => t,
                 Err(e) => return action_error(e),
             };
             match send_mouse_click(points[0].0, points[0].1, button, double, rect, hold_ms) {
                 Ok((sx, sy)) => {
-                    if let Some(h) = checked
-                        .as_ref()
-                        .and_then(|c| c.record.info.hwnd)
-                        .or(relative_to_hwnd)
-                    {
+                    if let Some(h) = target_hwnd.or(relative_to_hwnd) {
                         crate::perf::note_input_for_hwnd(h);
                     } else if let Some(p) = relative_to_process.as_deref() {
                         crate::perf::note_input_for_process(p);
@@ -1074,6 +1147,7 @@ fn act(req: AgentRequest, config: &AgentConfig, conn_id: u64) -> AgentResponse {
             duration_ms,
             relative_to_process,
             relative_to_hwnd,
+            run_id,
             client_area,
             frame_id,
         } => {
@@ -1084,10 +1158,11 @@ fn act(req: AgentRequest, config: &AgentConfig, conn_id: u64) -> AgentResponse {
                 frame_id: frame_id.as_deref(),
                 relative_to_hwnd,
                 relative_to_process: relative_to_process.as_deref(),
+                run_id: run_id.as_deref(),
                 client_area,
             };
             // Only the start must be on the window: a drag may end elsewhere.
-            let (points, rect, checked) = match target.resolve(&[(x1, y1), (x2, y2)], 1, true) {
+            let (points, rect, _, checked) = match target.resolve(&[(x1, y1), (x2, y2)], 1, true) {
                 Ok(t) => t,
                 Err(e) => return action_error(e),
             };
@@ -1109,6 +1184,7 @@ fn act(req: AgentRequest, config: &AgentConfig, conn_id: u64) -> AgentResponse {
             y,
             relative_to_process,
             relative_to_hwnd,
+            run_id,
             client_area,
             frame_id,
         } => {
@@ -1119,10 +1195,11 @@ fn act(req: AgentRequest, config: &AgentConfig, conn_id: u64) -> AgentResponse {
                 frame_id: frame_id.as_deref(),
                 relative_to_hwnd,
                 relative_to_process: relative_to_process.as_deref(),
+                run_id: run_id.as_deref(),
                 client_area,
             };
             let at: Vec<(i32, i32)> = x.zip(y).into_iter().collect();
-            let (points, rect, checked) = match target.resolve(&at, at.len(), false) {
+            let (points, rect, _, checked) = match target.resolve(&at, at.len(), false) {
                 Ok(t) => t,
                 Err(e) => return action_error(e),
             };
@@ -1188,14 +1265,21 @@ fn act(req: AgentRequest, config: &AgentConfig, conn_id: u64) -> AgentResponse {
             hwnd,
             process_name,
             title_contains,
+            run_id,
             name,
             control_type,
             max_depth,
             max_nodes,
         } => {
-            let Some(win) = find_window(hwnd, process_name.as_deref(), title_contains.as_deref())
-            else {
-                return AgentResponse::err("No matching window found for ui_tree");
+            let win = match find_window(
+                hwnd,
+                process_name.as_deref(),
+                title_contains.as_deref(),
+                run_id.as_deref(),
+            ) {
+                Ok(Some(w)) => w,
+                Ok(None) => return AgentResponse::err("No matching window found for ui_tree"),
+                Err(e) => return AgentResponse::err(format!("{e:#}")),
             };
             let query = crate::uia::UiQuery {
                 name,
@@ -1211,6 +1295,7 @@ fn act(req: AgentRequest, config: &AgentConfig, conn_id: u64) -> AgentResponse {
             hwnd,
             process_name,
             title_contains,
+            run_id,
             name,
             control_type,
             exact,
@@ -1220,9 +1305,15 @@ fn act(req: AgentRequest, config: &AgentConfig, conn_id: u64) -> AgentResponse {
             if let Err(e) = ensure_safe_for_input(allow_console_input) {
                 return AgentResponse::err(format!("{e:#}"));
             }
-            let Some(win) = find_window(hwnd, process_name.as_deref(), title_contains.as_deref())
-            else {
-                return AgentResponse::err("No matching window found for ui_act");
+            let win = match find_window(
+                hwnd,
+                process_name.as_deref(),
+                title_contains.as_deref(),
+                run_id.as_deref(),
+            ) {
+                Ok(Some(w)) => w,
+                Ok(None) => return AgentResponse::err("No matching window found for ui_act"),
+                Err(e) => return AgentResponse::err(format!("{e:#}")),
             };
             let query = crate::uia::UiQuery {
                 name,
@@ -1242,13 +1333,18 @@ fn act(req: AgentRequest, config: &AgentConfig, conn_id: u64) -> AgentResponse {
             keys,
             lease_ms,
             focus_process,
+            run_id,
             frame_id,
             release_on_disconnect,
         } => {
             if let Err(e) = ensure_safe_for_input(allow_console_input) {
                 return AgentResponse::err(format!("{e:#}"));
             }
-            if let Err(e) = focus_for_keys(frame_id.as_deref(), focus_process.as_deref()) {
+            if let Err(e) = focus_for_keys(
+                frame_id.as_deref(),
+                focus_process.as_deref(),
+                run_id.as_deref(),
+            ) {
                 return action_error(e);
             }
             let owner = release_on_disconnect.then_some(conn_id);
@@ -1280,12 +1376,17 @@ fn act(req: AgentRequest, config: &AgentConfig, conn_id: u64) -> AgentResponse {
             steps,
             duration_ms,
             focus_process,
+            run_id,
             frame_id,
         } => {
             if let Err(e) = ensure_safe_for_input(allow_console_input) {
                 return AgentResponse::err(format!("{e:#}"));
             }
-            if let Err(e) = focus_for_keys(frame_id.as_deref(), focus_process.as_deref()) {
+            if let Err(e) = focus_for_keys(
+                frame_id.as_deref(),
+                focus_process.as_deref(),
+                run_id.as_deref(),
+            ) {
                 return action_error(e);
             }
             match send_mouse_move_relative(dx, dy, steps, duration_ms) {
@@ -1302,6 +1403,7 @@ fn act(req: AgentRequest, config: &AgentConfig, conn_id: u64) -> AgentResponse {
             process_name,
             title_contains,
             hwnd,
+            run_id,
             slot,
             steps,
             hold,
@@ -1319,6 +1421,7 @@ fn act(req: AgentRequest, config: &AgentConfig, conn_id: u64) -> AgentResponse {
                 hwnd,
                 process_name: process_name.as_deref(),
                 title_contains: title_contains.as_deref(),
+                run_id: run_id.as_deref(),
                 slot,
                 steps: &steps,
                 hold,
@@ -1369,6 +1472,7 @@ fn act(req: AgentRequest, config: &AgentConfig, conn_id: u64) -> AgentResponse {
                 "perf": perf,
             }))
         }
+        AgentRequest::GpuMemory => AgentResponse::ok(crate::perf::query_gpu_memory()),
     }
 }
 
@@ -1399,6 +1503,7 @@ mod tests {
         let (name, server) = serve("order", 1);
         let conn = crate::client::Connection::open(&name, Duration::from_secs(5)).unwrap();
         assert!(conn.has("attachments"));
+        assert!(conn.has("run_target"));
         let slow = {
             let conn = Arc::clone(&conn);
             std::thread::spawn(move || {
@@ -1407,6 +1512,7 @@ mod tests {
                     &AgentRequest::WaitWindow {
                         process_name: Some("vink-no-such-process.exe".into()),
                         title_contains: None,
+                        run_id: None,
                         gone: false,
                         timeout_ms: 800,
                     },
@@ -1517,5 +1623,38 @@ mod policy_tests {
     fn elevated_agent_for_admins_only_is_unrestricted() {
         let c = resolve(ExecFlags::default(), true, true);
         assert!(c.allow_exec && !c.restrict_launch);
+    }
+
+    #[test]
+    fn restricted_agent_refuses_custom_launch_env() {
+        let c = resolve(ExecFlags::default(), false, true);
+        let resp = act(
+            AgentRequest::Launch {
+                exe: r"C:\Windows\System32\cmd.exe".into(),
+                args: vec![],
+                env: std::collections::BTreeMap::from([("FOO".into(), "bar".into())]),
+                working_dir: None,
+                wait_process: None,
+                timeout_ms: 1000,
+                run_as_invoker: false,
+                hide_rdp: false,
+                gamepad: false,
+                steam: false,
+                instance: None,
+                capture_output: false,
+                label: None,
+                log_files: vec![],
+                crash_monitor: false,
+                handover_ms: None,
+            },
+            &c,
+            0,
+        );
+        match resp {
+            AgentResponse::Error { message, .. } => {
+                assert!(message.contains("environment variables"), "{message}");
+            }
+            other => panic!("expected error, got {other:?}"),
+        }
     }
 }

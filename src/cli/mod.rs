@@ -11,7 +11,8 @@ use anyhow::{Context, Result};
 use clap::{CommandFactory, FromArgMatches};
 
 pub use args::{
-    AllowCommand, AuthAction, Cli, Commands, MetricsAction, ProfileCommand, RecordCommand,
+    AllowCommand, AuthAction, Cli, Commands, InstancesCommand, MetricsAction, ProfileCommand,
+    RecordCommand,
 };
 
 fn print_json(value: &impl serde::Serialize) -> Result<()> {
@@ -176,6 +177,8 @@ fn dispatch(cli: Cli) -> Result<()> {
         C::Ocr {
             image,
             profile,
+            instance,
+            run,
             process,
             title,
             hwnd,
@@ -188,6 +191,8 @@ fn dispatch(cli: Cli) -> Result<()> {
                 None => {
                     let t = crate::ops::WindowTarget {
                         profile,
+                        instance,
+                        run_id: run,
                         process,
                         title,
                         hwnd,
@@ -251,7 +256,9 @@ fn dispatch(cli: Cli) -> Result<()> {
             port,
         ),
         C::Allow { action } => match action {
-            AllowCommand::Add { targets } => print_json(&crate::allow::add(&targets)?),
+            AllowCommand::Add { targets, instance } => {
+                print_json(&crate::allow::add(&targets, &instance)?)
+            }
             AllowCommand::List => print_json(&crate::allow::list()),
             AllowCommand::Remove { targets } => print_json(&crate::allow::remove(&targets)?),
         },
@@ -329,6 +336,8 @@ fn dispatch(cli: Cli) -> Result<()> {
             no_hide_rdp,
             instance,
             fresh,
+            vram,
+            handover_ms,
         } => print_json(&crate::ops::run_profile(
             port,
             &profile,
@@ -340,11 +349,14 @@ fn dispatch(cli: Cli) -> Result<()> {
                 no_hide_rdp,
                 instance,
                 fresh,
+                vram,
+                handover_ms,
             },
         )?),
         C::Stop {
             profile,
             run,
+            instance,
             grace_ms,
         } => match (run, profile) {
             (Some(run_id), _) => control::send(
@@ -358,6 +370,7 @@ fn dispatch(cli: Cli) -> Result<()> {
             (None, Some(profile)) => print_json(&crate::ops::stop_profile(
                 port,
                 &profile,
+                instance.as_deref(),
                 std::time::Duration::from_millis(grace_ms),
             )?),
             (None, None) => unreachable!("clap requires --profile or --run"),
@@ -466,6 +479,77 @@ fn dispatch(cli: Cli) -> Result<()> {
                 compare,
             },
         )?),
+        C::Instances { warn_mb, action } => match action {
+            None | Some(InstancesCommand::List) => {
+                let report = crate::instances::list_stores(port, warn_mb)?;
+                output::print_with(&report, |_| {
+                    Some(crate::instances::render_list_text(&report))
+                })
+            }
+            Some(InstancesCommand::Rm {
+                target,
+                instance,
+                all,
+                older_than,
+                dry_run,
+            }) => {
+                let selector =
+                    crate::instances::resolve_remove_selector(target, instance, all, older_than)?;
+                let report = crate::instances::remove_stores(port, &selector, dry_run)?;
+                output::print_with(&report, |_| {
+                    Some(crate::instances::render_remove_text(&report))
+                })
+            }
+        },
+        C::Compare {
+            profile,
+            instances,
+            runs,
+            seconds,
+            tail,
+            no_image,
+            out,
+            highlight,
+            threshold,
+            mask,
+            max_ratio,
+            client_area,
+            max_width,
+            method,
+            format,
+            quality,
+        } => {
+            let format = format.unwrap_or_else(|| {
+                out.as_deref()
+                    .map(crate::frames::format_for_path)
+                    .unwrap_or_default()
+            });
+            let outcome = crate::compare::run(
+                port,
+                &crate::compare::CompareOptions {
+                    profile,
+                    instances,
+                    runs,
+                    seconds,
+                    tail,
+                    no_image,
+                    highlight,
+                    threshold,
+                    masks: mask,
+                    max_ratio,
+                    client_area: client_area.then_some(true),
+                    max_width,
+                    method,
+                    format,
+                    quality,
+                    out_path: out,
+                    encode_image: false,
+                },
+            )?;
+            output::print_with(&outcome.report, |_| {
+                Some(crate::compare::render_text(&outcome.report))
+            })
+        }
 
         // Requests to the running agent.
         command => control::run(port, command),

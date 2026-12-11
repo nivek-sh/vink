@@ -1897,6 +1897,21 @@ mod tests {
         assert_eq!(place(r"D:\"), None);
         assert_eq!(place(r"C:\store\B\D\Game\a.txt"), path(r"D:\Game\a.txt"));
         assert_eq!(place(r"C:\Store\b"), None);
+        assert_eq!(place(r"C:\Store\b\.vink-instance.json"), None);
+        // Multi-character subfolders under the store (such as `{instance_dir}`
+        // at `<store>\data`) are never mistaken for mirrored drive letters.
+        assert_eq!(place(r"C:\Store\b\data\user\cfg.ini"), None);
+        let under_separated = Files {
+            store: utf16(r"C:\Users\me\AppData\Local\vink\instances\game-01234567\b"),
+            folders: [r"C:\Users\me\AppData\Local"].map(Folder::parse).into(),
+        };
+        assert!(
+            under_separated
+                .place(utf16(
+                    r"C:\Users\me\AppData\Local\vink\instances\game-01234567\b\data\user\cfg.ini"
+                ))
+                .is_none()
+        );
         assert_eq!(place(r"E:\Cloud\Saves\1"), path(r"C:\Users\me\Saves\1"));
         assert_eq!(
             place(r"D:\Game\a.txt:Zone.Identifier"),

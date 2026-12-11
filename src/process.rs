@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::io::Read;
 use std::os::windows::process::CommandExt;
@@ -145,7 +146,23 @@ pub fn window_info(hwnd: isize) -> Option<WindowInfo> {
             client_top: client_rect.top,
             client_width: (client_rect.right - client_rect.left).max(0),
             client_height: (client_rect.bottom - client_rect.top).max(0),
+            run_id: None,
+            run_label: None,
         })
+    }
+}
+
+/// Annotates each window with the run (`run_id`, `run_label`) that owns its
+/// process, when present in `pid_runs`.
+pub(crate) fn attach_run_info(
+    windows: &mut [WindowInfo],
+    pid_runs: &std::collections::HashMap<u32, (String, Option<String>)>,
+) {
+    for w in windows {
+        if let Some((run_id, run_label)) = pid_runs.get(&w.pid) {
+            w.run_id = Some(run_id.clone());
+            w.run_label = run_label.clone();
+        }
     }
 }
 
@@ -173,6 +190,10 @@ pub fn list_windows(only_visible: bool) -> Vec<WindowInfo> {
     unsafe {
         let _ = EnumWindows(Some(enum_proc), LPARAM((&mut ctx as *mut Ctx) as isize));
     }
+    let pid_runs = crate::runs::pid_run_map();
+    if !pid_runs.is_empty() {
+        attach_run_info(&mut ctx.windows, &pid_runs);
+    }
     ctx.windows
 }
 
@@ -192,37 +213,66 @@ fn matching_windows(process_name: &str) -> Vec<WindowInfo> {
     windows
 }
 
+/// Picks the best matching window from `windows`.
+///
+/// When `run_pids` is `Some`, only windows whose `pid` belongs to that run are
+/// considered. Then `hwnd` matches directly; otherwise `process_name` and
+/// `title_contains` filter non-empty windows, preferring visible and largest.
+pub(crate) fn select_window(
+    windows: Vec<WindowInfo>,
+    hwnd: Option<isize>,
+    process_name: Option<&str>,
+    title_contains: Option<&str>,
+    run_pids: Option<&[u32]>,
+) -> Option<WindowInfo> {
+    let mut candidates: Vec<WindowInfo> = match run_pids {
+        Some(pids) => windows
+            .into_iter()
+            .filter(|w| pids.contains(&w.pid))
+            .collect(),
+        None => windows,
+    };
+    if let Some(target_hwnd) = hwnd {
+        return candidates.into_iter().find(|w| w.hwnd == target_hwnd);
+    }
+
+    let proc_lower = process_name.map(str::to_lowercase);
+    let title_lower = title_contains.map(str::to_lowercase);
+
+    // Prefer visible windows with non-zero area.
+    candidates.retain(|w| {
+        let proc_ok = match &proc_lower {
+            Some(p) => process_name_matches(&w.process_name, p),
+            None => true,
+        };
+        let title_ok = match &title_lower {
+            Some(t) => w.title.to_lowercase().contains(t),
+            None => true,
+        };
+        proc_ok && title_ok && w.width > 0 && w.height > 0
+    });
+
+    candidates.sort_by_key(|w| (!w.visible, -(w.width * w.height)));
+    candidates.into_iter().next()
+}
+
 pub fn find_window(
     hwnd: Option<isize>,
     process_name: Option<&str>,
     title_contains: Option<&str>,
-) -> Option<WindowInfo> {
-    let windows = list_windows(false);
-    if let Some(target_hwnd) = hwnd {
-        return windows.into_iter().find(|w| w.hwnd == target_hwnd);
-    }
-
-    let proc_lower = process_name.map(|s| s.to_lowercase());
-    let title_lower = title_contains.map(|s| s.to_lowercase());
-
-    // Prefer visible windows with non-zero area.
-    let mut matches: Vec<WindowInfo> = windows
-        .into_iter()
-        .filter(|w| {
-            let proc_ok = match &proc_lower {
-                Some(p) => process_name_matches(&w.process_name, p),
-                None => true,
-            };
-            let title_ok = match &title_lower {
-                Some(t) => w.title.to_lowercase().contains(t),
-                None => true,
-            };
-            proc_ok && title_ok && w.width > 0 && w.height > 0
-        })
-        .collect();
-
-    matches.sort_by_key(|w| (!w.visible, -(w.width * w.height)));
-    matches.into_iter().next()
+    run_id: Option<&str>,
+) -> Result<Option<WindowInfo>> {
+    let run_pids = match run_id {
+        Some(id) => Some(crate::runs::run_pids(id)?),
+        None => None,
+    };
+    Ok(select_window(
+        list_windows(false),
+        hwnd,
+        process_name,
+        title_contains,
+        run_pids.as_deref(),
+    ))
 }
 
 /// Whether a window's process name is the one asked for: the exact name,
@@ -457,8 +507,9 @@ pub(crate) fn quote_win_arg(arg: &str) -> String {
 const CREATE_UNICODE_ENVIRONMENT_FLAG: u32 = 0x0000_0400;
 
 /// A UTF-16 environment block for `CreateProcessW`: `vars` with `overrides`
-/// replacing variables of the same name (case-insensitive), sorted by name as
-/// Windows expects, each `NAME=value\0`, ending with an extra `\0`.
+/// replacing variables of the same name (case-insensitive; later entries in
+/// `overrides` win), sorted by name as Windows expects, each `NAME=value\0`,
+/// ending with an extra `\0`.
 fn environment_block(
     vars: impl IntoIterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
     overrides: &[(&str, &str)],
@@ -466,14 +517,10 @@ fn environment_block(
     use std::os::windows::ffi::OsStrExt;
     let mut entries: Vec<(Vec<u16>, Vec<u16>)> = vars
         .into_iter()
-        .filter(|(k, _)| {
-            !overrides
-                .iter()
-                .any(|(o, _)| k.to_string_lossy().eq_ignore_ascii_case(o))
-        })
         .map(|(k, v)| (k.encode_wide().collect(), v.encode_wide().collect()))
         .collect();
     for (k, v) in overrides {
+        entries.retain(|(existing, _)| !String::from_utf16_lossy(existing).eq_ignore_ascii_case(k));
         entries.push((k.encode_utf16().collect(), v.encode_utf16().collect()));
     }
     entries.sort_by_key(|(k, _)| String::from_utf16_lossy(k).to_uppercase());
@@ -544,15 +591,15 @@ fn spawn_run(
     exe_path: &Path,
     args: &[String],
     cwd: Option<&Path>,
-    run_as_invoker: bool,
     hide_rdp: bool,
     gamepad: bool,
     capture_output: bool,
     label: Option<String>,
     crash_monitor: bool,
-    instance: bool,
+    instance: Option<String>,
     files: Option<&crate::instances::Files>,
-    extra_env: &[(&str, String)],
+    extra_env: &[(String, String)],
+    recorded_env: &BTreeMap<String, String>,
 ) -> Result<Spawned> {
     let started_ft = crate::runs::launch_time();
     // Backslashes in the program's own name: cmd.exe reads switches anywhere
@@ -578,10 +625,10 @@ fn spawn_run(
     // These go into the child's environment block only. Setting it on
     // the agent's own environment would leak into launches running on other
     // request threads at the same time.
-    let mut env: Vec<(&str, &str)> = extra_env.iter().map(|(k, v)| (*k, v.as_str())).collect();
-    if run_as_invoker {
-        env.push(("__COMPAT_LAYER", "RunAsInvoker"));
-    }
+    let env: Vec<(&str, &str)> = extra_env
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
     let env_block = (!env.is_empty()).then(|| environment_block(std::env::vars_os(), &env));
 
     let pipes = if capture_output {
@@ -616,7 +663,7 @@ fn spawn_run(
     let exe_display = exe_path.display().to_string();
     // The shim is injected while the process is suspended, which a debugger
     // created with it would block: attach the debugger after resuming instead.
-    let use_debug_create = crash_monitor && !hide_rdp && !gamepad && !instance;
+    let use_debug_create = crash_monitor && !hide_rdp && !gamepad && instance.is_none();
 
     let spawn_suspended = move |extra_flags: u32| -> Result<(usize, usize, u32)> {
         let mut cmd_wide = cmd_wide;
@@ -773,7 +820,7 @@ fn spawn_run(
         shim_flags |= crate::shim::FLAG_XINPUT;
     }
     // Without an instance, it keeps this copy from finding those that have one.
-    if instance || shim_flags != 0 {
+    if instance.is_some() || shim_flags != 0 {
         shim_flags |= crate::shim::FLAG_INSTANCE;
     }
     let mut shim_injected = false;
@@ -821,7 +868,9 @@ fn spawn_run(
         pid,
         exe: &exe_path.to_string_lossy(),
         args,
+        env: recorded_env,
         label,
+        instance,
         output: pipes.map(|((out_r, _), (err_r, _), _)| (out_r, err_r)),
         started_ft,
     });
@@ -847,10 +896,95 @@ fn spawn_run(
     })
 }
 
+/// Inputs to [`detect_handover`], deciding whether a newly launched copy
+/// probably passed its launch to an already-running copy and exited.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct HandoverInput<'a> {
+    pub started_as_copy: bool,
+    pub instance_name: Option<&'a str>,
+    pub exe_name: &'a str,
+    pub run_ended: bool,
+    pub exit_code: Option<u32>,
+    pub duration_ms: u64,
+    pub window_ms: u64,
+    pub window_shown: bool,
+    pub other_copy_alive: bool,
+}
+
+/// Returns a clear warning when a launched copy ended quickly with exit code 0
+/// without showing a window while another copy of the same executable is still
+/// running. `window_ms == 0` disables detection.
+pub(crate) fn detect_handover(i: &HandoverInput<'_>) -> Option<String> {
+    if i.window_ms == 0
+        || !i.started_as_copy
+        || !i.run_ended
+        || i.exit_code != Some(0)
+        || i.window_shown
+        || i.duration_ms > i.window_ms
+        || !i.other_copy_alive
+    {
+        return None;
+    }
+    let subject = match i.instance_name {
+        Some(name) => format!("Instance '{name}' ({})", i.exe_name),
+        None => i.exe_name.to_string(),
+    };
+    let not_running = match i.instance_name {
+        Some(name) => format!("instance '{name}' is not running"),
+        None => "this copy is not running".to_string(),
+    };
+    Some(format!(
+        "{subject} exited with code 0 after {} ms without showing a window while another copy is still running. The app probably passed the launch to the running copy, so {not_running}. Add the app's single-instance named objects to [instances] objects in the profile, or pass an app option that allows several copies.",
+        i.duration_ms
+    ))
+}
+
+/// The warning for an app that opened its window in a copy that was already
+/// running, as Windows 11 Notepad does.
+fn handed_to_run(instance_name: Option<&str>, exe_name: &str, owner: &str) -> String {
+    let this = match instance_name {
+        Some(name) => format!("instance '{name}'"),
+        None => "this copy".to_string(),
+    };
+    format!(
+        "{exe_name} opened its window in {owner}, which was already running, so {this} has no window of its own. Add the app's single-instance named objects to [instances] objects in the profile, or pass an app option that allows several copies."
+    )
+}
+
+fn run_has_visible_window(run_id: &str) -> bool {
+    let pids = crate::runs::pids_of(run_id);
+    if pids.is_empty() {
+        return false;
+    }
+    list_windows(false)
+        .into_iter()
+        .any(|w| w.visible && w.width > 0 && w.height > 0 && pids.contains(&w.pid))
+}
+
+fn other_copy_alive(run_id: &str, exe_name: &str, wait_process: Option<&str>) -> bool {
+    let own = crate::runs::pids_of(run_id);
+    if find_pids_in_current_session(exe_name)
+        .into_iter()
+        .any(|p| !own.contains(&p))
+    {
+        return true;
+    }
+    if let Some(target) = wait_process
+        && !process_name_matches(exe_name, target)
+        && find_pids_in_current_session(target)
+            .into_iter()
+            .any(|p| !own.contains(&p))
+    {
+        return true;
+    }
+    false
+}
+
 /// What to launch and how.
 pub struct LaunchSpec<'a> {
     pub exe: &'a str,
     pub args: &'a [String],
+    pub env: &'a BTreeMap<String, String>,
     pub working_dir: Option<&'a str>,
     pub wait_process: Option<&'a str>,
     pub timeout_ms: u64,
@@ -862,12 +996,14 @@ pub struct LaunchSpec<'a> {
     pub capture_output: bool,
     pub label: Option<String>,
     pub crash_monitor: bool,
+    pub handover_ms: Option<u64>,
 }
 
 pub fn launch_app(spec: LaunchSpec) -> Result<LaunchResult> {
     let LaunchSpec {
         exe,
         args,
+        env: user_env,
         working_dir,
         wait_process,
         timeout_ms,
@@ -879,11 +1015,17 @@ pub fn launch_app(spec: LaunchSpec) -> Result<LaunchResult> {
         capture_output,
         label,
         crash_monitor,
+        handover_ms,
     } = spec;
     let exe_path = Path::new(exe);
     if !exe_path.exists() {
         bail!("Executable not found: {exe}");
     }
+    let exe_name = exe_path
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| exe.to_string());
+    let handover_window_ms = handover_ms.unwrap_or(crate::profile::DEFAULT_HANDOVER_MS);
 
     let cwd_owned: Option<PathBuf> = if let Some(dir) = working_dir {
         Some(PathBuf::from(dir))
@@ -895,7 +1037,7 @@ pub fn launch_app(spec: LaunchSpec) -> Result<LaunchResult> {
     };
 
     let crate::steam::Bridge {
-        mut env,
+        env: steam_env,
         mut warnings,
     } = if steam {
         crate::steam::connect(exe_path)?
@@ -906,35 +1048,57 @@ pub fn launch_app(spec: LaunchSpec) -> Result<LaunchResult> {
         Some(instance) => crate::instances::Files::of(exe_path, instance)?,
         None => None,
     };
+    // Order matters: later entries win for the same variable name.
+    // Profile/instance env overrides steam and run_as_invoker; vink's own
+    // shim variables come last so the shim always sees what it expects.
+    let mut env: Vec<(String, String)> = steam_env
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v))
+        .collect();
+    if run_as_invoker {
+        env.push(("__COMPAT_LAYER".into(), "RunAsInvoker".into()));
+    }
+    for (k, v) in user_env {
+        env.push((k.clone(), v.clone()));
+    }
     if let Some(instance) = instance {
         instance.check()?;
         // Read by the shim; child processes inherit them.
-        env.push(("VINK_INSTANCE", instance.name.clone()));
-        env.push(("VINK_INSTANCE_OBJECTS", instance.objects.join("\n")));
+        env.push(("VINK_INSTANCE".into(), instance.name.clone()));
+        env.push(("VINK_INSTANCE_OBJECTS".into(), instance.objects.join("\n")));
     }
     if let Some(files) = &files {
-        env.extend(files.prepare()?);
+        env.extend(
+            files
+                .prepare()?
+                .into_iter()
+                .map(|(k, v)| (k.to_string(), v)),
+        );
+        // Only `vink instances` reads it: not a reason to refuse the launch.
+        let _ = files.record_metadata(exe_path, None);
     }
 
     // What already ran before the launch, so the wait prefers what it started.
+    let exe_pids_before = find_pids_in_current_session(&exe_name);
     let before = wait_process.map(|name| {
         let windows: Vec<isize> = matching_windows(name).iter().map(|w| w.hwnd).collect();
         (find_pids_in_current_session(name), windows)
     });
 
+    let launch_started = Instant::now();
     let spawned = spawn_run(
         exe_path,
         args,
         cwd_owned.as_deref(),
-        run_as_invoker,
         hide_rdp,
         gamepad,
         capture_output,
         label,
         crash_monitor,
-        instance.is_some(),
+        instance.map(|i| i.name.clone()),
         files.as_ref(),
         &env,
+        user_env,
     )?;
     if instance.is_some() && !spawned.shim_injected {
         warnings.push(format!(
@@ -955,11 +1119,44 @@ pub fn launch_app(spec: LaunchSpec) -> Result<LaunchResult> {
         shim_note: spawned.shim_note,
         run_id: Some(spawned.run_id.clone()),
         target_ownership: None,
+        args: args.to_vec(),
+        env: user_env.clone(),
         instance_files: files.map(|f| f.store.display().to_string()),
         warnings,
     };
 
     let Some(target_proc) = wait_process else {
+        // Without a wait_process, only watch briefly when starting an explicit
+        // instance next to another running copy of the same executable.
+        if instance.is_some() && !exe_pids_before.is_empty() && handover_window_ms > 0 {
+            let watch_until = launch_started + Duration::from_millis(handover_window_ms);
+            while Instant::now() < watch_until {
+                if run_has_visible_window(&spawned.run_id) {
+                    break;
+                }
+                if let Ok(info) = crate::runs::info(&spawned.run_id)
+                    && !info.running
+                {
+                    let duration_ms = crate::runs::duration_ms(&spawned.run_id)
+                        .unwrap_or_else(|| launch_started.elapsed().as_millis() as u64);
+                    if let Some(warning) = detect_handover(&HandoverInput {
+                        started_as_copy: true,
+                        instance_name: instance.map(|i| i.name.as_str()),
+                        exe_name: &exe_name,
+                        run_ended: true,
+                        exit_code: info.exit_code,
+                        duration_ms,
+                        window_ms: handover_window_ms,
+                        window_shown: false,
+                        other_copy_alive: other_copy_alive(&spawned.run_id, &exe_name, None),
+                    }) {
+                        result.warnings.push(warning);
+                    }
+                    break;
+                }
+                thread::sleep(Duration::from_millis(150));
+            }
+        }
         return Ok(result);
     };
 
@@ -969,35 +1166,129 @@ pub fn launch_app(spec: LaunchSpec) -> Result<LaunchResult> {
     let mut target_hwnd = None;
     // A window that was already open, used only if nothing new shows up.
     let mut old_window = None;
+    let mut window_shown = false;
+    let mut run_ended_at: Option<Instant> = None;
+    // A new window that another run's process opened, and that run.
+    let mut handed: Option<(u32, isize, String)> = None;
 
     while Instant::now() < deadline {
         let windows = matching_windows(target_proc);
-        let new_window = windows
+        let mut own_window = None;
+        for w in windows
             .iter()
-            .find(|w| !pids_before.contains(&w.pid) || !windows_before.contains(&w.hwnd));
-        if let Some(win) = new_window {
+            .filter(|w| !pids_before.contains(&w.pid) || !windows_before.contains(&w.hwnd))
+        {
+            match crate::runs::other_owner(&spawned.run_id, w.pid) {
+                None => {
+                    own_window = Some(w);
+                    break;
+                }
+                Some((id, label)) if handed.is_none() => {
+                    let owner = crate::runs::describe(&id, label.as_deref());
+                    handed = Some((w.pid, w.hwnd, owner));
+                }
+                Some(_) => {}
+            }
+        }
+        if let Some(win) = own_window {
+            window_shown = true;
             target_pid = Some(win.pid);
             target_hwnd = Some(win.hwnd);
             break;
         }
+        // The other copy may just have opened a dialog of its own, so this one
+        // still gets some time to show a window.
+        if handed.is_some()
+            && (launch_started.elapsed() >= Duration::from_millis(handover_window_ms)
+                || crate::runs::info(&spawned.run_id).is_ok_and(|i| !i.running))
+        {
+            break;
+        }
+        if !window_shown && run_has_visible_window(&spawned.run_id) {
+            window_shown = true;
+        }
         if old_window.is_none() {
             old_window = windows.first().map(|w| (w.pid, w.hwnd));
         }
+        let new_target_pid = find_pids_in_current_session(target_proc)
+            .into_iter()
+            .find(|p| !pids_before.contains(p));
         if target_pid.is_none() {
-            target_pid = find_pids_in_current_session(target_proc)
-                .into_iter()
-                .find(|p| !pids_before.contains(p));
+            target_pid = new_target_pid;
+        }
+        if let Ok(info) = crate::runs::info(&spawned.run_id)
+            && !info.running
+        {
+            let ended_at = *run_ended_at.get_or_insert_with(Instant::now);
+            // If launch_exe is the target process itself and it already exited
+            // without leaving a live replacement, stop waiting after a brief grace.
+            if process_name_matches(&exe_name, target_proc)
+                && new_target_pid.is_none()
+                && ended_at.elapsed() >= Duration::from_millis(500)
+            {
+                break;
+            }
         }
         thread::sleep(Duration::from_millis(250));
     }
+
     if target_hwnd.is_none()
-        && let Some((pid, hwnd)) = old_window
+        && !window_shown
+        && let Some((pid, hwnd, owner)) = handed
     {
-        target_pid = Some(pid);
-        target_hwnd = Some(hwnd);
+        result.warnings.push(handed_to_run(
+            instance.map(|i| i.name.as_str()),
+            &exe_name,
+            &owner,
+        ));
+        // Whoever asked for a named copy must not be sent to another one.
+        if instance.is_none() {
+            result.target_pid = Some(pid);
+            result.target_hwnd = Some(hwnd);
+        }
+        return Ok(result);
     }
-    if target_pid.is_none() {
-        target_pid = pids_before.first().copied();
+
+    if target_hwnd.is_none() {
+        let info = crate::runs::info(&spawned.run_id).ok();
+        let run_ended = info.as_ref().is_some_and(|i| !i.running);
+        let exit_code = info.as_ref().and_then(|i| i.exit_code);
+        let duration_ms = crate::runs::duration_ms(&spawned.run_id).unwrap_or_else(|| {
+            run_ended_at
+                .unwrap_or_else(Instant::now)
+                .saturating_duration_since(launch_started)
+                .as_millis() as u64
+        });
+        let started_as_copy =
+            instance.is_some() || !exe_pids_before.is_empty() || !pids_before.is_empty();
+        if let Some(warning) = detect_handover(&HandoverInput {
+            started_as_copy,
+            instance_name: instance.map(|i| i.name.as_str()),
+            exe_name: &exe_name,
+            run_ended,
+            exit_code,
+            duration_ms,
+            window_ms: handover_window_ms,
+            window_shown,
+            other_copy_alive: other_copy_alive(&spawned.run_id, &exe_name, Some(target_proc)),
+        }) {
+            result.warnings.push(warning);
+            return Ok(result);
+        }
+    }
+
+    // What was there before the launch belongs to another copy, so it is never
+    // the answer for a named one.
+    if instance.is_none() {
+        if target_hwnd.is_none()
+            && let Some((pid, hwnd)) = old_window
+        {
+            target_pid = Some(pid);
+            target_hwnd = Some(hwnd);
+        }
+        if target_pid.is_none() {
+            target_pid = pids_before.first().copied();
+        }
     }
 
     result.target_pid = target_pid;
@@ -1009,6 +1300,9 @@ pub fn launch_app(spec: LaunchSpec) -> Result<LaunchResult> {
         result.target_ownership = crate::runs::adopt(&spawned.run_id, pid);
         if let Ok(info) = crate::runs::info(&spawned.run_id) {
             result.warnings.extend(info.warnings);
+            result
+                .warnings
+                .extend(info.covered_by.iter().map(crate::cover::describe));
         }
     }
     if let Some(hwnd) = target_hwnd {
@@ -1050,15 +1344,16 @@ pub fn kill_process(pid: Option<u32>, process_name: Option<&str>) -> Result<Vec<
 pub fn wait_for_window(
     process_name: Option<&str>,
     title_contains: Option<&str>,
+    run_id: Option<&str>,
     gone: bool,
     timeout_ms: u64,
 ) -> Result<Option<WindowInfo>> {
-    if process_name.is_none() && title_contains.is_none() {
-        bail!("wait-window requires --process and/or --title");
+    if process_name.is_none() && title_contains.is_none() && run_id.is_none() {
+        bail!("wait-window requires --process, --title, or --run");
     }
     let deadline = Instant::now() + Duration::from_millis(timeout_ms.max(250));
     loop {
-        let found = find_window(None, process_name, title_contains)
+        let found = find_window(None, process_name, title_contains, run_id)?
             .filter(|w| w.visible && w.width > 0 && w.height > 0);
         if gone {
             if found.is_none() {
@@ -1315,6 +1610,77 @@ mod tests {
     }
 
     #[test]
+    fn environment_block_later_overrides_win_case_insensitively() {
+        let vars = [
+            ("Path", r"C:\bin"),
+            ("MYGAME_PROFILE", "default"),
+            ("__COMPAT_LAYER", "Old"),
+        ]
+        .map(|(k, v)| (k.into(), v.into()));
+        // Later overrides replace earlier ones with the same name (any case).
+        let block = environment_block(
+            vars,
+            &[
+                ("__COMPAT_LAYER", "RunAsInvoker"),
+                ("SteamAppId", "100"),
+                ("mygame_profile", "b"),
+                ("__compat_layer", "Custom"),
+                ("VINK_INSTANCE", "b"),
+            ],
+        );
+        let text = String::from_utf16(&block).unwrap();
+        assert_eq!(
+            text,
+            "mygame_profile=b\0Path=C:\\bin\0SteamAppId=100\0VINK_INSTANCE=b\0__compat_layer=Custom\0\0"
+        );
+    }
+
+    #[test]
+    fn launch_passes_args_and_env_and_reports_only_requested_env() {
+        let env = BTreeMap::from([("VINK_TEST_PROFILE".into(), "b".into())]);
+        let args = vec!["/c".into(), "echo %VINK_TEST_PROFILE%".into()];
+        let res = launch_app(LaunchSpec {
+            exe: r"C:\Windows\System32\cmd.exe",
+            args: &args,
+            env: &env,
+            working_dir: None,
+            wait_process: None,
+            timeout_ms: 5_000,
+            run_as_invoker: false,
+            hide_rdp: false,
+            gamepad: false,
+            steam: false,
+            instance: None,
+            capture_output: true,
+            label: Some("env-launch-test".into()),
+            crash_monitor: false,
+            handover_ms: None,
+        })
+        .unwrap();
+
+        assert_eq!(res.args, args);
+        assert_eq!(res.env, env);
+        let run_id = res.run_id.unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let info = crate::runs::info(&run_id).unwrap();
+            if !info.running {
+                assert_eq!(info.args, args);
+                assert_eq!(info.env, env);
+                let out = crate::runs::output(&run_id, 10).unwrap();
+                assert!(
+                    out.stdout.iter().any(|l| l.trim() == "b"),
+                    "stdout: {:?}",
+                    out.stdout
+                );
+                break;
+            }
+            assert!(Instant::now() < deadline, "cmd.exe did not exit in time");
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    #[test]
     fn exec_output_is_capped_without_blocking_the_command() {
         let (text, cut) = read_capped(Some(&b"0123456789"[..]), 4);
         assert_eq!((text.as_str(), cut), ("0123", true));
@@ -1384,5 +1750,246 @@ mod tests {
         assert_eq!(res.exit_code, Some(0));
         assert!(!res.timed_out);
         assert!(res.stdout.contains("ps_ok"));
+    }
+
+    fn fake_window(
+        hwnd: isize,
+        pid: u32,
+        process_name: &str,
+        title: &str,
+        visible: bool,
+        w: i32,
+        h: i32,
+    ) -> WindowInfo {
+        WindowInfo {
+            hwnd,
+            pid,
+            process_name: process_name.into(),
+            title: title.into(),
+            visible,
+            left: 0,
+            top: 0,
+            width: w,
+            height: h,
+            client_left: 0,
+            client_top: 0,
+            client_width: w,
+            client_height: h,
+            run_id: None,
+            run_label: None,
+        }
+    }
+
+    #[test]
+    fn select_window_separates_two_runs_with_same_process_name() {
+        let windows = vec![
+            fake_window(10, 100, "game.exe", "MyGame", true, 1280, 720),
+            fake_window(20, 200, "game.exe", "MyGame", true, 800, 600),
+            fake_window(30, 300, "game.exe", "MyGame", true, 1920, 1080),
+        ];
+
+        // Without run_pids: picks the largest visible window (existing behavior).
+        let any = select_window(windows.clone(), None, Some("game.exe"), None, None).unwrap();
+        assert_eq!(any.hwnd, 30);
+
+        // With run 1's pids: picks hwnd 10.
+        let r1 =
+            select_window(windows.clone(), None, Some("game.exe"), None, Some(&[100])).unwrap();
+        assert_eq!(r1.hwnd, 10);
+
+        // With run 2's pids: picks hwnd 20 even though it is smaller.
+        let r2 =
+            select_window(windows.clone(), None, Some("game.exe"), None, Some(&[200])).unwrap();
+        assert_eq!(r2.hwnd, 20);
+
+        // Run alone without process_name still picks the run's window.
+        let by_run = select_window(windows.clone(), None, None, None, Some(&[200])).unwrap();
+        assert_eq!(by_run.hwnd, 20);
+
+        // A window whose process is not in the run is never chosen.
+        assert!(select_window(windows, None, Some("game.exe"), None, Some(&[999])).is_none());
+    }
+
+    #[test]
+    fn select_window_combines_run_pids_with_process_title_and_hwnd() {
+        let windows = vec![
+            fake_window(11, 101, "launcher.exe", "Launcher", true, 640, 480),
+            fake_window(12, 102, "game.exe", "Title Screen", true, 1280, 720),
+            fake_window(13, 102, "game.exe", "Settings", true, 400, 300),
+            fake_window(22, 202, "game.exe", "Settings", true, 800, 600),
+        ];
+        // Run 1 owns launcher (101) and inferred game (102).
+        let r1_pids = [101, 102];
+        assert_eq!(
+            select_window(
+                windows.clone(),
+                None,
+                Some("launcher.exe"),
+                None,
+                Some(&r1_pids)
+            )
+            .unwrap()
+            .hwnd,
+            11
+        );
+        assert_eq!(
+            select_window(
+                windows.clone(),
+                None,
+                Some("game.exe"),
+                None,
+                Some(&r1_pids)
+            )
+            .unwrap()
+            .hwnd,
+            12
+        );
+        assert_eq!(
+            select_window(
+                windows.clone(),
+                None,
+                Some("game.exe"),
+                Some("settings"),
+                Some(&r1_pids),
+            )
+            .unwrap()
+            .hwnd,
+            13
+        );
+        // An hwnd belonging to another run is rejected when run_pids is set.
+        assert!(select_window(windows.clone(), Some(22), None, None, Some(&r1_pids)).is_none());
+        assert_eq!(
+            select_window(windows, Some(13), None, None, Some(&r1_pids))
+                .unwrap()
+                .hwnd,
+            13
+        );
+    }
+
+    #[test]
+    fn attach_run_info_tags_known_runs_and_leaves_unmanaged_windows_empty() {
+        let mut windows = vec![
+            fake_window(10, 100, "game.exe", "Copy A", true, 800, 600),
+            fake_window(20, 200, "game.exe", "Copy B", true, 800, 600),
+            fake_window(30, 300, "game.exe", "Outside", true, 800, 600),
+        ];
+        let map = std::collections::HashMap::from([
+            (100, ("r1-1".to_string(), Some("mygame".to_string()))),
+            (200, ("r1-2".to_string(), Some("mygame@b".to_string()))),
+        ]);
+        attach_run_info(&mut windows, &map);
+        assert_eq!(windows[0].run_id.as_deref(), Some("r1-1"));
+        assert_eq!(windows[0].run_label.as_deref(), Some("mygame"));
+        assert_eq!(windows[1].run_id.as_deref(), Some("r1-2"));
+        assert_eq!(windows[1].run_label.as_deref(), Some("mygame@b"));
+        assert_eq!(windows[2].run_id, None);
+        assert_eq!(windows[2].run_label, None);
+    }
+
+    #[test]
+    fn handover_decision_covers_exit_code_time_window_and_other_copy() {
+        let base = HandoverInput {
+            started_as_copy: true,
+            instance_name: Some("b"),
+            exe_name: "App.exe",
+            run_ended: true,
+            exit_code: Some(0),
+            duration_ms: 350,
+            window_ms: 5_000,
+            window_shown: false,
+            other_copy_alive: true,
+        };
+        let msg = detect_handover(&base).expect("expected handover warning");
+        assert!(msg.contains("Instance 'b' (App.exe)"), "{msg}");
+        assert!(msg.contains("not running"), "{msg}");
+        assert!(msg.contains("passed the launch"), "{msg}");
+        assert!(msg.contains("[instances] objects"), "{msg}");
+
+        // Unnamed second copy also warns.
+        let unnamed = detect_handover(&HandoverInput {
+            instance_name: None,
+            ..base.clone()
+        })
+        .expect("expected warning for unnamed copy");
+        assert!(unnamed.contains("this copy is not running"), "{unnamed}");
+
+        // Exact boundary of the configured time window still warns.
+        assert!(
+            detect_handover(&HandoverInput {
+                duration_ms: 5_000,
+                ..base.clone()
+            })
+            .is_some()
+        );
+
+        // Exceeding the time window does not warn.
+        assert_eq!(
+            detect_handover(&HandoverInput {
+                duration_ms: 5_001,
+                ..base.clone()
+            }),
+            None
+        );
+
+        // Non-zero or missing exit code is not a handover.
+        assert_eq!(
+            detect_handover(&HandoverInput {
+                exit_code: Some(1),
+                ..base.clone()
+            }),
+            None
+        );
+        assert_eq!(
+            detect_handover(&HandoverInput {
+                exit_code: None,
+                ..base.clone()
+            }),
+            None
+        );
+
+        // Still running is not a handover.
+        assert_eq!(
+            detect_handover(&HandoverInput {
+                run_ended: false,
+                ..base.clone()
+            }),
+            None
+        );
+
+        // Showing a window means it did not hand over silently.
+        assert_eq!(
+            detect_handover(&HandoverInput {
+                window_shown: true,
+                ..base.clone()
+            }),
+            None
+        );
+
+        // No other copy of the same exe running -> not a handover.
+        assert_eq!(
+            detect_handover(&HandoverInput {
+                other_copy_alive: false,
+                ..base.clone()
+            }),
+            None
+        );
+
+        // Not started as another copy -> not a handover.
+        assert_eq!(
+            detect_handover(&HandoverInput {
+                started_as_copy: false,
+                ..base.clone()
+            }),
+            None
+        );
+
+        // Disabled via window_ms = 0 -> never warns.
+        assert_eq!(
+            detect_handover(&HandoverInput {
+                window_ms: 0,
+                ..base
+            }),
+            None
+        );
     }
 }

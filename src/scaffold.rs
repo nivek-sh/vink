@@ -144,6 +144,7 @@ fn detect_target_process(port: u16, exe: &Path, timeout: Duration) -> Result<Str
         &AgentRequest::Launch {
             exe: exe.display().to_string(),
             args: Vec::new(),
+            env: Default::default(),
             working_dir: exe.parent().map(|p| p.display().to_string()),
             wait_process: None,
             timeout_ms: 0,
@@ -156,6 +157,7 @@ fn detect_target_process(port: u16, exe: &Path, timeout: Duration) -> Result<Str
             label: None,
             log_files: Vec::new(),
             crash_monitor: false,
+            handover_ms: None,
         },
     )?;
     if let AgentResponse::Error { message, .. } = launch {
@@ -283,6 +285,8 @@ mod tests {
             client_top: 0,
             client_width: w,
             client_height: h,
+            run_id: None,
+            run_label: None,
         }
     }
 

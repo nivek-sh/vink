@@ -268,7 +268,7 @@ fn rect_text(r: &RECT) -> String {
     )
 }
 
-fn root(hwnd: HWND) -> HWND {
+pub(crate) fn root(hwnd: HWND) -> HWND {
     let r = unsafe { GetAncestor(hwnd, GA_ROOT) };
     if r.0.is_null() { hwnd } else { r }
 }

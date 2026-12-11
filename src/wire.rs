@@ -36,6 +36,9 @@ pub const FEATURES: &[&str] = &[
     "events",
     "game_input",
     "oracles",
+    "run_target",
+    "launch_env",
+    "gpu_memory",
 ];
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -162,6 +162,7 @@ mod tests {
         let res = crate::process::launch_app(crate::process::LaunchSpec {
             exe: r"C:\Windows\System32\cmd.exe",
             args: &["/c".into(), "exit 0".into()],
+            env: &Default::default(),
             working_dir: None,
             wait_process: None,
             timeout_ms: 5_000,
@@ -173,6 +174,7 @@ mod tests {
             capture_output: false,
             label: Some("dbwin-test".into()),
             crash_monitor: false,
+            handover_ms: None,
         })
         .unwrap();
         let run_id = res.run_id.unwrap();

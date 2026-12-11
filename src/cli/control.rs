@@ -58,6 +58,8 @@ fn stream_events(
 /// profile decides.
 fn target(
     profile: Option<String>,
+    instance: Option<String>,
+    run_id: Option<String>,
     process: Option<String>,
     title: Option<String>,
     hwnd: Option<isize>,
@@ -65,6 +67,8 @@ fn target(
 ) -> WindowTarget {
     WindowTarget {
         profile,
+        instance,
+        run_id,
         process,
         title,
         hwnd,
@@ -109,6 +113,7 @@ pub fn run(port: u16, command: Commands) -> Result<()> {
             AgentRequest::Launch {
                 exe,
                 args,
+                env: Default::default(),
                 working_dir: cwd,
                 wait_process,
                 timeout_ms,
@@ -125,6 +130,7 @@ pub fn run(port: u16, command: Commands) -> Result<()> {
                 label,
                 log_files,
                 crash_monitor,
+                handover_ms: None,
             },
         ),
         C::Runs { run, label } => send(port, AgentRequest::Runs { run_id: run, label }),
@@ -152,17 +158,20 @@ pub fn run(port: u16, command: Commands) -> Result<()> {
         ),
         C::WaitWindow {
             profile,
+            instance,
+            run,
             process,
             title,
             gone,
             timeout_ms,
         } => {
-            let t = target(profile, process, title, None, false).resolve(port)?;
+            let t = target(profile, instance, run, process, title, None, false).resolve(port)?;
             send(
                 t.port,
                 AgentRequest::WaitWindow {
                     process_name: t.process,
                     title_contains: t.title,
+                    run_id: t.run_id,
                     gone,
                     timeout_ms,
                 },
@@ -170,6 +179,7 @@ pub fn run(port: u16, command: Commands) -> Result<()> {
         }
         C::Verify {
             profile,
+            instance,
             no_deploy,
             force_deploy,
             no_wait,
@@ -189,6 +199,7 @@ pub fn run(port: u16, command: Commands) -> Result<()> {
                     quiet_ms,
                     timeout_ms,
                     tail,
+                    instance,
                 },
             )?;
             if let Some(out) = out {
@@ -211,6 +222,8 @@ pub fn run(port: u16, command: Commands) -> Result<()> {
         C::Act {
             steps,
             profile,
+            instance,
+            run,
             process,
             title,
             hwnd,
@@ -223,7 +236,7 @@ pub fn run(port: u16, command: Commands) -> Result<()> {
             };
             let steps: Vec<crate::plan::Step> =
                 serde_json::from_str(&text).context("The steps are not a valid plan")?;
-            let t = target(profile, process, title, hwnd, false).resolve(port)?;
+            let t = target(profile, instance, run, process, title, hwnd, false).resolve(port)?;
             let data = crate::plan::run(&t, steps, !continue_on_error, &|c| {
                 if c.coord_space == crate::plan::CoordSpace::Image && c.frame_id.is_none() {
                     bail!("coord_space \"image\" needs a frame_id on the command line");
@@ -255,6 +268,8 @@ pub fn run(port: u16, command: Commands) -> Result<()> {
                 image,
                 paste,
                 profile,
+                instance,
+                run,
                 process,
             } => {
                 let text = match file {
@@ -267,13 +282,15 @@ pub fn run(port: u16, command: Commands) -> Result<()> {
                 let png = image
                     .map(|p| std::fs::read(&p).with_context(|| format!("Could not read {p}")))
                     .transpose()?;
-                let t = target(profile, process, None, None, false).resolve(port)?;
+                let t = target(profile, instance, run, process, None, None, false).resolve(port)?;
                 super::print_json(&crate::ops::clipboard_set(&t, text, png, paste)?)
             }
         },
         C::WaitVisual {
             condition,
             profile,
+            instance,
+            run,
             process,
             title,
             hwnd,
@@ -281,11 +298,12 @@ pub fn run(port: u16, command: Commands) -> Result<()> {
             threshold,
             timeout_ms,
         } => {
-            let t = target(profile, process, title, hwnd, false).resolve(port)?;
+            let t = target(profile, instance, run, process, title, hwnd, false).resolve(port)?;
             let req = AgentRequest::WaitVisual {
                 hwnd: t.hwnd,
                 process_name: t.process,
                 title_contains: t.title,
+                run_id: t.run_id,
                 condition,
                 quiet_ms,
                 threshold,
@@ -303,6 +321,7 @@ pub fn run(port: u16, command: Commands) -> Result<()> {
         }
         C::Events {
             profile,
+            instance,
             process,
             title,
             run,
@@ -315,12 +334,12 @@ pub fn run(port: u16, command: Commands) -> Result<()> {
             count,
             timeout_ms,
         } => {
-            let t = target(profile, process, title, None, false).resolve(port)?;
+            let t = target(profile, instance, run, process, title, None, false).resolve(port)?;
             let filter = crate::protocol::EventFilter {
                 kinds,
                 process_name: t.process,
                 title_contains: t.title,
-                run_id: run,
+                run_id: t.run_id,
                 log_paths: logs.into_iter().map(absolute).collect::<Result<_>>()?,
                 contains,
                 quiet_ms,
@@ -330,10 +349,22 @@ pub fn run(port: u16, command: Commands) -> Result<()> {
         }
         C::ProcessStatus {
             profile,
+            instance,
+            run,
             pid,
             process,
         } => {
-            let t = target(profile, process, None, None, false).resolve(port)?;
+            let by_run = run.is_some() || instance.is_some();
+            let t = target(profile, instance, run, process, None, None, false).resolve(port)?;
+            if by_run && pid.is_none() {
+                return send(
+                    t.port,
+                    AgentRequest::Runs {
+                        run_id: t.run_id,
+                        label: None,
+                    },
+                );
+            }
             send(
                 t.port,
                 AgentRequest::ProcessStatus {
@@ -344,23 +375,28 @@ pub fn run(port: u16, command: Commands) -> Result<()> {
         }
         C::Focus {
             profile,
+            instance,
+            run,
             hwnd,
             process,
             title,
         } => {
-            let t = target(profile, process, title, hwnd, false).resolve(port)?;
+            let t = target(profile, instance, run, process, title, hwnd, false).resolve(port)?;
             send(
                 t.port,
                 AgentRequest::Focus {
                     hwnd: t.hwnd,
                     process_name: t.process,
                     title_contains: t.title,
+                    run_id: t.run_id,
                 },
             )
         }
         C::Screenshot {
             out,
             profile,
+            instance,
+            run,
             hwnd,
             process,
             title,
@@ -371,7 +407,8 @@ pub fn run(port: u16, command: Commands) -> Result<()> {
             quality,
             since_frame,
         } => {
-            let t = target(profile, process, title, hwnd, client_area).resolve(port)?;
+            let t =
+                target(profile, instance, run, process, title, hwnd, client_area).resolve(port)?;
             let max_width =
                 max_width.or_else(|| t.profile.as_ref().and_then(|p| p.capture.max_width));
             let out_path = absolute(out)?;
@@ -379,6 +416,7 @@ pub fn run(port: u16, command: Commands) -> Result<()> {
                 hwnd: t.hwnd,
                 process_name: t.process,
                 title_contains: t.title,
+                run_id: t.run_id,
                 client_area: t.client_area,
                 max_width,
                 method,
@@ -392,12 +430,14 @@ pub fn run(port: u16, command: Commands) -> Result<()> {
         C::Key {
             keys,
             profile,
+            instance,
+            run,
             hold_ms,
             delay_ms,
             process,
             frame,
         } => {
-            let t = target(profile, process, None, None, false).resolve(port)?;
+            let t = target(profile, instance, run, process, None, None, false).resolve(port)?;
             send(
                 t.port,
                 AgentRequest::Key {
@@ -405,6 +445,7 @@ pub fn run(port: u16, command: Commands) -> Result<()> {
                     hold_ms,
                     delay_ms,
                     focus_process: t.process,
+                    run_id: t.run_id,
                     frame_id: frame,
                 },
             )
@@ -412,12 +453,14 @@ pub fn run(port: u16, command: Commands) -> Result<()> {
         C::Type {
             text,
             profile,
+            instance,
+            run,
             hold_ms,
             delay_ms,
             process,
             frame,
         } => {
-            let t = target(profile, process, None, None, false).resolve(port)?;
+            let t = target(profile, instance, run, process, None, None, false).resolve(port)?;
             send(
                 t.port,
                 AgentRequest::TypeText {
@@ -425,6 +468,7 @@ pub fn run(port: u16, command: Commands) -> Result<()> {
                     hold_ms,
                     delay_ms,
                     focus_process: t.process,
+                    run_id: t.run_id,
                     frame_id: frame,
                 },
             )
@@ -433,12 +477,15 @@ pub fn run(port: u16, command: Commands) -> Result<()> {
             x,
             y,
             profile,
+            instance,
+            run,
             process,
             hwnd,
             client_area,
             frame,
         } => {
-            let t = target(profile, process, None, hwnd, client_area).resolve(port)?;
+            let t =
+                target(profile, instance, run, process, None, hwnd, client_area).resolve(port)?;
             send(
                 t.port,
                 AgentRequest::MouseMove {
@@ -446,6 +493,7 @@ pub fn run(port: u16, command: Commands) -> Result<()> {
                     y,
                     relative_to_process: t.process,
                     relative_to_hwnd: t.hwnd,
+                    run_id: t.run_id,
                     client_area: t.client_area,
                     frame_id: frame,
                 },
@@ -455,6 +503,8 @@ pub fn run(port: u16, command: Commands) -> Result<()> {
             x,
             y,
             profile,
+            instance,
+            run,
             button,
             double,
             process,
@@ -463,7 +513,8 @@ pub fn run(port: u16, command: Commands) -> Result<()> {
             hold_ms,
             frame,
         } => {
-            let t = target(profile, process, None, hwnd, client_area).resolve(port)?;
+            let t =
+                target(profile, instance, run, process, None, hwnd, client_area).resolve(port)?;
             send(
                 t.port,
                 AgentRequest::Click {
@@ -473,6 +524,7 @@ pub fn run(port: u16, command: Commands) -> Result<()> {
                     double,
                     relative_to_process: t.process,
                     relative_to_hwnd: t.hwnd,
+                    run_id: t.run_id,
                     client_area: t.client_area,
                     hold_ms,
                     frame_id: frame,
@@ -485,6 +537,8 @@ pub fn run(port: u16, command: Commands) -> Result<()> {
             x2,
             y2,
             profile,
+            instance,
+            run,
             button,
             steps,
             duration_ms,
@@ -493,7 +547,8 @@ pub fn run(port: u16, command: Commands) -> Result<()> {
             client_area,
             frame,
         } => {
-            let t = target(profile, process, None, hwnd, client_area).resolve(port)?;
+            let t =
+                target(profile, instance, run, process, None, hwnd, client_area).resolve(port)?;
             send(
                 t.port,
                 AgentRequest::Drag {
@@ -506,6 +561,7 @@ pub fn run(port: u16, command: Commands) -> Result<()> {
                     duration_ms,
                     relative_to_process: t.process,
                     relative_to_hwnd: t.hwnd,
+                    run_id: t.run_id,
                     client_area: t.client_area,
                     frame_id: frame,
                 },
@@ -514,6 +570,8 @@ pub fn run(port: u16, command: Commands) -> Result<()> {
         C::Scroll {
             delta,
             profile,
+            instance,
+            run,
             horizontal,
             x,
             y,
@@ -522,7 +580,8 @@ pub fn run(port: u16, command: Commands) -> Result<()> {
             client_area,
             frame,
         } => {
-            let t = target(profile, process, None, hwnd, client_area).resolve(port)?;
+            let t =
+                target(profile, instance, run, process, None, hwnd, client_area).resolve(port)?;
             send(
                 t.port,
                 AgentRequest::Scroll {
@@ -532,6 +591,7 @@ pub fn run(port: u16, command: Commands) -> Result<()> {
                     y,
                     relative_to_process: t.process,
                     relative_to_hwnd: t.hwnd,
+                    run_id: t.run_id,
                     client_area: t.client_area,
                     frame_id: frame,
                 },
@@ -539,6 +599,8 @@ pub fn run(port: u16, command: Commands) -> Result<()> {
         }
         C::UiTree {
             profile,
+            instance,
+            run,
             process,
             title,
             hwnd,
@@ -547,13 +609,14 @@ pub fn run(port: u16, command: Commands) -> Result<()> {
             depth,
             max,
         } => {
-            let t = target(profile, process, title, hwnd, false).resolve(port)?;
+            let t = target(profile, instance, run, process, title, hwnd, false).resolve(port)?;
             send(
                 t.port,
                 AgentRequest::UiTree {
                     hwnd: t.hwnd,
                     process_name: t.process,
                     title_contains: t.title,
+                    run_id: t.run_id,
                     name,
                     control_type,
                     max_depth: depth,
@@ -568,17 +631,20 @@ pub fn run(port: u16, command: Commands) -> Result<()> {
             action,
             value,
             profile,
+            instance,
+            run,
             process,
             title,
             hwnd,
         } => {
-            let t = target(profile, process, title, hwnd, false).resolve(port)?;
+            let t = target(profile, instance, run, process, title, hwnd, false).resolve(port)?;
             send(
                 t.port,
                 AgentRequest::UiAct {
                     hwnd: t.hwnd,
                     process_name: t.process,
                     title_contains: t.title,
+                    run_id: t.run_id,
                     name,
                     control_type,
                     exact,
@@ -591,23 +657,31 @@ pub fn run(port: u16, command: Commands) -> Result<()> {
             keys,
             lease_ms,
             profile,
+            instance,
+            run,
             process,
             frame,
         } => {
-            let t = target(profile, process, None, None, false).resolve(port)?;
+            let t = target(profile, instance, run, process, None, None, false).resolve(port)?;
             send(
                 t.port,
                 AgentRequest::KeyDown {
                     keys,
                     lease_ms,
                     focus_process: t.process,
+                    run_id: t.run_id,
                     frame_id: frame,
                     release_on_disconnect: false,
                 },
             )
         }
-        C::KeyUp { keys, profile } => {
-            let t = target(profile, None, None, None, false).resolve(port)?;
+        C::KeyUp {
+            keys,
+            profile,
+            instance,
+            run,
+        } => {
+            let t = target(profile, instance, run, None, None, None, false).resolve(port)?;
             send(t.port, AgentRequest::KeyUp { keys })
         }
         C::MouseMoveRelative {
@@ -616,10 +690,12 @@ pub fn run(port: u16, command: Commands) -> Result<()> {
             steps,
             duration_ms,
             profile,
+            instance,
+            run,
             process,
             frame,
         } => {
-            let t = target(profile, process, None, None, false).resolve(port)?;
+            let t = target(profile, instance, run, process, None, None, false).resolve(port)?;
             send(
                 t.port,
                 AgentRequest::MouseMoveRelative {
@@ -628,12 +704,15 @@ pub fn run(port: u16, command: Commands) -> Result<()> {
                     steps,
                     duration_ms,
                     focus_process: t.process,
+                    run_id: t.run_id,
                     frame_id: frame,
                 },
             )
         }
         C::Gamepad {
             profile,
+            instance,
+            run,
             process,
             title,
             hwnd,
@@ -654,7 +733,7 @@ pub fn run(port: u16, command: Commands) -> Result<()> {
             reset,
             disconnect,
         } => {
-            let t = target(profile, process, title, hwnd, false).resolve(port)?;
+            let t = target(profile, instance, run, process, title, hwnd, false).resolve(port)?;
             let steps = if reset || disconnect {
                 Vec::new()
             } else if let Some(seq) = sequence {
@@ -686,6 +765,7 @@ pub fn run(port: u16, command: Commands) -> Result<()> {
                     process_name: t.process,
                     title_contains: t.title,
                     hwnd: t.hwnd,
+                    run_id: t.run_id,
                     slot,
                     steps,
                     hold,
