@@ -130,6 +130,7 @@ pub fn run(port: u16, command: Commands) -> Result<()> {
                 label,
                 log_files,
                 crash_monitor,
+                handover_ms: None,
             },
         ),
         C::Runs { run, label } => send(port, AgentRequest::Runs { run_id: run, label }),

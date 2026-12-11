@@ -59,6 +59,11 @@ objects = []                    # mutexes and other named objects the app uses t
 folders = []                    # folders each instance has its own version of, e.g. ["{app_dir}", "{documents}/My Game"]. Also {appdata}, {localappdata}, {locallow}, {saved_games}, {user}
 args = []                       # extra arguments added after [app].args for --instance (preferred when the app has its own flag); accepts {instance}, {instance_dir} (created before launch) and the folder variables above
 env = {}                        # extra environment variables for --instance (same variables; wins over the base environment)
+# max = 2                       # refuse to start another copy when this many copies of the profile are already running (unset: no limit)
+# vram = "warn"                 # when free VRAM looks too small for another copy: "warn" (default), "refuse", or "off" (override with --vram)
+# vram_mb = 5000                # dedicated VRAM (MB) one copy needs (unset: largest running copy of this profile)
+# vram_margin_mb = 512          # extra free VRAM headroom (MB) kept alongside vram_mb (default 512)
+# handover_ms = 5000            # warn if another copy exits with code 0 within this window without showing a window (default 5000; 0 disables; override with --handover-ms)
 
 # Optional steps for `vink run --deploy`, in order. Each copies a file or runs a command on your desktop session.
 # [[deploy]]

@@ -334,6 +334,8 @@ fn dispatch(cli: Cli) -> Result<()> {
             no_hide_rdp,
             instance,
             fresh,
+            vram,
+            handover_ms,
         } => print_json(&crate::ops::run_profile(
             port,
             &profile,
@@ -345,6 +347,8 @@ fn dispatch(cli: Cli) -> Result<()> {
                 no_hide_rdp,
                 instance,
                 fresh,
+                vram,
+                handover_ms,
             },
         )?),
         C::Stop {

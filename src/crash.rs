@@ -894,6 +894,7 @@ mod tests {
             capture_output: true,
             label: Some("dbg-clean-test".into()),
             crash_monitor: true,
+            handover_ms: None,
         })
         .unwrap();
         let run_id = res.run_id.unwrap();

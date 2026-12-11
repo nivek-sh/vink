@@ -85,6 +85,7 @@ pub fn lane_of(req: &AgentRequest) -> Lane {
         | R::Unsubscribe { .. }
         | R::RunPerf { .. }
         | R::RunHealth { .. }
+        | R::GpuMemory
         | R::Shutdown => Lane::Free,
     }
 }

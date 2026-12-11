@@ -137,6 +137,11 @@ pub enum AgentRequest {
         /// a debugger changes how some apps behave.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         crash_monitor: bool,
+        /// Window (ms) for detecting that a second copy handed over to a
+        /// running copy and exited with code 0 without showing a window.
+        /// `None` uses the default; `Some(0)` disables the check.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        handover_ms: Option<u64>,
     },
     Exec {
         command: String,
@@ -566,6 +571,9 @@ pub enum AgentRequest {
         #[serde(default)]
         format: ImageFormat,
     },
+    /// Dedicated GPU memory of the adapter this session renders on: total,
+    /// system-wide usage, free, and usage per live run (feature `gpu_memory`).
+    GpuMemory,
 }
 
 /// One step of a virtual XInput gamepad input sequence.
@@ -1023,6 +1031,7 @@ mod tests {
                 label: Some("np".into()),
                 log_files: vec![r"C:\Temp\np.log".into()],
                 crash_monitor: false,
+                handover_ms: Some(5_000),
             },
             AgentRequest::Exec {
                 command: "echo hi".into(),
@@ -1264,6 +1273,7 @@ mod tests {
                 max_width: Some(1024),
                 format: ImageFormat::Jpeg,
             },
+            AgentRequest::GpuMemory,
         ]
     }
 
@@ -1326,7 +1336,7 @@ mod tests {
     #[test]
     fn every_request_round_trips_through_the_envelope() {
         let reqs = all_requests();
-        assert_eq!(reqs.len(), 35, "add new request kinds to all_requests()");
+        assert_eq!(reqs.len(), 36, "add new request kinds to all_requests()");
         for req in reqs {
             let sent = wire(&req);
             assert_eq!(sent["seq"], 7);
@@ -1380,7 +1390,8 @@ mod tests {
                 "mouse_move_relative",
                 "gamepad",
                 "run_perf",
-                "run_health"
+                "run_health",
+                "gpu_memory"
             ]
         );
     }
@@ -1511,5 +1522,38 @@ mod tests {
         let back: WindowInfo = serde_json::from_value(v).unwrap();
         assert_eq!(back.run_id.as_deref(), Some("r1-2"));
         assert_eq!(back.run_label.as_deref(), Some("game@b"));
+    }
+
+    #[test]
+    fn gpu_memory_request_and_report_round_trip() {
+        let sent = wire(&AgentRequest::GpuMemory);
+        assert_eq!(sent, json!({"seq": 7, "op": "gpu_memory"}));
+        let env: RequestEnvelope = serde_json::from_value(sent).unwrap();
+        assert!(matches!(env.req, AgentRequest::GpuMemory));
+
+        let report = crate::perf::GpuMemoryReport {
+            adapter: Some("RTX Test".into()),
+            source: "dxgi+pdh".into(),
+            total_mb: Some(8192.0),
+            used_mb: Some(4500.0),
+            free_mb: Some(3692.0),
+            runs: vec![crate::perf::RunGpuMemory {
+                run_id: "r1-1".into(),
+                label: Some("mygame".into()),
+                dedicated_mb: Some(4100.0),
+            }],
+            note: None,
+        };
+        let encoded = serde_json::to_value(&report).unwrap();
+        assert!(encoded.get("note").is_none());
+        let decoded: crate::perf::GpuMemoryReport = serde_json::from_value(encoded).unwrap();
+        assert_eq!(decoded, report);
+
+        let unknown: crate::perf::GpuMemoryReport =
+            serde_json::from_value(json!({"source": "unknown", "note": "no GPU"})).unwrap();
+        assert_eq!(unknown.source, "unknown");
+        assert!(unknown.total_mb.is_none());
+        assert!(unknown.free_mb.is_none());
+        assert!(unknown.runs.is_empty());
     }
 }
