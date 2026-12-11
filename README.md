@@ -558,6 +558,8 @@ vink records nothing by default. `vink metrics enable` starts writing one line p
 ## Documentation
 
 - [Troubleshooting](docs/TROUBLESHOOTING.md): common errors, their fixes, and known limitations. Run `vink doctor` first.
+- [Comparison](docs/COMPARISON.md): how vink compares with other tools, and when to choose them instead.
+- [Pilot guide](docs/PILOTS.md): try vink on a real bug of yours, step by step, and measure whether it helps.
 - [Compatibility](COMPATIBILITY.md): Windows setups and apps that have been tried. Share yours with `vink doctor --report`.
 - [Architecture](docs/ARCHITECTURE.md): how the host, agent, CLI, MCP server and shim fit together.
 - [Security](SECURITY.md): what vink protects, what it does not, and how to report a vulnerability.
