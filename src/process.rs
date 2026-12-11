@@ -550,7 +550,7 @@ fn spawn_run(
     capture_output: bool,
     label: Option<String>,
     crash_monitor: bool,
-    instance: bool,
+    instance: Option<String>,
     files: Option<&crate::instances::Files>,
     extra_env: &[(&str, String)],
 ) -> Result<Spawned> {
@@ -616,7 +616,7 @@ fn spawn_run(
     let exe_display = exe_path.display().to_string();
     // The shim is injected while the process is suspended, which a debugger
     // created with it would block: attach the debugger after resuming instead.
-    let use_debug_create = crash_monitor && !hide_rdp && !gamepad && !instance;
+    let use_debug_create = crash_monitor && !hide_rdp && !gamepad && instance.is_none();
 
     let spawn_suspended = move |extra_flags: u32| -> Result<(usize, usize, u32)> {
         let mut cmd_wide = cmd_wide;
@@ -773,7 +773,7 @@ fn spawn_run(
         shim_flags |= crate::shim::FLAG_XINPUT;
     }
     // Without an instance, it keeps this copy from finding those that have one.
-    if instance || shim_flags != 0 {
+    if instance.is_some() || shim_flags != 0 {
         shim_flags |= crate::shim::FLAG_INSTANCE;
     }
     let mut shim_injected = false;
@@ -822,6 +822,7 @@ fn spawn_run(
         exe: &exe_path.to_string_lossy(),
         args,
         label,
+        instance,
         output: pipes.map(|((out_r, _), (err_r, _), _)| (out_r, err_r)),
         started_ft,
     });
@@ -914,6 +915,7 @@ pub fn launch_app(spec: LaunchSpec) -> Result<LaunchResult> {
     }
     if let Some(files) = &files {
         env.extend(files.prepare()?);
+        files.record_metadata(exe_path, None)?;
     }
 
     // What already ran before the launch, so the wait prefers what it started.
@@ -932,7 +934,7 @@ pub fn launch_app(spec: LaunchSpec) -> Result<LaunchResult> {
         capture_output,
         label,
         crash_monitor,
-        instance.is_some(),
+        instance.map(|i| i.name.clone()),
         files.as_ref(),
         &env,
     )?;

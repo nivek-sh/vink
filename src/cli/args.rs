@@ -1022,6 +1022,15 @@ pub enum Commands {
         #[arg(long, value_name = "BASELINE_JSON")]
         compare: Option<std::path::PathBuf>,
     },
+
+    /// List or remove per-instance file stores (%LOCALAPPDATA%\vink\instances)
+    Instances {
+        /// Warn when total store size exceeds this limit in MiB (0 disables)
+        #[arg(long, env = "VINK_INSTANCES_WARN_MB", value_name = "MB")]
+        warn_mb: Option<u64>,
+        #[command(subcommand)]
+        action: Option<InstancesCommand>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -1133,6 +1142,31 @@ pub enum RecordCommand {
     Status,
 }
 
+#[derive(Subcommand)]
+pub enum InstancesCommand {
+    /// List all per-instance file stores (default when no subcommand is given)
+    List,
+    /// Remove instance file stores (refuses to remove running instances)
+    #[command(group(clap::ArgGroup::new("rm_what").required(true).args(["target", "all", "older_than"])))]
+    Rm {
+        /// Profile name, executable path, or app store key (e.g. fl27 or game-1a2b3c4d)
+        #[arg(value_name = "PROFILE_OR_APP", conflicts_with_all = ["all", "older_than"])]
+        target: Option<String>,
+        /// Instance name to remove (e.g. b)
+        #[arg(value_name = "INSTANCE", requires = "target", conflicts_with_all = ["all", "older_than"])]
+        instance: Option<String>,
+        /// Remove every stopped instance store
+        #[arg(long, conflicts_with = "older_than")]
+        all: bool,
+        /// Remove stopped stores not used for at least this many days
+        #[arg(long, value_name = "DAYS")]
+        older_than: Option<u64>,
+        /// Print what would be removed and how much space it would free without deleting anything
+        #[arg(long)]
+        dry_run: bool,
+    },
+}
+
 #[cfg(test)]
 mod tests {
     use clap::{CommandFactory, Parser};
@@ -1192,5 +1226,29 @@ mod tests {
             "game.exe",
             "--reset"
         ]));
+        assert!(parse(&["vink", "instances"]));
+        assert!(parse(&["vink", "instances", "--warn-mb", "1024"]));
+        assert!(parse(&["vink", "instances", "list"]));
+        assert!(parse(&["vink", "instances", "rm", "fl27", "b"]));
+        assert!(parse(&[
+            "vink",
+            "instances",
+            "rm",
+            "fl27",
+            "b",
+            "--dry-run"
+        ]));
+        assert!(parse(&["vink", "instances", "rm", "--all", "--dry-run"]));
+        assert!(parse(&["vink", "instances", "rm", "--older-than", "7"]));
+        assert!(!parse(&["vink", "instances", "rm"]));
+        assert!(!parse(&[
+            "vink",
+            "instances",
+            "rm",
+            "--all",
+            "--older-than",
+            "7"
+        ]));
+        assert!(!parse(&["vink", "instances", "rm", "fl27", "b", "--all"]));
     }
 }

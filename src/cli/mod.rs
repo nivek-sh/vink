@@ -11,7 +11,8 @@ use anyhow::{Context, Result};
 use clap::{CommandFactory, FromArgMatches};
 
 pub use args::{
-    AllowCommand, AuthAction, Cli, Commands, MetricsAction, ProfileCommand, RecordCommand,
+    AllowCommand, AuthAction, Cli, Commands, InstancesCommand, MetricsAction, ProfileCommand,
+    RecordCommand,
 };
 
 fn print_json(value: &impl serde::Serialize) -> Result<()> {
@@ -466,6 +467,28 @@ fn dispatch(cli: Cli) -> Result<()> {
                 compare,
             },
         )?),
+        C::Instances { warn_mb, action } => match action {
+            None | Some(InstancesCommand::List) => {
+                let report = crate::instances::list_stores(port, warn_mb)?;
+                output::print_with(&report, |_| {
+                    Some(crate::instances::render_list_text(&report))
+                })
+            }
+            Some(InstancesCommand::Rm {
+                target,
+                instance,
+                all,
+                older_than,
+                dry_run,
+            }) => {
+                let selector =
+                    crate::instances::resolve_remove_selector(target, instance, all, older_than)?;
+                let report = crate::instances::remove_stores(port, &selector, dry_run)?;
+                output::print_with(&report, |_| {
+                    Some(crate::instances::render_remove_text(&report))
+                })
+            }
+        },
 
         // Requests to the running agent.
         command => control::run(port, command),

@@ -109,6 +109,9 @@ pub struct RunInfo {
     pub run_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
+    /// Instance name when launched with `--instance`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instance: Option<String>,
     pub exe: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub args: Vec<String>,
@@ -274,6 +277,7 @@ struct Run {
     id: String,
     key: usize,
     label: Option<String>,
+    instance: Option<String>,
     exe: String,
     args: Vec<String>,
     started_ms: u64,
@@ -328,6 +332,7 @@ impl Run {
         RunInfo {
             run_id: self.id.clone(),
             label: self.label.clone(),
+            instance: self.instance.clone(),
             exe: self.exe.clone(),
             args: self.args.clone(),
             started_ms: self.started_ms,
@@ -580,6 +585,7 @@ pub struct NewProcess<'a> {
     pub exe: &'a str,
     pub args: &'a [String],
     pub label: Option<String>,
+    pub instance: Option<String>,
     /// Read ends of the stdout and stderr pipes, when output is captured.
     pub output: Option<(HANDLE, HANDLE)>,
     /// When the launch began (FILETIME).
@@ -669,6 +675,7 @@ pub fn register(p: NewProcess) -> String {
         id: id.clone(),
         key,
         label: p.label,
+        instance: p.instance,
         exe: p.exe.to_string(),
         args: p.args.to_vec(),
         started_ms: now_ms(),
@@ -1177,6 +1184,7 @@ mod tests {
             exe: "breakaway_parent",
             args: &[],
             label: None,
+            instance: None,
             output: None,
             started_ft: launch_time(),
         });

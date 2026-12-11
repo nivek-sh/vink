@@ -1897,6 +1897,7 @@ mod tests {
         assert_eq!(place(r"D:\"), None);
         assert_eq!(place(r"C:\store\B\D\Game\a.txt"), path(r"D:\Game\a.txt"));
         assert_eq!(place(r"C:\Store\b"), None);
+        assert_eq!(place(r"C:\Store\b\.vink-instance.json"), None);
         assert_eq!(place(r"E:\Cloud\Saves\1"), path(r"C:\Users\me\Saves\1"));
         assert_eq!(
             place(r"D:\Game\a.txt:Zone.Identifier"),
