@@ -21,7 +21,7 @@ Esta sección fija la secuencia. Los identificadores E0–E8 y 2c.x siguen siend
 
 ### Orden de trabajo
 
-**Siguiente PR · A3.** Proteger la evidencia del crash (A1 y A2 hechos el 11-dic-2026). En paralelo se pueden preparar la matriz, los pilotos y la solicitud de firma del bloque D.
+**Siguiente PR · A4.** Instalación verificable (A1–A3 hechos el 11-dic-2026). En paralelo se pueden preparar la matriz, los pilotos y la solicitud de firma del bloque D.
 
 | Bloque | Orden y dependencias | Criterio de cierre |
 |---|---|---|
@@ -86,8 +86,18 @@ Los riesgos A1–A3 se identificaron al revisar el código. Las pruebas deben re
       - `--fresh --state` con un estado dañado falló sin parar la app ni cambiar sus archivos.
       - Guardar con un archivo bloqueado falló y dejó el estado anterior.
   - *Sin probar en vivo:* el disco lleno (sigue el mismo camino que cualquier error de copia), un corte de luz, y la negativa del agente a lanzar una instancia a medias (solo en las pruebas unitarias, porque el agente instalado es anterior).
-- [ ] **A3 · Proteger la evidencia del crash (S, tras A2).** Si está activa la conservación de fallos, distinguir «sin crash» de «no se pudo consultar o guardar». Ante un fallo de protección, conservar la instancia y explicar cómo reintentar. Respetar `keep_failures = 0`.
+- [x] **A3 · Proteger la evidencia del crash (S, tras A2).** Si está activa la conservación de fallos, distinguir «sin crash» de «no se pudo consultar o guardar». Ante un fallo de protección, conservar la instancia y explicar cómo reintentar. Respetar `keep_failures = 0`.
   - **Prueba.** Provocar el fallo de copia, reintentar y obtener un único `failed-<run>` íntegro antes de limpiar. Verificar retención y repetir con `{instance_dir}`. La persistencia tras reiniciar el agente corresponde a E6.4.
+  - *Hecho (11-dic-2026):*
+    - Si no se puede guardar lo que dejó el crash, o el agente no contesta a la pregunta, `vink run` y `state restore` se detienen sin cambiar ni lanzar nada. El error dice la causa, que se repita la orden y cómo seguir sin guardarlo (`keep_failures = 0`). Que no haya agente sigue contando como «sin crash».
+    - Una copia que falla no borra ningún `failed-<run>` anterior.
+    - También cuentan los crashes de copias abiertas con `vink launch --instance`, que no llevan el nombre del perfil.
+    - Un `failed-<run>` dañado ya no ocupa el nombre del siguiente.
+  - *Probado:*
+    - **Pruebas unitarias:** un archivo bloqueado en las carpetas de la instancia y en `{instance_dir}`, el reintento con un único estado íntegro, la retención, y un agente que no contesta, que responde con error o que da una lista inválida.
+    - **En vivo** (agente elevado, dx11-spin con un crash real, `0xC0000005`): con un archivo bloqueado, `--clean-state`, `--fresh` y `--restart` fallaron sin lanzar nada ni cambiar el archivo. Al liberarlo, `--clean-state` guardó un único `failed-<run>` y después limpió. Con `keep_failures = 0` no se guardó nada.
+  - *Sin probar en vivo:* `{instance_dir}`, porque el agente elevado no acepta perfiles con `env`, y un agente que no contesta.
+  - *Límite:* Windows tardó unos 6 s en cerrar la app después del fallo. Si se para en ese intervalo, el agente la ve como parada y no como crash, y no se guarda nada. Se tratará en E6.4.
 - [ ] **A4 · Instalación verificable (M).** Alinear [el instalador](../../install.ps1), [el actualizador](../../src/update.rs) y [la publicación](../../.github/workflows/release.yml). Distribuir un instalador versionado y documentar cómo comprobarlo desde una referencia de confianza independiente antes de ejecutarlo. Verificar la firma minisign de las sumas y el SHA-256 del ZIP antes de sustituir archivos. Conservar las atestaciones y revisar las instrucciones de Defender con E8.7.
   - **Prueba.** Completar una instalación limpia y una actualización válida. Rechazar una firma ausente o incorrecta y un archivo alterado sin modificar la instalación anterior.
 - [ ] **A5 · Publicar `0.1.0-alpha.16` (S, tras A1–A4).** Revisar las notas desde `alpha.15`, las limitaciones y los dos roadmaps. Ejecutar formato, Clippy, pruebas del workspace, del contrato y de extremo a extremo con dx11-spin. Ensayar la actualización y la convivencia de cliente y agente de versiones distintas. Publicar, verificar los artefactos descargados y actualizar la CLI y la copia elevada de prueba. Confirmar versiones con `vink doctor` y registrar el resultado.
@@ -364,7 +374,7 @@ Instalación base comprobada
 
 ### E6.4 · Historial local
 
-- [ ] **6.4 · Conservar ejecuciones al reiniciar (M).** Separar el registro de procesos vivos del historial persistente. Guardar un identificador estable, generación, estado inicial, resultado, entorno y referencias a la evidencia. Registrar el cierre inesperado sin depender de que un cliente siga conectado. Limitar por edad y espacio, permitir borrar y decidir qué imágenes o logs conservar.
+- [ ] **6.4 · Conservar ejecuciones al reiniciar (M).** Separar el registro de procesos vivos del historial persistente. Guardar un identificador estable, generación, estado inicial, resultado, entorno y referencias a la evidencia. Registrar el cierre inesperado sin depender de que un cliente siga conectado. Distinguir también una app que ya había fallado cuando se la paró (límite de A3). Limitar por edad y espacio, permitir borrar y decidir qué imágenes o logs conservar.
   - **Prueba.** Superar las 64 ejecuciones en memoria, reiniciar el agente y recuperar un crash sin confundirlo con una ejecución nueva ni duplicar el snapshot. Una ejecución interrumpida sin diagnóstico queda como desconocida.
 
 ### E6.3 · Caso reproducible

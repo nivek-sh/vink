@@ -471,12 +471,7 @@ pub fn run_profile(default_port: u16, spec: &str, opts: &RunOptions) -> Result<s
     // What a crash left in the instance, kept before anything changes it.
     let failure_state = match opts.instance.as_deref() {
         Some(name) if own_files.is_some() || resolved.instance_dir.is_some() => {
-            crate::state::keep_failure(port, &prof, name).unwrap_or_else(|e| {
-                warnings.push(format!(
-                    "Could not keep the state the last crash left: {e:#}"
-                ));
-                None
-            })
+            crate::state::keep_failure(port, &prof, name)?
         }
         _ => None,
     };
