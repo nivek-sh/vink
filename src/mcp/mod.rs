@@ -2,7 +2,7 @@
 
 mod observe;
 mod resources;
-mod tools;
+pub(crate) mod tools;
 
 use std::io::{self, BufRead, Write};
 

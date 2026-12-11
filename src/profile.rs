@@ -441,6 +441,7 @@ impl LogMark {
 
 /// What a log file gained during a run.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 pub struct LogSince {
     pub path: String,
     pub exists: bool,

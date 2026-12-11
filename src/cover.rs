@@ -25,6 +25,7 @@ const SHELL_CLASSES: [&str; 5] = [
 
 /// A window of a process outside every run, on top of the app's window.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 pub struct CoveringWindow {
     pub hwnd: isize,
     pub pid: u32,

@@ -345,6 +345,14 @@ Cada punto empieza con un **spike de investigación** (¿existe ya? ¿se puede r
 - [ ] **8.6** Comunidad de mods como canal de distribución (galería de perfiles y paquetes de habilidades de E7.3).
 - [ ] **8.7** Firmar los binarios con Authenticode y enviar a Microsoft los falsos positivos de Defender. Defender marcó el `vink.exe` sin firmar al inyectar en un juego con DRM de Steam. Venía del roadmap v1 («signed releases») y no tenía casilla aquí. Requisito de la versión estable.
 - [ ] **8.8** Versión estable 0.1.0: congelar el protocolo 3 y los nombres de las herramientas MCP, y publicar en Scoop y winget (solo a partir de la estable). También venía del roadmap v1.
+  - **Hecho (11-dic-2026):** `cargo test` compara el protocolo y los argumentos de las herramientas MCP con los de `tests/contract/` y falla si un cambio rompe algo. Las reglas están en [PROTOCOL.md](../PROTOCOL.md).
+  - **Falta para congelar:** los eventos, los códigos de error y lo que devuelven las herramientas MCP se escriben a mano con `json!`, así que el test no los ve. Pasarlos a tipos, o aceptar que quedan fuera.
+  - **Nombres a decidir antes**, porque después ya no se podrán cambiar:
+    - `image` significa cuatro cosas: ruta de archivo (`vink_ocr`), sí o no (`vink_clipboard`, `vink_compare`) y cuándo enviar la imagen (`vink_observe`).
+    - `vink_health`, `vink_logs`, `vink_bench` y `vink_kill` no aceptan `instance`, y las demás sí.
+    - El evento `process_crashed` llama `label` a lo que los eventos de ventana llaman `run_label`. Además, la ayuda de `vink_wait_event` no nombra ese evento.
+    - `vink_up` usa `wait_ms` donde las demás usan `timeout_ms`.
+    - MCP dice `process` y `title`; el agente dice `process_name`, `title_contains`, `focus_process` y `relative_to_process`.
 
 ---
 

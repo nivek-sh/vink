@@ -17,6 +17,7 @@ pub struct Image {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 pub struct Rect {
     pub x: u32,
     pub y: u32,

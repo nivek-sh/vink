@@ -74,6 +74,7 @@ pub fn control_type_name(id: i32) -> &'static str {
 /// One control, with bounds relative to the window's client area (the
 /// coordinates `click` uses with `client_area: true`).
 #[derive(Debug, Clone, Serialize, PartialEq)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 pub struct UiNode {
     pub depth: u32,
     pub name: String,
@@ -93,6 +94,7 @@ pub struct UiNode {
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum UiAction {
     /// Use the control's own action (invoke, toggle, select or expand), and
