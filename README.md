@@ -13,7 +13,7 @@ vink is designed for testing software, games, and mods. It uses the host GPU thr
 > - Right after installing the elevated agent (`vink init --elevated` or `vink autostart install --elevated`), reported as `Behavior:Win32/Persistence.A!ml`.
 > - While vink was injecting its DLL into a game with Steam DRM, reported as `Trojan:Win32/Bearfoos.A!ml`.
 >
-> **Why:** the alpha binaries do not have a Windows code signature (Authenticode) yet, and vink does things that malware also does. It registers a task that starts by itself as administrator, injects a DLL into the apps it tests, captures windows, and sends keyboard and mouse input. Names that end in `!ml` come from Defender's machine learning, not from a match with a known virus. Signed binaries are planned before the first stable release.
+> **Why:** the alpha binaries do not have a Windows code signature (Authenticode) yet, and vink does things that malware also does. It registers a task that starts by itself as administrator, injects a DLL into the apps it tests, captures windows, and sends keyboard and mouse input. Names that end in `!ml` come from Defender's machine learning, not from a match with a known virus. We are [evaluating signing options](docs/ROADMAP.md#next). We have no confirmed date for signed binaries.
 
 ## Compatibility
 

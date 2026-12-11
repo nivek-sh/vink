@@ -1,5 +1,6 @@
 # Plan aparte — Control del tiempo ("bullet time")
 
+> **Prioridad.** [Bloque E del roadmap](ROADMAP-V2.md#e-investigación-y-demanda), tras la estable. Empezar por un caso que las esperas por condiciones de E6.3a no resuelvan. La reproducción básica y la comparación de builds deben funcionar sin controlar el reloj.
 > **Depende de:** ROADMAP-V2 E2 (run_id + Job Object, captura persistente) y E4.0 (shim endurecido).
 > **Propuesto por:** Gemini 4 Neon, DeepSeek V4 Pro y Claude Fable 5.2, de forma independiente.
 > **Alcance:** builds propios, mods y software offline/single-player. Opt-in por perfil. No para juegos online ni con anti-cheat.

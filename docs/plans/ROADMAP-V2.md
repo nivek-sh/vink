@@ -1,104 +1,61 @@
-# vink — Roadmap v2: de herramienta útil a categoría propia
+# vink — Roadmap v2
 
-> **Requisito:** empezar cuando el plan de remediación v1 (rama `feat/roadmap-remediation`) esté terminado y fusionado. ✅ Fusionado en `main` (v0.1.0-alpha.9, `fd18c1b`).
-> **Origen:** revisión de cuatro modelos pesados (Claude Fable 5.2, GPT-6.2 Sol, Gemini 4 Neon, DeepSeek V4 Pro), diciembre 2026.
-> **Notas de innovación:** hoy 5,5–7/10; con v1 terminado, 7–8/10. **Objetivo de este plan: 9/10.**
+## Objetivo de producto
 
-## Tesis
+Que una persona o un agente pueda probar dos builds de una aplicación de Windows con GPU mientras sigue usando su escritorio, localizar la primera regresión y verificar la corrección con la misma prueba. Los primeros usuarios son desarrolladores que trabajan con agentes, autores de mods, estudios pequeños y equipos de QA de aplicaciones nativas.
 
-La "sesión aislada para agentes" ya no es diferencial: UiPath PiP y Power Automate PiP ya usan Child Sessions, Microsoft tiene Agent Workspace/MXC y existe Anode (Child Session + MCP). El plan v1 deja a vink en **paridad** (OCR, UIA, replay, regresión visual).
-
-El 9/10 sale de lo que **solo vink puede hacer** porque controla el proceso desde `CreateProcessW` suspendido, inyecta el shim y corre sobre la GPU real:
-
-1. **Tiempo**: congelar y avanzar el reloj de la app mientras el modelo piensa.
-2. **Entrada de juego**: gamepad, ratón relativo, teclas sostenidas.
-3. **Oráculos**: saber *por qué* falló (crash, FPS, VRAM, salida), no solo verlo.
-4. **Reproducibilidad**: misma build, mismo estado, misma evidencia.
-
-**Posicionamiento (3 de 4 modelos llegaron a lo mismo):** *"Playwright + DevTools para apps y juegos de Windows con GPU: un segundo escritorio donde tu agente ejecuta, depura y verifica lo que acaba de compilar, sin quitarte el ratón."*
+**Prueba de extremo a extremo.** Lanzar dos versiones desde la misma partida de prueba. Detectar la primera divergencia, reproducir el fallo en otro equipo y acotar el cambio. Aplicar la corrección en una generación nueva y repetir el caso. El informe debe permitir revisar el fallo original, la evidencia de la corrección y cualquier límite de la comparación. Los archivos originales y el escritorio de la persona deben quedar intactos.
 
 ## Estado y orden de trabajo (11-dic-2026)
 
-Esta sección manda: dice qué está hecho, qué toca ahora y en qué orden. Se actualiza en el mismo PR que cierra o añade un punto.
+Esta sección fija la secuencia. Los identificadores E0–E8 y 2c.x siguen siendo las referencias de los PR. Actualizar el estado y las pruebas en el mismo PR que cierre o añada un punto. Los comandos de las casillas abiertas son propuestas.
 
 ### Dónde estamos
 
-| Bloque | Estado |
+| Referencia | Alcance comprobado |
 |---|---|
-| E0–E5 | Hechas y publicadas. |
-| Backends de sesión, fase 0 (investigación) | Hecha. |
-| Backends, fase 2c (varias copias de la misma app) | **Casi cerrada.** Lo principal salió en `v0.1.0-alpha.15`. 2c.1–2c.5 están en `main` (PR #34), sin publicar. Quedan las pruebas de 2c.6, y 2c.7 y 2c.8 cuando hagan falta. |
-| Backends, fase 2b | Menú por app, espejo y mosaico, y desde el 11-dic-2026 el input desde la vista (`vink view --control`), probado con un script y sin probar aún con un juego real en el escritorio. Quedan las vistas por escritorio, que esperan a la segunda mitad de la fase 2. |
-| Backends, fase 2 | En curso. Teclado y ratón por proceso, hechos: dos FL27 y dos juegos Unity se manejan a la vez. `vink doctor` dice cómo lee cada app el input. El input desde el espejo (2b) también está hecho. |
-| Backends, fases 1, 3 y 4 | Sin empezar. |
-| E6 | En curso. 6.1 hecho el 11-dic-2026 (estados guardados, `--state`, `--clean-state`, snapshot tras un crash), salvo las claves `HKCU`, que esperan a 2c.8. Faltan 6.2 y 6.3. |
-| E7 y E8 | Sin empezar. |
-| Control del tiempo y NDP | Sin empezar, tampoco su investigación. |
-
-### Qué se hizo fuera de orden
-
-Después de E5 tocaba E6, o las fases 1 y 2 de los backends. Se hizo antes la fase 2c (dos builds de un mod a la vez), porque el spike dio que no dependía de la fase 2. De paso salieron dos arreglos que no estaban en el plan: el puente a Steam y los procesos que salen del Job.
-
-Esto dejó tres huecos. Queda uno:
-
-- ~~No se puede elegir la copia.~~ Resuelto: `--instance` y `--run` (2c.1).
-- ~~No se ven lado a lado.~~ Resuelto: `vink compare` para el agente (2c.3) y `vink view` para la persona (fase 2b).
-- **Las copias se turnan el teclado y el ratón.** Van a la ventana en primer plano. Para manejar dos a la vez hace falta la entrada por proceso (fase 2).
-
-Y cambia dos etapas que venían después:
-
-- **E6 se abarata.** Las carpetas por instancia ya dan un estado limpio por ejecución y un deploy que no toca el original. E6.1 y E6.2 se replantean encima de eso.
-- **La fase 1 de los backends se recorta.** El trait completo solo hace falta cuando exista un segundo backend.
+| Publicado hasta `v0.1.0-alpha.15` | Plan v1 y E0–E5, incluidas las mediciones de captura, el control de juegos y el diagnóstico. La última alpha incorpora las carpetas por instancia y el puente a Steam. |
+| En `main` hasta `bdbd961` (PR #45), pendiente de publicar | 2c.1–2c.5, `compare`, menú, espejo y mosaico, entrada por proceso, diagnóstico de input, control desde la vista y E6.1. Dos FL27 y dos Big Ambitions recibieron órdenes independientes. El control desde la vista se probó con un script. |
+| Límites comprobados | Sigue habiendo una sola Child Session conectada. Comparte la cuenta y sus permisos. Los ejecutables y el registro siguen compartidos entre copias. La protección frente al inicio de otras apps se probó con agente elevado. Faltan las [pruebas de 2c.6](PLAN-SESSION-BACKENDS.md#para-cerrarla-en-este-orden), el uso físico de la vista y E6.1 con un juego y `{instance_dir}`. |
+| Medición de referencia | En [cuatro tareas locales](../benchmarks/baseline.md#e3-bucle-de-agente-2026-12-10), las llamadas MCP bajaron de 24 a 7 y los tokens de imagen estimados de 5259 a 2277. Conservar por tarea los tiempos y las condiciones de espera. En dos tareas la comprobación tardó más. |
 
 ### Orden de trabajo
 
-| # | Qué | Punto del plan | Tamaño |
-|---|---|---|---|
-| 1 | ✅ Publicar lo que ya está en `main` (alpha.15) | PR #25–#28 | S |
-| 2 | ✅ (quedan pruebas de 2c.6) Cerrar las instancias: elegir la copia, verlas y limpiarlas, compararlas, avisos, argumentos y entorno, pruebas que faltan | [Backends 2c.1–2c.6](PLAN-SESSION-BACKENDS.md#para-cerrarla-en-este-orden) | M, ~2 semanas |
-| 3 | ✅ Vistas de solo lectura: menú por app, espejo de una ventana y mosaico lado a lado | [Backends fase 2b](PLAN-SESSION-BACKENDS.md#fase-2b--ver-una-app-o-un-escritorio-desde-el-tray-m-23-semanas-tras-la-fase-2), los puntos que no piden la fase 2 | M, ~2 semanas |
-| 4 | ✅ Entrada por proceso: dos copias reciben teclado y ratón a la vez. Después, input desde el espejo | [Backends fase 2](PLAN-SESSION-BACKENDS.md#fase-2--input-por-proceso-y-escritorio-por-agente-ml-57-semanas-tras-e40), primera mitad, y el resto de la 2b | M–L, 4–5 semanas |
-| 5 | Reproducibilidad sobre las instancias | E6 | M, 2–3 semanas |
-| 6 | Antes de la versión estable: demo, matriz de compatibilidad, congelar protocolo. La firma (E8.7) queda aplazada | E8.1, E8.4, E8.8 | M |
-| 7 | Después, a elegir entonces: control del tiempo, escritorio oculto y Windows Home (fase 2, segunda mitad), E7, VM con GPU-PV, NDP | planes aparte | L |
+**Siguiente PR · A1.** Impedir que una parada fallida dé paso a la limpieza de una instancia. En paralelo se pueden preparar la matriz, los pilotos y la solicitud de firma del bloque D.
 
-Los pasos 2, 3 y 4 juntos entregan el objetivo que motivó la fase 2c: abrir dos builds, verlas lado a lado y manejarlas a la vez. Van de menor a mayor riesgo, y cada uno entrega algo que se puede usar:
-
-- Tras el paso 2, un agente compara dos builds por turnos, eligiendo la copia por su nombre.
-- Tras el paso 3, la persona las ve lado a lado.
-- Tras el paso 4, las dos reciben teclado y ratón a la vez. Es el paso con más incertidumbre (empieza con un spike), por eso va el último de los tres.
-
-El paso 6 puede avanzar en paralelo desde ya, porque no toca el mismo código.
+| Bloque | Orden y dependencias | Criterio de cierre |
+|---|---|---|
+| [A · Consolidación](#a-consolidación-y-alpha16) | A1–A3 protegen los datos. A4 puede avanzar en paralelo. A5 publica `alpha.16`. | Probar fallos de parada y copia, y una actualización desde `alpha.15`. |
+| [B · Reproducibilidad](#b-reproducibilidad) | Tras A, E6.2 → E6.4 → E6.3a → E6.3b. E6.5 y E6.6 reutilizan el mismo caso. | Otro desarrollador reproduce el fallo desde el paquete y revisa el resultado sin instalar vink para leer el informe. |
+| [C · Diagnóstico de regresiones](#c-diagnóstico-de-regresiones) | E7.2a y E7.7 son prioritarios tras B. E7.8 precede al control manual compartido. E7.9 y E7.1 completan la prueba. | Un cambio conocido se detecta, se acota y se vuelve a probar tras corregirlo. Un resultado incierto queda identificado. |
+| [D · Producto y distribución](#d-producto-y-distribución) | Empieza ahora con E8.4, E8.5, E8.7 y E8.9. La demo final depende de C. E8.8 reúne los criterios para `0.1.0`. | Compatibilidad y pilotos documentados, instalación verificada, contrato congelado y versión estable publicada. |
+| [E · Investigación](#e-investigación-y-demanda) | Tras la estable, seleccionar según fallos observados y demanda. | Cada investigación termina con mediciones y una decisión de continuar, reutilizar o descartar. |
 
 ### Regla de trabajo
 
-- Cada PR nombra el punto del plan que cierra (`2c.1`, `E6.1`…).
-- Una idea nueva se apunta primero en el plan, con tamaño y criterio de «hecho», en su fase o en «Sin planificar». No se programa antes.
-- Nada se escribe para una app concreta. Lo que dependa de la app va en el perfil o en un flag.
-- Al cerrar un punto se marca la casilla y se escribe qué se probó y qué no.
+- Cada PR identifica el punto, su tamaño (S pequeño, M mediano, L grande), las dependencias y las pruebas que lo cierran. Registrar las ideas nuevas antes de programarlas.
+- La configuración propia de cada app va en perfiles o argumentos. Mantener el comportamiento compartido entre CLI y MCP y comprobar el [contrato](../PROTOCOL.md) cuando cambien las interfaces.
+- Distinguir pruebas unitarias, pruebas en sesión real y validación por otra persona. Anotar versión, entorno, resultado y lo que quedó sin probar. Conservar los casos incompatibles.
+- Para cada bloque ejecutable, volver a medir los escenarios afectados de [la línea base](../benchmarks/baseline.md). Incluir errores, tiempos y coste del agente. Evitar comparar flujos con esperas o criterios de éxito diferentes sin explicarlo.
 
-### Sin planificar
+## A. Consolidación y alpha.16
 
-Ideas apuntadas que todavía no tienen fase.
+Los riesgos A1–A3 se identificaron al revisar el código. Las pruebas deben reproducirlos con archivos desechables y comprobar la recuperación.
 
-- [ ] **Los programas de inicio del usuario arrancan también en la Child Session** (S–M, empieza con un spike de 1 día). Para Windows es otro inicio de sesión, así que Explorer lanza lo que haya en `Run` y en la carpeta Inicio. Gasta recursos y puede llegar al escritorio del usuario: el 11-dic-2026, la copia de Docker Desktop de la sesión encontró la que ya estaba abierta, le pidió mostrar su ventana y esta apareció en el escritorio del usuario. Rompe la promesa de no molestar.
-  - Opciones a mirar: arrancar la sesión sin Explorer o con otro shell, evitar que Explorer procese esas entradas solo en la Child Session, o cerrarlas al detectarlas (llega tarde para casos como Docker). Sin cambiar los programas de inicio del usuario.
-  - **Hecho cuando:** `vink up` no lanza ningún programa de inicio salvo el agente y los que permita una opción, y las apps que necesitan Explorer siguen funcionando.
-  - ✅ **Hecho con el agente elevado (11-dic-2026).** Explorer apunta por sesión que ya lanzó esos programas (`SessionInfo\<id>\RunStuffHasBeenRun` y `StartupHasBeenRun`, claves volátiles). El host crea esas marcas en cuanto la sesión tiene número, casi un segundo antes de que arranque su Explorer. No toca la configuración del usuario. Se desactiva con `vink up --startup-apps` o `[session] startup_apps = true`.
-  - Probado en vivo: en cuatro sesiones nuevas (la primera, con un script de prueba) no arrancó ninguno de los programas de `Run` (Docker Desktop, Logitech G HUB, Realtek, Seguridad de Windows), y los 5 tests e2e pasan (`notepad_round_trip` usaba una opción que ya no existe; corregido).
-  - Sin probar en vivo: `--startup-apps` y la carpeta Inicio, vacía en este PC. Las marcas no están documentadas por Microsoft: si una versión de Windows las cambia, los programas volverían a abrirse.
-  - **Falta el agente estándar.** Él mismo es un programa de inicio (clave `Run`), así que con él no se puede omitir el resto. Opciones: ponerlo en la carpeta Inicio y marcar solo `RunStuffHasBeenRun`, o una tarea programada sin elevar.
+- [ ] **A1 · Confirmar la parada (S).** En [`run_profile` y `stop_profile_runs`](../../src/ops.rs), propagar errores y esperar hasta un plazo límite a que termine la instancia seleccionada. Sustituir la espera fija de 500 ms. Si se desconoce su estado, abortar antes de `--fresh`, `--clean-state`, `--state` o de sobrescribir archivos en un reinicio. Comprobar también las operaciones directas sobre una instancia.
+  - **Prueba.** Simular una parada rechazada, un agente sin respuesta y una salida lenta con dos copias activas. Ante un fallo, las huellas de los archivos deben permanecer intactas y la segunda copia debe seguir en marcha.
+- [ ] **A2 · Restaurar sin perder datos (M, tras A1).** En [`state.rs`](../../src/state.rs), validar el inventario y preparar todas las rutas en una zona temporal. Conservar la versión anterior y registrar cómo recuperar una sustitución interrumpida, incluido `save --force`. Distinguir borrados intencionales, archivos omitidos y errores de copia. Mantener la copia en el cliente sin seguir enlaces.
+  - **Prueba.** Simular archivos bloqueados o ausentes, espacio agotado, fallo a mitad del reemplazo y reinicio. Debe recuperarse la versión completa anterior o la nueva, incluso con varias rutas. Un estado incompleto nunca se presenta como restaurado.
+- [ ] **A3 · Proteger la evidencia del crash (S, tras A2).** Si está activa la conservación de fallos, distinguir «sin crash» de «no se pudo consultar o guardar». Ante un fallo de protección, conservar la instancia y explicar cómo reintentar. Respetar `keep_failures = 0`.
+  - **Prueba.** Provocar el fallo de copia, reintentar y obtener un único `failed-<run>` íntegro antes de limpiar. Verificar retención y repetir con `{instance_dir}`. La persistencia tras reiniciar el agente corresponde a E6.4.
+- [ ] **A4 · Instalación verificable (M).** Alinear [el instalador](../../install.ps1), [el actualizador](../../src/update.rs) y [la publicación](../../.github/workflows/release.yml). Distribuir un instalador versionado y documentar cómo comprobarlo desde una referencia de confianza independiente antes de ejecutarlo. Verificar la firma minisign de las sumas y el SHA-256 del ZIP antes de sustituir archivos. Conservar las atestaciones y revisar las instrucciones de Defender con E8.7.
+  - **Prueba.** Completar una instalación limpia y una actualización válida. Rechazar una firma ausente o incorrecta y un archivo alterado sin modificar la instalación anterior.
+- [ ] **A5 · Publicar `0.1.0-alpha.16` (S, tras A1–A4).** Revisar las notas desde `alpha.15`, las limitaciones y los dos roadmaps. Ejecutar formato, Clippy, pruebas del workspace, del contrato y de extremo a extremo con dx11-spin. Ensayar la actualización y la convivencia de cliente y agente de versiones distintas. Publicar, verificar los artefactos descargados y actualizar la CLI y la copia elevada de prueba. Confirmar versiones con `vink doctor` y registrar el resultado.
+  - **Mantenimiento local independiente de la publicación.** Revisar las entradas temporales de `spinstate` y la copia `.old` antes de retirarlas.
 
-## Mapa de etapas
+## Historial de E0–E5
 
-```
-E0 Reconciliación ─► E1 Confianza ─► E2 Cimientos ─┬─► E3 Bucle de agente ─┐
-                                                   ├─► E4 Entrada de juego ─┼─► E6 Reproducibilidad ─► E7 Innovación ─► E8 Producto
-                                                   └─► E5 Oráculos ─────────┘
-Planes aparte:  PLAN-TIME-CONTROL (tras E2 + E4.0)   PLAN-SESSION-BACKENDS (tras E2.3)   PLAN-NDP (investigación desde ya; diseño tras E5)
-```
-
-Cada etapa termina en una versión publicable. E3, E4 y E5 pueden avanzar en paralelo. E0–E5 están hechas; el orden de lo que queda está en [Estado y orden de trabajo](#estado-y-orden-de-trabajo-11-dic-2026).
+El plan v1 se integró en `fd18c1b`. La revisión de Claude Fable 5.2, GPT-6.2 Sol, Gemini 4 Neon y DeepSeek V4 Pro dio origen a este roadmap. Las etapas siguientes documentan la propuesta original, lo comprobado y sus límites. Las prioridades vigentes están en el [orden de trabajo](#orden-de-trabajo).
 
 ---
 
@@ -316,14 +273,11 @@ Lo que convierte a vink en herramienta de diagnóstico y habilita la demo viral.
 
 ---
 
-## E6 — Reproducibilidad (M, 2–3 semanas)
+## B. Reproducibilidad
 
-**Replanteada el 11-dic-2026.** Las carpetas por instancia (backends, fase 2c) ya hacen parte de esto: una instancia lee los originales, guarda aparte lo que crea, cambia o borra, y `--fresh` la devuelve al original. El diseño de cada punto se confirma al empezar la etapa.
+### E6.1 · Estado guardado por nombre
 
-- [x] **6.1 Estado hermético** (salvo `HKCU`): sección `[state]` en el perfil (saves, `.ini`, cachés, claves `HKCU`) con `vink state save/restore` y `vink run --clean-state`. Snapshot forense automático si el run falla.
-  - *Ya hecho:* el estado limpio por ejecución (`--instance x --fresh` con `[instances] folders`).
-  - *Falta:* guardar y restaurar el estado con nombre (una copia de los archivos de la instancia, que solo tiene lo cambiado), el snapshot automático cuando el run falla, y las claves `HKCU` (depende del registro por instancia, 2c.8).
-  - *Sobra:* redirigir `APPDATA/LOCALAPPDATA` por entorno y el clonado de bloques en Dev Drive. Las carpetas por instancia lo cubren sin copiar nada.
+- [x] **6.1 Archivos de estado (PR #45).** Se pueden guardar, listar, restaurar y borrar estados, lanzar con `--state` o `--clean-state` y conservar lo que dejó un crash. A1–A3 cubren la recuperación ante errores. Las claves `HKCU` siguen pendientes de 2c.8.
   - *Diseño (11-dic-2026):*
     - **Solo sobre instancias con carpetas propias.** vink nunca escribe en los archivos originales del usuario. Sin `--instance` y sin `[instances] folders` (o `{instance_dir}`), los comandos de estado se niegan y dicen por qué.
     - **`[state] paths`** dice qué parte de la instancia es estado: saves, `.ini`, cachés. Acepta las mismas variables que `folders`, más `{instance_dir}`. Cada ruta tiene que caer dentro de una carpeta separada o de `{instance_dir}`. Sin `paths`, el estado es toda la instancia: entonces `--clean-state` hace lo mismo que `--fresh`, y restaurar también quita lo desplegado.
@@ -350,43 +304,103 @@ Lo que convierte a vink en herramienta de diagnóstico y habilita la demo viral.
       - qué run cuenta como crash.
     - Crash real: con la copia `b` permitida con `--crash-after-ms 3000`, la app murió con `0xC0000005`. Al relanzar `b` con `--clean-state`, vink guardó antes `failed-<run>` con la partida que dejó el crash y el resumen de la excepción, y `state list` lo mostró. Un segundo relanzamiento no repitió el snapshot.
   - *Sin probar:* un juego real y `{instance_dir}` como ruta de estado.
-- [ ] **6.2 Deploy por generaciones**: manifiesto SHA-256 de binarios, assets y config; `vink rollback <gen>`. Cada run registra qué generación probó.
-  - *Propuesta:* cada generación es una instancia. El deploy va a sus archivos y el original no cambia, así que volver atrás es lanzar la generación anterior.
-  - `ReplaceFileW` y el diario recuperable quedan solo para las apps que no admiten el shim (anti-cheat, 32 bits).
-- [ ] **6.3 Paquete de caso**: exportar un run (generación + estado inicial + timeline de acciones + frames + oráculos) que otro desarrollador puede abrir y repetir. Con 6.1 y 6.2 así, el estado y la generación son dos carpetas pequeñas, sin la instalación del juego.
 
-**Hecho cuando:** un segundo desarrollador reproduce un fallo con el paquete de caso, sin reconstruir el entorno a mano.
+### E6.2 · Generaciones inmutables
 
----
+Una **generación** identifica los archivos desplegados. Un **estado inicial** identifica las partidas, ajustes y cachés al arrancar. Una **instancia** recibe ambos y guarda sus propias escrituras. Cada **ejecución** registra las identidades exactas que utilizó. Guardar los identificadores por contenido aunque un alias como `stable` pase a apuntar a otra generación.
 
-## E7 — Innovaciones (L, cada una con spike previo)
+```text
+Instalación base comprobada
+  ├─ generación 12 + estado «partido» → instancia A → cambios de A
+  └─ generación 13 + estado «partido» → instancia B → cambios de B
+```
 
-Cada punto empieza con un **spike de investigación** (¿existe ya? ¿se puede reutilizar?) y una decisión go/no-go.
+- [ ] **6.2a · Crear y elegir una generación (M).** Preparar el despliegue aparte. Publicar el manifiesto y su identificador solo al completar la copia y verificar los SHA-256 de binarios, recursos y configuración declarados. Registrar la base requerida, las eliminaciones, el perfil efectivo y la revisión de origen si existe. Proponer `run --generation` y `rollback` para seleccionar una generación anterior. Mantener el flujo actual de perfiles sin generaciones.
+  - **Prueba.** Interrumpir un deploy y verificar que sigue disponible la última generación completa.
+- [ ] **6.2b · Separar las escrituras (M).** Definir qué rutas pertenecen al deploy y cuáles al estado. Rechazar solapamientos ambiguos, incluidos los perfiles cuyo estado abarca toda la instancia. Detectar cambios de base, ejecutables que sigan compartidos y scripts que escriban fuera del destino preparado. Explicar qué impide reproducir el caso.
+  - **Prueba.** Abrir dos copias de la misma generación, modificar y limpiar una, alternar entre dos generaciones y verificar por hash el original, la otra copia, las generaciones y la partida inicial.
+- [ ] **6.2c · Limitar el almacenamiento (M).** Reutilizar archivos idénticos por contenido manteniendo las escrituras separadas. Añadir cuota, vista previa de limpieza y protección de generaciones referenciadas por instancias, estados y casos conservados.
+  - **Prueba.** Dos generaciones comparten recursos, se elimina una y la otra sigue siendo reproducible. Una cuota insuficiente se informa antes de sustituir datos.
 
-- [ ] **7.1 Compilador de determinismo** (Gemini). Un LLM explora una vez; `vink compile-trace` convierte el journal (record del v1) en un test sin LLM con anclas híbridas (UIA, OCR, template matching NCC en Rust, hashes perceptuales) y aserciones de oráculo. `--heal` invoca al LLM solo en el paso roto. *Spike:* AltTester AI, codegen de Playwright, enfoques *self-healing*.
-- [ ] **7.2 Aislar el cambio que rompe** (Codex). Con dos generaciones (E6.2), aplicar *delta debugging* (ddmin) sobre grupos de archivos declarados en el perfil hasta encontrar la combinación mínima que falla. Oráculo: crash, sin presents, condición visual. Con instancias, cada candidato es una copia con sus archivos, y varias corren a la vez. *Spike:* implementaciones ddmin existentes.
-- [ ] **7.3 Perfiles como paquetes de habilidades** (Fable). `[[tool]]` y `[[screen]]` en el TOML: verbos de alto nivel ("iniciar partido de exhibición") y un grafo de pantallas, expuestos como herramientas MCP dinámicas (`tools/list_changed`). El agente puede proponerlos tras explorar.
-- [ ] **7.4 Reflejos en el agente (`vink_script`)** (Fable). Guion pequeño (Rhai o Lua) que corre dentro del agente a ritmo de frame: esperar región, buscar plantilla, pulsar, con timeouts. Devuelve traza y frames clave.
-- [ ] **7.5 Procedencia de píxel** (Fable). Integrar la API in-app de **RenderDoc** (MIT): `TriggerCapture` al fallar un test, `vink_pixel_why(x, y)` vía `PixelHistory`, `vink_drawcalls`. Solo builds propios/mods.
-- [ ] **7.6 Harness de evaluación para agentes que juegan** (Fable). Episodios reproducibles (E6), acciones de gamepad (E4) y trayectorias exportables como dataset. Público: laboratorios de agentes (NitroGen, SIMA 2). Depende del plan de tiempo.
+### E6.4 · Historial local
 
----
+- [ ] **6.4 · Conservar ejecuciones al reiniciar (M).** Separar el registro de procesos vivos del historial persistente. Guardar un identificador estable, generación, estado inicial, resultado, entorno y referencias a la evidencia. Registrar el cierre inesperado sin depender de que un cliente siga conectado. Limitar por edad y espacio, permitir borrar y decidir qué imágenes o logs conservar.
+  - **Prueba.** Superar las 64 ejecuciones en memoria, reiniciar el agente y recuperar un crash sin confundirlo con una ejecución nueva ni duplicar el snapshot. Una ejecución interrumpida sin diagnóstico queda como desconocida.
 
-## E8 — Producto y comunidad (continuo desde E5)
+### E6.3 · Caso reproducible
 
-- [ ] **8.1** Grabar la demo de 60 s (E5) y publicar con el nuevo posicionamiento.
-- [ ] **8.2** Página de comparación honesta: Anode, UiPath PiP, Power Automate PiP, Microsoft HCU, Agent Workspace, Cua.
-- [ ] **8.3** Empaquetar como conector del registro de agentes de Windows (ODR / `.mcpb`) para que los agentes del sistema puedan usar vink.
-- [ ] **8.4** Matriz de compatibilidad con 20 apps verificadas (ampliar `COMPATIBILITY.md` del v1). Punto de partida: las 10 apps del [spike de instancias](../research/instance-spike.md), que hoy no están en `COMPATIBILITY.md`, con una columna para «dos copias a la vez».
-- [ ] **8.5** Dos pilotos: un estudio indie/AA y un equipo de app nativa (CAD, audio o vídeo). Medir tiempo de diagnóstico antes/después.
-- [ ] **8.6** Comunidad de mods como canal de distribución (galería de perfiles y paquetes de habilidades de E7.3).
-- [ ] **8.7** Firmar los binarios con Authenticode y enviar a Microsoft los falsos positivos de Defender. Defender marcó el `vink.exe` sin firmar al inyectar en un juego con DRM de Steam. Venía del roadmap v1 («signed releases») y no tenía casilla aquí. Era requisito de la versión estable.
-  - **Segundo caso (11-dic-2026).** Defender puso en cuarentena `vink.exe` como `Behavior:Win32/Persistence.A!ml` segundos después de `vink autostart install --elevated`, sin ningún juego de por medio. Dejó sin funcionar la CLI y el agente. El README avisa y explica qué hacer; la solución es la firma.
-  - **Aplazado (11-dic-2026).** No se firma por ahora: no hay presupuesto y vink lo usa una sola persona. Deja de ser requisito de la versión estable hasta que se decida otra cosa; mientras, valen el aviso del README y las exclusiones de Defender. La comparación de opciones está en el PR #39, abierto y sin fusionar.
-- [ ] **8.8** Versión estable 0.1.0: congelar el protocolo 3 y los nombres de las herramientas MCP, y publicar en Scoop y winget (solo a partir de la estable). También venía del roadmap v1.
-  - **Hecho (11-dic-2026).** `cargo test` comprueba el protocolo 3, incluidas las solicitudes, respuestas, códigos de error y eventos, y los nombres y esquemas de entrada de MCP. Las reglas y el comando de actualización están en [PROTOCOL.md](../PROTOCOL.md).
-  - **Pendiente.** Resolver las inconsistencias de la API, aprobar el contrato definitivo y publicar la versión estable en Scoop y winget.
-  - **Nombres a decidir antes de congelar**, porque después ya no se podrán cambiar:
+- [ ] **6.3a · Replay por condiciones (M).** Enlazar cada objetivo lógico con su nuevo run y ventana. Usar condiciones de UIA, OCR, imagen o salud con plazos acotados y conservar los tiempos originales como referencia. Detectar la primera desviación y detenerse si el objetivo es ambiguo. Mantener la lectura de grabaciones JSONL anteriores y señalar sus límites.
+  - **Prueba.** Variar PID, posición de ventana y tiempo de carga con dos copias abiertas. Ninguna acción debe terminar en la copia equivocada.
+- [ ] **6.3b · Exportar e importar (M).** Versionar el paquete con manifiesto, estado **previo** al arranque, acciones, comprobaciones, entorno, frames y diagnóstico final. Distinguirlo del snapshot posterior al crash. Referenciar los archivos que deba aportar el destinatario. Excluir secretos, partidas personales y volcados salvo selección y revisión explícitas. Verificar integridad y rutas antes de importar. Abrir un paquete solo muestra su contenido. Exigir una decisión explícita antes de ejecutar acciones importadas.
+  - **Prueba.** Otra persona con la base compatible reproduce el mismo fallo sin reconstruir el perfil a mano. Una base distinta o un paquete dañado se detecta antes de lanzar nada.
+
+### E6.5 y E6.6 · Repetición e informes
+
+- [ ] **6.5 · `vink repeat` (M).** Reponer los mismos datos antes de cada intento. Clasificar éxito, fallo de la app, timeout, desviación y error de infraestructura. Guardar frecuencia, firma del fallo y enlace a cada ejecución.
+  - **Prueba.** Un escenario controlado falla en intentos conocidos y el resumen refleja exactamente esos intentos. Los errores de entorno no se atribuyen a la build.
+- [ ] **6.6 · `vink report` (M).** Generar HTML autónomo y datos estructurados a partir del caso. Incluir acciones, primera diferencia, capturas, logs, tiempos de frame, FPS, VRAM, fallos y datos ausentes. Aplicar la revisión de privacidad de E6.3 y tratar títulos y logs como texto sin ejecutar.
+  - **Prueba.** Abrir sin conexión ni instalación de vink, localizar el primer paso fallido y comparar con la ejecución corregida.
+
+## C. Diagnóstico de regresiones
+
+Conservar la numeración de E7. Antes de cada iniciativa comprobar qué se puede reutilizar de `act`, `compare`, `bench`, `test` y del grabador. Registrar qué merece seguir y qué queda experimental. Los nombres nuevos son provisionales hasta E8.8.
+
+### E7.2 · Localizar el cambio con `vink bisect`
+
+- [ ] **7.2a · Primera generación defectuosa (M, tras E6.5).** Revalidar los extremos bueno y malo con el mismo caso. Buscar por bisección si la secuencia admite una transición estable y confirmar las generaciones adyacentes. Si hay fallos intermitentes o evidencia de varias transiciones, ampliar las muestras o devolver candidatos y un resultado inconcluso.
+  - **Prueba.** Localizar una regresión conocida, rechazar extremos inválidos y evitar un falso culpable en un caso intermitente.
+- [ ] **7.2b · Reducir los candidatos (L, ampliación opcional tras 7.2a).** Aplicar `ddmin` a grupos compatibles de archivos declarados en el perfil, en copias desechables. Distinguir una combinación inválida del fallo buscado.
+  - **Prueba.** Aislar dos archivos que solo fallan juntos y reproducir el resultado. Evaluar después la integración con `git bisect`.
+
+### E7.7 y E7.8 · Comparar y compartir el control
+
+- [ ] **7.7 · `vink shadow` (L, tras E6.3a).** Enviar las mismas acciones lógicas a dos instancias con entrada independiente. Esperar a ambas en cada punto de control, con plazo, tolerancias y regiones ignoradas por perfil. Conservar la primera diferencia de imagen, ventana, error o respuesta con las acciones previas.
+  - **Prueba.** Dos copias equivalentes con animación y cargas desiguales pasan. Un cambio conocido en B queda localizado en el paso correcto. Si una se cierra, cancelar y soltar los controles de ambas.
+- [ ] **7.8 · Turnos entre persona y agente (M, antes de combinar vista y automatización).** Indicar en la vista y por MCP quién controla cada instancia. La intervención humana pausa al agente, cancela las órdenes pendientes y libera teclas y botones. Devolver el control explícitamente y recuperar una conexión perdida.
+  - **Prueba.** Dos clientes, cambio de dueño durante un lote y desconexión. No se ejecutan órdenes antiguas ni se interrumpe una instancia ajena.
+- [ ] **7.9 · Presupuestos de rendimiento (M, tras E6.5).** Permitir límites por escenario de arranque, FPS, p99 de tiempo de frame, VRAM y crashes. Registrar fuente, calentamiento y entorno. Usar pruebas secuenciales repetidas para emitir un veredicto de rendimiento porque en paralelo se comparte la GPU.
+  - **Prueba.** Detectar una ralentización conocida, aceptar el control y declarar inconclusa una métrica ausente o incompatible.
+
+### E7.1 · De demostración a prueba
+
+- [ ] **7.1a · Grabar desde `vink view` (M, tras E7.8).** Capturar solo con consentimiento visible las acciones dirigidas a la app elegida. Permitir pausar, ocultar texto sensible y marcar resultados esperados.
+  - **Prueba.** Un recorrido manual produce una traza revisable sin atajos ni pulsaciones del escritorio principal.
+- [ ] **7.1b · `vink compile-trace` (M, tras E6.3a y E7.1a).** Generar un escenario editable con anclas UIA, OCR o visuales y aserciones. Ejecutarlo con `vink test` sin modelo.
+  - **Prueba.** Repetir con otra posición de ventana y fallar en el paso esperado si cambia la interfaz. Una futura reparación asistida (`--heal`) propondrá cambios para revisión sin modificar silenciosamente la expectativa.
+
+## D. Producto y distribución
+
+### Validación desde ahora
+
+- [ ] **8.4 · Compatibilidad (M).** Ampliar [COMPATIBILITY.md](../../COMPATIBILITY.md) hasta 20 apps verificadas en más de un equipo. Revisar los resultados del [estudio inicial](../research/instance-spike.md) con la versión actual. Registrar Windows, GPU, controlador, versión de vink, permisos, perfil, arranque, dos copias, aislamiento de datos, input y reproducción. Diferenciar «funciona», «parcial», «incompatible» y «sin probar». Completar [2c.6](PLAN-SESSION-BACKENDS.md#para-cerrarla-en-este-orden) y validar E6.1 con una partida de prueba de un juego real.
+- [ ] **8.5 · Dos pilotos (M).** Preparar un caso para un estudio indie/AA y otro para un equipo de aplicación nativa. Medir con y sin vink el tiempo de instalación, la reproducción, el diagnóstico y la verificación. Anotar intentos fallidos, intervenciones manuales y si pudieron repetirlo sin ayuda. Cerrar con resultados de ambos equipos y decisiones sobre sus bloqueos.
+- [ ] **8.9 · Inicio con agente estándar (M).** Por defecto, arrancar solo el agente y los programas autorizados en la Child Session. Evitar que una segunda copia de Docker Desktop vuelva a abrir su ventana en el escritorio principal. Validar el arranque normal y `--startup-apps` con entradas en `Run` y en la carpeta Inicio, en ambos modos de agente. Comprobar que Explorer sigue disponible y que el inicio de sesión normal no cambia.
+  - ✅ **Hecho con el agente elevado (11-dic-2026).** Explorer apunta por sesión que ya lanzó esos programas (`SessionInfo\<id>\RunStuffHasBeenRun` y `StartupHasBeenRun`, claves volátiles). El host crea esas marcas en cuanto la sesión tiene número, casi un segundo antes de que arranque su Explorer. No toca la configuración del usuario. Se desactiva con `vink up --startup-apps` o `[session] startup_apps = true`.
+  - Probado en vivo: en cuatro sesiones nuevas (la primera, con un script de prueba) no arrancó ninguno de los programas de `Run` (Docker Desktop, Logitech G HUB, Realtek, Seguridad de Windows), y los 5 tests e2e pasan (`notepad_round_trip` usaba una opción que ya no existe; corregido).
+  - Sin probar en vivo: `--startup-apps` y la carpeta Inicio, vacía en este PC. Las marcas no están documentadas por Microsoft: si una versión de Windows las cambia, los programas volverían a abrirse.
+  - **Falta el agente estándar.** Él mismo es un programa de inicio (clave `Run`), así que con él no se puede omitir el resto. Opciones: ponerlo en la carpeta Inicio y marcar solo `RunStuffHasBeenRun`, o una tarea programada sin elevar.
+- [ ] **8.10 · Vista y recuperación (M).** Probar teclado y ratón físicos, captura y liberación en un juego, DPI mixto, puntero absoluto por RDP y reinicio del agente. Añadir y probar X1/X2. Verificar que un proceso compartido o una desconexión no desvían órdenes al escritorio principal. Documentar los límites de los modos de input en la matriz.
+
+### E8.7 · Confianza y firma
+
+La autenticidad de la descarga (A4), el editor verificado por Windows y las detecciones de Defender se comprueban por separado. El presupuesto actual es cero. La admisión en un proveedor y la compra de un certificado quedan fuera de los requisitos de `0.1.0`.
+
+- [ ] **8.7a · Detecciones (S).** Documentar y enviar a [Microsoft](https://learn.microsoft.com/defender-xdr/submission-guide) los dos posibles falsos positivos registrados hasta el 11-dic-2026, con versión, hash y pasos. Uno apareció al usar el shim con Steam (`Trojan:Win32/Bearfoos.A!ml`) y otro tras instalar el inicio elevado (`Behavior:Win32/Persistence.A!ml`). Registrar la respuesta y repetir en una instalación limpia sin exclusiones de carpetas. La firma por sí sola no garantiza el resultado.
+- [ ] **8.7b · Evaluar proveedores (S).** Actualizar la investigación del [PR #39](https://github.com/nivek-sh/vink/pull/39) y solicitar la admisión en [SignPath Foundation](https://signpath.org/terms) con el uso del shim, permisos, input, licencia y controles de publicación. Registrar la decisión y sus condiciones. Revisar [OSSign](https://ossign.org/) desde junio de 2027 si reabre solicitudes y se acredita la antigüedad requerida. [Necessary](https://sign.necessary.nu/) excluye herramientas de videojuegos.
+  - Si se habilita presupuesto, confirmar primero país, identidad, licencia y coste vigente de [Certum Open Source](https://certum.store/open-source-code-signing-on-simplysign.html?___store=certum_en_usd) (referencia de diciembre de 2026, US$58). Revisar [Azure](https://learn.microsoft.com/en-us/azure/artifact-signing/quickstart) si admite a particulares en Chile y [SSL.com](https://www.ssl.com/guide/esigner-pricing-for-code-signing/) si se justifica automatizar la firma. La firma de un MSIX en la Store dejaría pendiente la descarga directa.
+- [ ] **8.7c · Authenticode (M, condicionado a 8.7b).** Firmar ambos EXE, la DLL y el instalador con sello de tiempo antes de empaquetar o calcular sumas. Verificar editor y firma de los archivos finales en CI y probar UAC, SmartScreen y Defender en un equipo limpio. Declarar expresamente qué archivos quedan sin firmar.
+
+### Presentación y comunidad
+
+- [ ] **8.1 · Demo de 60 segundos (S, tras B y C).** Mostrar el escritorio en uso, dos builds con las mismas acciones, divergencia, diagnóstico y verificación del arreglo. Publicar junto a la grabación el escenario reproducible y el informe, con datos de prueba.
+- [ ] **8.2 · Comparación pública (S).** Contrastar Anode y Power Automate PiP, Nucleus Co-op y Mod Organizer 2, GameDriver, GamePilot, Obvra y modl.ai. Incluir UiPath PiP, HCU, Agent Workspace y Cua al comparar escritorios. Citar versiones y fuentes, distinguir pruebas propias de afirmaciones del proveedor y comparar el recorrido completo, permisos e integración requerida.
+- [ ] **8.6 · Perfiles de la comunidad (S).** Publicar en la galería al menos un perfil de mod y uno de app nativa con pasos, limitaciones y casos revisados sin datos personales. E7.3 podrá ampliarlos.
+
+### E8.8 · Salida de 0.1.0
+
+- [x] **Contrato bajo prueba.** `cargo test` comprueba el protocolo 3, incluidas solicitudes, respuestas, errores y eventos, y los nombres y entradas de MCP. Ver [PROTOCOL.md](../PROTOCOL.md).
+- [ ] **8.8a · Congelar la interfaz (M).** Revisar las decisiones siguientes, sus migraciones y la negociación de capacidades. Probar cliente anterior con agente nuevo y a la inversa. Publicar la referencia del protocolo 3 y los nombres MCP una vez aprobadas las interfaces estables.
+  - **Decisiones abiertas antes de congelar la interfaz**
     - `image` significa cuatro cosas: ruta de archivo (`vink_ocr`), sí o no (`vink_clipboard`, `vink_compare`) y cuándo enviar la imagen (`vink_observe`).
     - `vink_health`, `vink_logs`, `vink_bench` y `vink_kill` no aceptan `instance`, y las demás sí.
     - Los eventos de proceso llaman `label` a lo que los de ventana llaman `run_label`. Además, la ayuda de `vink_wait_event` no nombra `process_crashed`.
@@ -394,17 +408,27 @@ Cada punto empieza con un **spike de investigación** (¿existe ya? ¿se puede r
     - MCP dice `process` y `title`; el agente dice `process_name`, `title_contains`, `focus_process` y `relative_to_process`.
     - `vink_preview` declara `action` obligatorio, pero si falta usa un valor por defecto.
     - `kill` responde `killed_pids` para un proceso y un informe distinto para un run. `runs` responde una lista dentro de `runs`, pero un run suelto sin envoltorio.
-  - **Fuera del test:** valores por defecto, comportamiento y lo que devuelven las herramientas MCP. Decidir si esto último se congela también.
+  - Las pruebas actuales dejan fuera los valores por defecto, el comportamiento y las respuestas de las herramientas MCP. Decidir qué garantías tendrán esas respuestas.
+- [ ] **8.8b · Validar la candidata (M).** Repetir las pruebas de A5 con una instalación limpia y una actualización desde la última alpha. Adjuntar evidencia de A1–A4, el caso de B, el diagnóstico y la corrección de C, la demo, la matriz, ambos pilotos y las pruebas de inicio y vista. Resolver cualquier pérdida de datos, intervención en el escritorio principal o instalación no verificable. Publicar los límites y el estado de firma. Mantener las ampliaciones experimentales fuera del contrato estable.
+- [ ] **8.8c · Distribuir (S).** Publicar `0.1.0` después de validar la candidata. A partir del artefacto publicado, comprobar los manifiestos de Scoop y winget, tramitar su publicación y verificar instalación, actualización y desinstalación en ambos canales.
 
----
+## E. Investigación y demanda
 
-## Planes separados
+Los siguientes trabajos quedan para después de la estable. Elegir por problemas de los pilotos, compatibilidad o demanda de integradores. Cada propuesta empieza con una prueba acotada y deja por escrito el coste, el resultado y el motivo para seguir o parar.
 
-| Plan | Por qué va aparte | Cuándo | Estado (11-dic-2026) |
-|---|---|---|---|
-| [PLAN-TIME-CONTROL.md](PLAN-TIME-CONTROL.md) | Congelar/avanzar el reloj de la app. La idea con más potencial y más riesgo técnico; hay prior art (Hourglass) que estudiar. | Tras E2 y E4.0 | Desbloqueado y sin empezar. Paso 7 del orden de trabajo. |
-| [PLAN-SESSION-BACKENDS.md](PLAN-SESSION-BACKENDS.md) | Agent Workspace/MXC, cuentas dedicadas, Windows Home, passwordless, multi-sesión. Mucha incertidumbre de plataforma y licencias. | Tras E2.3 | Fase 0 hecha y fase 2c adelantada. Es el plan activo (pasos 2–4). |
-| [PLAN-NDP.md](PLAN-NDP.md) | "Native DevTools Protocol". Antes de inventar, comprobar si WebDriver BiDi, MCP, HCU u otro ya lo cubren. | Investigación ya; diseño tras E5 | Sin empezar. Paso 7. |
+| Plan | Cuándo retomarlo | Qué demostrar |
+|---|---|---|
+| [Control del tiempo](PLAN-TIME-CONTROL.md) | Si las esperas de B y C no bastan en tiempo real. | Pausar y avanzar una app de prueba sin perder sincronización. |
+| [Backends de sesión](PLAN-SESSION-BACKENDS.md) | Si Windows Home, el aislamiento o los límites de una sesión impiden la adopción. | Validar captura e input en escritorio oculto, después las vistas por escritorio. Extraer el trait con un segundo backend real. Medir GPU-PV antes de invertir en VMs o runners. |
+| [NDP](PLAN-NDP.md) | Cuando haya un consumidor externo con necesidades concretas. | Comparar protocolos existentes y justificar los huecos con un cliente real antes de crear otro estándar. |
+
+- [ ] **7.3 · Habilidades por perfil (M).** Probar `[[tool]]` y `[[screen]]` con dos apps y comprobar que un cliente MCP descubre los cambios sin reinicio.
+- [ ] **7.4 · Acciones locales (L).** Medir primero `vink_act` con esperas declarativas. Evaluar un lenguaje de scripting acotado solo si la latencia impide un caso concreto.
+- [ ] **7.5 · Diagnóstico gráfico con RenderDoc (L).** En una build propia, relacionar un píxel incorrecto con la llamada de dibujo responsable y medir el coste de captura.
+- [ ] **7.6 · Evaluación de agentes (L).** Tras validar E6 y el control del tiempo, repetir episodios y exportar acciones y resultados comparables entre agentes.
+- [ ] **8.3 · Conector de Windows (M).** Si hay consumidores, comprobar el registro ODR o el empaquetado `.mcpb` con un agente del sistema que descubra y ejecute un caso.
+
+Mantener 2c.7 (descubrimiento), 2c.8 (registro por copia y 32 bits), la nube y los servicios de pago sujetos a casos reales. Para servicios de equipo, aplicar los [criterios de demanda](../ROADMAP.md#only-if-there-is-demand) y revisar la compatibilidad con la licencia y las condiciones del proveedor de firma.
 
 ## Correcciones a la revisión
 

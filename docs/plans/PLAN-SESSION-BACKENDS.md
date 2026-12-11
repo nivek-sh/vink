@@ -9,14 +9,14 @@
 | Fase | Estado |
 |---|---|
 | 0 — Investigación | Hecha. |
-| 1 — Abstracción `SessionBackend` | Sin empezar. Recortada: ahora solo lo que piden las fases 2b y 2. |
-| 2 — Input por proceso y escritorio por agente | **En curso.** El spike salió bien: dos dx11-spin reciben teclado y ratón distintos a la vez en la Child Session. Faltan el resto del raw input, DirectInput, el foco falso completo y los motores reales. |
-| 2b — Vistas por app y por escritorio | Solo lectura hecha y probada en vivo: menú por app, espejo y mosaico. El input en el espejo y las vistas de escritorios ocultos esperan a la fase 2. |
-| 2c — Varias copias de la misma app | **Adelantada.** Lo principal está hecho; quedan 2c.1–2c.8. |
+| 1 — Abstracción `SessionBackend` | La vía de entrada ya se elige por proceso. El trait espera a un segundo backend. |
+| 2 — Input por proceso y escritorio por agente | Primera mitad hecha y probada con dx11-spin, FL27 y Big Ambitions. Pendientes las pruebas de SDL3 y Unreal y los escritorios ocultos. |
+| 2b — Vistas por app y por escritorio | Menú, espejo, mosaico y `view --control` integrados en `main`. Faltan las pruebas físicas de E8.10 y las vistas de escritorios ocultos. |
+| 2c — Varias copias de la misma app | 2c.1–2c.5 hechos. Completar 2c.6 en E8.4 y priorizar 2c.7–2c.8 según demanda. |
 | 3 — VM con GPU-PV | Sin empezar. Falta medir. |
 | 4 — Runners de CI | Sin empezar. |
 
-El orden real fue 0 → 2c, en vez de 0 → 1 → 2 → 2b → 2c. Las copias ya se abren con sus propios archivos, se eligen por su nombre (2c.1) y se ven lado a lado (2c.3 y fase 2b). Lo que queda de la 2b son las vistas por escritorio, que esperan a los escritorios por agente, y las pruebas de 2c.6. El orden entre este plan y el resto está en [ROADMAP-V2](ROADMAP-V2.md#estado-y-orden-de-trabajo-11-dic-2026).
+El [orden de trabajo](ROADMAP-V2.md#orden-de-trabajo) prioriza la fiabilidad de las copias actuales. El bloque B usa sus carpetas para ejecutar generaciones inmutables con cambios propios por instancia. El bloque C usa la entrada por proceso para sincronizar dos copias y coordinar a la persona con el agente. El bloque D recoge las pruebas pendientes. Las nuevas vías de sesión corresponden al bloque E.
 
 ## Fase 0 — Investigación ✅ (10-dic-2026)
 
@@ -30,29 +30,29 @@ Resultado en [`docs/research/session-backends.md`](../research/session-backends.
 - [x] **Sin contraseña**: la Child Session la sigue necesitando (Hello/PIN no basta). Los backends recomendados lo evitan: el shim reutiliza la sesión, el escritorio oculto vive en la sesión del usuario y la VM usa autologon de una cuenta local.
 - [x] **Hyper-V GPU-PV / VM desechable**: **con condiciones**. Funciona en cliente, pero Microsoft solo lo documenta en Server 2025 con GPUs de centro de datos. Hay que recopiar controladores en cada actualización del host; Vulkan/OpenGL son dudosos; caben 2–3 VMs en 8 GB; licencia por invitado; sin anti-cheat. App Sandbox (MIT, dic-2026) lo hace por HCS en Home, con MCP. Windows Sandbox: una sola instancia. **Falta medir** arranque y FPS (scripts en `docs/research/scripts/`, requieren admin).
 
-**Decisión:** primero, input por proceso en el shim y un escritorio por agente (paralelismo con GPU real, sin admin ni licencias). Después, el backend de VM con GPU-PV.
+**Decisión.** Mantener la Child Session para la primera estable. Después, validar primero el escritorio oculto si los pilotos lo justifican. La VM depende de las mediciones de la fase 3.
 
 ## Fase 1 — Abstracción `SessionBackend` (M, 2–3 semanas)
 
-**Recorte (11-dic-2026).** El trait completo solo hace falta cuando exista un segundo backend (escritorio oculto o VM). Antes de la 2b se hace solo permitir varias ventanas del host (parte del cuarto punto). Antes de la fase 2, el segundo punto: separar dónde viven las ventanas de por dónde entra el input. Lo demás espera a la segunda mitad de la fase 2 o a la fase 3.
+**Alcance.** Extraer el trait completo cuando exista un segundo backend. Cada vista por app ya vive en su propio proceso. Mantener la selección de entrada por proceso al cambiar de backend.
 
 - [ ] Extraer de `ops.rs` y `host/` un trait con: arrancar, comprobar identidad, importar artefactos, lanzar, controlar, capturar, cerrar.
-- [ ] Separar dos ejes que hoy van juntos: **dónde viven las ventanas** (Child Session, escritorio oculto, VM) y **por dónde entra el input** (`SendInput` o shim por PID).
+- [x] Separar la vía de entrada (`SendInput` o shim por PID) de la sesión que contiene las ventanas.
   - El segundo eje ya está separado (11-dic-2026): el agente mira si el proceso tiene su propio input (`src/app_input.rs`) y si no, usa el de la sesión (`src/input.rs`).
 - [ ] Cada backend **declara capacidades verificadas** (GPU, input aislado, audio, portapapeles, paralelismo). Un perfil puede exigir capacidades (`requires = ["gpu", "isolated_input"]`).
 - [ ] Quitar supuestos del backend actual: disco compartido (`out_path`), mismo SID en el nombre del pipe (`src/transport.rs:122`), clase de ventana singleton del host (permitir varios hosts por puerto).
 - [ ] `ChildSessionBackend` = comportamiento actual, sin regresiones.
 
-## Fase 2 — Input por proceso y escritorio por agente (M–L, 5–7 semanas; tras E4.0)
+## Fase 2 — Input por proceso y escritorio por agente
 
 La vía propia de vink: varias apps con GPU real en paralelo, sin admin ni licencias. Comparte los hooks con E4.2.
 
-**Con las copias ya hechas (2c), esta fase es la que permite manejar dos a la vez.** Hoy el teclado y el ratón van a la ventana en primer plano, así que dos copias se turnan. El mando virtual ya se envía por proceso (E4.2), y una copia de dx11-spin sin foco lo atiende (11-dic-2026).
+En el modo de entrada compartida, el teclado y el ratón van a la ventana en primer plano. Con `input = "shim"`, las copias compatibles ya reciben órdenes distintas a la vez. El mando virtual también funciona por proceso (E4.2).
 
-Se hace en dos mitades:
+La primera mitad ya está en `main`.
 
-- **Primera mitad (M, 3–4 semanas): teclado y ratón por proceso.** Los cinco primeros puntos. El objetivo `--instance`/`--run` de 2c.1 es el que elige a qué proceso va cada orden. **Hecho cuando** dos copias del mismo juego reciben teclas y ratón distintos a la vez, sin cambiar el foco, y lo mismo con dos dx11-spin en un test.
-- **Segunda mitad (M, 2–3 semanas): escritorio oculto por run y modo sin Child Session.** Los puntos de `CreateDesktop` y Windows Home. Nada de lo anterior la necesita, así que se decide después (paso 7 del orden de trabajo).
+- **Primera mitad completada.** Los cinco puntos siguientes permiten elegir el destino por `--instance` o `--run` y enviar teclas y ratón a dos copias sin cambiar el foco.
+- **Segunda mitad (M, bloque E).** Medir la captura y el input en escritorio oculto por ejecución antes de ofrecer el modo sin Child Session en Windows Home.
 
 - [x] *Spike (1 semana)*: hooks de `GetAsyncKeyState`/`GetKeyState`/`GetKeyboardState`, `GetCursorPos`, `GetForegroundWindow`/`GetActiveWindow`/`GetFocus`, más `PostMessage` de `WM_KEY*`/`WM_MOUSE*`. **Hecho cuando** dos dx11-spin en la misma Child Session reciben input distinto a la vez. Después, probar SDL3, Unity y Unreal.
   - ✅ **El spike salió bien (11-dic-2026).** Con el agente elevado, dos dx11-spin recibieron a la vez teclas mantenidas, ratón relativo y clics distintos (`two_copies_get_their_own_input_at_once` en `tests/e2e.rs`, 3 de 3). También probado en vivo: una tercera copia con el input de la sesión no les llega a las otras, clic desde una captura sobre una copia tapada, soltar una tecla en una copia sin soltarla en la otra, arrastre y mando sin foco. Un test sin Child Session hace lo mismo con dos procesos de ventana oculta y los hooks reales (`src/app_input_tests.rs`), y además comprueba texto, doble clic, rueda, Mayús y `ClipCursor`.
@@ -76,11 +76,11 @@ Se hace en dos mitades:
   - Probado con tests y en vivo con el agente elevado: FL27 lee por mensajes y raw input; Big Ambitions, además por el cursor; dx11-spin, por las cuatro vías. Falta un juego que use GameInput de verdad.
 - [ ] Escritorio oculto por run (`CreateDesktop`), con un hilo del agente por escritorio para UIA y captura. Verificar WGC sobre esas ventanas, que hoy solo está probado con `PrintWindow`.
 - [ ] Modo **sin Child Session** para Windows Home: escritorio oculto en la sesión del usuario.
-- [ ] Fuera de alcance: anti-cheat de kernel, procesos protegidos, GameInput y Windows.Gaming.Input (posponer).
+Fuera del alcance actual quedan los procesos protegidos, los juegos con anti-cheat de kernel, GameInput y Windows.Gaming.Input.
 
-## Fase 2b — Ver una app o un escritorio desde el tray (M, 2–3 semanas; tras la fase 2)
+## Fase 2b — Ver una app o un escritorio desde el tray
 
-Hoy el tray solo tiene «Mostrar»/«Ocultar»: la ventana del host es un cliente RDP (MsTscAx) y enseña el escritorio entero de la Child Session. La idea es que el tray liste lo que corre en cada escritorio y deje abrir solo una app o solo un escritorio:
+El menú actual permite abrir el escritorio RDP, una app o varias en mosaico. Cuando haya escritorios por agente, el menú podrá agrupar las ventanas de este modo.
 
 ```
 Desktop 1        ← abre una vista con FL27 y Notepad
@@ -94,20 +94,20 @@ Escritorio completo (vista RDP actual)
 Apagar
 ```
 
-**Con copias (2c):** el menú muestra cada copia con su nombre (`fl27`, `fl27@b`), y el mosaico de dos copias es la comparación lado a lado. Orden: menú → espejo de solo lectura → mosaico → input en el espejo. Los tres primeros no dependen de la fase 2 y van antes que ella; el input en el espejo va después, porque usa la entrada por proceso. Las vistas de escritorios ocultos esperan a la segunda mitad de la fase 2.
+El menú identifica cada copia por su nombre (`fl27`, `fl27@b`). E8.10 cubre las pruebas pendientes con dispositivos reales. E7.8 añadirá el control por turnos y E7.1a la grabación voluntaria de una demostración. Las vistas de escritorios ocultos esperan a la segunda mitad de la fase 2.
 
 - [ ] **Menú por escritorio**: el host pide las ventanas al agente (`windows`) y se actualiza con los eventos de ventana de E2. Hasta que existan los escritorios por agente, una sola lista con las apps de la sesión. Unos 2–3 días.
   - **Primera forma hecha (11-dic-2026, lista única de la sesión).** El menú excluye el escritorio, Inicio y la barra de tareas. Muestra `run_label` para los runs y el proceso y título para las demás ventanas visibles con tamaño real. **Show side by side** aparece con dos o más runs distintos. Cada opción abre `vink view` en un proceso aparte sin consola. Un hilo actualiza la lista con eventos, un sondeo cada 15 segundos y reconexión tras reiniciar el agente. Si una consulta lleva dos segundos sin respuesta, el menú muestra **Agent not responding**.
   - **Pruebas.** Pasaron `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets --locked -- -D warnings` y `cargo test --workspace --locked`. Los 15 tests del menú cubren selección de ventanas, etiquetas, duplicados, acortado, escape de `&`, argumentos y ejecutable de `view`, consultas sin respuesta, eventos, sondeo y reconexión simulada.
   - **Probado en vivo (11-dic-2026).** Con dos copias de una app, el menú las lista y abre la vista de una y la de las dos juntas. Queda probarlo sin apps abiertas y con el agente parado o reiniciado. La agrupación por escritorio queda para la fase 2.
-- [ ] **Vista de una app (espejo de ventana)**: el agente captura la ventana con WGC/`PrintWindow` y envía los frames al host, que los pinta en una ventana propia con el título y el tamaño de la app. Es la vía principal porque funciona con cualquier app y es la única que llega a escritorios ocultos, que RDP no puede mostrar.
-  - Primero solo lectura (~1 semana): solo regiones cambiadas (`changed_region`); 30 FPS por defecto y 60 si da el ancho de banda (720p sin comprimir ≈ 220 MB/s por el pipe local).
+- [x] **Vista de una app (espejo de ventana).** El agente captura la ventana con WGC o `PrintWindow` y el host muestra los frames en una ventana propia.
+  - Se eligieron 30 FPS por defecto con posibilidad de llegar a 60. El diseño inicial proponía transmitir solo las regiones cambiadas.
   - [x] **Solo lectura (11-dic-2026).** `vink view` acepta `--profile` con `--instance`, `--run` y `--hwnd`. Cada hilo pide capturas de la ventana elegida con `since_frame`. WGC usa el contador de frames y PrintWindow compara una huella de los píxeles. Si la ventana no cambió, no viaja imagen. Las capturas `transient` ocupan un registro aparte del que usan las acciones de la IA. La vista pausa las capturas al minimizarse. Opciones disponibles: `--fps` (1–60, 30 por defecto), `--max-width`, `--window-frame`, `--format`, `--quality` y `--method` (`auto`, `wgc` o `print-window`).
   - **Cambio frente al plan:** se envía la ventana entera cuando cambia, no solo la región. En JPEG a 720p son 266 KB por frame (unos 8 MB/s a 30 FPS), y codificar más decodificar tarda 7 ms; en PNG, 1,8 MB y 14 ms. Medido con una imagen sintética. Las regiones quedan para cuando una medición real lo pida.
   - **Probado en tests unitarios.** Resolución de objetivos, cuadrícula, ritmo, argumentos, codificación y decodificación de JPEG y PNG, y omisión del adjunto para píxeles idénticos en capturas `transient`.
   - **Probado en una Child Session con `1aee1d1`.** Espejo de una app, mosaico de dos copias, PNG con `--max-width` y `--client-area`, minimizar y restaurar, cierre de las apps de una en una y objetivos inválidos. Esa versión daba unas 25 imágenes nuevas por segundo con `--fps 30` y 32 con `--fps 60`, aunque la app iba a 66.
   - **Medido de nuevo con el agente elevado (11-dic-2026), una app a 1282x733.** Con `--fps 30` llegan las 30 y con `--fps 60`, unas 57. Con dos copias a 60, unas 51 por copia. La vista usa el 32 % de un núcleo a 30 FPS y el 60 % a 60. Frente a una captura directa, la imagen va unos 40 ms por detrás a 30 FPS y unos 28 ms a 60 (margen de ±20 ms). Había dos causas: las esperas de la vista seguían los ticks de 15,6 ms de Windows, y WGC descartaba uno de cada dos frames por su intervalo mínimo (`MIN_UPDATE_INTERVAL`). Una captura hecha antes de más de 2000 imágenes de la vista sigue sirviendo para un clic. La vista oculta la barra de título y los bordes de la app, porque ya tiene los suyos; `--window-frame` los muestra. Queda moverla entre monitores con distinto DPI.
-  - Después con input (~1 semana): el host traduce el ratón y el teclado a coordenadas de la ventana y los envía al agente, por el shim de la fase 2 si el perfil lo usa o por `SendInput`. Hay que capturar el puntero (pointer lock) para juegos con ratón relativo.
+  - El host traduce los eventos del ratón y el teclado y el agente los envía por la vía que corresponda al proceso.
   - [x] **Input desde la vista (11-dic-2026).** `vink view --control`, o «Control with mouse and keyboard» en el menú de la barra de título, manda el ratón y el teclado a la app mientras la vista está delante. En el mosaico van a la celda del último clic, marcada con un borde azul. El agente los recibe con la petición nueva `live_input` (feature `live_input`): posiciones en píxeles de la ventana, movimiento relativo, rueda en unidades de 120 y teclas y botones que bajan y suben por separado. Lo que está pulsado pertenece a la conexión, con un plazo de 3 s que renueva cada petición; se suelta al cerrarse o colgarse la vista. Estas peticiones no llevan recibo ni se graban con `vink record`. Un hilo por objetivo las envía en orden, y lo que pasa mientras espera la respuesta va junto en la siguiente.
     - *Captura del puntero.* Con `--pointer auto` (por defecto), la vista se queda con el ratón tras un clic cuando la app oculta el cursor y lo confina, y envía su movimiento crudo. `capture` lo hace en cada clic y `free` solo con la tecla. `--release-key` (por defecto Ctrl+Alt+Shift+M) lo devuelve o lo captura, y el título lo dice. Para las apps con input propio, el shim anota `SetCursor` y `ShowCursor`.
     - *Lo que queda en el escritorio:* Alt+Tab, Alt+F4, la tecla Windows y las teclas multimedia. Las letras dependen de la distribución de teclado de la sesión. La vista desactiva el IME local, y el texto sin tecla (panel de emojis) va como texto.
@@ -115,7 +115,7 @@ Apagar
     - **Probado en tests.** Cola y fusión de eventos, reparto de teclas entre celdas, píxeles de la vista a píxeles de la app, ratones absolutos, tecla de liberación, plazos y su renovación, y la ventana con mensajes simulados sin mostrarse. También dos apps de prueba con los hooks reales: una tecla y un botón mantenidos más que el plazo, doble clic, rueda, y el cursor oculto y confinado de una cámara.
     - **Probado en una Child Session con el agente elevado (11-dic-2026).** Un script hizo lo mismo que la vista con dos dx11-spin, una con input propio y otra con el de la sesión. Las dos recibieron la tecla mantenida 1,5 s con renovaciones, clic, doble clic, rueda y movimiento relativo, y soltaron la tecla y el botón al colgarse el cliente o cerrarse su conexión. Cada petición tardó 2–6 ms con input propio y hasta 40 ms con el de la sesión (enfoca la ventana). Los 5 e2e pasaron.
     - **Sin probar:** la vista en el escritorio con un ratón y un teclado reales, la captura del puntero con un juego real (FL27, Unity o Unreal), un ratón visto por Escritorio remoto (absoluto) y monitores con distinto DPI. Faltan también los botones laterales del ratón (X1 y X2).
-  - Sin audio. Latencia esperada: 1–2 frames.
+  - La vista no transmite audio.
 - [ ] **Vista de un escritorio**: al pulsar «Desktop 2», una ventana muestra todas las apps de ese escritorio. Dos modos:
   - *Composición*: vink pinta cada ventana capturada en su posición y orden Z, como se vería ese escritorio. Un escritorio oculto no lo compone DWM, así que lo compone vink.
   - [x] *Mosaico para las apps elegidas (11-dic-2026).* `vink view` con varios objetivos, o «Show side by side» en el tray, abre una cuadrícula con un espejo y una etiqueta por app. Probado desde la CLI con dos copias en `1aee1d1` y en tests unitarios. Queda pendiente alimentarla con la lista de apps de un escritorio concreto.
@@ -124,7 +124,7 @@ Apagar
 - [ ] *Spike RemoteApp (RAIL), 1–2 días*: MsTscAx puede mostrar cada ventana remota como una ventana nativa del escritorio del usuario (modo RemoteProgram), con calidad RDP. Hay que comprobar si la Child Session lo soporta (en Windows cliente RemoteApp no es oficial). Aun así, solo cubre el escritorio activo de la sesión, no los ocultos: sería una mejora para «Desktop 1», no un sustituto del espejo.
 - [x] Ventanas del host por app: la clase de ventana del host es singleton (ver la fase 1). Resuelto sin tocarla: cada vista es un proceso `vink view` aparte, así que puede haber varias a la vez y un fallo en una no cierra la sesión.
 
-## Fase 2c — Varias copias de la misma app (adelantada; quedan 2c.1–2c.8)
+## Fase 2c — Varias copias de la misma app
 
 Caso de uso: abrir la misma app o juego dos o más veces a la vez, cada copia (instancia) con su build (de un mod, de un plugin, de la propia app), su configuración y sus datos, sin que se pisen. Por ejemplo, comparar la build A y la build B de un mod lado a lado, o lanzar N pruebas de la misma app en paralelo. Debe servir para cualquier app; FL27 es solo el primer caso real.
 
@@ -139,10 +139,10 @@ Qué choca al abrir la misma app dos veces, y cómo quedó cada cosa:
 | Datos del usuario | partidas y configuración en Documentos o AppData | **Hecho.** `{documents}`, `{appdata}`, `{localappdata}`, `{locallow}`, `{saved_games}` y `{user}` en `folders`. |
 | Build por copia | dos builds de un mod | **Hecho.** `{instance}` y `{app_dir}` en `[[deploy]]`. |
 | Registro | ajustes en `HKCU\Software\<app>` | Pendiente y opcional (2c.8). |
-| Argumentos y entorno propios | `-userpath`, `--user-data-dir` | Pendiente (2c.5). |
-| Ventanas | dos ventanas iguales | **Pendiente.** Elegir la copia en cada orden (2c.1), compararlas (2c.3) y verlas (fase 2b). |
-| Input | teclado y ratón van al primer plano | **Pendiente.** Entrada por proceso (fase 2). |
-| GPU y VRAM | dos juegos en 8 GB | Medido a mano (dos FL27 en el menú: ~2,2 GB). Falta comprobarlo antes de lanzar (2c.4). |
+| Argumentos y entorno propios | `-userpath`, `--user-data-dir` | **Hecho** con las condiciones de permisos de 2c.5. |
+| Ventanas | dos ventanas iguales | **Hecho.** Selección por run o instancia, comparación y vista en mosaico. |
+| Input | teclado y ratón por copia | **Hecho** para aplicaciones compatibles con la entrada por proceso. |
+| GPU y VRAM | dos juegos en 8 GB | **Hecho.** Aviso o rechazo antes de lanzar otra copia según perfil (2c.4). |
 
 **Todo se configura en el perfil o con flags.** Nada se escribe para una app concreta. El perfil de hoy:
 
@@ -158,15 +158,15 @@ to = "{app_dir}/mods"
 
 `vink run -P mygame` abre la build instalada y `vink run -P mygame --instance b --deploy` abre la build b a su lado. `--fresh` devuelve una copia a los originales. Sin perfil: `vink launch --instance b --instance-object X --instance-folder "{app_dir}"`.
 
-Lo que se añadirá (los nombres son provisionales):
+También se admiten estos campos en la sección `[instances]`. El registro por copia sigue como propuesta.
 
 ```toml
 [instances]
 max = 2                                          # 2c.4
-min_free_vram_mb = 1500                          # 2c.4
+vram_mb = 1500                                   # estimación por copia, 2c.4
 args = ["-userpath", "{instance_dir}/user"]      # 2c.5
 env = { MYGAME_PROFILE = "{instance}" }          # 2c.5
-registry = ["HKCU/Software/MyGame"]              # 2c.8, opcional
+# registry = ["HKCU/Software/MyGame"]             # propuesta para 2c.8
 ```
 
 ### Hecho
@@ -188,16 +188,16 @@ registry = ["HKCU/Software/MyGame"]              # 2c.8, opcional
 
 ### Para cerrarla (en este orden)
 
-2c.1–2c.5 son el paso 2 del [orden de trabajo](ROADMAP-V2.md#orden-de-trabajo). 2c.6 se hace a la vez, porque casi no pide código. 2c.7 y 2c.8 esperan a que alguien los necesite.
+2c.1–2c.5 están en `main`. Las pruebas de 2c.6 alimentan la matriz del [bloque D](ROADMAP-V2.md#d-producto-y-distribución). 2c.7 y 2c.8 esperan a que los casos reales los justifiquen.
 
-- [x] **2c.1 Elegir la copia en cada orden** (S, 2–3 días). Hoy las órdenes buscan la ventana por nombre de proceso y toman la más grande, así que con dos copias solo `--hwnd` las distingue.
+- [x] **2c.1 Elegir la copia en cada orden** (S, 2–3 días). Antes, las órdenes elegían la ventana más grande del proceso y solo `--hwnd` distinguía dos copias.
   - Objetivo nuevo `--run <id>` y `--instance <nombre>` (este junto a `--profile`) en todas las órdenes que apuntan a una ventana: capturas, teclado, ratón, foco, esperas, OCR, UI Automation, planes (`act`), mando, eventos y `verify`. En MCP, `run_id` e `instance` en las mismas herramientas.
   - El agente busca la ventana entre los procesos del run, no por nombre. Sirve para cualquier app.
   - `vink windows` dice de qué run y de qué copia es cada ventana.
   - Con `--profile` y varias copias abiertas, sin `--instance` se toma la copia sin nombre. Si no la hay, error con la lista de copias. Nunca se elige una al azar.
   - **Hecho cuando:** con dos FL27 abiertos, `vink key -P fl27 --instance b Enter` y `vink screenshot -P fl27 --instance b` actúan sobre la copia pedida sin usar HWND, y un test lo repite con dos dx11-spin.
   - ✅ 11-dic-2026 (PR #34). Probado a mano con el agente elevado: dos dx11-spin (teclado, ratón y mando, cada uno a su copia) y dos FL27 (teclado a `b`). `vink stop --profile X --instance b` para solo esa copia. El test automático queda en 2c.6.
-- [x] **2c.2 Ver y limpiar las copias** (S, 1–2 días). `vink instances` lista app, copia, tamaño de sus archivos, último uso y si está abierta. `vink instances rm` borra las que no corren. Hoy los archivos se quedan en `%LOCALAPPDATA%\vink\instances` hasta un `--fresh`. **Hecho cuando** no hace falta abrir esa carpeta a mano.
+- [x] **2c.2 Ver y limpiar las copias** (S, 1–2 días). `vink instances` lista app, copia, tamaño de sus archivos, último uso y si está abierta. `vink instances rm` borra las que no corren. **Hecho cuando** no hace falta abrir esa carpeta a mano.
   - ✅ 11-dic-2026 (PR #34). También avisa cuando las copias ocupan más de `VINK_INSTANCES_WARN_MB`. Probado con FL27: no borra la copia abierta y, ya parada, borró sus 26 archivos (8,7 MB).
 - [x] **2c.3 Comparar dos copias en una llamada** (S–M, 3–5 días). `vink compare -P mygame --instance a --instance b` y `vink_compare`: captura de las dos en una imagen lado a lado, cuánto difieren, y las diferencias de FPS, VRAM y errores del log. Reutiliza `diff`, `health` y `bench --compare`. También `vink verify --instance`, para el ciclo «cambio → comprobación» por copia. Es la entrega del caso de uso para el agente (el plan original decía «comparan las dos lado a lado»); la vista para la persona es la fase 2b.
   - ✅ 11-dic-2026 (PR #34 y #35). Probado con dos dx11-spin (CLI, MCP y `verify --instance`) y dos FL27 (CLI).
@@ -250,5 +250,5 @@ registry = ["HKCU/Software/MyGame"]              # 2c.8, opcional
 - Microsoft puede cambiar o no publicar las APIs de Agent Workspace/MXC: mantener Child Session como backend de referencia.
 - Licencias de Windows para multi-sesión: resuelto en la fase 0. Hace falta una licencia por VM invitada; Server + RDS necesita CAL; RDPWrap queda excluido.
 - El input por shim depende de inyectar y enganchar: falla con anti-cheat y procesos protegidos, y hay que mantener la cobertura por motor.
-- Los antivirus marcan la inyección: Defender detectó `Trojan:Win32/Bearfoos.A!ml` en el `vink.exe` sin firmar al inyectar en un juego con DRM de Steam (spike de la fase 2c). La firma con Authenticode, que ayudaría, está aplazada (ROADMAP-V2 E8.7).
+- Defender detectó `Trojan:Win32/Bearfoos.A!ml` durante una prueba con Steam. [E8.7](ROADMAP-V2.md#d-producto-y-distribución) separa la revisión de detecciones de la evaluación de proveedores de firma.
 - GPU-PV en cliente no es una configuración documentada por Microsoft y puede romperse con una actualización del controlador.
