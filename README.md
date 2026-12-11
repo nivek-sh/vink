@@ -328,7 +328,12 @@ vink gamepad --process game.exe --buttons a,rb --lx 1.0 --rt 1.0 --hold-ms 150
 vink gamepad --process game.exe --sequence '[{"buttons":["dpad_down"]},{"buttons":["a"],"hold_ms":120}]'
 vink gamepad --process game.exe --lx 1.0 --rt 1.0 --hold --lease-ms 3000
 vink gamepad --process game.exe --reset
+
+# A keyboard and mouse of its own: drive it without the focus, and several apps at once
+vink launch "C:\Games\game.exe" --input shim
 ```
+
+By default, keys and mouse are the session's: every app shares them, and vink brings the target window to the front first. With `--input shim` (or `input = "shim"` in a profile) the app gets its own instead, so two copies of a game can receive different keys and mouse movement at the same time and no window has to be in front. The same commands work; vink picks the right one for each window. It covers apps that read window messages, `GetAsyncKeyState` and similar, the cursor position, or raw input through `GetRawInputData`. Not covered yet: `GetRawInputBuffer` (SDL3 uses it for relative mouse), DirectInput, GameInput and 32-bit apps. It injects `vink_shim.dll`, so avoid it with anti-cheat games.
 
 The virtual gamepad works without administrator rights or a kernel driver by hooking XInput (`xinput1_4`, `xinput1_3`, `xinput9_1_0`, including `XInputGetStateEx` ordinal 100 and dynamically loaded XInput DLLs) inside the target x64 process via `vink_shim.dll` and feeding it through per-process shared memory (`Local\vink-xinput-<pid>`). Pass `--gamepad` to `vink launch` (or `gamepad = true` in a profile) to pre-attach before the first frame, or call `vink gamepad` directly to attach on demand. Avoid with anti-cheat games.
 
