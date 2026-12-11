@@ -189,7 +189,7 @@ export class Vink {
   screenshot(target: Target & { diff?: boolean; max_width?: number; out_path?: string } = {}) {
     return this.call("vink_screenshot", target);
   }
-  click(x: number, y: number, target: Target & { button?: "left" | "right" | "middle"; double?: boolean; observe?: boolean } = {}) {
+  click(x: number, y: number, target: Target & { button?: "left" | "right" | "middle" | "x1" | "x2"; double?: boolean; observe?: boolean } = {}) {
     return this.call("vink_click", { x, y, ...target });
   }
   key(keys: string[], target: Target & { observe?: boolean } = {}) {

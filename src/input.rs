@@ -9,10 +9,11 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     MOUSE_EVENT_FLAGS, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_HWHEEL, MOUSEEVENTF_LEFTDOWN,
     MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE,
     MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL,
-    MOUSEINPUT, SendInput, VIRTUAL_KEY, VK_PAUSE,
+    MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, MOUSEINPUT, SendInput, VIRTUAL_KEY, VK_PAUSE,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
+    XBUTTON1, XBUTTON2,
 };
 
 use crate::protocol::MouseButton;
@@ -412,12 +413,32 @@ pub(crate) fn resolve_screen_xy(x: i32, y: i32, relative_rect: Option<RECT>) -> 
     }
 }
 
-fn button_flags(button: MouseButton) -> (MOUSE_EVENT_FLAGS, MOUSE_EVENT_FLAGS) {
-    match button {
-        MouseButton::Left => (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP),
-        MouseButton::Right => (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP),
-        MouseButton::Middle => (MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP),
+/// The `MOUSEEVENTF_*` flag and `mouseData` (`XBUTTON1`/`XBUTTON2` for side
+/// buttons, 0 for the rest) for pressing or releasing `button`.
+fn button_event(button: MouseButton, down: bool) -> (MOUSE_EVENT_FLAGS, u32) {
+    match (button, down) {
+        (MouseButton::Left, true) => (MOUSEEVENTF_LEFTDOWN, 0),
+        (MouseButton::Left, false) => (MOUSEEVENTF_LEFTUP, 0),
+        (MouseButton::Right, true) => (MOUSEEVENTF_RIGHTDOWN, 0),
+        (MouseButton::Right, false) => (MOUSEEVENTF_RIGHTUP, 0),
+        (MouseButton::Middle, true) => (MOUSEEVENTF_MIDDLEDOWN, 0),
+        (MouseButton::Middle, false) => (MOUSEEVENTF_MIDDLEUP, 0),
+        (MouseButton::X1, true) => (MOUSEEVENTF_XDOWN, u32::from(XBUTTON1)),
+        (MouseButton::X1, false) => (MOUSEEVENTF_XUP, u32::from(XBUTTON1)),
+        (MouseButton::X2, true) => (MOUSEEVENTF_XDOWN, u32::from(XBUTTON2)),
+        (MouseButton::X2, false) => (MOUSEEVENTF_XUP, u32::from(XBUTTON2)),
     }
+}
+
+fn make_mouse_button_input(
+    dx: i32,
+    dy: i32,
+    button: MouseButton,
+    down: bool,
+    extra_flags: MOUSE_EVENT_FLAGS,
+) -> INPUT {
+    let (flag, data) = button_event(button, down);
+    make_mouse_input(dx, dy, data, flag | extra_flags)
 }
 
 pub fn send_mouse_move(x: i32, y: i32, relative_rect: Option<RECT>) -> Result<(i32, i32)> {
@@ -474,7 +495,6 @@ pub fn send_mouse_click(
 ) -> Result<(i32, i32)> {
     let (screen_x, screen_y) = resolve_screen_xy(x, y, relative_rect);
     let (ax, ay) = to_absolute_coords(screen_x, screen_y);
-    let (down_flag, up_flag) = button_flags(button);
 
     let move_flags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK;
     dispatch_inputs(&[make_mouse_input(ax, ay, 0, move_flags)])?;
@@ -482,9 +502,9 @@ pub fn send_mouse_click(
 
     let clicks = if double { 2 } else { 1 };
     for c in 0..clicks {
-        dispatch_inputs(&[make_mouse_input(ax, ay, 0, down_flag | move_flags)])?;
+        dispatch_inputs(&[make_mouse_button_input(ax, ay, button, true, move_flags)])?;
         thread::sleep(Duration::from_millis(hold_ms.max(20)));
-        dispatch_inputs(&[make_mouse_input(ax, ay, 0, up_flag | move_flags)])?;
+        dispatch_inputs(&[make_mouse_button_input(ax, ay, button, false, move_flags)])?;
         if c + 1 < clicks {
             thread::sleep(Duration::from_millis(50));
         }
@@ -504,12 +524,11 @@ pub fn send_mouse_drag(
     let (sx1, sy1) = resolve_screen_xy(x1, y1, relative_rect);
     let (sx2, sy2) = resolve_screen_xy(x2, y2, relative_rect);
     let (ax1, ay1) = to_absolute_coords(sx1, sy1);
-    let (down_flag, up_flag) = button_flags(button);
     let move_flags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK;
 
     dispatch_inputs(&[make_mouse_input(ax1, ay1, 0, move_flags)])?;
     thread::sleep(Duration::from_millis(20));
-    dispatch_inputs(&[make_mouse_input(ax1, ay1, 0, down_flag | move_flags)])?;
+    dispatch_inputs(&[make_mouse_button_input(ax1, ay1, button, true, move_flags)])?;
 
     let steps = steps.max(1);
     let step_delay = (duration_ms / steps as u64).max(5);
@@ -523,15 +542,19 @@ pub fn send_mouse_drag(
     }
 
     let (ax2, ay2) = to_absolute_coords(sx2, sy2);
-    dispatch_inputs(&[make_mouse_input(ax2, ay2, 0, up_flag | move_flags)])?;
+    dispatch_inputs(&[make_mouse_button_input(ax2, ay2, button, false, move_flags)])?;
     Ok(((sx1, sy1), (sx2, sy2)))
 }
 
 /// Presses or releases a button where the cursor is.
 pub(crate) fn send_mouse_button(button: MouseButton, down: bool) -> Result<()> {
-    let (down_flag, up_flag) = button_flags(button);
-    let flag = if down { down_flag } else { up_flag };
-    dispatch_inputs(&[make_mouse_input(0, 0, 0, flag)])
+    dispatch_inputs(&[make_mouse_button_input(
+        0,
+        0,
+        button,
+        down,
+        MOUSE_EVENT_FLAGS(0),
+    )])
 }
 
 /// Turns the wheel where the cursor is. One notch is 120 units; touchpads send
@@ -721,6 +744,47 @@ mod tests {
             let sum_x: i32 = chunks.iter().map(|c| c.0).sum();
             let sum_y: i32 = chunks.iter().map(|c| c.1).sum();
             assert_eq!((sum_x, sum_y), (dx, dy));
+        }
+    }
+
+    #[test]
+    fn mouse_button_inputs_carry_flags_and_xbutton_data() {
+        let move_flags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK;
+        let cases = [
+            (MouseButton::Left, true, MOUSEEVENTF_LEFTDOWN, 0u32),
+            (MouseButton::Left, false, MOUSEEVENTF_LEFTUP, 0),
+            (MouseButton::Right, true, MOUSEEVENTF_RIGHTDOWN, 0),
+            (MouseButton::Right, false, MOUSEEVENTF_RIGHTUP, 0),
+            (MouseButton::Middle, true, MOUSEEVENTF_MIDDLEDOWN, 0),
+            (MouseButton::Middle, false, MOUSEEVENTF_MIDDLEUP, 0),
+            (
+                MouseButton::X1,
+                true,
+                MOUSEEVENTF_XDOWN,
+                u32::from(XBUTTON1),
+            ),
+            (MouseButton::X1, false, MOUSEEVENTF_XUP, u32::from(XBUTTON1)),
+            (
+                MouseButton::X2,
+                true,
+                MOUSEEVENTF_XDOWN,
+                u32::from(XBUTTON2),
+            ),
+            (MouseButton::X2, false, MOUSEEVENTF_XUP, u32::from(XBUTTON2)),
+        ];
+        for (button, down, expected_flag, expected_data) in cases {
+            let plain = make_mouse_button_input(0, 0, button, down, MOUSE_EVENT_FLAGS(0));
+            assert_eq!(plain.r#type, INPUT_MOUSE);
+            let mi = unsafe { plain.Anonymous.mi };
+            assert_eq!(mi.dwFlags, expected_flag);
+            assert_eq!(mi.mouseData, expected_data);
+            assert_eq!((mi.dx, mi.dy), (0, 0));
+
+            let moved = make_mouse_button_input(1234, 5678, button, down, move_flags);
+            let mi = unsafe { moved.Anonymous.mi };
+            assert_eq!(mi.dwFlags, expected_flag | move_flags);
+            assert_eq!(mi.mouseData, expected_data);
+            assert_eq!((mi.dx, mi.dy), (1234, 5678));
         }
     }
 }

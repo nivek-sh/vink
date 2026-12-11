@@ -51,6 +51,8 @@ pub enum Step {
         y1: i32,
         x2: i32,
         y2: i32,
+        #[serde(default)]
+        button: MouseButton,
         #[serde(flatten)]
         coords: Coords,
     },
@@ -181,13 +183,14 @@ pub fn requests(
                 y1,
                 x2,
                 y2,
+                button,
                 coords,
             } => push(AgentRequest::Drag {
                 x1,
                 y1,
                 x2,
                 y2,
-                button: MouseButton::Left,
+                button,
                 steps: 15,
                 duration_ms: 250,
                 relative_to_process: t.process.clone(),
@@ -516,6 +519,39 @@ mod tests {
         let steps = vec![Step::Key { keys: vec![] }];
         assert!(requests(&target(), steps, &no_frame).is_err());
         assert!(serde_json::from_value::<Step>(json!({ "do": "fly" })).is_err());
+    }
+
+    #[test]
+    fn click_and_drag_steps_accept_x_buttons() {
+        let steps: Vec<Step> = serde_json::from_value(json!([
+            { "do": "click", "x": 10, "y": 20, "button": "x1", "double": true },
+            { "do": "drag", "x1": 1, "y1": 2, "x2": 3, "y2": 4, "button": "x2" },
+            { "do": "drag", "x1": 5, "y1": 6, "x2": 7, "y2": 8 },
+        ]))
+        .unwrap();
+        let (reqs, _) = requests(&target(), steps, &no_frame).unwrap();
+        assert!(matches!(
+            reqs[0],
+            AgentRequest::Click {
+                button: MouseButton::X1,
+                double: true,
+                ..
+            }
+        ));
+        assert!(matches!(
+            reqs[1],
+            AgentRequest::Drag {
+                button: MouseButton::X2,
+                ..
+            }
+        ));
+        assert!(matches!(
+            reqs[2],
+            AgentRequest::Drag {
+                button: MouseButton::Left,
+                ..
+            }
+        ));
     }
 
     #[test]

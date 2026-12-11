@@ -20,7 +20,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_CHAR, WM_INPUT, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
     WM_LBUTTONUP, WM_MBUTTONDBLCLK, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE,
     WM_MOUSEWHEEL, WM_RBUTTONDBLCLK, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SETFOCUS,
-    WM_SYSKEYDOWN, WM_SYSKEYUP,
+    WM_SYSKEYDOWN, WM_SYSKEYUP, WM_XBUTTONDBLCLK, WM_XBUTTONDOWN, WM_XBUTTONUP, XBUTTON1, XBUTTON2,
 };
 use windows::core::w;
 
@@ -108,13 +108,30 @@ pub(super) fn is_input(msg: u32) -> bool {
             | WM_SYSKEYDOWN
             | WM_SYSKEYUP
             | WM_CHAR
-    ) || button_of(msg).is_some()
+            | WM_LBUTTONDOWN
+            | WM_LBUTTONDBLCLK
+            | WM_LBUTTONUP
+            | WM_RBUTTONDOWN
+            | WM_RBUTTONDBLCLK
+            | WM_RBUTTONUP
+            | WM_MBUTTONDOWN
+            | WM_MBUTTONDBLCLK
+            | WM_MBUTTONUP
+            | WM_XBUTTONDOWN
+            | WM_XBUTTONDBLCLK
+            | WM_XBUTTONUP
+    )
 }
 
 /// The button of a message, whether it goes down and whether it is the second
 /// press of a double click.
-fn button_of(msg: u32) -> Option<(MouseButton, bool, bool)> {
+fn button_of(msg: u32, wparam: WPARAM) -> Option<(MouseButton, bool, bool)> {
     use MouseButton as B;
+    let x_button = || match ((wparam.0 >> 16) & 0xFFFF) as u16 {
+        XBUTTON1 => Some(B::X1),
+        XBUTTON2 => Some(B::X2),
+        _ => None,
+    };
     Some(match msg {
         WM_LBUTTONDOWN => (B::Left, true, false),
         WM_LBUTTONDBLCLK => (B::Left, true, true),
@@ -125,6 +142,9 @@ fn button_of(msg: u32) -> Option<(MouseButton, bool, bool)> {
         WM_MBUTTONDOWN => (B::Middle, true, false),
         WM_MBUTTONDBLCLK => (B::Middle, true, true),
         WM_MBUTTONUP => (B::Middle, false, false),
+        WM_XBUTTONDOWN => (x_button()?, true, false),
+        WM_XBUTTONDBLCLK => (x_button()?, true, true),
+        WM_XBUTTONUP => (x_button()?, false, false),
         _ => return None,
     })
 }
@@ -338,9 +358,10 @@ impl WindowContext {
             _ if !self.input.on || !self.input.front => return None,
             _ => {}
         }
-        if let Some((button, down, double)) = button_of(msg) {
+        if let Some((button, down, double)) = button_of(msg, wparam) {
             self.on_button(hwnd, button, down, double, point_of(lparam));
-            return DONE;
+            // Windows asks for TRUE from a window that handles WM_XBUTTON*.
+            return Some(LRESULT(isize::from(button.is_x())));
         }
         match msg {
             WM_MOUSEMOVE => {
@@ -647,6 +668,93 @@ mod tests {
         mouse(WM_LBUTTONDOWN, middle(0));
         assert_eq!(taken(), [vec![], vec![]]);
         assert_eq!(unsafe { get_ctx(hwnd) }.unwrap().input_note(), "");
+        unsafe { DestroyWindow(hwnd) }.unwrap();
+    }
+
+    #[test]
+    fn x_buttons_answer_true_and_both_can_be_held_at_once() {
+        let state = crate::view::tests::state_showing(&[Some((400, 200)), Some((800, 400))]);
+        let control = ControlOptions {
+            on: true,
+            pointer: PointerMode::Free,
+            ..Default::default()
+        };
+        let hwnd = create_window(&state, control).unwrap();
+        let send = |msg: u32, wparam: usize, lparam: isize| unsafe {
+            SendMessageW(hwnd, msg, Some(WPARAM(wparam)), Some(LPARAM(lparam)))
+        };
+        let image = |i| unsafe { get_ctx(hwnd) }.unwrap().image(hwnd, i).unwrap().0;
+        let center = |i| {
+            let at: Rect = image(i);
+            (at.x + at.width / 2, at.y + at.height / 2)
+        };
+        let pack_pt = |(x, y): (i32, i32)| (y as isize) << 16 | (x as isize & 0xFFFF);
+        let xw = |xb: u16| usize::from(xb) << 16;
+        let btn = |button, down, double| LiveEvent::Button {
+            button,
+            down,
+            double,
+        };
+
+        send(WM_SETFOCUS, 0, 0);
+        let pt = pack_pt(center(0));
+
+        // Left returns 0; X1/X2 return TRUE (1).
+        assert_eq!(send(WM_LBUTTONDOWN, 0, pt), LRESULT(0));
+        assert_eq!(send(WM_LBUTTONUP, 0, pt), LRESULT(0));
+        let _ = state.lanes[0].take();
+
+        // Press X1, then X2 while X1 is still held.
+        assert_eq!(send(WM_XBUTTONDOWN, xw(XBUTTON1), pt), LRESULT(1));
+        assert_eq!(send(WM_XBUTTONDOWN, xw(XBUTTON2), pt), LRESULT(1));
+        // Double click on X2 also answers TRUE.
+        assert_eq!(send(WM_XBUTTONDBLCLK, xw(XBUTTON2), pt), LRESULT(1));
+        // Release X1 while X2 stays held.
+        assert_eq!(send(WM_XBUTTONUP, xw(XBUTTON1), pt), LRESULT(1));
+        let events = state.lanes[0].take();
+        let buttons: Vec<_> = events
+            .into_iter()
+            .filter(|e| matches!(e, LiveEvent::Button { .. }))
+            .collect();
+        assert_eq!(
+            buttons,
+            [
+                btn(MouseButton::X1, true, false),
+                btn(MouseButton::X2, true, false),
+                btn(MouseButton::X2, true, true),
+                btn(MouseButton::X1, false, false),
+            ]
+        );
+
+        // Losing focus releases the remaining held X2 button.
+        send(WM_KILLFOCUS, 0, 0);
+        assert_eq!(state.lanes[0].take(), [btn(MouseButton::X2, false, false)]);
+
+        // In front again: both are down, then each goes up on its own.
+        send(WM_SETFOCUS, 0, 0);
+        assert_eq!(send(WM_XBUTTONDOWN, xw(XBUTTON1), pt), LRESULT(1));
+        assert_eq!(send(WM_XBUTTONDOWN, xw(XBUTTON2), pt), LRESULT(1));
+        let _ = state.lanes[0].take();
+        // Unknown high word is ignored and passes through DefWindowProc (0).
+        assert_eq!(send(WM_XBUTTONDOWN, xw(0x00FF), pt), LRESULT(0));
+        assert_eq!(state.lanes[0].take(), []);
+
+        // Release both X2 and X1 explicitly.
+        assert_eq!(send(WM_XBUTTONUP, xw(XBUTTON2), pt), LRESULT(1));
+        assert_eq!(send(WM_XBUTTONUP, xw(XBUTTON1), pt), LRESULT(1));
+        let buttons: Vec<_> = state.lanes[0]
+            .take()
+            .into_iter()
+            .filter(|e| matches!(e, LiveEvent::Button { .. }))
+            .collect();
+        assert_eq!(
+            buttons,
+            [
+                btn(MouseButton::X2, false, false),
+                btn(MouseButton::X1, false, false),
+            ]
+        );
+
         unsafe { DestroyWindow(hwnd) }.unwrap();
     }
 }

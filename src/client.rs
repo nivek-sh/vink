@@ -128,6 +128,15 @@ impl Connection {
         Ok(())
     }
 
+    /// Fails with a clear message when `req` uses a feature this agent lacks,
+    /// so an older agent is not handed JSON it cannot parse.
+    pub(crate) fn check_request(&self, req: &AgentRequest) -> Result<()> {
+        if uses_mouse_x_buttons(req) {
+            self.require("mouse_x_buttons")?;
+        }
+        Ok(())
+    }
+
     /// Stops the reader, so the pipe closes once the last handle to this
     /// connection is dropped.
     #[cfg(test)]
@@ -411,6 +420,20 @@ pub fn request(port: u16, req: &AgentRequest, connect_timeout: Duration) -> Resu
     request_with(port, req, &[], connect_timeout)
 }
 
+fn uses_mouse_x_buttons(req: &AgentRequest) -> bool {
+    match req {
+        AgentRequest::Click { button, .. } | AgentRequest::Drag { button, .. } => button.is_x(),
+        AgentRequest::LiveInput { events, .. } => events.iter().any(|e| {
+            matches!(
+                e,
+                crate::protocol::LiveEvent::Button { button, .. } if button.is_x()
+            )
+        }),
+        AgentRequest::Batch { steps, .. } => steps.iter().any(uses_mouse_x_buttons),
+        _ => false,
+    }
+}
+
 /// `request` with binary data for the agent, such as an image to copy.
 pub fn request_with(
     port: u16,
@@ -435,6 +458,7 @@ pub fn request_with(
     let mut retried = false;
     let incoming = loop {
         let (conn, fresh) = connection(port, connect_timeout)?;
+        conn.check_request(req)?;
         match conn.call(envelope.clone(), attachment, read_timeout) {
             Ok(incoming) => break incoming,
             // The kept connection broke (the agent restarted, say) before
@@ -508,6 +532,68 @@ mod tests {
         assert!(err.contains("run_target"), "{err}");
         assert!(err.contains("0.1.0-alpha.14"), "{err}");
         assert!(err.contains("Update the agent"), "{err}");
+
+        use crate::protocol::{LiveEvent, MouseButton};
+        let click = |button| AgentRequest::Click {
+            x: 1,
+            y: 2,
+            button,
+            double: false,
+            relative_to_process: None,
+            relative_to_hwnd: None,
+            run_id: None,
+            client_area: false,
+            hold_ms: 60,
+            frame_id: None,
+        };
+        let drag = |button| AgentRequest::Drag {
+            x1: 1,
+            y1: 2,
+            x2: 3,
+            y2: 4,
+            button,
+            steps: 5,
+            duration_ms: 100,
+            relative_to_process: None,
+            relative_to_hwnd: None,
+            run_id: None,
+            client_area: false,
+            frame_id: None,
+        };
+        let live = |button| AgentRequest::LiveInput {
+            hwnd: 1,
+            run_id: None,
+            area: crate::provenance::Area::Client,
+            events: vec![LiveEvent::Button {
+                button,
+                down: true,
+                double: false,
+            }],
+            lease_ms: 1000,
+        };
+        // Older buttons still work against an older agent.
+        for b in [MouseButton::Left, MouseButton::Right, MouseButton::Middle] {
+            conn.check_request(&click(b)).unwrap();
+            conn.check_request(&drag(b)).unwrap();
+            conn.check_request(&live(b)).unwrap();
+        }
+        // Side buttons fail clearly before being sent.
+        for b in [MouseButton::X1, MouseButton::X2] {
+            for req in [
+                click(b),
+                drag(b),
+                live(b),
+                AgentRequest::Batch {
+                    steps: vec![click(b)],
+                    stop_on_error: true,
+                },
+            ] {
+                let err = conn.check_request(&req).unwrap_err().to_string();
+                assert!(err.contains("mouse_x_buttons"), "{err}");
+                assert!(err.contains("0.1.0-alpha.14"), "{err}");
+            }
+        }
+
         conn.close();
         drop(conn);
         server.join().unwrap();

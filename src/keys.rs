@@ -511,4 +511,53 @@ mod tests {
         mgr.let_go(7, Some(3), button).unwrap();
         assert_eq!((released(), mgr.held_by(7)), (3, 0));
     }
+
+    #[test]
+    fn x_buttons_release_on_lease_expiry_and_disconnect() {
+        let mgr = Manager::new(note_release);
+        let x1 = Held::Button(MouseButton::X1);
+        let x2 = Held::Button(MouseButton::X2);
+
+        // Both X1 and X2 held at once; both expire together.
+        mgr.key_down_with(Some(10), &[x1], Duration::from_millis(40), Some(1), || {
+            Ok(())
+        })
+        .unwrap();
+        mgr.key_down_with(Some(10), &[x2], Duration::from_millis(40), Some(1), || {
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(mgr.held_by(1), 2);
+        let future = Instant::now() + Duration::from_millis(100);
+        assert!(mgr.release_expired(future).is_none());
+        assert_eq!(mgr.held_by(1), 0);
+        RELEASED.with_borrow(|r| {
+            assert_eq!(r.len(), 2);
+            assert!(r.contains(&HeldKey {
+                app: Some(10),
+                key: x1,
+            }));
+            assert!(r.contains(&HeldKey {
+                app: Some(10),
+                key: x2,
+            }));
+        });
+
+        // Both X1 and X2 held at once; closing the connection releases both.
+        RELEASED.with_borrow_mut(Vec::clear);
+        mgr.key_down_with(None, &[x1], Duration::from_secs(10), Some(2), || Ok(()))
+            .unwrap();
+        mgr.key_down_with(Some(11), &[x2], Duration::from_secs(10), Some(2), || Ok(()))
+            .unwrap();
+        assert_eq!(mgr.release_for_connection(2), 2);
+        assert_eq!(mgr.held_by(2), 0);
+        RELEASED.with_borrow(|r| {
+            assert_eq!(r.len(), 2);
+            assert!(r.contains(&HeldKey { app: None, key: x1 }));
+            assert!(r.contains(&HeldKey {
+                app: Some(11),
+                key: x2,
+            }));
+        });
+    }
 }

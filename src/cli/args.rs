@@ -1648,6 +1648,17 @@ mod tests {
             "2000"
         ]));
         assert!(parse(&["vink", "key-up"]));
+        assert!(parse(&["vink", "click", "10", "20", "--button", "x1"]));
+        assert!(parse(&[
+            "vink", "click", "10", "20", "--button", "x2", "--double"
+        ]));
+        assert!(parse(&[
+            "vink", "drag", "1", "2", "3", "4", "--button", "x1"
+        ]));
+        assert!(parse(&[
+            "vink", "drag", "1", "2", "3", "4", "--button", "x2"
+        ]));
+        assert!(!parse(&["vink", "click", "10", "20", "--button", "x3"]));
         assert!(parse(&[
             "vink",
             "mouse-move-relative",

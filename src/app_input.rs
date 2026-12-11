@@ -21,7 +21,7 @@ use windows::Win32::System::Memory::{
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyboardLayout, MAPVK_VSC_TO_VK_EX, MapVirtualKeyExW, VK_CONTROL, VK_LBUTTON, VK_LCONTROL,
     VK_LMENU, VK_LSHIFT, VK_MBUTTON, VK_MENU, VK_RBUTTON, VK_RCONTROL, VK_RMENU, VK_RSHIFT,
-    VK_SHIFT,
+    VK_SHIFT, VK_XBUTTON1, VK_XBUTTON2,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CS_DBLCLKS, CWP_SKIPDISABLED, CWP_SKIPINVISIBLE, CWP_SKIPTRANSPARENT, ChildWindowFromPointEx,
@@ -31,7 +31,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SW_SHOWNOACTIVATE, ShowWindow, WM_CHAR, WM_INPUT, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDBLCLK,
     WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDBLCLK, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL,
     WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDBLCLK, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSKEYDOWN,
-    WM_SYSKEYUP, WindowFromPoint,
+    WM_SYSKEYUP, WM_XBUTTONDBLCLK, WM_XBUTTONDOWN, WM_XBUTTONUP, WindowFromPoint, XBUTTON1,
+    XBUTTON2,
 };
 use windows::core::PCWSTR;
 
@@ -225,12 +226,14 @@ fn pid_of(hwnd: HWND) -> u32 {
     pid
 }
 
-/// The button's down, up and double-click messages, virtual key, `MK_*` flag
-/// and raw down and up flags.
+/// The button's down, up and double-click messages, high word of `wParam`
+/// (`XBUTTON1`/`XBUTTON2`, 0 for the first three), virtual key, and raw down
+/// and up flags.
 struct Button {
     down: u32,
     up: u32,
     double: u32,
+    high: u16,
     vk: u16,
     raw_down: i32,
     raw_up: i32,
@@ -242,6 +245,7 @@ fn button_of(button: MouseButton) -> Button {
             down: WM_LBUTTONDOWN,
             up: WM_LBUTTONUP,
             double: WM_LBUTTONDBLCLK,
+            high: 0,
             vk: VK_LBUTTON.0,
             raw_down: 0x01,
             raw_up: 0x02,
@@ -250,6 +254,7 @@ fn button_of(button: MouseButton) -> Button {
             down: WM_RBUTTONDOWN,
             up: WM_RBUTTONUP,
             double: WM_RBUTTONDBLCLK,
+            high: 0,
             vk: VK_RBUTTON.0,
             raw_down: 0x04,
             raw_up: 0x08,
@@ -258,9 +263,28 @@ fn button_of(button: MouseButton) -> Button {
             down: WM_MBUTTONDOWN,
             up: WM_MBUTTONUP,
             double: WM_MBUTTONDBLCLK,
+            high: 0,
             vk: VK_MBUTTON.0,
             raw_down: 0x10,
             raw_up: 0x20,
+        },
+        MouseButton::X1 => Button {
+            down: WM_XBUTTONDOWN,
+            up: WM_XBUTTONUP,
+            double: WM_XBUTTONDBLCLK,
+            high: XBUTTON1,
+            vk: VK_XBUTTON1.0,
+            raw_down: 0x0040,
+            raw_up: 0x0080,
+        },
+        MouseButton::X2 => Button {
+            down: WM_XBUTTONDOWN,
+            up: WM_XBUTTONUP,
+            double: WM_XBUTTONDBLCLK,
+            high: XBUTTON2,
+            vk: VK_XBUTTON2.0,
+            raw_down: 0x0100,
+            raw_up: 0x0200,
         },
     }
 }
@@ -500,6 +524,8 @@ impl AppInput {
             (VK_SHIFT, 0x04),
             (VK_CONTROL, 0x08),
             (VK_MBUTTON, 0x10),
+            (VK_XBUTTON1, 0x20),
+            (VK_XBUTTON2, 0x40),
         ]
         .into_iter()
         .filter(|(vk, _)| shm.is_down(vk.0 as u8))
@@ -507,7 +533,9 @@ impl AppInput {
     }
 
     /// Posts a mouse message where the cursor is, in the window's own pixels.
-    fn post_mouse(&self, message: u32) -> Result<()> {
+    /// `high` goes in the high word of `wParam` (`XBUTTON1`/`XBUTTON2` on
+    /// `WM_XBUTTON*`, 0 on the rest).
+    fn post_mouse(&self, message: u32, high: u16) -> Result<()> {
         let (x, y) = self.shm().cursor();
         let to = self.mouse_window(x, y);
         let mut p = POINT { x, y };
@@ -515,7 +543,7 @@ impl AppInput {
         self.post(
             to,
             message,
-            self.held() as usize,
+            pack(self.held() as i32, i32::from(high)) as usize,
             pack(p.x, p.y) as i32 as isize,
         )
     }
@@ -528,7 +556,7 @@ impl AppInput {
         let (ax, ay) = to_absolute_coords(x, y);
         let flags = MOUSE_MOVE_ABSOLUTE | MOUSE_VIRTUAL_DESKTOP;
         if self.raw(&shm.raw_mouse, RAW_MOUSE, [flags, 0, 0, ax, ay])? {
-            self.post_mouse(WM_MOUSEMOVE)?;
+            self.post_mouse(WM_MOUSEMOVE, 0)?;
         }
         Ok(())
     }
@@ -553,7 +581,7 @@ impl AppInput {
                 }
             }
         };
-        self.post_mouse(message)
+        self.post_mouse(message, button.high)
     }
 
     /// Presses or releases a button where the app's cursor is.
@@ -649,7 +677,7 @@ impl AppInput {
             let (x, y) = shm.confine(x, y);
             shm.set_cursor(x, y);
             if self.raw(&shm.raw_mouse, RAW_MOUSE, [0, 0, 0, dx, dy])? {
-                self.post_mouse(WM_MOUSEMOVE)?;
+                self.post_mouse(WM_MOUSEMOVE, 0)?;
             }
             if i + 1 < chunks.len() {
                 thread::sleep(pause);
