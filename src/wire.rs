@@ -42,6 +42,7 @@ pub const FEATURES: &[&str] = &[
 ];
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 pub struct Hello {
     pub protocol: u32,
     pub vink_version: String,

@@ -55,6 +55,7 @@ pub struct ResponseEnvelope<'a> {
 /// Launches another copy of an app that normally allows only one, next to
 /// the copies already running.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 pub struct Instance {
     /// Letters, digits, `-` and `_`.
     pub name: String,
@@ -87,6 +88,7 @@ impl Instance {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum AgentRequest {
     Ping,
@@ -583,6 +585,7 @@ pub enum AgentRequest {
 
 /// One step of a virtual XInput gamepad input sequence.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 pub struct GamepadStep {
     /// Buttons to press during this step (e.g. `["a"]`, `["rb", "dpad_right"]`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -615,6 +618,7 @@ pub struct GamepadStep {
 
 /// What `wait_visual` waits for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum VisualCondition {
     /// Nothing changed for `quiet_ms`.
@@ -627,6 +631,7 @@ pub enum VisualCondition {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum EventKind {
     /// Windows shown and closed.
@@ -643,6 +648,7 @@ pub enum EventKind {
 
 /// What a subscription streams.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 pub struct EventFilter {
     /// Kinds to stream. Empty: window, foreground and process events, plus
     /// log and screen events when `log_paths` or `quiet_ms` is given.
@@ -751,6 +757,7 @@ fn default_health_tail_lines() -> usize {
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum ExecShell {
     /// Prefer PowerShell 7+ (pwsh) if installed, otherwise fall back to Windows PowerShell 5.1
@@ -762,6 +769,7 @@ pub enum ExecShell {
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum CaptureMethod {
     #[default]
@@ -774,6 +782,7 @@ pub enum CaptureMethod {
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum ImageFormat {
     /// Lossless; what diffs compare.
@@ -793,6 +802,7 @@ impl ImageFormat {
 }
 
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, clap::ValueEnum)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum MouseButton {
     #[default]
@@ -802,6 +812,7 @@ pub enum MouseButton {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 pub struct WindowInfo {
     pub hwnd: isize,
     pub pid: u32,
@@ -825,6 +836,7 @@ pub struct WindowInfo {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 pub struct AgentStatus {
     pub pid: u32,
     pub session_id: u32,
@@ -849,6 +861,7 @@ pub struct AgentStatus {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 pub struct CaptureResult {
     pub width: u32,
     pub height: u32,
@@ -878,6 +891,7 @@ pub struct CaptureResult {
 
 /// Provenance of a captured frame.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 pub struct FrameInfo {
     /// `<agent pid>-<n>`; actions given this id are checked against it.
     pub id: String,
@@ -904,6 +918,7 @@ pub struct FrameInfo {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 pub struct LaunchResult {
     pub launched_pid: u32,
     pub target_pid: Option<u32>,
@@ -932,6 +947,7 @@ pub struct LaunchResult {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 pub struct ProcessStatusResult {
     pub running: bool,
     pub pids: Vec<u32>,
@@ -940,6 +956,7 @@ pub struct ProcessStatusResult {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 pub struct ExecResult {
     pub shell_used: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -956,6 +973,7 @@ pub struct ExecResult {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum AgentResponse {
     Ok {

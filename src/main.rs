@@ -11,6 +11,8 @@ mod cli;
 mod client;
 mod clipboard;
 mod compare;
+#[cfg(test)]
+mod contract;
 mod cover;
 mod crash;
 mod dbwin;

@@ -64,6 +64,7 @@ const PDH_MIN_INTERVAL: Duration = Duration::from_millis(350);
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 pub struct FrametimeSummary {
     pub avg: f64,
     pub p50: f64,
@@ -73,6 +74,7 @@ pub struct FrametimeSummary {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 pub struct StallSummary {
     pub count: usize,
     pub threshold_ms: f64,
@@ -80,6 +82,7 @@ pub struct StallSummary {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 pub struct GpuUsage {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vram_dedicated_mb: Option<f64>,
@@ -99,6 +102,7 @@ pub struct GpuUsage {
 
 /// Dedicated VRAM currently used by one live run.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 pub struct RunGpuMemory {
     pub run_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -110,6 +114,7 @@ pub struct RunGpuMemory {
 /// Dedicated memory of the GPU adapter the session renders on, system-wide
 /// usage, free memory, and usage per live run (protocol 3 `gpu_memory`).
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 pub struct GpuMemoryReport {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub adapter: Option<String>,
@@ -128,6 +133,7 @@ pub struct GpuMemoryReport {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 pub struct PresentVsCapture {
     /// Classification: `"presenting"`, `"app_stopped_presenting"`, `"app_hung"`,
     /// `"vink_capture_failed"`, `"vink_capture_stalled"`, `"window_minimized"`,
@@ -151,6 +157,7 @@ pub struct PresentVsCapture {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 pub struct PerfSnapshot {
     /// `"etw_dxgi"`, `"wgc_frame_timing"`, or `"none"`.
     pub timing_source: String,

@@ -102,6 +102,7 @@ fn to_source(r: Rect, t: &Thumb) -> Rect {
 }
 
 #[derive(Debug, Clone, Serialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 pub struct WaitVisualResult {
     pub condition: VisualCondition,
     /// The condition held before the timeout.

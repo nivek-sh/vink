@@ -78,6 +78,7 @@ impl Drop for Handle {
 
 /// How a process came to belong to a run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum Ownership {
     /// In the run's job: the launched process or one of its descendants.
@@ -88,6 +89,7 @@ pub enum Ownership {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 pub struct RunProcess {
     pub pid: u32,
     pub name: String,
@@ -105,6 +107,7 @@ pub struct RunProcess {
 
 /// What `runs` reports about a run.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 pub struct RunInfo {
     pub run_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -153,6 +156,7 @@ pub struct RunInfo {
 /// What a run wrote, newest last: its captured output and the lines its log
 /// files gained since it was launched.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 pub struct RunOutput {
     pub run_id: String,
     /// stdout and stderr were kept (launched with `capture_output`).
@@ -175,6 +179,7 @@ pub struct RunOutput {
 
 /// What `stop` and `kill` did.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 pub struct StopResult {
     pub run_id: String,
     /// Processes that exited after their windows were asked to close.

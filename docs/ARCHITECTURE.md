@@ -45,7 +45,7 @@ flowchart LR
 
 ## Protocol
 
-Protocol 3 (`src/wire.rs`) runs over one persistent connection:
+Protocol 3 (`src/wire.rs`) runs over one persistent connection. [PROTOCOL.md](PROTOCOL.md) says how to change it without breaking older clients and agents.
 
 1. The client sends `VNK3\n` and a hello, `{"hello": {"protocol": 3, "vink_version": "...", "features": [...]}}`.
 2. The agent answers with its own hello, listing the features both ends support: today `receipts`, `lanes`, `attachments`, `events`, `game_input`, `oracles`, `run_target`, `launch_env` and `gpu_memory`. A compatible addition is a new feature, so a client can tell what an older agent lacks and say so. Only an incompatible change bumps `protocol`; the agent then answers with `{"error": {"message": "Protocol mismatch: ..."}}`, which tells you to restart the session. A client of an older vink, which sends JSON lines, gets that error as a JSON line.

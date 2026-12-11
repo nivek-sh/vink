@@ -16,6 +16,7 @@ use crate::capture::{CaptureRequest, RawImage, capture_frame, encode_raw_image};
 use crate::protocol::{AgentRequest, AgentResponse, CaptureMethod, ImageFormat};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 pub struct HealthFrame {
     pub available: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -31,6 +32,7 @@ pub struct HealthFrame {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 pub struct RunHealthReport {
     pub run_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
