@@ -35,7 +35,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::PCWSTR;
 
-use crate::input::{ScancodeKey, parse_key_combo, split_relative_deltas, to_absolute_coords};
+use crate::input::{
+    PAUSE, ScancodeKey, parse_key_combo, split_relative_deltas, to_absolute_coords,
+};
 use crate::input_shm::{
     MAGIC, RAW_KEYBOARD, RAW_MOUSE, RAW_REGISTERED, RawDevice, Shm, TAKEN_CURSOR, TAKEN_KEY_STATE,
     TAKEN_MESSAGES, TAKEN_RAW, VERSION, mapping_name,
@@ -408,19 +410,14 @@ impl AppInput {
             (true, true) => WM_SYSKEYDOWN,
             (false, true) => WM_SYSKEYUP,
         };
+        let code = if key.code == PAUSE { 0x45 } else { key.code };
         let raw_flags =
             if down { 0 } else { RI_KEY_BREAK } | if key.extended { RI_KEY_E0 } else { 0 };
-        let data = [
-            i32::from(key.code),
-            raw_flags,
-            i32::from(vk),
-            message as i32,
-            0,
-        ];
+        let data = [i32::from(code), raw_flags, i32::from(vk), message as i32, 0];
         if !self.raw(&shm.raw_keyboard, RAW_KEYBOARD, data)? {
             return Ok(());
         }
-        let mut lparam = 1 | (u32::from(key.code) & 0xFF) << 16;
+        let mut lparam = 1 | (u32::from(code) & 0xFF) << 16;
         lparam |= u32::from(key.extended) << 24;
         lparam |= u32::from(alt) << 29;
         lparam |= u32::from(was_down) << 30;
