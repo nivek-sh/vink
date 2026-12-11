@@ -57,6 +57,8 @@ files = []                      # files `vink logs` and `observe` read
 [instances]
 objects = []                    # mutexes and other named objects the app uses to allow only one copy (`vink run --instance b`)
 folders = []                    # folders each instance has its own version of, e.g. ["{app_dir}", "{documents}/My Game"]. Also {appdata}, {localappdata}, {locallow}, {saved_games}, {user}
+args = []                       # extra arguments added after [app].args for --instance (preferred when the app has its own flag); accepts {instance}, {instance_dir} (created before launch) and the folder variables above
+env = {}                        # extra environment variables for --instance (same variables; wins over the base environment)
 
 # Optional steps for `vink run --deploy`, in order. Each copies a file or runs a command on your desktop session.
 # [[deploy]]

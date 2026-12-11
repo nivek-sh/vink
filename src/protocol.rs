@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 
 /// Default agent instance number. It selects the agent's named pipe; the name
@@ -66,16 +68,21 @@ pub struct Instance {
     pub folders: Vec<String>,
 }
 
+/// Validates an instance name before it becomes part of object names,
+/// folder paths, or run labels.
+pub fn check_instance_name(name: &str) -> anyhow::Result<()> {
+    let ok = |c: char| c.is_ascii_alphanumeric() || c == '-' || c == '_';
+    anyhow::ensure!(
+        (1..=32).contains(&name.len()) && name.chars().all(ok),
+        "Instance name {name:?} is not valid: use 1 to 32 letters, digits, - or _"
+    );
+    Ok(())
+}
+
 impl Instance {
     /// The instance's name becomes part of object names and run labels.
     pub fn check(&self) -> anyhow::Result<()> {
-        let ok = |c: char| c.is_ascii_alphanumeric() || c == '-' || c == '_';
-        anyhow::ensure!(
-            (1..=32).contains(&self.name.len()) && self.name.chars().all(ok),
-            "Instance name {:?} is not valid: use 1 to 32 letters, digits, - or _",
-            self.name
-        );
-        Ok(())
+        check_instance_name(&self.name)
     }
 }
 
@@ -92,6 +99,9 @@ pub enum AgentRequest {
         exe: String,
         #[serde(default)]
         args: Vec<String>,
+        /// Extra environment variables for the launched process.
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        env: BTreeMap<String, String>,
         #[serde(default)]
         working_dir: Option<String>,
         #[serde(default)]
@@ -895,6 +905,12 @@ pub struct LaunchResult {
     /// handed it off outside the run's job).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target_ownership: Option<crate::runs::Ownership>,
+    /// Final arguments passed to the launched process.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub args: Vec<String>,
+    /// Extra environment variables set for the launch (only those requested).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub env: BTreeMap<String, String>,
     /// Where the instance keeps its version of the separated folders.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub instance_files: Option<String>,
@@ -990,6 +1006,7 @@ mod tests {
             AgentRequest::Launch {
                 exe: r"C:\Windows\notepad.exe".into(),
                 args: vec!["a b".into(), "c".into()],
+                env: BTreeMap::from([("MYGAME_PROFILE".into(), "b".into())]),
                 working_dir: Some(r"C:\Temp".into()),
                 wait_process: Some("notepad.exe".into()),
                 timeout_ms: 1_000,

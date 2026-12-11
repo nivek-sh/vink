@@ -427,6 +427,7 @@ impl Runner<'_> {
                     AgentRequest::Launch {
                         exe: exe.clone(),
                         args: args.clone(),
+                        env: Default::default(),
                         working_dir: None,
                         wait_process: wait_process.clone(),
                         timeout_ms: *timeout_ms,

@@ -340,7 +340,17 @@ vink verify --profile mygame --instance b --out copy-b.png
 
 When you pass `--profile` alone and the agent knows running copies of that profile: one running copy → vink uses it; several → vink uses the copy without an instance name; if only named instances are running, vink fails and lists them so you can pass `--instance` (it never picks one silently). When no run of that profile is known (the app was started outside vink), vink falls back to matching by process name. `vink run --instance b --restart` restarts only that copy, and `vink stop --profile mygame` stops them all.
 
-**By default the copies share their files:** install folder, settings and saved games, so do not save in two of them at once. To keep them apart, list the folders each instance gets its own version of. This runs two builds of a mod side by side, from one installation:
+**When the app has its own flag or environment variable to keep copies apart** (for example `-userpath <dir>` or `--user-data-dir=<dir>`), **use that first** — it is the preferred way because the app itself keeps its data apart, without file-system redirection. Put those extra arguments and environment variables under `[instances]`; they are only applied when launched with `--instance`:
+
+```toml
+[instances]
+args = ["-userpath", "{instance_dir}/user"]
+env = { MYGAME_PROFILE = "{instance}" }
+```
+
+`args` are added after `[app].args`, and `env` overrides the profile's own environment for the same variable name. Templates accept `{instance}` (the instance name), `{instance_dir}` (a per-app, per-instance folder created before launch under `%LOCALAPPDATA%\vink\instances\<app>\<instance>\data`, deleted by `--fresh`), and `{app_dir}`, `{documents}`, `{appdata}`, `{localappdata}`, `{locallow}`, `{saved_games}`, `{user}`.
+
+**By default the copies share their files:** install folder, settings and saved games, so do not save in two of them at once. When the app has no flag of its own to keep them apart, list the folders each instance gets its own version of. This runs two builds of a mod side by side, from one installation:
 
 ```toml
 [instances]

@@ -350,6 +350,57 @@ fn app_key(exe: &Path) -> Result<String> {
     ))
 }
 
+/// Subfolder under an instance's store used for `{instance_dir}`.
+///
+/// Mirrored paths live under single-character drive letters (`C\...`, `D\...`),
+/// so a multi-character name never collides with them and `vink_shim.dll`'s
+/// file hook ignores it even when a parent folder such as `{localappdata}` is
+/// separated.
+const INSTANCE_DATA_SUBDIR: &str = "data";
+
+/// Where `%LOCALAPPDATA%\vink\instances` lives.
+fn store_in(base: &Path, exe: &Path, name: &str) -> Result<PathBuf> {
+    crate::protocol::check_instance_name(name)?;
+    Ok(base.join(app_key(exe)?).join(name))
+}
+
+/// Where `name` of `exe` keeps its files: mirrored folders and `{instance_dir}`.
+pub fn store_dir(exe: &Path, name: &str) -> Result<PathBuf> {
+    store_in(&stores_root()?, exe, name)
+}
+
+/// The `{instance_dir}` folder belonging to `name` of `exe` (`<store>\data`).
+pub fn instance_dir(exe: &Path, name: &str) -> Result<PathBuf> {
+    Ok(store_dir(exe, name)?.join(INSTANCE_DATA_SUBDIR))
+}
+
+#[cfg(test)]
+pub(crate) fn instance_dir_in(base: &Path, exe: &Path, name: &str) -> Result<PathBuf> {
+    Ok(store_in(base, exe, name)?.join(INSTANCE_DATA_SUBDIR))
+}
+
+/// Deletes everything kept for `name` of `exe` (mirrored folders and `{instance_dir}`).
+pub fn forget(exe: &Path, name: &str) -> Result<()> {
+    forget_dir(&store_dir(exe, name)?)
+}
+
+pub(crate) fn forget_dir(store: &Path) -> Result<()> {
+    remove_store(store)
+}
+
+/// Values available to `{variable}` placeholders in `[instances]` settings.
+pub struct TemplateVars<'a> {
+    pub exe: &'a Path,
+    /// Present for named-instance templates (`args`, `env`), absent for `folders`.
+    pub instance: Option<InstanceVars<'a>>,
+}
+
+/// Per-instance values for `{instance}` and `{instance_dir}`.
+pub struct InstanceVars<'a> {
+    pub name: &'a str,
+    pub dir: &'a Path,
+}
+
 fn known_folder(variable: &str) -> Result<PathBuf> {
     let id = match variable {
         "documents" => FOLDERID_Documents,
@@ -372,21 +423,97 @@ fn known_folder(variable: &str) -> Result<PathBuf> {
     }
 }
 
+/// Resolves one `{variable}` name, returning `(value, is_path)`.
+fn resolve_variable(variable: &str, vars: &TemplateVars<'_>) -> Result<(String, bool)> {
+    if let Some(inst) = &vars.instance {
+        match variable {
+            "instance" => return Ok((inst.name.to_string(), false)),
+            "instance_dir" => return Ok((inst.dir.display().to_string(), true)),
+            _ => {}
+        }
+    }
+    let path = match variable {
+        "app_dir" => plain(vars.exe)?
+            .parent()
+            .context("The app has no folder")?
+            .to_path_buf(),
+        "documents" | "appdata" | "localappdata" | "locallow" | "saved_games" | "user" => {
+            known_folder(variable)?
+        }
+        _ => {
+            if vars.instance.is_some() {
+                bail!(
+                    "{{{variable}}} is not known: use {{instance}}, {{instance_dir}}, {{app_dir}}, {{documents}}, {{appdata}}, {{localappdata}}, {{locallow}}, {{saved_games}} or {{user}}"
+                );
+            }
+            bail!(
+                "{{{variable}}} is not known: use {{app_dir}}, {{documents}}, {{appdata}}, {{localappdata}}, {{locallow}}, {{saved_games}} or {{user}}"
+            );
+        }
+    };
+    Ok((path.display().to_string(), true))
+}
+
+/// Expands `{variable}` placeholders in `template`.
+///
+/// Returns the expanded text and whether `{instance_dir}` was referenced.
+/// After any path variable (`{instance_dir}`, `{app_dir}`, `{documents}`, ...),
+/// forward slashes in the following text become backslashes so paths passed to
+/// Windows apps use native separators.
+pub fn expand_template(template: &str, vars: &TemplateVars<'_>) -> Result<(String, bool)> {
+    let mut out = String::with_capacity(template.len());
+    let mut rest = template;
+    let mut in_path = false;
+    let mut used_instance_dir = false;
+
+    let push_literal = |out: &mut String, text: &str, in_path: bool| {
+        if !in_path {
+            out.push_str(text);
+            return;
+        }
+        let mut chars = text.chars().peekable();
+        if out.ends_with('\\') && matches!(chars.peek(), Some('/' | '\\')) {
+            chars.next();
+        }
+        for ch in chars {
+            out.push(if ch == '/' { '\\' } else { ch });
+        }
+    };
+
+    while let Some(open) = rest.find('{') {
+        let after_open = &rest[open + 1..];
+        let Some(close) = after_open.find('}') else {
+            break;
+        };
+        if let Some(nested) = after_open[..close].find('{') {
+            push_literal(&mut out, &rest[..open + 1 + nested], in_path);
+            rest = &rest[open + 1 + nested..];
+            continue;
+        }
+        push_literal(&mut out, &rest[..open], in_path);
+        let variable = &after_open[..close];
+        let (value, is_path) = resolve_variable(variable, vars)?;
+        if variable == "instance_dir" {
+            used_instance_dir = true;
+        }
+        out.push_str(&value);
+        in_path |= is_path;
+        rest = &after_open[close + 1..];
+    }
+    push_literal(&mut out, rest, in_path);
+    Ok((out, used_instance_dir))
+}
+
 /// A folder from the settings, with its `{variable}` resolved.
 fn expand(folder: &str, exe: &Path) -> Result<PathBuf> {
-    let path = match folder.strip_prefix('{').and_then(|f| f.split_once('}')) {
-        Some((variable, rest)) => {
-            let base = match variable {
-                "app_dir" => plain(exe)?
-                    .parent()
-                    .context("The app has no folder")?
-                    .to_path_buf(),
-                _ => known_folder(variable)?,
-            };
-            base.join(rest.trim_start_matches(['/', '\\']))
-        }
-        None => PathBuf::from(folder),
-    };
+    let (expanded, _) = expand_template(
+        folder,
+        &TemplateVars {
+            exe,
+            instance: None,
+        },
+    )?;
+    let path = PathBuf::from(&expanded);
     ensure!(
         path.is_absolute(),
         "{folder:?} is not a full path: start it with a drive or a {{variable}}"
@@ -408,7 +535,7 @@ impl Files {
         if instance.folders.is_empty() {
             return Ok(None);
         }
-        let store = stores_root()?.join(app_key(exe)?).join(&instance.name);
+        let store = store_dir(exe, &instance.name)?;
         let folders = instance
             .folders
             .iter()
@@ -1952,5 +2079,133 @@ mod tests {
             }
             _ => panic!("expected One"),
         }
+    }
+    #[test]
+    fn expands_every_instance_template_variable() {
+        let exe = Path::new(r"D:\Games\My Game\bin\game.exe");
+        let dir = Path::new(r"C:\Temp\vink-test\game-01234567\b\data");
+        let vars = TemplateVars {
+            exe,
+            instance: Some(InstanceVars { name: "b", dir }),
+        };
+
+        let (text, used) = expand_template("{instance}", &vars).unwrap();
+        assert_eq!(text, "b");
+        assert!(!used);
+
+        let (text, used) = expand_template("{instance_dir}/user", &vars).unwrap();
+        assert_eq!(text, r"C:\Temp\vink-test\game-01234567\b\data\user");
+        assert!(used);
+
+        let (text, used) =
+            expand_template("--user-data-dir={instance_dir}/profiles/{instance}", &vars).unwrap();
+        assert_eq!(
+            text,
+            r"--user-data-dir=C:\Temp\vink-test\game-01234567\b\data\profiles\b"
+        );
+        assert!(used);
+
+        let (text, used) = expand_template("{app_dir}/cfg/my.ini", &vars).unwrap();
+        assert_eq!(text, r"D:\Games\My Game\bin\cfg\my.ini");
+        assert!(!used);
+
+        // Non-path flags and URLs keep their forward slashes.
+        let (text, used) = expand_template("/fullscreen", &vars).unwrap();
+        assert_eq!(text, "/fullscreen");
+        assert!(!used);
+        let (text, used) = expand_template("http://127.0.0.1/{instance}/api", &vars).unwrap();
+        assert_eq!(text, "http://127.0.0.1/b/api");
+        assert!(!used);
+
+        // Root-drive app_dir does not double the separator.
+        let root_vars = TemplateVars {
+            exe: Path::new(r"C:\game.exe"),
+            instance: Some(InstanceVars { name: "b", dir }),
+        };
+        let (text, _) = expand_template("{app_dir}/cfg", &root_vars).unwrap();
+        assert_eq!(text, r"C:\cfg");
+
+        // Every known Windows folder variable expands to an absolute path with `\`.
+        for var in [
+            "documents",
+            "appdata",
+            "localappdata",
+            "locallow",
+            "saved_games",
+            "user",
+        ] {
+            let (text, used) = expand_template(&format!("{{{var}}}/My Game"), &vars).unwrap();
+            assert!(!used, "{var}");
+            assert!(text.ends_with(r"\My Game"), "{var} -> {text}");
+            assert!(!text.contains('/'), "{var} -> {text}");
+        }
+    }
+
+    #[test]
+    fn unknown_template_variable_lists_valid_ones() {
+        let exe = Path::new(r"D:\Games\My Game\game.exe");
+        let dir = Path::new(r"C:\Temp\vink-test\game-01234567\b\data");
+        let inst_vars = TemplateVars {
+            exe,
+            instance: Some(InstanceVars { name: "b", dir }),
+        };
+        let err = expand_template("--flag={bogus}/x", &inst_vars)
+            .unwrap_err()
+            .to_string();
+        for expected in [
+            "{bogus}",
+            "{instance}",
+            "{instance_dir}",
+            "{app_dir}",
+            "{documents}",
+            "{appdata}",
+            "{localappdata}",
+            "{locallow}",
+            "{saved_games}",
+            "{user}",
+        ] {
+            assert!(err.contains(expected), "missing {expected} in: {err}");
+        }
+
+        // Folder templates reject `{instance_dir}` and list the folder variables.
+        let folder_err = expand("{instance_dir}/x", exe).unwrap_err().to_string();
+        assert!(folder_err.contains("{instance_dir}"), "{folder_err}");
+        assert!(folder_err.contains("{app_dir}"), "{folder_err}");
+    }
+
+    #[test]
+    fn instance_dir_lives_under_store_and_forget_deletes_both() {
+        let base = std::env::temp_dir().join(format!("vink_instdir_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let exe_a = Path::new(r"D:\Games\One\game.exe");
+        let exe_b = Path::new(r"D:\Games\Two\game.exe");
+
+        let store_b = store_in(&base, exe_a, "b").unwrap();
+        let dir_b = instance_dir_in(&base, exe_a, "b").unwrap();
+        let dir_c = instance_dir_in(&base, exe_a, "c").unwrap();
+        let dir_other_app = instance_dir_in(&base, exe_b, "b").unwrap();
+
+        assert_eq!(dir_b, store_b.join("data"));
+        assert_ne!(dir_b, dir_c);
+        assert_ne!(dir_b, dir_other_app);
+        // Rejects path traversal in instance names.
+        assert!(store_in(&base, exe_a, "../escape").is_err());
+
+        // Populate both a mirrored drive folder and `{instance_dir}` under `<store>`.
+        let mirrored = store_b.join(r"D\Games\One\mods\a.dll");
+        let user_cfg = dir_b.join(r"user\settings.ini");
+        std::fs::create_dir_all(mirrored.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(user_cfg.parent().unwrap()).unwrap();
+        std::fs::write(&mirrored, b"mod").unwrap();
+        std::fs::write(&user_cfg, b"cfg").unwrap();
+
+        forget_dir(&store_b).unwrap();
+        assert!(!dir_b.exists(), "forget must delete instance_dir");
+        assert!(!mirrored.exists(), "forget must delete mirrored files");
+        assert!(!store_b.exists(), "forget must delete the store root");
+        // Deleting an already-absent store is a no-op.
+        forget_dir(&store_b).unwrap();
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

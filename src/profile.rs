@@ -1,8 +1,9 @@
+use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 
 use crate::process::exec_command;
@@ -126,11 +127,23 @@ pub struct InstancesSection {
     /// `{locallow}`, `{saved_games}` or `{user}`.
     #[serde(default)]
     pub folders: Vec<String>,
+    /// Extra arguments added after `[app].args` when launched as a named
+    /// instance. Accepts `{instance}`, `{instance_dir}`, `{app_dir}` and the
+    /// folder variables above.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub args: Vec<String>,
+    /// Extra environment variables set when launched as a named instance.
+    /// Accepts the same `{variable}` templates as `args`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub env: BTreeMap<String, String>,
 }
 
 impl InstancesSection {
     pub fn is_empty(&self) -> bool {
-        self.objects.is_empty() && self.folders.is_empty()
+        self.objects.is_empty()
+            && self.folders.is_empty()
+            && self.args.is_empty()
+            && self.env.is_empty()
     }
 }
 
@@ -186,6 +199,20 @@ pub struct ProfileSummary {
     pub target_process: Option<String>,
 }
 
+/// Resolved launch command for a profile (with `[instances]` `args` and `env`
+/// expanded when running as a named instance).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct ResolvedLaunch {
+    pub exe: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub args: Vec<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub env: BTreeMap<String, String>,
+    /// Per-instance folder (`{instance_dir}`), set when templates reference it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instance_dir: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct DeployReport {
     pub dry_run: bool,
@@ -195,6 +222,9 @@ pub struct DeployReport {
     pub bytes_copied: u64,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
+    /// Resolved launch command, included on `--dry-run`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub launch: Option<ResolvedLaunch>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -741,6 +771,72 @@ impl Profile {
             files: crate::instances::Files::of(exe, &self.instance(name))?,
         })
     }
+
+    /// Resolves the final launch arguments and environment for this profile.
+    ///
+    /// Without an instance name, `[instances]` `args` and `env` are ignored.
+    /// With one, `[instances].args` are expanded and added after `[app].args`,
+    /// and `[instances].env` values are expanded.
+    pub fn resolve_launch(&self, instance_name: Option<&str>) -> Result<ResolvedLaunch> {
+        let dir = match instance_name {
+            Some(name) => Some(crate::instances::instance_dir(
+                Path::new(&self.app.launch_exe),
+                name,
+            )?),
+            None => None,
+        };
+        self.resolve_launch_with_dir(instance_name, dir.as_deref())
+    }
+
+    pub(crate) fn resolve_launch_with_dir(
+        &self,
+        instance_name: Option<&str>,
+        instance_dir: Option<&Path>,
+    ) -> Result<ResolvedLaunch> {
+        let mut args = self.app.args.clone();
+        let mut env = BTreeMap::new();
+        let mut used_dir = false;
+
+        if let Some(name) = instance_name {
+            crate::protocol::check_instance_name(name)?;
+            let dir = instance_dir.context("Missing instance_dir for named instance")?;
+            let vars = crate::instances::TemplateVars {
+                exe: Path::new(&self.app.launch_exe),
+                instance: Some(crate::instances::InstanceVars { name, dir }),
+            };
+            for raw in &self.instances.args {
+                let (expanded, used) = crate::instances::expand_template(raw, &vars)?;
+                used_dir |= used;
+                args.push(expanded);
+            }
+            for (key, raw) in &self.instances.env {
+                ensure!(
+                    !key.is_empty() && !key.contains(['=', '\0']),
+                    "Environment variable name {key:?} in [instances] env is not valid"
+                );
+                let (expanded, used) = crate::instances::expand_template(raw, &vars)?;
+                ensure!(
+                    !expanded.contains('\0'),
+                    "Environment variable {key:?} in [instances] env cannot contain a NUL character"
+                );
+                used_dir |= used;
+                env.insert(key.clone(), expanded);
+            }
+            return Ok(ResolvedLaunch {
+                exe: self.app.launch_exe.clone(),
+                args,
+                env,
+                instance_dir: used_dir.then(|| dir.display().to_string()),
+            });
+        }
+
+        Ok(ResolvedLaunch {
+            exe: self.app.launch_exe.clone(),
+            args,
+            env,
+            instance_dir: None,
+        })
+    }
 }
 
 /// A deploy step's text with `{instance}` and `{app_dir}` resolved. The app's
@@ -804,6 +900,11 @@ pub fn run_deploy(
     dry_run: bool,
     instance: Option<&DeployInstance>,
 ) -> Result<DeployReport> {
+    let launch = if dry_run {
+        Some(profile.resolve_launch(instance.map(|i| i.name.as_str()))?)
+    } else {
+        None
+    };
     let mut report = DeployReport {
         dry_run,
         commands: Vec::new(),
@@ -811,6 +912,7 @@ pub fn run_deploy(
         skipped: Vec::new(),
         bytes_copied: 0,
         warnings: Vec::new(),
+        launch,
     };
 
     let resolve = |text: &str| resolve_step(text, profile, instance);
@@ -1274,5 +1376,167 @@ files = ["C:\\Games\\sider.log"]
         assert!(!tails[1].exists);
 
         let _ = fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn parses_instance_args_and_env_keys() {
+        let raw = r#"
+[app]
+name = "mygame"
+launch_exe = "D:\\Games\\MyGame\\game.exe"
+args = ["-windowed"]
+
+[instances]
+args = ["-userpath", "{instance_dir}/user"]
+env = { MYGAME_PROFILE = "{instance}" }
+"#;
+        let prof: Profile = toml::from_str(raw).unwrap();
+        assert!(!prof.instances.is_empty());
+        assert_eq!(prof.instances.args, ["-userpath", "{instance_dir}/user"]);
+        assert_eq!(
+            prof.instances.env.get("MYGAME_PROFILE").map(String::as_str),
+            Some("{instance}")
+        );
+        assert!(prof.instances.objects.is_empty());
+        assert!(prof.instances.folders.is_empty());
+    }
+
+    #[test]
+    fn instance_launch_merges_args_and_env_only_when_named() {
+        let raw = r#"
+[app]
+name = "mygame"
+launch_exe = "D:\\Games\\MyGame\\game.exe"
+args = ["--windowed", "--fps", "60"]
+
+[instances]
+args = ["-userpath", "{instance_dir}/user"]
+env = { MYGAME_PROFILE = "{instance}", MYGAME_CFG = "{app_dir}/cfg" }
+"#;
+        let prof: Profile = toml::from_str(raw).unwrap();
+
+        // Without --instance: no change at all.
+        let plain = prof.resolve_launch_with_dir(None, None).unwrap();
+        assert_eq!(plain.args, ["--windowed", "--fps", "60"]);
+        assert!(plain.env.is_empty());
+        assert_eq!(plain.instance_dir, None);
+
+        // With --instance b: instance args appended after app args, env expanded.
+        let dir = PathBuf::from(r"C:\Temp\vink-test\game-01234567\b\data");
+        let named = prof.resolve_launch_with_dir(Some("b"), Some(&dir)).unwrap();
+        assert_eq!(
+            named.args,
+            [
+                "--windowed",
+                "--fps",
+                "60",
+                "-userpath",
+                r"C:\Temp\vink-test\game-01234567\b\data\user",
+            ]
+        );
+        assert_eq!(named.env.get("MYGAME_PROFILE").unwrap(), "b");
+        assert_eq!(named.env.get("MYGAME_CFG").unwrap(), r"D:\Games\MyGame\cfg");
+        assert_eq!(named.instance_dir.as_deref(), Some(dir.to_str().unwrap()));
+    }
+
+    #[test]
+    fn instance_with_only_args_works_without_objects_or_folders() {
+        let raw = r#"
+[app]
+name = "tool"
+launch_exe = "D:\\Tools\\tool.exe"
+
+[instances]
+args = ["--profile", "{instance}"]
+"#;
+        let prof: Profile = toml::from_str(raw).unwrap();
+        assert!(!prof.instances.is_empty());
+        let inst = prof.instance("b");
+        assert_eq!(inst.name, "b");
+        assert!(inst.objects.is_empty());
+        assert!(inst.folders.is_empty());
+
+        let dir = PathBuf::from(r"C:\Temp\vink-test\tool-01234567\b\data");
+        let named = prof.resolve_launch_with_dir(Some("b"), Some(&dir)).unwrap();
+        assert_eq!(named.args, ["--profile", "b"]);
+        assert!(named.env.is_empty());
+        // `{instance_dir}` was not referenced, so no directory is needed.
+        assert_eq!(named.instance_dir, None);
+    }
+
+    #[test]
+    fn instance_launch_rejects_unknown_variable_and_invalid_env_name() {
+        let bad_var: Profile = toml::from_str(
+            r#"
+[app]
+name = "mygame"
+launch_exe = "D:\\Games\\MyGame\\game.exe"
+[instances]
+args = ["-userpath", "{nope}/user"]
+"#,
+        )
+        .unwrap();
+        let dir = PathBuf::from(r"C:\Temp\vink-test\b\data");
+        let err = bad_var
+            .resolve_launch_with_dir(Some("b"), Some(&dir))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("{nope}") && err.contains("{instance_dir}"),
+            "{err}"
+        );
+
+        let bad_env: Profile = toml::from_str(
+            r#"
+[app]
+name = "mygame"
+launch_exe = "D:\\Games\\MyGame\\game.exe"
+[instances]
+env = { "BAD=NAME" = "1" }
+"#,
+        )
+        .unwrap();
+        assert!(
+            bad_env
+                .resolve_launch_with_dir(Some("b"), Some(&dir))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn deploy_dry_run_shows_resolved_instance_args_and_only_profile_env() {
+        let raw = r#"
+[app]
+name = "mygame"
+launch_exe = "D:\\Games\\MyGame\\game.exe"
+args = ["--base"]
+
+[instances]
+args = ["-userpath", "{instance_dir}/user"]
+env = { MYGAME_PROFILE = "{instance}" }
+"#;
+        let prof: Profile = toml::from_str(raw).unwrap();
+        let inst = DeployInstance {
+            name: "b".into(),
+            files: None,
+        };
+        let dry = run_deploy(&prof, false, true, Some(&inst)).unwrap();
+        let launch = dry.launch.expect("dry run includes resolved launch");
+        assert_eq!(launch.args.len(), 3);
+        assert_eq!(launch.args[0], "--base");
+        assert_eq!(launch.args[1], "-userpath");
+        assert!(
+            launch.args[2].ends_with(r"\b\data\user"),
+            "unexpected arg: {}",
+            launch.args[2]
+        );
+        assert_eq!(launch.env.len(), 1);
+        assert_eq!(launch.env.get("MYGAME_PROFILE").unwrap(), "b");
+        let dir = launch
+            .instance_dir
+            .expect("instance_dir should be reported");
+        assert!(dir.ends_with(r"\b\data"), "{dir}");
+        // Dry run must not create the folder on disk.
+        assert!(!Path::new(&dir).exists());
     }
 }

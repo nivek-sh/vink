@@ -17,7 +17,7 @@
 //! process exit, job empty). With `capture_output`, stdout and stderr go to
 //! ring buffers.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -115,6 +115,9 @@ pub struct RunInfo {
     pub exe: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub args: Vec<String>,
+    /// Extra environment variables requested for the launch.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub env: BTreeMap<String, String>,
     /// Milliseconds since the Unix epoch.
     pub started_ms: u64,
     /// Some process of the run is still running.
@@ -280,6 +283,7 @@ struct Run {
     instance: Option<String>,
     exe: String,
     args: Vec<String>,
+    env: BTreeMap<String, String>,
     started_ms: u64,
     /// When the launch began (FILETIME), to tell processes started after it.
     started_ft: u64,
@@ -335,6 +339,7 @@ impl Run {
             instance: self.instance.clone(),
             exe: self.exe.clone(),
             args: self.args.clone(),
+            env: self.env.clone(),
             started_ms: self.started_ms,
             running: self.running(),
             exit_code: self.procs.first().and_then(|p| p.exit_code),
@@ -584,6 +589,7 @@ pub struct NewProcess<'a> {
     pub pid: u32,
     pub exe: &'a str,
     pub args: &'a [String],
+    pub env: &'a BTreeMap<String, String>,
     pub label: Option<String>,
     pub instance: Option<String>,
     /// Read ends of the stdout and stderr pipes, when output is captured.
@@ -678,6 +684,7 @@ pub fn register(p: NewProcess) -> String {
         instance: p.instance,
         exe: p.exe.to_string(),
         args: p.args.to_vec(),
+        env: p.env.clone(),
         started_ms: now_ms(),
         started_ft: p.started_ft,
         job,
@@ -1247,6 +1254,7 @@ mod tests {
             pid,
             exe: "breakaway_parent",
             args: &[],
+            env: &BTreeMap::new(),
             label: None,
             instance: None,
             output: None,

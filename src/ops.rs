@@ -359,6 +359,7 @@ pub struct RunOptions {
 pub fn run_profile(default_port: u16, spec: &str, opts: &RunOptions) -> Result<serde_json::Value> {
     let (prof_path, prof) = load_profile(spec)?;
     let port = prof.effective_port(default_port);
+    let resolved = prof.resolve_launch(opts.instance.as_deref())?;
 
     let up_result = if opts.up {
         let mut res = ensure_session_up(
@@ -378,7 +379,11 @@ pub fn run_profile(default_port: u16, spec: &str, opts: &RunOptions) -> Result<s
     } else {
         None
     };
-    check_elevation(port, &prof)?;
+    check_elevation(port, &prof, &resolved.args, &resolved.env)?;
+    // An older agent would drop the variables and start the app without them.
+    if !resolved.env.is_empty() {
+        crate::client::require(port, "launch_env")?;
+    }
 
     let instance = opts.instance.as_deref().map(|name| prof.instance(name));
     let deploy_instance = match &opts.instance {
@@ -386,11 +391,12 @@ pub fn run_profile(default_port: u16, spec: &str, opts: &RunOptions) -> Result<s
         None => None,
     };
     let own_files = deploy_instance.as_ref().and_then(|i| i.files.as_ref());
-    if opts.fresh && own_files.is_none() {
-        bail!(
-            "--fresh deletes an instance's own files: pass --instance, and list its folders in [instances] folders of the profile."
-        );
-    }
+    check_fresh_allowed(
+        opts.fresh,
+        opts.instance.as_deref(),
+        own_files.is_some(),
+        resolved.instance_dir.is_some(),
+    )?;
     let label = match &instance {
         Some(i) => {
             i.check()?;
@@ -406,10 +412,12 @@ pub fn run_profile(default_port: u16, spec: &str, opts: &RunOptions) -> Result<s
         None
     };
 
-    if opts.fresh
-        && let Some(files) = own_files
-    {
-        files.forget()?;
+    if opts.fresh {
+        if let Some(files) = own_files {
+            files.forget()?;
+        } else if let Some(name) = opts.instance.as_deref() {
+            crate::instances::forget(std::path::Path::new(&prof.app.launch_exe), name)?;
+        }
     }
 
     let deploy_report = if opts.deploy || opts.force_deploy {
@@ -423,11 +431,17 @@ pub fn run_profile(default_port: u16, spec: &str, opts: &RunOptions) -> Result<s
         None
     };
 
+    if let Some(dir) = &resolved.instance_dir {
+        std::fs::create_dir_all(dir)
+            .with_context(|| format!("Could not create instance directory {dir}"))?;
+    }
+
     let launch = match send_request(
         port,
         &AgentRequest::Launch {
             exe: prof.app.launch_exe.clone(),
-            args: prof.app.args.clone(),
+            args: resolved.args,
+            env: resolved.env,
             working_dir: prof.app.working_dir.clone(),
             wait_process: prof.app.target_process.clone(),
             timeout_ms: prof.app.wait_timeout_ms,
@@ -466,13 +480,35 @@ pub fn run_profile(default_port: u16, spec: &str, opts: &RunOptions) -> Result<s
     {
         out["warning"] = warning.into();
     }
+    if let Some(dir) = resolved.instance_dir {
+        out["instance_dir"] = dir.into();
+    }
     Ok(out)
+}
+
+fn check_fresh_allowed(
+    fresh: bool,
+    instance: Option<&str>,
+    has_folders: bool,
+    has_instance_dir: bool,
+) -> Result<()> {
+    if fresh && (instance.is_none() || (!has_folders && !has_instance_dir)) {
+        bail!(
+            "--fresh deletes an instance's own files: pass --instance, and use [instances] folders or {{instance_dir}} in [instances] args/env."
+        );
+    }
+    Ok(())
 }
 
 /// Fails before anything changes, with the fix, when the agent cannot launch
 /// this profile: it needs the elevated agent, or the elevated agent does not
 /// allow it as it is now.
-fn check_elevation(port: u16, prof: &Profile) -> Result<()> {
+fn check_elevation(
+    port: u16,
+    prof: &Profile,
+    args: &[String],
+    env: &std::collections::BTreeMap<String, String>,
+) -> Result<()> {
     let Ok(AgentResponse::Ok { data: status }) = send_request(port, &AgentRequest::Status) else {
         // The launch reports a missing agent.
         return Ok(());
@@ -483,20 +519,25 @@ fn check_elevation(port: u16, prof: &Profile) -> Result<()> {
             "Profile {name} needs the elevated agent (elevated = true), but the agent in the session runs without administrator rights. Install the elevated agent with `vink autostart install --elevated` and allow the profile with `vink allow add {name}` (both ask for administrator approval), then restart the session with `vink shutdown` and `vink up`."
         );
     }
-    if status["launch_restricted"].as_bool() == Some(true)
-        && let Err(e) = crate::policy::check_launch_allowed(
+    if status["launch_restricted"].as_bool() == Some(true) {
+        if !env.is_empty() {
+            bail!(
+                "Profile {name} sets [instances] env, which this elevated agent does not accept from standard clients. Register it with `vink autostart install --elevated --admin-clients-only` if this app needs it."
+            );
+        }
+        if let Err(e) = crate::policy::check_launch_allowed(
             std::path::Path::new(&prof.app.launch_exe),
-            &prof.app.args,
+            args,
             prof.app.working_dir.as_deref(),
-        )
-    {
-        let reason = e
-            .downcast_ref::<crate::policy::Denied>()
-            .map(|d| d.reason())
-            .unwrap_or_else(|| format!("{e:#}"));
-        bail!(
-            "{reason} Allow profile {name} as it is now with `vink allow add {name}` (Windows asks for administrator approval)."
-        );
+        ) {
+            let reason = e
+                .downcast_ref::<crate::policy::Denied>()
+                .map(|d| d.reason())
+                .unwrap_or_else(|| format!("{e:#}"));
+            bail!(
+                "{reason} Allow profile {name} as it is now with `vink allow add {name}` (Windows asks for administrator approval)."
+            );
+        }
     }
     Ok(())
 }
@@ -640,6 +681,16 @@ mod verify_tests {
         let mut v = json!({ "a": null, "b": [{ "c": null, "d": 1 }], "e": { "f": null } });
         drop_nulls(&mut v);
         assert_eq!(v, json!({ "b": [{ "d": 1 }], "e": {} }));
+    }
+
+    #[test]
+    fn fresh_covers_folders_and_instance_dir() {
+        assert!(check_fresh_allowed(false, None, false, false).is_ok());
+        assert!(check_fresh_allowed(true, Some("b"), true, false).is_ok());
+        assert!(check_fresh_allowed(true, Some("b"), false, true).is_ok());
+        assert!(check_fresh_allowed(true, Some("b"), true, true).is_ok());
+        assert!(check_fresh_allowed(true, None, true, true).is_err());
+        assert!(check_fresh_allowed(true, Some("b"), false, false).is_err());
     }
 }
 
