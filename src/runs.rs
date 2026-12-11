@@ -729,6 +729,16 @@ pub fn set_log_marks(run_id: &str, marks: Vec<crate::profile::LogMark>) -> Resul
 /// belongs to the run, or `None` with a warning when it was running before
 /// the launch.
 pub fn adopt(run_id: &str, pid: u32) -> Option<Ownership> {
+    // Taking a process of another run would make stopping this one close it.
+    if let Some((owner, label)) = other_owner(run_id, pid) {
+        let mut reg = registry();
+        let run = reg.get(run_id).ok()?;
+        run.warnings.push(format!(
+            "pid {pid} belongs to {}; it is not part of this run",
+            describe(&owner, label.as_deref())
+        ));
+        return None;
+    }
     let mut reg = registry();
     let run = reg.get(run_id).ok()?;
     let in_job = run.job.as_ref().is_some_and(|job| unsafe {
@@ -909,6 +919,26 @@ pub fn duration_ms(run_id: &str) -> Option<u64> {
 /// Run id owning `pid` (newest matching run).
 pub fn run_id_for_pid(pid: u32) -> Option<String> {
     run_for_pid(pid).map(|(id, _)| id)
+}
+
+/// The live run other than `run_id` that owns `pid`, with its label.
+pub fn other_owner(run_id: &str, pid: u32) -> Option<(String, Option<String>)> {
+    let mut reg = registry();
+    reg.runs
+        .iter_mut()
+        .filter(|r| r.id != run_id && r.running())
+        .find(|r| {
+            r.job_pids().contains(&pid) || r.procs.iter().any(|p| p.pid == pid && p.running())
+        })
+        .map(|r| (r.id.clone(), r.label.clone()))
+}
+
+/// A run as messages name it: its label, when it has one, and its id.
+pub fn describe(run_id: &str, label: Option<&str>) -> String {
+    match label {
+        Some(label) => format!("{label} ({run_id})"),
+        None => format!("run {run_id}"),
+    }
 }
 
 /// `(run_id, label)` of the newest live run owning `pid` (falling back to any
@@ -1267,6 +1297,52 @@ mod tests {
         r.push(&vec![b'x'; OUTPUT_CAP]);
         assert_eq!(r.bytes.len(), OUTPUT_CAP);
         assert!(r.dropped);
+    }
+
+    #[test]
+    fn a_run_never_takes_a_process_of_another_run() {
+        use std::os::windows::io::IntoRawHandle;
+        let start = |label: &str| {
+            let child = std::process::Command::new("ping")
+                .args(["-n", "60", "127.0.0.1"])
+                .stdout(std::process::Stdio::null())
+                .spawn()
+                .unwrap();
+            let pid = child.id();
+            let id = register(NewProcess {
+                process: HANDLE(child.into_raw_handle()),
+                pid,
+                exe: "ping",
+                args: &[],
+                env: &BTreeMap::new(),
+                label: Some(label.into()),
+                instance: None,
+                output: None,
+                started_ft: launch_time(),
+            });
+            (id, pid)
+        };
+        let (first, first_pid) = start("app");
+        let (second, second_pid) = start("app@b");
+
+        // The first copy opened a window for the second one, right after
+        // starting: its start time alone does not tell them apart.
+        let adopted = adopt(&second, first_pid);
+        let pids = run_pids(&second).unwrap();
+        let warnings = info(&second).unwrap().warnings;
+        stop(&second, Duration::ZERO).unwrap();
+        let first_alive = info(&first).unwrap().running;
+        stop(&first, Duration::ZERO).unwrap();
+
+        assert_eq!(adopted, None);
+        assert_eq!(pids, [second_pid]);
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.contains(&format!("app ({first})"))),
+            "{warnings:?}"
+        );
+        assert!(first_alive, "stopping one copy closed the other");
     }
 
     /// Set for the copy of this test binary that plays the launched app.

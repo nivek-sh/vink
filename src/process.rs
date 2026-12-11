@@ -939,6 +939,18 @@ pub(crate) fn detect_handover(i: &HandoverInput<'_>) -> Option<String> {
     ))
 }
 
+/// The warning for an app that opened its window in a copy that was already
+/// running, as Windows 11 Notepad does.
+fn handed_to_run(instance_name: Option<&str>, exe_name: &str, owner: &str) -> String {
+    let this = match instance_name {
+        Some(name) => format!("instance '{name}'"),
+        None => "this copy".to_string(),
+    };
+    format!(
+        "{exe_name} opened its window in {owner}, which was already running, so {this} has no window of its own. Add the app's single-instance named objects to [instances] objects in the profile, or pass an app option that allows several copies."
+    )
+}
+
 fn run_has_visible_window(run_id: &str) -> bool {
     let pids = crate::runs::pids_of(run_id);
     if pids.is_empty() {
@@ -1156,16 +1168,40 @@ pub fn launch_app(spec: LaunchSpec) -> Result<LaunchResult> {
     let mut old_window = None;
     let mut window_shown = false;
     let mut run_ended_at: Option<Instant> = None;
+    // A new window that another run's process opened, and that run.
+    let mut handed: Option<(u32, isize, String)> = None;
 
     while Instant::now() < deadline {
         let windows = matching_windows(target_proc);
-        let new_window = windows
+        let mut own_window = None;
+        for w in windows
             .iter()
-            .find(|w| !pids_before.contains(&w.pid) || !windows_before.contains(&w.hwnd));
-        if let Some(win) = new_window {
+            .filter(|w| !pids_before.contains(&w.pid) || !windows_before.contains(&w.hwnd))
+        {
+            match crate::runs::other_owner(&spawned.run_id, w.pid) {
+                None => {
+                    own_window = Some(w);
+                    break;
+                }
+                Some((id, label)) if handed.is_none() => {
+                    let owner = crate::runs::describe(&id, label.as_deref());
+                    handed = Some((w.pid, w.hwnd, owner));
+                }
+                Some(_) => {}
+            }
+        }
+        if let Some(win) = own_window {
             window_shown = true;
             target_pid = Some(win.pid);
             target_hwnd = Some(win.hwnd);
+            break;
+        }
+        // The other copy may just have opened a dialog of its own, so this one
+        // still gets some time to show a window.
+        if handed.is_some()
+            && (launch_started.elapsed() >= Duration::from_millis(handover_window_ms)
+                || crate::runs::info(&spawned.run_id).is_ok_and(|i| !i.running))
+        {
             break;
         }
         if !window_shown && run_has_visible_window(&spawned.run_id) {
@@ -1196,6 +1232,23 @@ pub fn launch_app(spec: LaunchSpec) -> Result<LaunchResult> {
         thread::sleep(Duration::from_millis(250));
     }
 
+    if target_hwnd.is_none()
+        && !window_shown
+        && let Some((pid, hwnd, owner)) = handed
+    {
+        result.warnings.push(handed_to_run(
+            instance.map(|i| i.name.as_str()),
+            &exe_name,
+            &owner,
+        ));
+        // Whoever asked for a named copy must not be sent to another one.
+        if instance.is_none() {
+            result.target_pid = Some(pid);
+            result.target_hwnd = Some(hwnd);
+        }
+        return Ok(result);
+    }
+
     if target_hwnd.is_none() {
         let info = crate::runs::info(&spawned.run_id).ok();
         let run_ended = info.as_ref().is_some_and(|i| !i.running);
@@ -1224,14 +1277,18 @@ pub fn launch_app(spec: LaunchSpec) -> Result<LaunchResult> {
         }
     }
 
-    if target_hwnd.is_none()
-        && let Some((pid, hwnd)) = old_window
-    {
-        target_pid = Some(pid);
-        target_hwnd = Some(hwnd);
-    }
-    if target_pid.is_none() {
-        target_pid = pids_before.first().copied();
+    // What was there before the launch belongs to another copy, so it is never
+    // the answer for a named one.
+    if instance.is_none() {
+        if target_hwnd.is_none()
+            && let Some((pid, hwnd)) = old_window
+        {
+            target_pid = Some(pid);
+            target_hwnd = Some(hwnd);
+        }
+        if target_pid.is_none() {
+            target_pid = pids_before.first().copied();
+        }
     }
 
     result.target_pid = target_pid;
