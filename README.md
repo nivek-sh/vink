@@ -219,7 +219,7 @@ Launchers that hand off to another process, such as a game launcher that starts 
 
 ```powershell
 vink health --profile fl27 --out last-frame.png
-vink health --run r1234-1 --tail 40 --no-frame
+vink health --run r1234-1 --tail 40
 ```
 
 Crash monitoring runs inside the standard, non-elevated agent via a Win32 mini-debugger rather than `HKLM` WER `LocalDumps`, so no administrator rights are required. For frame timing, the agent opens a real-time `Microsoft-Windows-DXGI` ETW session when it has permission (Administrator or *Performance Log Users*) and otherwise falls back cleanly to WGC frame timestamps and DWM composition timing.

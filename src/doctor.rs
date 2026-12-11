@@ -668,15 +668,26 @@ fn check_own_input(port: u16) -> Option<Check> {
 
 fn own_input_check(runs: &[RunInfo]) -> Option<Check> {
     let mut read = Vec::new();
+    let mut unused = Vec::new();
     let mut warnings = Vec::new();
     for run in runs.iter().filter(|r| r.running) {
         let app = run.label.as_deref().unwrap_or(&run.run_id);
         for input in &run.own_input {
-            match &input.warning {
-                Some(warning) => warnings.push(format!("{app} (pid {}): {warning}", input.pid)),
-                None if input.read_through.is_empty() => read.push(format!("{app}: none sent yet")),
-                None => read.push(format!("{app}: {}", input.read_through.join(", "))),
+            if let Some(warning) = &input.warning {
+                warnings.push(format!("{app} (pid {}): {warning}", input.pid));
             }
+        }
+        // A launcher or a crash handler has its own too, and gets nothing.
+        let mut ways: Vec<&str> = Vec::new();
+        for way in run.own_input.iter().flat_map(|i| &i.read_through) {
+            if !ways.contains(&way.as_str()) {
+                ways.push(way);
+            }
+        }
+        if !ways.is_empty() {
+            read.push(format!("{app}: {}", ways.join(", ")));
+        } else if !run.own_input.is_empty() {
+            unused.push(app);
         }
     }
     if !warnings.is_empty() {
@@ -686,13 +697,23 @@ fn own_input_check(runs: &[RunInfo]) -> Option<Check> {
             warnings.join("; "),
         ));
     }
-    (!read.is_empty()).then(|| {
-        Check::new(
+    if !read.is_empty() {
+        return Some(Check::new(
             "own_input",
             CheckStatus::Pass,
             format!(
                 "Apps with their own keyboard and mouse read vink's input ({})",
                 read.join("; ")
+            ),
+        ));
+    }
+    (!unused.is_empty()).then(|| {
+        Check::new(
+            "own_input",
+            CheckStatus::Info,
+            format!(
+                "Send a key or a click to {} to see whether it reads vink's input",
+                unused.join(", ")
             ),
         )
     })
@@ -968,10 +989,15 @@ mod tests {
         let old = run("r2", false, input(&[], Some("lost")));
         assert!(own_input_check(std::slice::from_ref(&old)).is_none());
 
-        let fine = run("r3", true, input(&["messages", "raw_input"], None));
+        let helper = run("r5", true, input(&[], None));
+        let check = own_input_check(std::slice::from_ref(&helper)).unwrap();
+        assert_eq!(check.status, CheckStatus::Info);
+
+        let mut fine = run("r3", true, input(&["messages", "raw_input"], None));
+        fine.own_input.extend(helper.own_input);
         let check = own_input_check(&[old, fine.clone()]).unwrap();
         assert_eq!(check.status, CheckStatus::Pass);
-        assert!(check.summary.contains("r3: messages, raw_input"));
+        assert!(check.summary.ends_with("(r3: messages, raw_input)"));
 
         let check = own_input_check(&[fine, run("r4", true, input(&[], Some("lost")))]).unwrap();
         assert_eq!(check.status, CheckStatus::Warn);

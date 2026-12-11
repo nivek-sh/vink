@@ -73,7 +73,7 @@ Se hace en dos mitades:
 - [x] Perfil `input = "shim"`; carril de input **por PID objetivo**, con `SendInput` como respaldo en el carril compartido. `vink doctor` dice si la app lee input por una API cubierta.
   - Hecho: `input = "shim"` (y `--input shim`) y un carril por proceso, que se elige solo según la ventana de destino. Un lote que mezcla varias apps sigue en el carril compartido.
   - ✅ **`vink doctor` (11-dic-2026).** El shim apunta por qué vías ha leído la app el input de vink (mensajes, estado de teclas, cursor, raw input). Sale en `own_input` de `vink runs`, `vink health`, `vink verify` (como nota si hay aviso) y `vink doctor`. Avisa si la app no ha leído nada de lo enviado, o si carga GameInput y solo ha leído mensajes. Solo juzga apps abiertas a las que ya se envió algo: mirando el `.exe` no se sabe, porque casi todas cargan varias API.
-  - Probado con los tests de ventana oculta y tests unitarios. Falta en vivo y con un juego que use GameInput de verdad.
+  - Probado con tests y en vivo con el agente elevado: FL27 lee por mensajes y raw input; Big Ambitions, además por el cursor; dx11-spin, por las cuatro vías. Falta un juego que use GameInput de verdad.
 - [ ] Escritorio oculto por run (`CreateDesktop`), con un hilo del agente por escritorio para UIA y captura. Verificar WGC sobre esas ventanas, que hoy solo está probado con `PrintWindow`.
 - [ ] Modo **sin Child Session** para Windows Home: escritorio oculto en la sesión del usuario.
 - [ ] Fuera de alcance: anti-cheat de kernel, procesos protegidos, GameInput y Windows.Gaming.Input (posponer).
