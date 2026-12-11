@@ -1060,7 +1060,7 @@ fn matches_target_name(store: &InstanceStoreInfo, target: &str) -> bool {
 
 fn stop_hint(store: &InstanceStoreInfo) -> String {
     match &store.profile {
-        Some(p) => format!("`vink stop --profile {p}`"),
+        Some(p) => format!("`vink stop --profile {p} --instance {}`", store.instance),
         None => "`vink stop --run <run_id>` (see `vink runs`)".to_string(),
     }
 }

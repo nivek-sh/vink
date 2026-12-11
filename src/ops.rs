@@ -383,7 +383,13 @@ pub fn run_profile(default_port: u16, spec: &str, opts: &RunOptions) -> Result<s
     } else {
         None
     };
-    check_elevation(port, &prof, &resolved.args, &resolved.env)?;
+    check_elevation(
+        port,
+        &prof,
+        opts.instance.as_deref(),
+        &resolved.args,
+        &resolved.env,
+    )?;
     // An older agent would drop the variables and start the app without them.
     if !resolved.env.is_empty() {
         crate::client::require(port, "launch_env")?;
@@ -776,6 +782,7 @@ fn check_vram_before_launch(
 fn check_elevation(
     port: u16,
     prof: &Profile,
+    instance: Option<&str>,
     args: &[String],
     env: &std::collections::BTreeMap<String, String>,
 ) -> Result<()> {
@@ -804,19 +811,39 @@ fn check_elevation(
                 .downcast_ref::<crate::policy::Denied>()
                 .map(|d| d.reason())
                 .unwrap_or_else(|| format!("{e:#}"));
+            // The copy's own arguments are allowed apart from the profile's.
+            let copy = match instance {
+                Some(i) if !prof.instances.args.is_empty() => format!(" --instance {i}"),
+                _ => String::new(),
+            };
             bail!(
-                "{reason} Allow profile {name} as it is now with `vink allow add {name}` (Windows asks for administrator approval)."
+                "{reason} Allow profile {name} as it is now with `vink allow add {name}{copy}` (Windows asks for administrator approval)."
             );
         }
     }
     Ok(())
 }
 
-/// Stop every process a profile lists.
-pub fn stop_profile(default_port: u16, spec: &str, grace: Duration) -> Result<serde_json::Value> {
+/// Stops every copy of a profile, or only its instance `instance`.
+pub fn stop_profile(
+    default_port: u16,
+    spec: &str,
+    instance: Option<&str>,
+    grace: Duration,
+) -> Result<serde_json::Value> {
     let (_, prof) = load_profile(spec)?;
     let port = prof.effective_port(default_port);
-    let mut out = stop_profile_runs(port, &prof, None, grace);
+    let only = match instance {
+        Some(name) => {
+            crate::protocol::check_instance_name(name)?;
+            let runs = fetch_runs(port)?;
+            // Says which copies there are when this one is not running.
+            select_profile_run(&runs, &prof.app.name, Some(name))?;
+            Some(format!("{}@{name}", prof.app.name))
+        }
+        None => None,
+    };
+    let mut out = stop_profile_runs(port, &prof, only.as_deref(), grace);
     out["profile"] = prof.app.name.clone().into();
     Ok(out)
 }

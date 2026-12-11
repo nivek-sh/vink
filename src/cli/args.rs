@@ -293,6 +293,14 @@ pub enum Commands {
         /// Run id returned by launch (e.g. r1234-1)
         #[arg(long = "run", value_name = "RUN_ID")]
         run: Option<String>,
+        /// Stop only this instance of the profile (e.g. b), not its other copies
+        #[arg(
+            long,
+            value_name = "NAME",
+            requires = "profile",
+            conflicts_with = "run"
+        )]
+        instance: Option<String>,
         /// Milliseconds to wait after asking windows to close before terminating
         #[arg(long, default_value_t = 3000)]
         grace_ms: u64,
@@ -1385,6 +1393,9 @@ pub enum AllowCommand {
         /// Profile names, .toml paths or .exe paths
         #[arg(required = true, value_name = "PROFILE_OR_EXE")]
         targets: Vec<String>,
+        /// Also allow this named copy, with the profile's [instances] args (repeat it for more copies)
+        #[arg(long, value_name = "NAME")]
+        instance: Vec<String>,
     },
     /// Show the allowed apps and which ones changed since they were allowed
     List,
@@ -1557,6 +1568,15 @@ mod tests {
             "--paste",
             "--profile",
             "fl27",
+            "--instance",
+            "b"
+        ]));
+        assert!(parse(&["vink", "stop", "-P", "fl27", "--instance", "b"]));
+        assert!(!parse(&[
+            "vink",
+            "stop",
+            "--run",
+            "r1-2",
             "--instance",
             "b"
         ]));

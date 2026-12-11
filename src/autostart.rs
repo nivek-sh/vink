@@ -631,6 +631,7 @@ mod tests {
         let app = |profile: Option<&str>, path: &str, changed| crate::allow::Entry {
             path: path.into(),
             profile: profile.map(Into::into),
+            instance: None,
             args: Vec::new(),
             working_dir: None,
             sha256: String::new(),

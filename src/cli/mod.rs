@@ -256,7 +256,9 @@ fn dispatch(cli: Cli) -> Result<()> {
             port,
         ),
         C::Allow { action } => match action {
-            AllowCommand::Add { targets } => print_json(&crate::allow::add(&targets)?),
+            AllowCommand::Add { targets, instance } => {
+                print_json(&crate::allow::add(&targets, &instance)?)
+            }
             AllowCommand::List => print_json(&crate::allow::list()),
             AllowCommand::Remove { targets } => print_json(&crate::allow::remove(&targets)?),
         },
@@ -354,6 +356,7 @@ fn dispatch(cli: Cli) -> Result<()> {
         C::Stop {
             profile,
             run,
+            instance,
             grace_ms,
         } => match (run, profile) {
             (Some(run_id), _) => control::send(
@@ -367,6 +370,7 @@ fn dispatch(cli: Cli) -> Result<()> {
             (None, Some(profile)) => print_json(&crate::ops::stop_profile(
                 port,
                 &profile,
+                instance.as_deref(),
                 std::time::Duration::from_millis(grace_ms),
             )?),
             (None, None) => unreachable!("clap requires --profile or --run"),

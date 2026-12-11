@@ -294,7 +294,7 @@ pub fn run(default_port: u16, opts: &BenchOptions) -> Result<Value> {
         && !opts.keep_running
         && let Some(spec) = &opts.profile
     {
-        let _ = stop_profile(default_port, spec, Duration::from_secs(3));
+        let _ = stop_profile(default_port, spec, None, Duration::from_secs(3));
     }
 
     let ded = summarize_series(samples.iter().filter_map(|s| s.vram_dedicated_mb));

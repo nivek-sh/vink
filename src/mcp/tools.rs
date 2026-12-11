@@ -154,6 +154,7 @@ struct LogsArgs {
 struct StopArgs {
     profile: Option<String>,
     run_id: Option<String>,
+    instance: Option<String>,
     grace_ms: Option<u64>,
 }
 
@@ -677,6 +678,9 @@ fn run(args: Value, ctx: &Ctx) -> Result<Value> {
 fn stop(args: Value, ctx: &Ctx) -> Result<Value> {
     let a: StopArgs = parse(args)?;
     let grace_ms = a.grace_ms.unwrap_or(3000);
+    if a.instance.is_some() && (a.profile.is_none() || a.run_id.is_some()) {
+        anyhow::bail!("instance goes with profile, not with run_id");
+    }
     match (a.run_id, a.profile) {
         (Some(run_id), _) => agent(
             ctx.default_port,
@@ -689,6 +693,7 @@ fn stop(args: Value, ctx: &Ctx) -> Result<Value> {
         (None, Some(profile)) => Ok(text_result(stop_profile(
             ctx.default_port,
             &profile,
+            a.instance.as_deref(),
             std::time::Duration::from_millis(grace_ms),
         )?)),
         (None, None) => anyhow::bail!("vink_stop needs a profile or a run_id"),
@@ -1602,6 +1607,7 @@ pub static TOOLS: &[Tool] = &[
         {
             "profile": { "type": "string", "description": "Profile name (e.g. 'fl27') or path to .toml" },
             "run_id": { "type": "string", "description": "Run id returned by vink_launch or vink_run" },
+            "instance": { "type": "string", "description": "With profile: stop only this named copy (e.g. 'b'), not the others" },
             "grace_ms": { "type": "integer", "description": "Ms to wait after WM_CLOSE before terminating (default 3000)" }
         }
     ),

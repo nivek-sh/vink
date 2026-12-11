@@ -42,6 +42,10 @@ pub struct AllowedApp {
     /// Working folder allowed besides the executable's own folder.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub working_dir: Option<String>,
+    /// The named copy these arguments belong to. An executable has one entry
+    /// per allowed copy besides its own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instance: Option<String>,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -55,6 +59,7 @@ pub struct AllowedApps {
 pub struct LaunchSpec {
     pub args: Vec<String>,
     pub working_dir: Option<String>,
+    pub instance: Option<String>,
 }
 
 /// Why the elevated agent refused a launch. `Display` adds how to fix it
@@ -66,7 +71,8 @@ pub enum Denied {
     },
     Arguments {
         exe: String,
-        allowed: Vec<String>,
+        /// The arguments of each allowed copy.
+        allowed: Vec<Vec<String>>,
         given: Vec<String>,
     },
     Folder {
@@ -90,9 +96,13 @@ impl Denied {
                 exe,
                 allowed,
                 given,
-            } => format!(
-                "{exe} may only be launched with the arguments an administrator allowed ({allowed:?}), not {given:?}."
-            ),
+            } => {
+                let allowed: Vec<String> = allowed.iter().map(|a| format!("{a:?}")).collect();
+                format!(
+                    "{exe} may only be launched with the arguments an administrator allowed ({}), not {given:?}.",
+                    allowed.join(" or ")
+                )
+            }
             Denied::Folder { exe, dir } => format!(
                 "{exe} may only start in its own folder or the working folder an administrator allowed, not {dir}."
             ),
@@ -180,6 +190,10 @@ fn open_locked(path: &str) -> Result<File> {
 }
 
 /// Adds (or re-pins) an executable in the allow list at `list_path`.
+///
+/// Each copy (`spec.instance`) keeps its own entry. All the entries of the
+/// executable get its current SHA-256: it is the same file, and it was just
+/// approved.
 fn allow_app_in(list_path: &Path, exe: &Path, spec: &LaunchSpec) -> Result<AllowedApp> {
     let path = canonical(exe)?;
     let working_dir = match &spec.working_dir {
@@ -191,10 +205,17 @@ fn allow_app_in(list_path: &Path, exe: &Path, spec: &LaunchSpec) -> Result<Allow
         path,
         args: (!spec.args.is_empty()).then(|| spec.args.clone()),
         working_dir,
+        instance: spec.instance.clone(),
     };
     let mut list = load_allowlist_from(list_path);
-    list.apps
-        .retain(|a| !a.path.eq_ignore_ascii_case(&entry.path));
+    list.apps.retain(|a| {
+        !(a.path.eq_ignore_ascii_case(&entry.path) && same_instance(&a.instance, &entry.instance))
+    });
+    for app in &mut list.apps {
+        if app.path.eq_ignore_ascii_case(&entry.path) {
+            app.sha256 = entry.sha256.clone();
+        }
+    }
     list.apps.push(entry.clone());
     if let Some(parent) = list_path.parent() {
         fs::create_dir_all(parent)?;
@@ -203,19 +224,29 @@ fn allow_app_in(list_path: &Path, exe: &Path, spec: &LaunchSpec) -> Result<Allow
     Ok(entry)
 }
 
+fn same_instance(a: &Option<String>, b: &Option<String>) -> bool {
+    match (a, b) {
+        (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+        (None, None) => true,
+        _ => false,
+    }
+}
+
 /// Allows `exe` with the arguments and working folder in `spec`.
 pub fn allow_app(exe: &Path, spec: &LaunchSpec) -> Result<AllowedApp> {
     allow_app_in(&allowlist_path(), exe, spec)
 }
 
-/// Removes `exe` from the allow list at `list_path`. `exe` may be gone
-/// already. Returns the removed entry, if it was listed.
+/// Removes `exe`, with all its copies, from the allow list at `list_path`.
+/// `exe` may be gone already. Returns the removed entry, if it was listed.
 fn disallow_app_in(list_path: &Path, exe: &Path) -> Result<Option<AllowedApp>> {
     let mut list = load_allowlist_from(list_path);
     let Some(i) = position_in(&list, exe) else {
         return Ok(None);
     };
     let removed = list.apps.remove(i);
+    list.apps
+        .retain(|a| !a.path.eq_ignore_ascii_case(&removed.path));
     fs::write(list_path, serde_json::to_string_pretty(&list)?)?;
     Ok(Some(removed))
 }
@@ -247,23 +278,29 @@ fn check_launch_in(
 ) -> Result<LaunchGuard> {
     let path = canonical(exe)?;
     let shown = without_verbatim_prefix(&path).to_string();
-    let Some(entry) = list
+    let listed: Vec<&AllowedApp> = list
         .apps
         .iter()
-        .find(|a| a.path.eq_ignore_ascii_case(&path))
-    else {
+        .filter(|a| a.path.eq_ignore_ascii_case(&path))
+        .collect();
+    if listed.is_empty() {
         return Err(Denied::NotListed { exe: shown }.into());
-    };
+    }
 
-    let allowed_args = entry.args.as_deref().unwrap_or(&[]);
-    if args != allowed_args {
+    let args_of = |a: &AllowedApp| a.args.clone().unwrap_or_default();
+    let matching: Vec<&AllowedApp> = listed
+        .iter()
+        .copied()
+        .filter(|a| args_of(a) == args)
+        .collect();
+    let Some(entry) = matching.first() else {
         return Err(Denied::Arguments {
             exe: shown,
-            allowed: allowed_args.to_vec(),
+            allowed: listed.into_iter().map(args_of).collect(),
             given: args.to_vec(),
         }
         .into());
-    }
+    };
 
     if let Some(dir) = working_dir {
         let dir = canonical(Path::new(dir))?;
@@ -272,10 +309,10 @@ fn check_launch_in(
             .map(|p| p.display().to_string())
             .unwrap_or_default();
         let ok = dir.eq_ignore_ascii_case(&exe_dir)
-            || entry
-                .working_dir
-                .as_deref()
-                .is_some_and(|w| dir.eq_ignore_ascii_case(w));
+            || matching
+                .iter()
+                .filter_map(|a| a.working_dir.as_deref())
+                .any(|w| dir.eq_ignore_ascii_case(w));
         if !ok {
             return Err(Denied::Folder {
                 exe: shown,
@@ -395,13 +432,54 @@ mod tests {
         // A profile: exactly the profile's arguments.
         let spec = LaunchSpec {
             args: vec!["-windowed".into()],
-            working_dir: None,
+            ..none()
         };
         allow_app_in(&list_path, &app, &spec).unwrap();
         let list = load_allowlist_from(&list_path);
         assert!(check_launch_in(&list, &app, &["-windowed".into()], None).is_ok());
         assert!(check_launch_in(&list, &app, &[], None).is_err());
         assert!(check_launch_in(&list, &app, &["-windowed".into(), "-x".into()], None).is_err());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn each_copy_keeps_its_own_arguments() {
+        let dir = temp_dir("copies");
+        let app = dir.join("game.exe");
+        fs::write(&app, b"x").unwrap();
+        let list_path = dir.join(ALLOWLIST_FILE);
+        let copy = |name: &str, arg: &str| LaunchSpec {
+            args: vec![arg.into()],
+            instance: Some(name.into()),
+            ..none()
+        };
+        let ok = |arg: &[&str]| {
+            let args: Vec<String> = arg.iter().map(|a| a.to_string()).collect();
+            check_launch_in(&load_allowlist_from(&list_path), &app, &args, None)
+        };
+
+        allow_app_in(&list_path, &app, &none()).unwrap();
+        allow_app_in(&list_path, &app, &copy("b", "-save=b")).unwrap();
+        assert!(ok(&[]).is_ok());
+        assert!(ok(&["-save=b"]).is_ok());
+        let err = ok(&["-save=c"]).unwrap_err().to_string();
+        assert!(err.contains(r#"([] or ["-save=b"])"#), "{err}");
+
+        // Allowing a copy again replaces only its arguments.
+        allow_app_in(&list_path, &app, &copy("B", "-save=new")).unwrap();
+        assert!(ok(&["-save=b"]).is_err());
+        assert!(ok(&["-save=new"]).is_ok());
+        assert!(ok(&[]).is_ok());
+
+        // After an update, allowing the app covers its copies too.
+        fs::write(&app, b"updated").unwrap();
+        assert!(ok(&["-save=new"]).is_err());
+        allow_app_in(&list_path, &app, &none()).unwrap();
+        assert!(ok(&["-save=new"]).is_ok());
+
+        // Removing it removes every copy.
+        disallow_app_in(&list_path, &app).unwrap().unwrap();
+        assert!(load_allowlist_from(&list_path).apps.is_empty());
         let _ = fs::remove_dir_all(dir);
     }
 
@@ -423,8 +501,8 @@ mod tests {
         assert!(check_launch_in(&list, &app, &[], Some(&s(&elsewhere))).is_err());
 
         let spec = LaunchSpec {
-            args: vec![],
             working_dir: Some(s(&data)),
+            ..none()
         };
         allow_app_in(&list_path, &app, &spec).unwrap();
         let list = load_allowlist_from(&list_path);
@@ -507,7 +585,7 @@ mod tests {
         );
         let args = Denied::Arguments {
             exe: "a.exe".into(),
-            allowed: vec![],
+            allowed: vec![vec![]],
             given: vec!["-x".into()],
         };
         assert!(args.to_string().contains("vink allow add <profile>"));
