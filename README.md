@@ -43,6 +43,8 @@ Microsoft documents the APIs and graphics support vink uses. [Windows Child Sess
 
    `init` enables Child Sessions and the GPU policy (`vink setup`), registers the agent to start in the Child Session (`vink autostart install`), saves your credentials in Windows Credential Manager (`vink auth save`), and finishes with `vink doctor`. You can also run those commands yourself; commands that need administrator rights, such as `setup`, ask Windows for approval themselves, so a normal PowerShell is enough.
 
+   This standard agent starts through a Scheduled Task of your own account, `vink-child-agent-<your SID>`, which needs no administrator rights and exits at once on your normal desktop. Your startup programs (Task Manager > Startup apps) do not open a second time in the Child Session; `vink up --startup-apps` or `startup_apps = true` in a profile's `[session]` starts them there too. Your startup settings and your normal logon stay as they are. Versions up to 0.1.0-alpha.15 registered the standard agent as one of those startup programs, so all of them opened in the session: run `vink autostart install` once after updating to change that. `vink autostart status` shows what is registered, and `vink autostart remove` removes it.
+
 3. Restart Windows if this was the first setup, so Child Sessions use your GPU. Run `vink doctor` at any time to check the installation; it prints the command that fixes each problem.
 
 4. Some apps ask for administrator rights. Many launchers ask without needing them: try `run_as_invoker = true` in the profile (or `vink launch --run-as-invoker`) first, which starts them without elevation.

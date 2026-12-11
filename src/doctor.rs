@@ -8,7 +8,8 @@ use serde::Serialize;
 
 use crate::agent::send_request_with_timeout;
 use crate::autostart::{
-    elevated_exe_path, elevated_source_exe, elevated_task_is_legacy, is_elevated_task_installed,
+    StandardTask, elevated_exe_path, elevated_source_exe, elevated_task_is_legacy,
+    is_elevated_task_installed, standard_task,
 };
 use crate::profile::{Profile, profile_search_dirs};
 use crate::protocol::{AgentRequest, AgentResponse, PROTOCOL_VERSION};
@@ -315,20 +316,39 @@ fn check_credentials() -> Check {
     }
 }
 
-/// Where the standard autostart points: the vink.exe its Run entry starts.
-fn startup_launcher_target() -> Option<String> {
-    let cmd = crate::autostart::startup_run_command()?;
-    crate::autostart::run_command_target(&cmd).map(|p| p.display().to_string())
-}
-
-/// The vink.exe the Startup-folder VBScript launcher (up to 0.1.0-alpha.9)
-/// starts, when that launcher is still there.
-fn legacy_vbs_target() -> Option<String> {
-    let path = crate::autostart::startup_vbs_path().ok()?;
-    let vbs = fs::read_to_string(path).ok()?;
-    let start = vbs.find("\"\"\"")? + 3;
-    let end = vbs[start..].find("\"\"")? + start;
-    Some(vbs[start..end].to_string())
+/// The standard agent's autostart. `older` says that a Run entry or a
+/// Startup-folder script from an older version is still there.
+fn standard_autostart_check(task: Option<&StandardTask>, older: bool, exe: Option<&Path>) -> Check {
+    let (status, summary) = match task {
+        Some(task) if !task.enabled => (
+            CheckStatus::Fail,
+            "The task that starts vink-agent is turned off in Task Scheduler".to_string(),
+        ),
+        Some(task) => {
+            let target = task.target.as_deref();
+            if target.zip(exe).is_some_and(|(t, e)| same_file(t, e)) {
+                return Check::new(
+                    "autostart",
+                    CheckStatus::Pass,
+                    "Standard autostart is installed",
+                );
+            }
+            let target = target.map_or_else(|| "unknown".into(), |t| t.display().to_string());
+            (
+                CheckStatus::Warn,
+                format!("Autostart starts another vink.exe: {target}"),
+            )
+        }
+        None if older => (
+            CheckStatus::Warn,
+            "An older vink registered the agent as one of your startup programs, so all of them also open in the Child Session".to_string(),
+        ),
+        None => (
+            CheckStatus::Fail,
+            "vink-agent does not start automatically in the Child Session".to_string(),
+        ),
+    };
+    Check::new("autostart", status, summary).fix(Fix::run("vink autostart install"))
 }
 
 fn same_file(a: &Path, b: &Path) -> bool {
@@ -344,7 +364,6 @@ fn check_autostart() -> Vec<Check> {
     let mut checks = Vec::new();
     let exe = std::env::current_exe().ok();
     let elevated_task = is_elevated_task_installed();
-    let startup = startup_launcher_target();
 
     if elevated_task && elevated_task_is_legacy() {
         checks.push(
@@ -364,42 +383,14 @@ fn check_autostart() -> Vec<Check> {
                 elevated_exe_path().with_file_name("vinkw.exe").display()
             ),
         ));
-    } else if startup.is_none() && legacy_vbs_target().is_some() {
-        checks.push(
-            Check::new(
-                "autostart",
-                CheckStatus::Warn,
-                "Autostart uses a VBScript launcher in the Startup folder; Windows is turning VBScript off",
-            )
-            .fix(Fix::run("vink autostart install")),
-        );
-    } else if let Some(target) = &startup {
-        let current = exe
-            .as_deref()
-            .is_some_and(|e| same_file(Path::new(target), e));
-        checks.push(if current {
-            Check::new(
-                "autostart",
-                CheckStatus::Pass,
-                "Standard autostart is installed",
-            )
-        } else {
-            Check::new(
-                "autostart",
-                CheckStatus::Warn,
-                format!("Autostart starts another vink.exe: {target}"),
-            )
-            .fix(Fix::run("vink autostart install"))
-        });
     } else {
-        checks.push(
-            Check::new(
-                "autostart",
-                CheckStatus::Fail,
-                "vink-agent does not start automatically in the Child Session",
-            )
-            .fix(Fix::run("vink autostart install")),
-        );
+        let older = crate::autostart::startup_run_command().is_some()
+            || crate::autostart::startup_vbs_path().is_ok_and(|p| p.exists());
+        checks.push(standard_autostart_check(
+            standard_task().as_ref(),
+            older,
+            exe.as_deref(),
+        ));
     }
 
     if elevated_exe_path().is_file() {
@@ -864,6 +855,33 @@ mod tests {
         assert!(md.contains("Windows 11 Pro (build 1)"));
         assert!(md.contains("| credentials | ok |  |"));
         assert!(!md.contains("alice"), "{md}");
+    }
+
+    #[test]
+    fn standard_autostart_says_what_is_wrong() {
+        let exe = Path::new(r"C:\vink\vink.exe");
+        let task = |target: &str, enabled| StandardTask {
+            target: Some(target.into()),
+            port: Some(47291),
+            enabled,
+        };
+        let check = |task: Option<StandardTask>, older| {
+            standard_autostart_check(task.as_ref(), older, Some(exe))
+        };
+
+        let mine = check(Some(task(r"C:\vink\vink.exe", true)), false);
+        assert_eq!(mine.status, CheckStatus::Pass);
+        assert!(mine.fix.is_none());
+        let off = check(Some(task(r"C:\vink\vink.exe", false)), false);
+        assert_eq!(off.status, CheckStatus::Fail);
+        let other = check(Some(task(r"D:\old\vink.exe", true)), false);
+        assert_eq!(other.status, CheckStatus::Warn);
+        assert!(other.summary.contains(r"D:\old\vink.exe"));
+        // It still works, but brings the startup programs along.
+        assert_eq!(check(None, true).status, CheckStatus::Warn);
+        let none = check(None, false);
+        assert_eq!(none.status, CheckStatus::Fail);
+        assert!(none.fix.is_some());
     }
 
     #[test]

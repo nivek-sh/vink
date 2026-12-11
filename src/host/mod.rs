@@ -108,11 +108,11 @@ fn run_host_inner(opts: &HostOptions) -> Result<()> {
         "[vink-host] System tray icon active (closing the window hides to tray; use `vink shutdown` or Tray -> Shutdown to terminate)."
     );
     let stop_monitor = Arc::new(AtomicBool::new(false));
-    // The standard agent is a startup program itself.
-    let agent_is_one = crate::autostart::starts_with_the_startup_programs();
+    // An autostart from an older version made the agent a startup program too.
+    let agent_is_one = crate::autostart::starts_with_the_startup_programs(opts.port);
     if agent_is_one && !opts.startup_apps {
         eprintln!(
-            "[vink-host] Your startup programs also open in the session, because the standard agent is one of them."
+            "[vink-host] Your startup programs also open in the session, because an older vink registered its agent as one of them. Run `vink autostart install` once to change that."
         );
     }
     let startup = startup::watch(opts.startup_apps || agent_is_one, stop_monitor.clone());
