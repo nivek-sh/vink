@@ -197,7 +197,8 @@
       "quality": "integer|null",
       "run_id": "null|string",
       "since_frame": "null|string",
-      "title_contains": "null|string"
+      "title_contains": "null|string",
+      "transient": "boolean"
     },
     "scroll": {
       "client_area": "boolean",
