@@ -192,12 +192,16 @@ fn sha256_hex(path: &Path) -> String {
         .collect()
 }
 
+/// What the script wrote, on one line: PowerShell breaks long errors at the
+/// width of the console, and PowerShell 7 starts each piece with a `|`.
 fn combined_output(out: &Output) -> String {
-    format!(
-        "stdout:\n{}\nstderr:\n{}",
+    let text = format!(
+        "stdout: {} stderr: {}",
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr)
-    )
+    );
+    let words: Vec<&str> = text.split_whitespace().filter(|w| *w != "|").collect();
+    words.join(" ")
 }
 
 fn pwsh_is_runnable() -> bool {
