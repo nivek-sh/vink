@@ -130,6 +130,8 @@ struct RunArgs {
     no_hide_rdp: Option<bool>,
     instance: Option<String>,
     fresh: Option<bool>,
+    state: Option<String>,
+    clean_state: Option<bool>,
     vram: Option<crate::profile::VramPolicy>,
     handover_ms: Option<u64>,
 }
@@ -584,6 +586,24 @@ enum InstancesAction {
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum StateAction {
+    Save,
+    Restore,
+    List,
+    Remove,
+}
+
+#[derive(Deserialize)]
+struct StateArgs {
+    action: StateAction,
+    profile: Option<String>,
+    instance: Option<String>,
+    name: Option<String>,
+    force: Option<bool>,
+}
+
+#[derive(Deserialize)]
 struct InstancesArgs {
     action: InstancesAction,
     target: Option<String>,
@@ -672,6 +692,8 @@ fn run(args: Value, ctx: &Ctx) -> Result<Value> {
             no_hide_rdp: a.no_hide_rdp.unwrap_or(false),
             instance: a.instance,
             fresh: a.fresh.unwrap_or(false),
+            state: a.state,
+            clean_state: a.clean_state.unwrap_or(false),
             vram: a.vram,
             handover_ms: a.handover_ms,
         },
@@ -1479,6 +1501,34 @@ fn instances(args: Value, ctx: &Ctx) -> Result<Value> {
     }
 }
 
+fn state(args: Value, ctx: &Ctx) -> Result<Value> {
+    let a: StateArgs = parse(args)?;
+    let need = |value: Option<String>, what: &str| {
+        value.with_context(|| format!("{what} is required for this action"))
+    };
+    let value = match a.action {
+        StateAction::List => serde_json::to_value(crate::state::list(a.profile.as_deref())?)?,
+        StateAction::Save => serde_json::to_value(crate::state::save(
+            ctx.default_port,
+            &need(a.profile, "profile")?,
+            &need(a.instance, "instance")?,
+            &need(a.name, "name")?,
+            a.force.unwrap_or(false),
+        )?)?,
+        StateAction::Restore => serde_json::to_value(crate::state::restore(
+            ctx.default_port,
+            &need(a.profile, "profile")?,
+            &need(a.instance, "instance")?,
+            &need(a.name, "name")?,
+        )?)?,
+        StateAction::Remove => serde_json::to_value(crate::state::remove(
+            &need(a.profile, "profile")?,
+            &need(a.name, "name")?,
+        )?)?,
+    };
+    Ok(text_result(value))
+}
+
 fn compare(args: Value, ctx: &Ctx) -> Result<Value> {
     let a: CompareArgs = parse(args)?;
     let masks = a
@@ -1608,6 +1658,8 @@ pub static TOOLS: &[Tool] = &[
             "no_hide_rdp": { "type": "boolean", "description": "Do not inject vink_shim.dll even if the profile sets hide_rdp = true" },
             "instance": { "type": "string", "description": "Start another copy of the app as this instance (e.g. 'b'), next to the ones already running. Applies the profile's [instances] args, env, objects and folders (expanding {instance} and {instance_dir}). restart then stops only this instance, and deploy only changes its own folders. Target it afterwards with profile + instance or its run_id." },
             "fresh": { "type": "boolean", "description": "With instance: stop it and delete its own files ([instances] folders and {instance_dir}), so it starts clean (default false)" },
+            "state": { "type": "string", "description": "With instance: stop it and put this saved state back first (see vink_state). Runs after fresh and before deploy" },
+            "clean_state": { "type": "boolean", "description": "With instance: stop it and delete only its [state] paths (saves, settings, caches), keeping what was deployed (default false)" },
             "vram": { "type": "string", "enum": ["warn", "refuse", "off"], "description": "Override [instances] vram for this launch: warn (default), refuse, or off" },
             "handover_ms": { "type": "integer", "description": "Override [instances] handover_ms: warn if another copy exits with code 0 within this many ms without showing a window (default 5000, 0 disables)" }
         }
@@ -2318,6 +2370,20 @@ pub static TOOLS: &[Tool] = &[
             "older_than_days": { "type": "integer", "description": "remove: remove stopped stores not used for at least this many days" },
             "dry_run": { "type": "boolean", "description": "remove: report what would be removed and how many bytes would be freed without deleting anything" },
             "warn_mb": { "type": "integer", "description": "list: override the total size warning limit in MiB (0 disables; default from VINK_INSTANCES_WARN_MB or 5120)" }
+        }
+    ),
+    tool!(
+        "vink_state",
+        StateArgs,
+        state,
+        "Save, restore, list or remove the saved states of an instance: what it keeps in the profile's [state] paths (saves, settings, caches), or all its own files when the profile names none. A saved state holds only what the instance changed, never the game. save copies it under name (force replaces); restore puts it back into a stopped instance (a state from one instance can go into another of the same app); list shows states newest first, including failed-<run> states kept automatically when a run of the instance crashed, before vink_run or restore touch it again ([state] keep_failures, default 5); remove deletes one. Only instances with their own files ([instances] folders or {instance_dir}) have a state.",
+        ["action"],
+        {
+            "action": { "type": "string", "enum": ["save", "restore", "list", "remove"], "description": "What to do" },
+            "profile": { "type": "string", "description": "Profile name or path (required except for list, where it filters by the profile's app)" },
+            "instance": { "type": "string", "description": "save: instance to save from; restore: instance to put it into" },
+            "name": { "type": "string", "description": "save, restore, remove: state name (letters, digits, -, _ and .)" },
+            "force": { "type": "boolean", "description": "save: replace a saved state with the same name (default false)" }
         }
     ),
     tool!(

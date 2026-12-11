@@ -66,6 +66,11 @@ env = {}                        # extra environment variables for --instance (sa
 # vram_margin_mb = 512          # extra free VRAM headroom (MB) kept alongside vram_mb (default 512)
 # handover_ms = 5000            # warn if another copy exits with code 0 within this window without showing a window (default 5000; 0 disables; override with --handover-ms)
 
+# What part of an instance is its state, for `vink state` and `vink run --state` / `--clean-state`.
+# [state]
+# paths = ["{documents}/My Game/Saves"]   # inside [instances] folders or {instance_dir} (unset: all the instance's own files)
+# keep_failures = 5             # states kept as failed-<run> after a crash, per app (0 keeps none)
+
 # Optional steps for `vink run --deploy`, in order. Each copies a file or runs a command on your desktop session.
 # [[deploy]]
 # run = '& "C:\path\to\build.ps1"'   # add an argument with "{app_dir}" if it installs files, so `--instance` works

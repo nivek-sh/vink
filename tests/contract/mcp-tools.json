@@ -342,6 +342,7 @@
     },
     "vink_profiles": {},
     "vink_run": {
+      "clean_state": "boolean",
       "deploy": "boolean",
       "force_deploy": "boolean",
       "fresh": "boolean",
@@ -350,6 +351,7 @@
       "no_hide_rdp": "boolean",
       "profile": "string!",
       "restart": "boolean",
+      "state": "string",
       "up": "boolean",
       "vram": "\"off\"|\"refuse\"|\"warn\""
     },
@@ -386,6 +388,13 @@
     },
     "vink_shutdown": {
       "keep_session": "boolean"
+    },
+    "vink_state": {
+      "action": "\"list\"|\"remove\"|\"restore\"|\"save\"!",
+      "force": "boolean",
+      "instance": "string",
+      "name": "string",
+      "profile": "string"
     },
     "vink_status": {},
     "vink_stop": {

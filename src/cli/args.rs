@@ -276,6 +276,12 @@ pub enum Commands {
         /// With --instance: stop it and delete its own files ([instances] folders and {instance_dir}), so it starts clean
         #[arg(long, requires = "instance")]
         fresh: bool,
+        /// With --instance: stop it and put this saved state back first (see `vink state`). Runs after --fresh and before --deploy
+        #[arg(long, value_name = "NAME", requires = "instance")]
+        state: Option<String>,
+        /// With --instance: stop it and delete only its [state] paths (saves, settings, caches), keeping what was deployed
+        #[arg(long, requires = "instance")]
+        clean_state: bool,
         /// Override [instances] vram for this launch: warn, refuse, or off
         #[arg(long, value_enum)]
         vram: Option<crate::profile::VramPolicy>,
@@ -1266,6 +1272,12 @@ pub enum Commands {
         compare: Option<std::path::PathBuf>,
     },
 
+    /// Save, restore, list or remove the saved states of an instance: its saves, settings and caches ([state] paths)
+    State {
+        #[command(subcommand)]
+        action: StateCommand,
+    },
+
     /// List or remove per-instance file stores (%LOCALAPPDATA%\vink\instances)
     Instances {
         /// Warn when total store size exceeds this limit in MiB (0 disables)
@@ -1517,6 +1529,49 @@ pub enum InstancesCommand {
         /// Print what would be removed and how much space it would free without deleting anything
         #[arg(long)]
         dry_run: bool,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum StateCommand {
+    /// Save what an instance has in its [state] paths under a name (%LOCALAPPDATA%\vink\states)
+    Save {
+        /// Name of the state (letters, digits, -, _ and .)
+        name: String,
+        /// Profile name (e.g. fl27) or path to a .toml profile
+        #[arg(short = 'P', long)]
+        profile: String,
+        /// Instance to save it from (e.g. b)
+        #[arg(long, value_name = "NAME")]
+        instance: String,
+        /// Replace a saved state with the same name
+        #[arg(long)]
+        force: bool,
+    },
+    /// Put a saved state back into a stopped instance. A state saved from one instance can go into another of the same app
+    Restore {
+        /// Name of the saved state
+        name: String,
+        /// Profile name (e.g. fl27) or path to a .toml profile
+        #[arg(short = 'P', long)]
+        profile: String,
+        /// Instance to put it into (e.g. b)
+        #[arg(long, value_name = "NAME")]
+        instance: String,
+    },
+    /// List saved states, newest first, including those kept after a crash (failed-<run>)
+    List {
+        /// Only the states of this profile's app
+        #[arg(short = 'P', long)]
+        profile: Option<String>,
+    },
+    /// Remove a saved state
+    Rm {
+        /// Name of the saved state
+        name: String,
+        /// Profile name (e.g. fl27) or path to a .toml profile
+        #[arg(short = 'P', long)]
+        profile: String,
     },
 }
 

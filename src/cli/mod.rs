@@ -12,7 +12,7 @@ use clap::{CommandFactory, FromArgMatches};
 
 pub use args::{
     AllowCommand, AuthAction, Cli, Commands, InstancesCommand, MetricsAction, ProfileCommand,
-    RecordCommand,
+    RecordCommand, StateCommand,
 };
 
 fn print_json(value: &impl serde::Serialize) -> Result<()> {
@@ -338,6 +338,8 @@ fn dispatch(cli: Cli) -> Result<()> {
             no_hide_rdp,
             instance,
             fresh,
+            state,
+            clean_state,
             vram,
             handover_ms,
         } => print_json(&crate::ops::run_profile(
@@ -351,6 +353,8 @@ fn dispatch(cli: Cli) -> Result<()> {
                 no_hide_rdp,
                 instance,
                 fresh,
+                state,
+                clean_state,
                 vram,
                 handover_ms,
             },
@@ -483,6 +487,40 @@ fn dispatch(cli: Cli) -> Result<()> {
                 compare,
             },
         )?),
+        C::State { action } => match action {
+            StateCommand::Save {
+                name,
+                profile,
+                instance,
+                force,
+            } => {
+                let report = crate::state::save(port, &profile, &instance, &name, force)?;
+                output::print_with(&report, |_| Some(crate::state::render_save_text(&report)))
+            }
+            StateCommand::Restore {
+                name,
+                profile,
+                instance,
+            } => {
+                let outcome = crate::state::restore(port, &profile, &instance, &name)?;
+                output::print_with(&outcome, |_| {
+                    Some(crate::state::render_restore_text(&outcome))
+                })
+            }
+            StateCommand::List { profile } => {
+                let report = crate::state::list(profile.as_deref())?;
+                output::print_with(&report, |_| Some(crate::state::render_list_text(&report)))
+            }
+            StateCommand::Rm { name, profile } => {
+                let report = crate::state::remove(&profile, &name)?;
+                output::print_with(&report, |_| {
+                    Some(format!(
+                        "Removed state {} ({}).\n",
+                        report.removed, report.dir
+                    ))
+                })
+            }
+        },
         C::Instances { warn_mb, action } => match action {
             None | Some(InstancesCommand::List) => {
                 let report = crate::instances::list_stores(port, warn_mb)?;

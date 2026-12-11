@@ -353,6 +353,10 @@ pub struct RunOptions {
     pub instance: Option<String>,
     /// Delete the instance's own files first, after stopping it.
     pub fresh: bool,
+    /// Put this saved state back into the instance first (`vink state`).
+    pub state: Option<String>,
+    /// Delete the instance's `[state] paths` first, keeping the rest.
+    pub clean_state: bool,
     /// Override `[instances] vram` (`warn`, `refuse`, `off`) for this launch.
     pub vram: Option<crate::profile::VramPolicy>,
     /// Override `[instances] handover_ms` for this launch (`0` disables).
@@ -403,6 +407,17 @@ pub fn run_profile(default_port: u16, spec: &str, opts: &RunOptions) -> Result<s
         own_files.is_some(),
         resolved.instance_dir.is_some(),
     )?;
+    let touches_state = opts.state.is_some() || opts.clean_state;
+    if touches_state {
+        let name = opts
+            .instance
+            .as_deref()
+            .context("--state and --clean-state need --instance: a state belongs to an instance")?;
+        crate::state::Scope::of_profile(&prof, name)?;
+        if let Some(state) = &opts.state {
+            crate::state::check_saved(&prof, state)?;
+        }
+    }
     let label = match &instance {
         Some(i) => {
             i.check()?;
@@ -411,7 +426,8 @@ pub fn run_profile(default_port: u16, spec: &str, opts: &RunOptions) -> Result<s
         None => prof.app.name.clone(),
     };
     let mut warnings: Vec<String> = Vec::new();
-    let replacing = (opts.restart || opts.fresh).then_some(label.as_str());
+    let replaces = opts.restart || opts.fresh || touches_state;
+    let replacing = replaces.then_some(label.as_str());
     if prof.instances.max.is_some()
         && let Ok(AgentResponse::Ok { data }) = send_request(
             port,
@@ -424,7 +440,7 @@ pub fn run_profile(default_port: u16, spec: &str, opts: &RunOptions) -> Result<s
         check_instance_limit(&prof.app.name, prof.instances.max, &data["runs"], replacing)?;
     }
 
-    let stopped = if opts.restart || opts.fresh {
+    let stopped = if replaces {
         let s = stop_profile_runs(port, &prof, Some(&label), Duration::ZERO);
         std::thread::sleep(Duration::from_millis(500));
         Some(s)
@@ -434,11 +450,34 @@ pub fn run_profile(default_port: u16, spec: &str, opts: &RunOptions) -> Result<s
 
     check_vram_before_launch(port, &prof, opts.vram, &mut warnings)?;
 
+    // What a crash left in the instance, kept before anything changes it.
+    let failure_state = match opts.instance.as_deref() {
+        Some(name) if own_files.is_some() || resolved.instance_dir.is_some() => {
+            crate::state::keep_failure(port, &prof, name).unwrap_or_else(|e| {
+                warnings.push(format!(
+                    "Could not keep the state the last crash left: {e:#}"
+                ));
+                None
+            })
+        }
+        _ => None,
+    };
+
     if opts.fresh {
         if let Some(files) = own_files {
             files.forget()?;
         } else if let Some(name) = opts.instance.as_deref() {
             crate::instances::forget(std::path::Path::new(&prof.app.launch_exe), name)?;
+        }
+    }
+
+    let (mut cleaned, mut restored) = (None, None);
+    if let Some(name) = opts.instance.as_deref() {
+        if opts.clean_state {
+            cleaned = Some(crate::state::clean_profile(&prof, name)?);
+        }
+        if let Some(state) = &opts.state {
+            restored = Some(crate::state::restore_profile(&prof, name, state)?);
         }
     }
 
@@ -499,6 +538,15 @@ pub fn run_profile(default_port: u16, spec: &str, opts: &RunOptions) -> Result<s
         "deploy": deploy_report,
         "launch": launch,
     });
+    if let Some(kept) = failure_state {
+        out["failure_state"] = serde_json::to_value(kept)?;
+    }
+    if let Some(paths) = cleaned {
+        out["clean_state"] = json!(paths);
+    }
+    if let Some(restored) = restored {
+        out["state"] = serde_json::to_value(restored)?;
+    }
     if opts.instance.is_some()
         && let Some(warning) = crate::instances::default_size_warning()
     {
@@ -1046,6 +1094,8 @@ pub fn verify_change(
             no_hide_rdp: false,
             instance: opts.instance.clone(),
             fresh: false,
+            state: None,
+            clean_state: false,
             vram: None,
             handover_ms: None,
         },

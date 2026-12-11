@@ -153,6 +153,8 @@ pub fn run(default_port: u16, opts: &BenchOptions) -> Result<Value> {
                 no_hide_rdp: false,
                 instance: None,
                 fresh: false,
+                state: None,
+                clean_state: false,
                 vram: None,
                 handover_ms: None,
             },

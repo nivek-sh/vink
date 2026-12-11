@@ -62,6 +62,7 @@ mod scaffold;
 mod scenario;
 mod setup;
 mod shim;
+mod state;
 mod steam;
 mod supervise;
 mod transport;
