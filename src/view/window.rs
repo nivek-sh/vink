@@ -1,8 +1,10 @@
-//! Native Win32 read-only mirror window for `vink view`.
+//! Native Win32 mirror window for `vink view`.
 //!
 //! Draws live BGRA frames into a double-buffered offscreen bitmap with aspect
 //! ratio letterboxing (single target) or a labeled grid (multiple targets).
-//! Sends no keyboard or mouse input to the Child Session.
+//! `window/input.rs` gives the mouse and keyboard to the app, when asked to.
+
+mod input;
 
 use std::ffi::c_void;
 use std::sync::Arc;
@@ -26,21 +28,25 @@ use windows::Win32::UI::HiDpi::{
     AdjustWindowRectExForDpi, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow,
     SetProcessDpiAwarenessContext,
 };
+use windows::Win32::UI::Input::Ime::ImmDisableIME;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, CreateWindowExW, DefWindowProcW, DestroyWindow,
-    DispatchMessageW, GWLP_USERDATA, GetClientRect, GetMessageW, GetWindowLongPtrW, ICON_BIG,
-    ICON_SMALL, IDC_ARROW, IsIconic, LoadCursorW, MINMAXINFO, MSG, PostMessageW, PostQuitMessage,
-    RegisterClassW, SW_SHOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SendMessageW,
-    SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow, TranslateMessage, WINDOW_EX_STYLE,
-    WM_APP, WM_CLOSE, WM_DESTROY, WM_DPICHANGED, WM_ENTERSIZEMOVE, WM_ERASEBKGND, WM_GETMINMAXINFO,
-    WM_PAINT, WM_SETICON, WM_SIZE, WNDCLASSW, WS_CLIPCHILDREN, WS_OVERLAPPEDWINDOW,
+    CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, CreateWindowExW, DefWindowProcW,
+    DestroyWindow, DispatchMessageW, GWLP_USERDATA, GetClientRect, GetMessageW, GetWindowLongPtrW,
+    ICON_BIG, ICON_SMALL, IDC_ARROW, IsIconic, LoadCursorW, MINMAXINFO, MSG, PostMessageW,
+    PostQuitMessage, RegisterClassW, SW_SHOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER,
+    SendMessageW, SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow, TranslateMessage,
+    WINDOW_EX_STYLE, WM_APP, WM_CLOSE, WM_DESTROY, WM_DPICHANGED, WM_ENTERSIZEMOVE, WM_ERASEBKGND,
+    WM_GETMINMAXINFO, WM_MOVE, WM_PAINT, WM_SETICON, WM_SIZE, WM_SYSCOMMAND, WNDCLASSW,
+    WS_CLIPCHILDREN, WS_OVERLAPPEDWINDOW,
 };
 use windows::core::{BOOL, PCWSTR, w};
 
 use crate::host::load_embedded_icon;
 
+use self::input::WindowInput;
+use super::control::ControlOptions;
 use super::layout::{
-    BASE_GRID_GAP, BASE_HEADER_HEIGHT, CellStatus, Rect, compute_grid, fit_letterbox,
+    BASE_GRID_GAP, BASE_HEADER_HEIGHT, CellStatus, GridLayout, Rect, compute_grid, fit_letterbox,
     format_window_title, initial_client_size, scale_for_dpi,
 };
 use super::{ViewExitReason, ViewState};
@@ -50,10 +56,12 @@ const VIEW_WINDOW_CLASS: PCWSTR = w!("VinkAppViewWindow");
 pub(super) const WM_VINK_VIEW_UPDATE: u32 = WM_APP + 1;
 pub(super) const WM_VINK_VIEW_ALL_CLOSED: u32 = WM_APP + 2;
 const WM_VINK_VIEW_FORCE_CLOSE: u32 = WM_APP + 3;
+const WM_VINK_VIEW_INPUT: u32 = WM_APP + 4;
 
 const COLOR_BG: COLORREF = COLORREF(0x0018_1818); // RGB(24, 24, 24)
 const COLOR_HEADER_BG: COLORREF = COLORREF(0x0026_2626); // RGB(38, 38, 38)
 const COLOR_BORDER: COLORREF = COLORREF(0x003A_3A3A); // RGB(58, 58, 58)
+const COLOR_TARGET: COLORREF = COLORREF(0x00FF_9A4D); // RGB(77, 154, 255)
 const COLOR_LABEL_TEXT: COLORREF = COLORREF(0x00EB_EBEB); // RGB(235, 235, 235)
 const COLOR_STATUS_TEXT: COLORREF = COLORREF(0x00B4_B4B4); // RGB(180, 180, 180)
 const COLOR_CLOSED_TEXT: COLORREF = COLORREF(0x0078_78E0); // RGB(224, 120, 120)
@@ -147,6 +155,7 @@ struct PaintResources {
     bg_brush: HBRUSH,
     header_brush: HBRUSH,
     border_brush: HBRUSH,
+    target_brush: HBRUSH,
     label_font: HFONT,
     status_font: HFONT,
 }
@@ -158,6 +167,7 @@ impl PaintResources {
                 bg_brush: CreateSolidBrush(COLOR_BG),
                 header_brush: CreateSolidBrush(COLOR_HEADER_BG),
                 border_brush: CreateSolidBrush(COLOR_BORDER),
+                target_brush: CreateSolidBrush(COLOR_TARGET),
                 label_font: create_ui_font(13, FW_SEMIBOLD.0 as i32, dpi),
                 status_font: create_ui_font(15, FW_NORMAL.0 as i32, dpi),
             }
@@ -185,6 +195,7 @@ impl Drop for PaintResources {
                 HGDIOBJ(self.bg_brush.0),
                 HGDIOBJ(self.header_brush.0),
                 HGDIOBJ(self.border_brush.0),
+                HGDIOBJ(self.target_brush.0),
                 HGDIOBJ(self.label_font.0),
                 HGDIOBJ(self.status_font.0),
             ] {
@@ -228,6 +239,7 @@ struct WindowContext {
     user_resized: bool,
     /// True once a single-target window has matched the app's size.
     single_sized: bool,
+    input: WindowInput,
 }
 
 impl WindowContext {
@@ -238,7 +250,21 @@ impl WindowContext {
             .iter()
             .map(|slot| slot.lock().label.clone())
             .collect();
-        format_window_title(&labels)
+        format_window_title(&labels) + &self.input_note()
+    }
+
+    /// Where each target goes in a client area of this size.
+    fn grid(&self, width: i32, height: i32) -> GridLayout {
+        let count = self.state.cells.len();
+        let (header, gap) = if count > 1 {
+            (
+                scale_for_dpi(BASE_HEADER_HEIGHT, self.dpi),
+                scale_for_dpi(BASE_GRID_GAP, self.dpi),
+            )
+        } else {
+            (0, 0)
+        };
+        compute_grid(count, width, height, header, gap, self.aspect_hint())
     }
 
     fn aspect_hint(&self) -> (u32, u32) {
@@ -310,18 +336,7 @@ impl WindowContext {
                 let _ = SetBkMode(mem_dc, TRANSPARENT);
             }
 
-            let count = self.state.cells.len();
-            let header_h = if count > 1 {
-                scale_for_dpi(BASE_HEADER_HEIGHT, self.dpi)
-            } else {
-                0
-            };
-            let gap = if count > 1 {
-                scale_for_dpi(BASE_GRID_GAP, self.dpi)
-            } else {
-                0
-            };
-            let grid = compute_grid(count, cw, ch, header_h, gap, self.aspect_hint());
+            let grid = self.grid(cw, ch);
 
             for cell_layout in &grid.cells {
                 let Some(slot) = self.state.cells.get(cell_layout.index) else {
@@ -380,8 +395,13 @@ impl WindowContext {
 
                 if cell_layout.header.is_some() {
                     let outer_rc = to_win_rect(cell_layout.outer);
+                    let brush = if self.input.target() == Some(cell_layout.index) {
+                        self.res.target_brush
+                    } else {
+                        self.res.border_brush
+                    };
                     unsafe {
-                        let _ = FrameRect(mem_dc, &outer_rc, self.res.border_brush);
+                        let _ = FrameRect(mem_dc, &outer_rc, brush);
                     }
                 }
             }
@@ -522,10 +542,28 @@ unsafe extern "system" fn view_wnd_proc(
                 }
                 LRESULT(0)
             }
-            WM_SIZE => {
+            WM_SIZE | WM_MOVE => {
                 let _ = InvalidateRect(Some(hwnd), None, false);
+                // Not now: another message, which holds the context, may have
+                // resized the window.
+                let _ = PostMessageW(Some(hwnd), WM_VINK_VIEW_INPUT, WPARAM(0), LPARAM(0));
                 LRESULT(0)
             }
+            WM_VINK_VIEW_INPUT => {
+                if let Some(ctx) = get_ctx(hwnd) {
+                    ctx.update_input(hwnd);
+                }
+                LRESULT(0)
+            }
+            WM_SYSCOMMAND if wparam.0 & 0xFFF0 == input::CONTROL_COMMAND => {
+                if let Some(ctx) = get_ctx(hwnd) {
+                    ctx.toggle_control(hwnd);
+                }
+                LRESULT(0)
+            }
+            _ if input::is_input(msg) => get_ctx(hwnd)
+                .and_then(|ctx| ctx.on_input(hwnd, msg, wparam, lparam))
+                .unwrap_or_else(|| DefWindowProcW(hwnd, msg, wparam, lparam)),
             WM_ENTERSIZEMOVE => {
                 if let Some(ctx) = get_ctx(hwnd) {
                     ctx.user_resized = true;
@@ -575,6 +613,7 @@ unsafe extern "system" fn view_wnd_proc(
                         ctx.last_title = title;
                     }
                     ctx.maybe_size_single_on_first_frame(hwnd);
+                    ctx.update_input(hwnd);
                     let _ = InvalidateRect(Some(hwnd), None, false);
                 }
                 LRESULT(0)
@@ -645,6 +684,17 @@ pub(super) fn notify_repaint(state: &ViewState) {
     }
 }
 
+/// Tells the UI thread that an app did something with its cursor, or that its
+/// input failed.
+pub(super) fn notify_input(state: &ViewState) {
+    let raw = state.hwnd.load(Ordering::Acquire);
+    if raw != 0 {
+        let hwnd = HWND(raw as *mut c_void);
+        let _ = unsafe { PostMessageW(Some(hwnd), WM_VINK_VIEW_INPUT, WPARAM(0), LPARAM(0)) };
+    }
+    notify_repaint(state);
+}
+
 /// Asks the UI thread to close the window once every target has closed.
 pub(super) fn notify_all_closed(state: &ViewState) {
     let raw = state.hwnd.load(Ordering::Acquire);
@@ -661,11 +711,12 @@ pub(super) fn notify_all_closed(state: &ViewState) {
     }
 }
 
-/// Creates the native viewer window, runs its message loop until closed (or all
-/// targets end), and returns why it exited.
-pub(super) fn run_window(state: Arc<ViewState>) -> Result<ViewExitReason> {
+/// Creates the native viewer window without showing it.
+fn create_window(state: &Arc<ViewState>, control: ControlOptions) -> Result<HWND> {
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        // Keys go to the app as they are; its own input method composes them.
+        let _ = ImmDisableIME(0);
     }
 
     let hinstance = unsafe { GetModuleHandleW(None) }.context("GetModuleHandleW failed")?;
@@ -673,7 +724,7 @@ pub(super) fn run_window(state: Arc<ViewState>) -> Result<ViewExitReason> {
     let small_icon = unsafe { load_embedded_icon(true) };
 
     let wc = WNDCLASSW {
-        style: CS_HREDRAW | CS_VREDRAW,
+        style: CS_HREDRAW | CS_VREDRAW | CS_DBLCLKS,
         lpfnWndProc: Some(view_wnd_proc),
         hInstance: hinstance.into(),
         hIcon: big_icon,
@@ -736,8 +787,10 @@ pub(super) fn run_window(state: Arc<ViewState>) -> Result<ViewExitReason> {
         initial_client_size(state.cells.len(), &known_sizes, header_h, gap, work_area);
     let (win_w, win_h) = outer_size_for_client(client_w, client_h, dpi);
 
+    input::add_menu(hwnd, control.on);
     let ctx = Box::new(WindowContext {
-        state: Arc::clone(&state),
+        input: WindowInput::new(control, state.cells.len()),
+        state: Arc::clone(state),
         dpi,
         back_buffer: BackBuffer::default(),
         res: PaintResources::new(dpi),
@@ -772,6 +825,13 @@ pub(super) fn run_window(state: Arc<ViewState>) -> Result<ViewExitReason> {
         );
     }
 
+    Ok(hwnd)
+}
+
+/// Opens the viewer window, runs its message loop until closed (or all targets
+/// end), and returns why it exited.
+pub(super) fn run_window(state: Arc<ViewState>, control: ControlOptions) -> Result<ViewExitReason> {
+    let hwnd = create_window(&state, control)?;
     state.hwnd.store(hwnd.0 as isize, Ordering::Release);
     ACTIVE_VIEW_HWND.store(hwnd.0 as isize, Ordering::SeqCst);
     unsafe {

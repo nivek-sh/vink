@@ -35,7 +35,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::PCWSTR;
 
-use crate::input::{ScancodeKey, parse_key_combo, split_relative_deltas, to_absolute_coords};
+use crate::input::{
+    PAUSE, ScancodeKey, parse_key_combo, split_relative_deltas, to_absolute_coords,
+};
 use crate::input_shm::{
     MAGIC, RAW_KEYBOARD, RAW_MOUSE, RAW_REGISTERED, RawDevice, Shm, TAKEN_CURSOR, TAKEN_KEY_STATE,
     TAKEN_MESSAGES, TAKEN_RAW, VERSION, mapping_name,
@@ -297,6 +299,17 @@ impl AppInput {
         self.window.0 as isize
     }
 
+    /// Whether the app shows no cursor. Not known of one that only hides it
+    /// when Windows asks which cursor to show (`WM_SETCURSOR`).
+    pub fn hides_cursor(&self) -> bool {
+        self.shm().raw_mouse.note.load(Ordering::Acquire) != 0
+    }
+
+    /// Whether the app keeps the cursor inside an area.
+    pub fn confines_cursor(&self) -> bool {
+        self.shm().clipped.load(Ordering::Acquire) != 0
+    }
+
     fn shm(&self) -> &Shm {
         // SAFETY: mapped until `drop`, and every field is atomic.
         unsafe { &*self.shm }
@@ -408,19 +421,14 @@ impl AppInput {
             (true, true) => WM_SYSKEYDOWN,
             (false, true) => WM_SYSKEYUP,
         };
+        let code = if key.code == PAUSE { 0x45 } else { key.code };
         let raw_flags =
             if down { 0 } else { RI_KEY_BREAK } | if key.extended { RI_KEY_E0 } else { 0 };
-        let data = [
-            i32::from(key.code),
-            raw_flags,
-            i32::from(vk),
-            message as i32,
-            0,
-        ];
+        let data = [i32::from(code), raw_flags, i32::from(vk), message as i32, 0];
         if !self.raw(&shm.raw_keyboard, RAW_KEYBOARD, data)? {
             return Ok(());
         }
-        let mut lparam = 1 | (u32::from(key.code) & 0xFF) << 16;
+        let mut lparam = 1 | (u32::from(code) & 0xFF) << 16;
         lparam |= u32::from(key.extended) << 24;
         lparam |= u32::from(alt) << 29;
         lparam |= u32::from(was_down) << 30;
@@ -548,6 +556,11 @@ impl AppInput {
         self.post_mouse(message)
     }
 
+    /// Presses or releases a button where the app's cursor is.
+    pub fn press(&self, button: MouseButton, down: bool, double: bool) -> Result<()> {
+        self.button(&button_of(button), down, double)
+    }
+
     pub fn click(
         &self,
         (x, y): (i32, i32),
@@ -599,8 +612,12 @@ impl AppInput {
 
     /// Turns the wheel where the cursor is.
     pub fn scroll(&self, delta: i32, horizontal: bool) -> Result<()> {
+        self.wheel(delta.saturating_mul(120), horizontal)
+    }
+
+    /// The same in units: one notch is 120.
+    pub fn wheel(&self, units: i32, horizontal: bool) -> Result<()> {
         let shm = self.shm();
-        let units = delta.saturating_mul(120);
         let raw = if horizontal { 0x0800 } else { 0x0400 };
         if !self.raw(&shm.raw_mouse, RAW_MOUSE, [0, raw, units, 0, 0])? {
             return Ok(());

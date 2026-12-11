@@ -66,6 +66,8 @@ pub fn is_recordable(req: &AgentRequest) -> bool {
             | AgentRequest::ClipboardGet { .. }
             // The image travels as an attachment, which is not recorded.
             | AgentRequest::ClipboardSet { image: true, .. }
+            // A person at a live view, not what this client did.
+            | AgentRequest::LiveInput { .. }
             | AgentRequest::Receipt { .. }
             | AgentRequest::Subscribe(_)
             | AgentRequest::Unsubscribe { .. }

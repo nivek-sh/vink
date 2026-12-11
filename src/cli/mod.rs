@@ -565,6 +565,9 @@ fn dispatch(cli: Cli) -> Result<()> {
             format,
             quality,
             method,
+            control,
+            pointer,
+            release_key,
         } => {
             let report = crate::view::run(
                 port,
@@ -579,6 +582,11 @@ fn dispatch(cli: Cli) -> Result<()> {
                     format,
                     quality,
                     method,
+                    control: crate::view::control::ControlOptions {
+                        on: control,
+                        pointer,
+                        release_key,
+                    },
                 },
             )?;
             output::print_with(&report, |_| Some(crate::view::render_text(&report)))

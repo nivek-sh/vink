@@ -9,6 +9,9 @@
 //! keys: releasing a key in one app leaves it down in the others.
 //! Persistent clients (such as `vink mcp`) also set `release_on_disconnect`,
 //! releasing their held keys immediately if their pipe closes.
+//!
+//! Mouse buttons that a person holds down in a live view (`live_input.rs`) are
+//! kept here too. `key_up` does not release those.
 
 use std::collections::HashMap;
 use std::sync::{Condvar, Mutex, OnceLock};
@@ -17,7 +20,10 @@ use std::time::{Duration, Instant};
 use anyhow::{Result, bail};
 
 use crate::app_input::AppInput;
-use crate::input::{ScancodeKey, parse_key_combo, send_raw_key_down, send_raw_key_up};
+use crate::input::{
+    ScancodeKey, parse_key_combo, send_mouse_button, send_raw_key_down, send_raw_key_up,
+};
+use crate::protocol::MouseButton;
 
 /// Default hold lease when the caller omits `lease_ms`.
 pub const DEFAULT_LEASE_MS: u64 = 5_000;
@@ -33,12 +39,19 @@ struct HeldEntry {
     disconnect_owner: Option<u64>,
 }
 
-/// A held key, and the window of the app it is held in; `None` for the
-/// session's keyboard.
+/// Something that can be held down.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum Held {
+    Key(ScancodeKey),
+    Button(MouseButton),
+}
+
+/// A held key or button, and the window of the app it is held in; `None` for
+/// the session's keyboard and mouse.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct HeldKey {
     app: Option<isize>,
-    key: ScancodeKey,
+    key: Held,
 }
 
 struct LeaseTable {
@@ -61,17 +74,30 @@ fn send_release(keys: &[HeldKey]) -> Result<()> {
     }
     let mut result = Ok(());
     for app in places {
-        let keys: Vec<ScancodeKey> = keys
-            .iter()
-            .filter(|k| k.app == app)
-            .map(|k| k.key)
-            .collect();
-        let released = match app {
-            None => send_raw_key_up(&keys),
+        let input = match app.map(AppInput::of_window) {
+            None => None,
+            Some(Some(input)) => Some(input),
             // A closed app holds nothing.
-            Some(window) => AppInput::of_window(window).map_or(Ok(()), |a| a.keys_up(&keys)),
+            Some(None) => continue,
         };
-        result = result.and(released);
+        let mut scancodes = Vec::new();
+        for held in keys.iter().filter(|k| k.app == app) {
+            match held.key {
+                Held::Key(key) => scancodes.push(key),
+                Held::Button(button) => {
+                    result = result.and(match &input {
+                        None => send_mouse_button(button, false),
+                        Some(app) => app.press(button, false, false),
+                    });
+                }
+            }
+        }
+        if !scancodes.is_empty() {
+            result = result.and(match &input {
+                None => send_raw_key_up(&scancodes),
+                Some(app) => app.keys_up(&scancodes),
+            });
+        }
     }
     result
 }
@@ -91,18 +117,18 @@ impl Manager {
     fn key_down_with(
         &self,
         app: Option<isize>,
-        scancodes: &[ScancodeKey],
+        keys: &[Held],
         lease: Duration,
         disconnect_owner: Option<u64>,
-        press: impl FnOnce(&[ScancodeKey]) -> Result<()>,
+        press: impl FnOnce() -> Result<()>,
     ) -> Result<usize> {
-        if scancodes.is_empty() {
+        if keys.is_empty() {
             bail!("No keys specified");
         }
-        press(scancodes)?;
+        press()?;
         let expires = Instant::now() + lease;
         let mut t = self.table.lock().unwrap_or_else(|e| e.into_inner());
-        for &k in scancodes {
+        for &k in keys {
             t.held.insert(
                 HeldKey { app, key: k },
                 HeldEntry {
@@ -117,19 +143,60 @@ impl Manager {
         Ok(held)
     }
 
+    /// Releases `key` where the connection holds it, which may be another
+    /// window than its client thinks; in `app` when it does not.
+    fn let_go(&self, conn_id: u64, app: Option<isize>, key: Held) -> Result<()> {
+        let mut t = self.table.lock().unwrap_or_else(|e| e.into_inner());
+        let mut release = Vec::new();
+        t.held.retain(|&k, entry| {
+            let this = k.key == key && entry.disconnect_owner == Some(conn_id);
+            if this {
+                release.push(k);
+            }
+            !this
+        });
+        drop(t);
+        if release.is_empty() {
+            release.push(HeldKey { app, key });
+        }
+        self.wake.notify_one();
+        (self.releaser)(&release)
+    }
+
+    /// Gives what a connection holds at least another `lease`.
+    fn renew(&self, conn_id: u64, lease: Duration) {
+        let expires = Instant::now() + lease;
+        let mut t = self.table.lock().unwrap_or_else(|e| e.into_inner());
+        for entry in t.held.values_mut() {
+            if entry.disconnect_owner == Some(conn_id) {
+                entry.expires = entry.expires.max(expires);
+            }
+        }
+    }
+
+    fn held_by(&self, conn_id: u64) -> usize {
+        let t = self.table.lock().unwrap_or_else(|e| e.into_inner());
+        let owned = |e: &&HeldEntry| e.disconnect_owner == Some(conn_id);
+        t.held.values().filter(owned).count()
+    }
+
     /// Releases `scancodes`, or every held key, in `app` or everywhere.
     /// Returns how many were released and how many stay held there.
     fn key_up(&self, app: Option<isize>, scancodes: &[ScancodeKey]) -> Result<(usize, usize)> {
-        let here = |k: &HeldKey| app.is_none() || k.app == app;
+        let named = |key: &Held| match key {
+            Held::Key(key) => scancodes.is_empty() || scancodes.contains(key),
+            Held::Button(_) => false,
+        };
+        let here = |k: &HeldKey| matches!(k.key, Held::Key(_)) && (app.is_none() || k.app == app);
         let mut t = self.table.lock().unwrap_or_else(|e| e.into_inner());
         let mut release: Vec<HeldKey> = t
             .held
             .keys()
-            .filter(|k| here(k) && (scancodes.is_empty() || scancodes.contains(&k.key)))
+            .filter(|k| here(k) && named(&k.key))
             .copied()
             .collect();
         // Named keys are released even if vink does not hold them.
-        for &key in scancodes {
+        for key in scancodes.iter().map(|&key| Held::Key(key)) {
             if !release.iter().any(|k| k.key == key) {
                 release.push(HeldKey { app, key });
             }
@@ -251,15 +318,61 @@ pub fn key_down(
     disconnect_owner: Option<u64>,
 ) -> Result<(u64, usize)> {
     let scancodes = parse_keys(keys)?;
+    let held: Vec<Held> = scancodes.iter().map(|&key| Held::Key(key)).collect();
     let clamped = lease_ms.clamp(MIN_LEASE_MS, MAX_LEASE_MS);
     let held = manager().key_down_with(
         app.map(AppInput::window),
-        &scancodes,
+        &held,
         Duration::from_millis(clamped),
         disconnect_owner,
-        |keys| app.map_or_else(|| send_raw_key_down(keys), |a| a.keys_down(keys)),
+        || {
+            app.map_or_else(
+                || send_raw_key_down(&scancodes),
+                |a| a.keys_down(&scancodes),
+            )
+        },
     )?;
     Ok((clamped, held))
+}
+
+fn lease_of(ms: u64) -> Duration {
+    Duration::from_millis(ms.clamp(MIN_LEASE_MS, MAX_LEASE_MS))
+}
+
+/// Presses a key or button for a live client, until [`let_go`], the end of the
+/// lease or of its connection.
+pub(crate) fn hold(
+    app: Option<&AppInput>,
+    item: Held,
+    double: bool,
+    lease_ms: u64,
+    connection: u64,
+) -> Result<()> {
+    let press = || match (item, app) {
+        (Held::Key(key), None) => send_raw_key_down(&[key]),
+        (Held::Key(key), Some(app)) => app.keys_down(&[key]),
+        (Held::Button(button), None) => send_mouse_button(button, true),
+        (Held::Button(button), Some(app)) => app.press(button, true, double),
+    };
+    let place = app.map(AppInput::window);
+    manager()
+        .key_down_with(place, &[item], lease_of(lease_ms), Some(connection), press)
+        .map(drop)
+}
+
+/// Releases what [`hold`] pressed for the connection.
+pub(crate) fn let_go(app: Option<&AppInput>, item: Held, connection: u64) -> Result<()> {
+    manager().let_go(connection, app.map(AppInput::window), item)
+}
+
+/// Gives what a live client holds another lease.
+pub fn renew(connection: u64, lease_ms: u64) {
+    manager().renew(connection, lease_of(lease_ms));
+}
+
+/// How many keys and buttons a connection holds.
+pub fn held_by(connection: u64) -> usize {
+    manager().held_by(connection)
 }
 
 /// Release `keys`, or all currently held keys when `keys` is empty, in one
@@ -298,6 +411,11 @@ mod tests {
         Ok(())
     }
 
+    fn keys(names: &[String]) -> Vec<Held> {
+        let keys = parse_keys(names).unwrap();
+        keys.into_iter().map(Held::Key).collect()
+    }
+
     fn released() -> usize {
         RELEASED.with_borrow(Vec::len)
     }
@@ -305,9 +423,9 @@ mod tests {
     #[test]
     fn leases_expire_and_release_keys() {
         let mgr = Manager::new(note_release);
-        let w = parse_keys(&["W".into(), "Shift".into()]).unwrap();
+        let w = keys(&["W".into(), "Shift".into()]);
         let held = mgr
-            .key_down_with(None, &w, Duration::from_millis(40), Some(7), |_| Ok(()))
+            .key_down_with(None, &w, Duration::from_millis(40), Some(7), || Ok(()))
             .unwrap();
         assert_eq!(held, 2);
 
@@ -324,11 +442,11 @@ mod tests {
     #[test]
     fn disconnect_releases_only_owned_keys() {
         let mgr = Manager::new(note_release);
-        let w = parse_keys(&["W".into()]).unwrap();
-        let s = parse_keys(&["S".into()]).unwrap();
-        mgr.key_down_with(None, &w, Duration::from_secs(10), Some(1), |_| Ok(()))
+        let w = keys(&["W".into()]);
+        let s = keys(&["S".into()]);
+        mgr.key_down_with(None, &w, Duration::from_secs(10), Some(1), || Ok(()))
             .unwrap();
-        mgr.key_down_with(None, &s, Duration::from_secs(10), None, |_| Ok(()))
+        mgr.key_down_with(None, &s, Duration::from_secs(10), None, || Ok(()))
             .unwrap();
 
         assert_eq!(mgr.release_for_connection(1), 1);
@@ -340,8 +458,8 @@ mod tests {
     #[test]
     fn empty_key_up_releases_all_held_keys() {
         let mgr = Manager::new(note_release);
-        let keys = parse_keys(&["A".into(), "D".into()]).unwrap();
-        mgr.key_down_with(None, &keys, Duration::from_secs(5), None, |_| Ok(()))
+        let a_and_d = keys(&["A".into(), "D".into()]);
+        mgr.key_down_with(None, &a_and_d, Duration::from_secs(5), None, || Ok(()))
             .unwrap();
         assert_eq!(mgr.key_up(None, &[]).unwrap(), (2, 0));
         assert_eq!(released(), 2);
@@ -350,21 +468,47 @@ mod tests {
     #[test]
     fn each_app_holds_its_own_keys() {
         let mgr = Manager::new(note_release);
-        let w = parse_keys(&["W".into()]).unwrap();
+        let w = keys(&["W".into()]);
+        let scancode = parse_keys(&["W".into()]).unwrap();
         for app in [Some(1), Some(2), None] {
-            let held = mgr.key_down_with(app, &w, Duration::from_secs(5), None, |_| Ok(()));
+            let held = mgr.key_down_with(app, &w, Duration::from_secs(5), None, || Ok(()));
             assert_eq!(held.unwrap(), 1);
         }
-        assert_eq!(mgr.key_up(Some(1), &w).unwrap(), (1, 0));
+        assert_eq!(mgr.key_up(Some(1), &scancode).unwrap(), (1, 0));
         let expected = HeldKey {
             app: Some(1),
             key: w[0],
         };
         RELEASED.with_borrow(|r| assert_eq!(r[..], [expected]));
         // Without an app, wherever it is still held.
-        assert_eq!(mgr.key_up(None, &w).unwrap(), (2, 0));
+        assert_eq!(mgr.key_up(None, &scancode).unwrap(), (2, 0));
         // A key vink does not hold goes to the session.
-        assert_eq!(mgr.key_up(None, &w).unwrap(), (1, 0));
+        assert_eq!(mgr.key_up(None, &scancode).unwrap(), (1, 0));
         RELEASED.with_borrow(|r| assert_eq!(r.last().unwrap().app, None));
+    }
+    #[test]
+    fn a_live_client_holds_a_button_while_it_renews_it() {
+        let mgr = Manager::new(note_release);
+        let button = Held::Button(MouseButton::Left);
+        let short = Duration::from_millis(40);
+        for app in [None, Some(1)] {
+            mgr.key_down_with(app, &[button], short, Some(7), || Ok(()))
+                .unwrap();
+        }
+        assert_eq!((mgr.held_by(7), mgr.held_by(8)), (2, 0));
+        // Releasing every key is not about the mouse.
+        assert_eq!(mgr.key_up(None, &[]).unwrap(), (0, 0));
+
+        mgr.renew(8, Duration::from_secs(60));
+        mgr.renew(7, Duration::from_secs(5));
+        let later = Instant::now() + Duration::from_secs(1);
+        assert!(mgr.release_expired(later).is_some());
+        assert_eq!(released(), 0);
+
+        // Another client's is not touched, and the window may have changed.
+        mgr.let_go(8, Some(2), button).unwrap();
+        assert_eq!((released(), mgr.held_by(7)), (1, 2));
+        mgr.let_go(7, Some(3), button).unwrap();
+        assert_eq!((released(), mgr.held_by(7)), (3, 0));
     }
 }

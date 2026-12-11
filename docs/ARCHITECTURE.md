@@ -28,7 +28,7 @@ flowchart LR
 
 | Component | Runs in | Source | Job |
 |---|---|---|---|
-| `vink view` | Desktop session | `src/view/` (`layout.rs`: targets, grid and pacing; `window.rs`: the window) | Shows one or more app windows of the Child Session live and read only. Each target has a thread that asks the agent for a `transient` screenshot with `since_frame`, so an unchanged window sends no image and the frames do not push out the ones that AI actions refer to. Each view is its own process. |
+| `vink view` | Desktop session | `src/view/` (`layout.rs`: targets, grid and pacing; `window.rs`: the window; `window/input.rs` and `control.rs`: its mouse and keyboard) | Shows one or more app windows of the Child Session live. Each target has a thread that asks the agent for a `transient` screenshot with `since_frame`, so an unchanged window sends no image and the frames do not push out the ones that AI actions refer to. Each view is its own process. With `--control`, a second thread per target sends the mouse and keyboard with `live_input`; what happens while it waits for an answer goes in the next request. |
 | `vink host` | Desktop session | `src/host/` (`apps.rs`: cached session app list for the tray; `rdp.rs`: the RDP client; `window.rs`: preview window and tray) | Hosts the Remote Desktop ActiveX control (`MsTscAx`) in a hidden window and connects it to the Child Session with `ConnectToChildSession`. Shows the tray icon and the optional preview window. Starts the agent as the session's start program. |
 | `vink agent` | Child Session | `src/agent.rs`, `src/transport.rs` | Serves requests on a named pipe: launch apps, inject keyboard and mouse input, capture screenshots, list windows, run commands. Input only works inside the Child Session, so your own desktop never receives it. |
 | CLI and `vink mcp` | Desktop session | `src/cli/`, `src/mcp/` (tool registry in `tools.rs`), `src/ops.rs` | Turn commands and MCP tool calls into agent requests; logic both share (profile resolution, `up`, `run`, window targeting) lives in `ops.rs`. Profiles (`src/profile.rs`) supply defaults; `[[deploy]]` steps run here, before the app starts. |
@@ -48,7 +48,7 @@ flowchart LR
 Protocol 3 (`src/wire.rs`) runs over one persistent connection. [PROTOCOL.md](PROTOCOL.md) says how to change it without breaking older clients and agents.
 
 1. The client sends `VNK3\n` and a hello, `{"hello": {"protocol": 3, "vink_version": "...", "features": [...]}}`.
-2. The agent answers with its own hello, listing the features both ends support: today `receipts`, `lanes`, `attachments`, `events`, `game_input`, `oracles`, `run_target`, `launch_env`, `gpu_memory` and `app_input`. A compatible addition is a new feature, so a client can tell what an older agent lacks and say so. Only an incompatible change bumps `protocol`; the agent then answers with `{"error": {"message": "Protocol mismatch: ..."}}`, which tells you to restart the session. A client of an older vink, which sends JSON lines, gets that error as a JSON line.
+2. The agent answers with its own hello, listing the features both ends support: today `receipts`, `lanes`, `attachments`, `events`, `game_input`, `oracles`, `run_target`, `launch_env`, `gpu_memory`, `app_input` and `live_input`. A compatible addition is a new feature, so a client can tell what an older agent lacks and say so. Only an incompatible change bumps `protocol`; the agent then answers with `{"error": {"message": "Protocol mismatch: ..."}}`, which tells you to restart the session. A client of an older vink, which sends JSON lines, gets that error as a JSON line.
 3. Every message after that is a frame: `[u32 json_len][u32 bin_len][json][bin]`, little endian. A request is `{"seq": 7, "op": "...", ...}` (requests are defined in `src/protocol.rs`); its answer carries the same `seq` and is `{"status": "ok", "data": ...}` or `{"status": "error", "message": "...", "code": "..."}`. Several requests may be in flight, and answers come back as each finishes, not in the order sent.
 4. The binary part carries payloads both ways. A screenshot's image comes back there, and an image to copy (`clipboard_set`) goes there, so the agent never reads or writes files for clients and the two need no shared disk.
 
@@ -61,13 +61,17 @@ Protocol 3 (`src/wire.rs`) runs over one persistent connection. [PROTOCOL.md](PR
 
 The CLI and MCP server keep the connection for the life of the process and open a new one when the agent restarts.
 
+### Live input
+
+`live_input` (`src/live_input.rs`) carries what a person does at a view: cursor positions in pixels of the window, relative movement, and keys and buttons going down and up, without pauses. What is down belongs to the connection and has a 3 s lease that each request renews, so it goes up when the view closes or hangs. The answer says whether the app hides and confines the cursor; the view uses it to capture the mouse. For an app with its own input, the shim notes `SetCursor` and `ShowCursor`. These requests get no receipt, because there are many a second, and they are not recorded by `vink record`.
+
 ### Lanes, deadlines and receipts
 
 The agent runs each request on its own thread, in a lane (`src/dispatch.rs`):
 
 | Lane | Requests | Runs |
 |---|---|---|
-| input | `key`, `key_down`, `key_up`, `type_text`, `mouse_move`, `mouse_move_relative`, `click`, `drag`, `scroll`, `gamepad`, `focus`, `ui_act`, `clipboard_set`, `batch` (its steps run in order inside the lane, waits included) | One at a time, so two clients never interleave their input. An app with its own input (`input = "shim"`) has an input lane of its own |
+| input | `key`, `key_down`, `key_up`, `type_text`, `mouse_move`, `mouse_move_relative`, `click`, `drag`, `scroll`, `gamepad`, `focus`, `ui_act`, `clipboard_set`, `live_input` with events, `batch` (its steps run in order inside the lane, waits included) | One at a time, so two clients never interleave their input. An app with its own input (`input = "shim"`) has an input lane of its own |
 | exec | `exec` | Up to four at a time |
 | free | everything else: captures, queries, `wait_window`, `wait_visual`, `launch`, `kill`, `stop` | Right away |
 
@@ -78,7 +82,7 @@ Two optional request fields change how it runs:
 - `"deadline_ms": N` bounds how long it may wait for its lane. A request that cannot start in time returns `code: "expired"`, and nothing was done. The CLI and MCP server send 15 s for input and exec requests.
 - `"id": "..."` asks for a receipt. The response then carries `"receipt": {"id", "op", "lane", "state", "queued_ms", "run_ms"}`, with `state` one of `queued`, `started`, `done`, `expired` or `indeterminate` (the agent failed while running it, so it may have partly happened). Sending the same id again returns the first result with `"replayed": true` instead of acting twice, and waits for it while it still runs. `{"op": "receipt", "request_id": "..."}` reads a receipt without waiting. Reusing an id for a different request returns `code: "id_reused"`.
 
-The CLI and MCP server give every action an id. When a response is lost, they read the receipt instead of sending the request again. The agent keeps the last 512 receipts in memory, so they do not survive an agent restart. `status` reports how busy the input and exec lanes are.
+The CLI and MCP server give every action an id, except `live_input`. When a response is lost, they read the receipt instead of sending the request again. The agent keeps the last 512 receipts in memory, so they do not survive an agent restart. `status` reports how busy the input and exec lanes are.
 
 ## Shim
 

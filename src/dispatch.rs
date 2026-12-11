@@ -67,6 +67,8 @@ pub fn lane_of(req: &AgentRequest) -> Lane {
         | R::KeyUp { .. }
         | R::MouseMoveRelative { .. }
         | R::Gamepad { .. } => Lane::Input,
+        // Without events it only renews a lease.
+        R::LiveInput { events, .. } if !events.is_empty() => Lane::Input,
         R::Exec { .. } => Lane::Exec,
         R::Ping
         | R::Status
@@ -88,14 +90,19 @@ pub fn lane_of(req: &AgentRequest) -> Lane {
         | R::RunPerf { .. }
         | R::RunHealth { .. }
         | R::GpuMemory
+        | R::LiveInput { .. }
         | R::Shutdown => Lane::Free,
     }
 }
 
 /// Requests that change something, so that running them twice matters.
-/// Clients give these an id.
+/// Clients give these an id, except to live input: there are many a second,
+/// which would push out every other receipt.
 pub fn is_action(req: &AgentRequest) -> bool {
     use AgentRequest as R;
+    if matches!(req, R::LiveInput { .. }) {
+        return false;
+    }
     lane_of(req) != Lane::Free || matches!(req, R::Launch { .. } | R::Kill { .. } | R::Stop { .. })
 }
 

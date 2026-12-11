@@ -30,8 +30,8 @@ use windows::Win32::UI::Input::{
 use windows::Win32::UI::WindowsAndMessaging::{
     ClipCursor, CreateWindowExW, DefWindowProcW, DispatchMessageW, GetCursorPos, HWND_MESSAGE, MSG,
     MsgWaitForMultipleObjects, PM_REMOVE, PeekMessageW, QS_RAWINPUT, RegisterClassW, SendMessageW,
-    SetCursorPos, TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE, WM_ACTIVATE, WM_ACTIVATEAPP,
-    WM_CLOSE, WM_KILLFOCUS, WM_SETFOCUS, WNDCLASSW, WS_OVERLAPPEDWINDOW,
+    SetCursorPos, ShowCursor, TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE, WM_ACTIVATE,
+    WM_ACTIVATEAPP, WM_CLOSE, WM_KILLFOCUS, WM_SETFOCUS, WNDCLASSW, WS_OVERLAPPEDWINDOW,
 };
 use windows::core::{Interface, w};
 
@@ -49,6 +49,9 @@ const BY_MESSAGE: &str = "message";
 /// A thread of its own waits for it and reads it in blocks, as SDL3 does.
 const BY_THREAD: &str = "thread";
 const BY_DIRECT_INPUT: &str = "directinput";
+/// By message, with the cursor hidden and kept in place, as first-person games
+/// do.
+const BY_CAMERA: &str = "camera";
 
 /// What an app noticed, through every way of reading input.
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -350,6 +353,17 @@ fn app_process() {
         let mut direct = None;
         match reads.as_str() {
             BY_MESSAGE => register_raw(hwnd),
+            BY_CAMERA => {
+                register_raw(hwnd);
+                ShowCursor(false);
+                let clip = RECT {
+                    left: 200,
+                    top: 200,
+                    right: 201,
+                    bottom: 201,
+                };
+                ClipCursor(Some(&clip)).unwrap();
+            }
             BY_THREAD => {
                 let (ready, registered) = channel();
                 let (send, receive) = channel();
@@ -597,4 +611,61 @@ fn direct_input_reads_the_apps_own_keyboard_and_mouse() {
     assert_eq!(a.direct_keys, BTreeSet::from([0x11]), "{a:#?}");
     assert_eq!(b.direct_keys, BTreeSet::from([0xCB]), "{b:#?}");
     assert_eq!((a.direct_mouse, b.direct_mouse), ((40, -8), (-9, 25)));
+}
+
+#[test]
+fn a_live_view_holds_keys_and_buttons_and_learns_about_the_cursor() {
+    use crate::live_input::{let_go, run};
+    use crate::protocol::LiveEvent as E;
+    use crate::provenance::Area;
+
+    const VIEW: u64 = 9_000_001;
+    let (a, b) = (App::start(BY_MESSAGE), App::start(BY_CAMERA));
+    let key = |down| E::Key {
+        scancode: 0x4B,
+        extended: true,
+        down,
+    };
+    let button = |down, double| E::Button {
+        button: MouseButton::Left,
+        down,
+        double,
+    };
+    let send = |app: &App, events: &[E]| run(app.window, Area::Client, events, 400, VIEW).unwrap();
+
+    let press = [E::Move { x: 30, y: 40 }, button(true, false), key(true)];
+    let reply = send(&a, &press);
+    assert_eq!((reply.sent, reply.held), (3, 2));
+    assert!(reply.own_input && !reply.cursor_hidden && !reply.cursor_confined);
+    // Longer than the lease, which every request renews.
+    for _ in 0..6 {
+        thread::sleep(Duration::from_millis(100));
+        assert_eq!(send(&a, &[]).held, 2);
+    }
+    let wheel = E::Wheel {
+        units: 30,
+        horizontal: false,
+    };
+    let up = [key(false), button(false, false), button(true, true), wheel];
+    assert_eq!(send(&a, &up).held, 1);
+    // The client hangs: the agent lets the button go.
+    thread::sleep(Duration::from_millis(600));
+    assert_eq!(send(&a, &[]).held, 0);
+
+    let reply = send(&b, &[key(true), E::MoveBy { dx: 25, dy: -4 }]);
+    assert!(reply.cursor_hidden && reply.cursor_confined, "{reply:?}");
+    // As when the window closes while a key is down.
+    let_go(&[key(false), E::MoveBy { dx: 1, dy: 1 }], VIEW);
+    assert_eq!(crate::keys::held_by(VIEW), 0);
+    thread::sleep(Duration::from_millis(50));
+
+    let (a, b) = (a.close(), b.close());
+    assert_eq!(a.clicks, [(30, 40)]);
+    assert_eq!((a.double_clicks, a.wheel), (1, 30));
+    let (from, to) = a.polled[&VK_LEFT.0];
+    assert!(to - from >= 500, "held {} ms", to - from);
+    // Down, up, double click, wheel and the release by the agent.
+    assert_eq!(a.raw_buttons, [1, 2, 1, 0x400, 2]);
+    assert_eq!((b.raw, b.raw_keys.len()), ((25, -4), 1));
+    assert_eq!(b.clicks, []);
 }

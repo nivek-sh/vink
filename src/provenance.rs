@@ -15,6 +15,7 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
+use serde::{Deserialize, Serialize};
 use windows::Win32::Foundation::{CloseHandle, FILETIME, HWND, POINT, RECT};
 use windows::Win32::Graphics::Dwm::{DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute};
 use windows::Win32::System::Performance::QueryPerformanceCounter;
@@ -33,9 +34,12 @@ use crate::protocol::{CaptureMethod, FrameInfo, ImageFormat};
 const KEEP: usize = 256;
 
 /// The screen rectangle an image shows.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
 pub enum Area {
     /// The window's client area.
+    #[default]
     Client,
     /// The window as DWM draws it (no invisible resize borders), which is
     /// what Windows.Graphics.Capture returns.

@@ -410,7 +410,20 @@ vink view --profile mygame --instance a --instance b
 vink view --run r1234-1 --fps 60 --format png
 ```
 
-`vink view` shows one app in a window, or several in a grid. It sends no keyboard or mouse input and plays no sound. It asks for up to 30 frames per second (`--fps`, 1 to 60), skips images for unchanged windows, and pauses requests while the view is minimized. The app's own title bar and borders are hidden; `--window-frame` shows them. Apps that draw their own title bar, such as browsers, keep it. `--max-width` sends smaller images, and `--format png` sends exact pixels instead of JPEG. By default, the view tries Windows Graphics Capture first and falls back to PrintWindow. Use `--method wgc` or `--method print-window` to pick one. The tray menu opens the same views.
+`vink view` shows one app in a window, or several in a grid. It plays no sound. It asks for up to 30 frames per second (`--fps`, 1 to 60), skips images for unchanged windows, and pauses requests while the view is minimized. The app's own title bar and borders are hidden; `--window-frame` shows them. Apps that draw their own title bar, such as browsers, keep it. `--max-width` sends smaller images, and `--format png` sends exact pixels instead of JPEG. By default, the view tries Windows Graphics Capture first and falls back to PrintWindow. Use `--method wgc` or `--method print-window` to pick one. The tray menu opens the same views.
+
+To drive the app from the view, start it with `--control`, or turn on **Control with mouse and keyboard** in the menu of the view's title bar (right-click it):
+
+```powershell
+vink view --run r1234-1 --control
+vink view --profile mygame --instance a --instance b --control --pointer free
+```
+
+Your mouse and keyboard then go to the app while the view is in front. With several apps, they go to the one you click, which gets a blue border. Alt+Tab, Alt+F4, the Windows key and media keys stay on your desktop. Letters depend on the session's keyboard layout, not on your desktop's.
+
+Games with a camera want the mouse's movement instead of its position. When the app hides the cursor and keeps it in place, the view keeps your mouse once you click the app (`--pointer auto`). Ctrl+Alt+Shift+M gives it back; the title bar says so, and `--release-key` changes it. The same keys capture the mouse when the view does not notice that the app wants it. `--pointer capture` keeps it from every click on the app, and `--pointer free` never does by itself.
+
+Apps launched with `--input shim` get your input next to whatever an AI agent does in other apps. For the rest, the view brings the app to the front of the session, and you and the agent share its mouse and keyboard.
 
 Nothing is copied up front, whatever the size of the game. The instance reads the original files, and those it changes, creates or deletes are kept in `%LOCALAPPDATA%\vink\instances` (`instance_files` in the output). The originals never change. An instance keeps its files between runs; `--fresh` starts it from the originals again. Without a profile, use `--instance-folder` (repeatable). Folders can start with `{app_dir}`, `{documents}`, `{appdata}`, `{localappdata}`, `{locallow}`, `{saved_games}` or `{user}`.
 

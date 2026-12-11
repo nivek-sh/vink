@@ -9,7 +9,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     MOUSE_EVENT_FLAGS, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_HWHEEL, MOUSEEVENTF_LEFTDOWN,
     MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE,
     MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL,
-    MOUSEINPUT, SendInput,
+    MOUSEINPUT, SendInput, VIRTUAL_KEY, VK_PAUSE,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
@@ -22,6 +22,10 @@ pub(crate) struct ScancodeKey {
     pub code: u16,
     pub extended: bool,
 }
+
+/// Pause, the only key whose scancode starts with E1. `SendInput` has no flag
+/// for that prefix, so it goes by its virtual key.
+pub(crate) const PAUSE: u16 = 0xE11D;
 
 fn parse_hex_scancode(hex: &str, token: &str, force_extended: bool) -> Result<ScancodeKey> {
     let raw = u16::from_str_radix(hex, 16)
@@ -136,8 +140,8 @@ pub(crate) fn parse_key_token(token: &str) -> Result<ScancodeKey> {
         "f8" => (0x42, false),
         "f9" => (0x43, false),
         "f10" => (0x44, false),
-        "pause" | "break" => (0x45, false),
-        "numlock" => (0x45, true),
+        "pause" | "break" => (PAUSE, false),
+        "numlock" => (0x45, false),
         "scrolllock" | "scroll" => (0x46, false),
         "numpad7" | "num7" | "kp7" => (0x47, false),
         "numpad8" | "num8" | "kp8" => (0x48, false),
@@ -230,7 +234,11 @@ pub(crate) fn parse_key_combo(step: &str) -> Result<Vec<ScancodeKey>> {
 }
 
 fn make_key_input(key: ScancodeKey, key_up: bool) -> INPUT {
-    let mut flags = KEYEVENTF_SCANCODE;
+    let (mut flags, vk, code) = if key.code == PAUSE {
+        (KEYBD_EVENT_FLAGS(0), VK_PAUSE, 0x45)
+    } else {
+        (KEYEVENTF_SCANCODE, VIRTUAL_KEY(0), key.code)
+    };
     if key.extended {
         flags |= KEYEVENTF_EXTENDEDKEY;
     }
@@ -241,8 +249,8 @@ fn make_key_input(key: ScancodeKey, key_up: bool) -> INPUT {
         r#type: INPUT_KEYBOARD,
         Anonymous: INPUT_0 {
             ki: KEYBDINPUT {
-                wVk: Default::default(),
-                wScan: key.code,
+                wVk: vk,
+                wScan: code,
                 dwFlags: KEYBD_EVENT_FLAGS(flags.0),
                 time: 0,
                 dwExtraInfo: 0,
@@ -519,6 +527,24 @@ pub fn send_mouse_drag(
     Ok(((sx1, sy1), (sx2, sy2)))
 }
 
+/// Presses or releases a button where the cursor is.
+pub(crate) fn send_mouse_button(button: MouseButton, down: bool) -> Result<()> {
+    let (down_flag, up_flag) = button_flags(button);
+    let flag = if down { down_flag } else { up_flag };
+    dispatch_inputs(&[make_mouse_input(0, 0, 0, flag)])
+}
+
+/// Turns the wheel where the cursor is. One notch is 120 units; touchpads send
+/// less.
+pub(crate) fn send_mouse_wheel(units: i32, horizontal: bool) -> Result<()> {
+    let flag = if horizontal {
+        MOUSEEVENTF_HWHEEL
+    } else {
+        MOUSEEVENTF_WHEEL
+    };
+    dispatch_inputs(&[make_mouse_input(0, 0, units as u32, flag)])
+}
+
 pub fn send_mouse_scroll(
     delta: i32,
     horizontal: bool,
@@ -533,19 +559,30 @@ pub fn send_mouse_scroll(
         None
     };
 
-    let flag = if horizontal {
-        MOUSEEVENTF_HWHEEL
-    } else {
-        MOUSEEVENTF_WHEEL
-    };
-    let wheel_units = (delta.saturating_mul(120)) as u32;
-    dispatch_inputs(&[make_mouse_input(0, 0, wheel_units, flag)])?;
+    send_mouse_wheel(delta.saturating_mul(120), horizontal)?;
     Ok(moved_to)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        MAPVK_VSC_TO_VK_EX, MapVirtualKeyW, VK_NUMLOCK,
+    };
+
+    #[test]
+    fn pause_and_num_lock_are_the_keys_they_say() {
+        // As Windows reads the scancode that `SendInput` gets.
+        let vk = |name: &str| {
+            let key = parse_key_token(name).unwrap();
+            assert!(!key.extended, "{name}");
+            unsafe { MapVirtualKeyW(key.code.into(), MAPVK_VSC_TO_VK_EX) as u16 }
+        };
+        assert_eq!(vk("pause"), VK_PAUSE.0);
+        assert_eq!(vk("numlock"), VK_NUMLOCK.0);
+        let pause = make_key_input(parse_key_token("pause").unwrap(), false);
+        assert_eq!(unsafe { pause.Anonymous.ki.wVk }, VK_PAUSE);
+    }
 
     #[test]
     fn parses_named_and_hex_scancodes() {

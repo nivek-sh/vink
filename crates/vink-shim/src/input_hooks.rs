@@ -295,6 +295,8 @@ hooks! {
     "SetCursorPos" set_cursor_pos: fn(i32, i32) -> Bool = on_set_cursor_pos;
     "ClipCursor" clip_cursor: fn(*const Rect) -> Bool = on_clip_cursor;
     "GetClipCursor" get_clip_cursor: fn(*mut Rect) -> Bool = on_get_clip_cursor;
+    "SetCursor" set_cursor: fn(Handle) -> Handle = on_set_cursor;
+    "ShowCursor" show_cursor: fn(Bool) -> i32 = on_show_cursor;
     "GetForegroundWindow" get_foreground_window: fn() -> Handle = on_get_foreground_window;
     "GetActiveWindow" get_active_window: fn() -> Handle = on_get_active_window;
     "GetFocus" get_focus: fn() -> Handle = on_get_focus;
@@ -469,6 +471,35 @@ unsafe extern "system" fn on_get_clip_cursor(out: *mut Rect) -> Bool {
         return 1;
     }
     get_clip_cursor::get().map_or(0, |original| unsafe { original(out) })
+}
+
+/// What the app last did with `SetCursor` and `ShowCursor`: 1 hides it.
+static NO_CURSOR: AtomicU32 = AtomicU32::new(0);
+static CURSOR_OFF: AtomicU32 = AtomicU32::new(0);
+
+/// Tells the agent whether the app shows a cursor. Windows only knows it of
+/// the app under the session's.
+fn note_cursor() {
+    if let Some(shm) = shm() {
+        let hidden = NO_CURSOR.load(Ordering::Acquire) | CURSOR_OFF.load(Ordering::Acquire);
+        shm.raw_mouse.note.store(hidden, Ordering::Release);
+    }
+}
+
+unsafe extern "system" fn on_set_cursor(cursor: Handle) -> Handle {
+    NO_CURSOR.store(cursor.is_null().into(), Ordering::Release);
+    note_cursor();
+    set_cursor::get().map_or(null_mut(), |original| unsafe { original(cursor) })
+}
+
+unsafe extern "system" fn on_show_cursor(show: Bool) -> i32 {
+    let Some(original) = show_cursor::get() else {
+        return 0;
+    };
+    let count = unsafe { original(show) };
+    CURSOR_OFF.store((count < 0).into(), Ordering::Release);
+    note_cursor();
+    count
 }
 
 /// The window that should look focused, if the agent has said which one.
