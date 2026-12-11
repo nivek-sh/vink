@@ -63,7 +63,9 @@ impl Connection {
         let hello_timeout = timeout.max(Duration::from_secs(2));
         let mut first = wire::MAGIC.to_vec();
         first.extend(wire::encode(
-            &serde_json::json!({ "hello": Hello::ours() }),
+            &serde_json::to_value(wire::HelloFrame {
+                hello: Hello::ours(),
+            })?,
             &[],
         )?);
         pipe.write_all(&first, Some(hello_timeout))

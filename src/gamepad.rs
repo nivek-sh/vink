@@ -25,7 +25,7 @@ use windows::Win32::System::Threading::{
 use windows::core::{BOOL, PCWSTR};
 
 use crate::keys::{MAX_LEASE_MS, MIN_LEASE_MS};
-use crate::protocol::GamepadStep;
+use crate::protocol::{GamepadStep, ReplyData};
 
 const XINPUT_SHM_MAGIC: u32 = 0x564B_5850; // "VKXP"
 const XINPUT_SHM_VERSION: u32 = 1;
@@ -417,7 +417,7 @@ pub struct GamepadParams<'a> {
 }
 
 /// Execute a virtual gamepad request against a process in the Child Session.
-pub fn execute(params: GamepadParams<'_>) -> Result<serde_json::Value> {
+pub fn execute(params: GamepadParams<'_>) -> Result<ReplyData<'static>> {
     if usize::from(params.slot) >= MAX_SLOTS {
         bail!("Gamepad slot {} out of range (valid: 0..=3)", params.slot);
     }
@@ -487,24 +487,24 @@ pub fn execute(params: GamepadParams<'_>) -> Result<serde_json::Value> {
     if params.disconnect {
         clear_lease();
         write_state(false, XInputGamepadWire::default());
-        return Ok(serde_json::json!({
-            "pid": pid,
-            "slot": params.slot,
-            "connected": false,
-            "shim_attached": attached_now,
-        }));
+        return Ok(ReplyData::GamepadDisconnected {
+            pid,
+            slot: params.slot,
+            connected: false,
+            shim_attached: attached_now,
+        });
     }
 
     if params.reset {
         clear_lease();
         write_state(true, XInputGamepadWire::default());
-        return Ok(serde_json::json!({
-            "pid": pid,
-            "slot": params.slot,
-            "connected": true,
-            "reset": true,
-            "shim_attached": attached_now,
-        }));
+        return Ok(ReplyData::GamepadReset {
+            pid,
+            slot: params.slot,
+            connected: true,
+            reset: true,
+            shim_attached: attached_now,
+        });
     }
 
     let mut held_lease_ms = None;
@@ -536,15 +536,15 @@ pub fn execute(params: GamepadParams<'_>) -> Result<serde_json::Value> {
         }
     }
 
-    Ok(serde_json::json!({
-        "pid": pid,
-        "slot": params.slot,
-        "connected": true,
-        "steps_executed": compiled.len(),
-        "holding": params.hold,
-        "lease_ms": held_lease_ms,
-        "shim_attached": attached_now,
-    }))
+    Ok(ReplyData::GamepadSteps {
+        pid,
+        slot: params.slot,
+        connected: true,
+        steps_executed: compiled.len(),
+        holding: params.hold,
+        lease_ms: held_lease_ms,
+        shim_attached: attached_now,
+    })
 }
 
 /// Reset any held gamepad slots owned by a disconnecting client connection.

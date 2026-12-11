@@ -2,6 +2,9 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
+mod replies;
+pub use replies::{ActionFrame, BatchStep, ErrorCode, ReplyData};
+
 /// Default agent instance number. It selects the agent's named pipe; the name
 /// `port` is kept from the TCP transport used before protocol 2.
 pub const DEFAULT_PORT: u16 = 47291;
@@ -19,6 +22,7 @@ pub const PROTOCOL_VERSION: u32 = 3;
 /// result instead of acting twice (see `dispatch.rs`). `deadline_ms` bounds
 /// how long the request may wait for its lane before it expires unrun.
 #[derive(Debug, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 pub struct RequestEnvelope {
     #[serde(default)]
     pub seq: Option<u64>,
@@ -31,6 +35,7 @@ pub struct RequestEnvelope {
 }
 
 #[derive(Debug, Serialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 pub struct RequestEnvelopeRef<'a> {
     pub seq: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -44,6 +49,7 @@ pub struct RequestEnvelopeRef<'a> {
 /// A response as it travels in a frame: the request's `seq`, the response,
 /// and the receipt when the request had an id.
 #[derive(Debug, Serialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 pub struct ResponseEnvelope<'a> {
     pub seq: Option<u64>,
     #[serde(flatten)]
@@ -846,13 +852,6 @@ pub struct AgentStatus {
     pub vink_version: String,
     #[serde(default)]
     pub protocol_version: u32,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub exec_enabled: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub launch_restricted: Option<bool>,
-    /// Busy and waiting requests in the input and exec lanes.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub lanes: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -984,7 +983,7 @@ pub enum AgentResponse {
 }
 
 impl AgentResponse {
-    pub fn ok<T: Serialize>(data: T) -> Self {
+    pub fn ok(data: ReplyData<'_>) -> Self {
         match serde_json::to_value(data) {
             Ok(v) => Self::Ok { data: v },
             Err(e) => Self::Error {
@@ -1010,10 +1009,10 @@ impl AgentResponse {
         }
     }
 
-    pub fn err_code(code: &str, msg: impl Into<String>) -> Self {
+    pub fn err_code(code: ErrorCode, msg: impl Into<String>) -> Self {
         Self::Error {
             message: msg.into(),
-            code: Some(code.to_string()),
+            code: Some(serde_json::to_value(code).unwrap().as_str().unwrap().into()),
         }
     }
 }
@@ -1327,7 +1326,9 @@ mod tests {
 
     #[test]
     fn responses_carry_the_receipt_next_to_the_status() {
-        let resp = AgentResponse::ok(json!({"x": 1}));
+        let resp = AgentResponse::Ok {
+            data: json!({"x": 1}),
+        };
         let receipt = crate::dispatch::Receipt {
             id: "c1-1".into(),
             op: "click".into(),
@@ -1472,7 +1473,10 @@ mod tests {
 
     #[test]
     fn responses_use_a_status_tag() {
-        let ok = serde_json::to_value(AgentResponse::ok(json!({"a": 1}))).unwrap();
+        let ok = serde_json::to_value(AgentResponse::Ok {
+            data: json!({"a": 1}),
+        })
+        .unwrap();
         assert_eq!(ok, json!({"status": "ok", "data": {"a": 1}}));
         let err = serde_json::to_value(AgentResponse::err("nope")).unwrap();
         assert_eq!(err, json!({"status": "error", "message": "nope"}));
@@ -1487,7 +1491,7 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(status.protocol_version, 0);
-        assert!(status.exec_enabled.is_none());
+        assert!(status.vink_version.is_empty());
     }
 
     #[test]
