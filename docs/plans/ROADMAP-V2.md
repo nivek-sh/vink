@@ -21,7 +21,7 @@ Esta sección fija la secuencia. Los identificadores E0–E8 y 2c.x siguen siend
 
 ### Orden de trabajo
 
-**Siguiente PR · A1.** Impedir que una parada fallida dé paso a la limpieza de una instancia. En paralelo se pueden preparar la matriz, los pilotos y la solicitud de firma del bloque D.
+**Siguiente PR · A2.** Restaurar sin perder datos (A1 hecho el 11-dic-2026). En paralelo se pueden preparar la matriz, los pilotos y la solicitud de firma del bloque D.
 
 | Bloque | Orden y dependencias | Criterio de cierre |
 |---|---|---|
@@ -42,8 +42,27 @@ Esta sección fija la secuencia. Los identificadores E0–E8 y 2c.x siguen siend
 
 Los riesgos A1–A3 se identificaron al revisar el código. Las pruebas deben reproducirlos con archivos desechables y comprobar la recuperación.
 
-- [ ] **A1 · Confirmar la parada (S).** En [`run_profile` y `stop_profile_runs`](../../src/ops.rs), propagar errores y esperar hasta un plazo límite a que termine la instancia seleccionada. Sustituir la espera fija de 500 ms. Si se desconoce su estado, abortar antes de `--fresh`, `--clean-state`, `--state` o de sobrescribir archivos en un reinicio. Comprobar también las operaciones directas sobre una instancia.
+- [x] **A1 · Confirmar la parada (S).** En [`run_profile` y `stop_profile_runs`](../../src/ops.rs), propagar errores y esperar hasta un plazo límite a que termine la instancia seleccionada. Sustituir la espera fija de 500 ms. Si se desconoce su estado, abortar antes de `--fresh`, `--clean-state`, `--state` o de sobrescribir archivos en un reinicio. Comprobar también las operaciones directas sobre una instancia.
   - **Prueba.** Simular una parada rechazada, un agente sin respuesta y una salida lenta con dos copias activas. Ante un fallo, las huellas de los archivos deben permanecer intactas y la segunda copia debe seguir en marcha.
+  - *Hecho (11-dic-2026):*
+    - `stop_profile_runs` devuelve error si el agente rechaza la parada, no responde o no puede consultarse. Después pregunta hasta que el run ya no está en marcha, con un plazo de `[app] stop_timeout_ms` (10000 ms por defecto). Esto sustituye la espera fija de 500 ms.
+    - Si no hay agente, se considera que no corre nada en la sesión.
+    - La parada por nombre también espera a que los procesos desaparezcan.
+    - `vink stop` falla en lugar de devolver un JSON con `error`.
+  - *Operaciones directas revisadas:*
+    - `vink state restore` e `instances rm` ya se negaban si no se sabe qué corre.
+    - `vink deploy` y `run --deploy` sin `--restart` no paran la app. Es así a propósito (recarga en caliente) y no cambia.
+  - *Probado:*
+    - **Pruebas unitarias:**
+      - una salida lenta que termina, con la otra copia en marcha;
+      - un plazo agotado, que nombra la copia;
+      - un agente sin respuesta;
+      - un agente que desaparece;
+      - qué runs cuentan.
+    - **En vivo** (agente elevado, dx11-spin `x` e `y` con carpetas propias):
+      - `run --instance y --fresh --deploy` tardó 535 ms. `x` siguió en marcha y las huellas SHA-256 de sus archivos no cambiaron.
+      - Con un pipe falso que acepta la conexión y nunca responde, `run --instance x --fresh` falló a los 6 s con «Could not tell whether spinstate@x is running», y los archivos de `x` siguieron iguales. `vink stop` falló igual.
+  - *Sin probar en vivo:* una parada rechazada por el agente y una app que tarda en salir más que el plazo. Solo se probaron en las pruebas unitarias, porque dx11-spin sale enseguida y el agente real no rechaza.
 - [ ] **A2 · Restaurar sin perder datos (M, tras A1).** En [`state.rs`](../../src/state.rs), validar el inventario y preparar todas las rutas en una zona temporal. Conservar la versión anterior y registrar cómo recuperar una sustitución interrumpida, incluido `save --force`. Distinguir borrados intencionales, archivos omitidos y errores de copia. Mantener la copia en el cliente sin seguir enlaces.
   - **Prueba.** Simular archivos bloqueados o ausentes, espacio agotado, fallo a mitad del reemplazo y reinicio. Debe recuperarse la versión completa anterior o la nueva, incluso con varias rutas. Un estado incompleto nunca se presenta como restaurado.
 - [ ] **A3 · Proteger la evidencia del crash (S, tras A2).** Si está activa la conservación de fallos, distinguir «sin crash» de «no se pudo consultar o guardar». Ante un fallo de protección, conservar la instancia y explicar cómo reintentar. Respetar `keep_failures = 0`.

@@ -207,7 +207,7 @@ vink stop --run r1234-1                     # WM_CLOSE first, then terminate aft
 vink kill --run r1234-1                     # terminate right away
 ```
 
-`vink stop --profile` stops the runs that profile launched. A process started some other way keeps running, even when it has the same name. When the agent knows no run for the profile (for example, after a `vink shutdown`), it falls back to stopping the profile's `stop_processes` by name and says so.
+`vink stop --profile` stops the runs that profile launched. A process started some other way keeps running, even when it has the same name. When the agent knows no run for the profile (for example, after a `vink shutdown`), it falls back to stopping the profile's `stop_processes` by name and says so. `vink stop`, and `vink run` with `--restart`, `--fresh`, `--state` or `--clean-state`, wait until what they stopped has ended (`[app] stop_timeout_ms`, default 10000). When the agent refuses, does not answer, or the app is still running by then, they fail before changing any file.
 
 Launchers that hand off to another process, such as a game launcher that starts the game and exits, put the game outside the job. vink then links the `--wait-process` process to the run when it started in the same session after the launch. The result shows `"target_ownership": "inferred"` and a warning, because vink cannot prove the launch started it. `stop` and `kill` still stop it.
 

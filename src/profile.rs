@@ -63,6 +63,10 @@ pub struct AppSection {
     pub elevated: bool,
     #[serde(default)]
     pub stop_processes: Vec<String>,
+    /// How long vink waits for a stopped copy to end, after the agent
+    /// stopped it, before giving up without changing its files (default 10000).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop_timeout_ms: Option<u64>,
     /// Run the app under vink's in-agent mini-debugger for crash forensics
     /// (minidump, `<module>+0x<offset>`). Off by default: a debugger changes
     /// how some apps behave. On x64, an exception that escapes a window
@@ -1155,6 +1159,7 @@ files = ["C:\\Games\\sider.log"]
                 run_as_invoker: false,
                 elevated: false,
                 stop_processes: vec![],
+                stop_timeout_ms: None,
                 crash_monitor: false,
             },
             session: SessionSection::default(),
@@ -1443,6 +1448,7 @@ files = ["C:\\Games\\sider.log"]
                 run_as_invoker: false,
                 elevated: false,
                 stop_processes: vec![],
+                stop_timeout_ms: None,
                 crash_monitor: false,
             },
             session: SessionSection::default(),

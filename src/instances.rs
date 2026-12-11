@@ -266,7 +266,7 @@ impl RunningState {
 
 /// Whether `error` says that no agent serves the pipe, rather than that one
 /// is there and did not answer.
-fn no_agent(error: &anyhow::Error) -> bool {
+pub(crate) fn no_agent(error: &anyhow::Error) -> bool {
     use windows::Win32::Foundation::ERROR_FILE_NOT_FOUND;
     error.chain().any(|cause| {
         cause

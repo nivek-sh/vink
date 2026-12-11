@@ -38,6 +38,7 @@ steam = false                   # Steam game: use the Steam client open on your 
 run_as_invoker = false          # skip an unneeded UAC prompt (sets __COMPAT_LAYER=RunAsInvoker)
 elevated = false                # the app really needs administrator rights: use the elevated agent (see below)
 stop_processes = ["MyGame.exe", "launcher.exe"]   # what `vink stop` ends
+# stop_timeout_ms = 10000       # how long a stopped copy may take to end before vink gives up without changing its files
 
 [session]
 width = 1280
