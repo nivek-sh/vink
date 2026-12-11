@@ -10,8 +10,16 @@
 //!
 //! Set VINK_E2E_SHUTDOWN=1 to also log the session off at the end, and
 //! VINK_E2E_REPAIR=1 to also break a session on purpose and repair it.
+//!
+//! The tests with two copies of an app need `dx11-spin`, built on its own with
+//! `cargo build --release` in `examples/dx11-spin`, or VINK_E2E_SPIN with the
+//! path of its exe. They are skipped without it. An elevated agent must have
+//! that exe in its list (`vink allow add`).
 
+use std::path::PathBuf;
 use std::process::Command;
+use std::thread;
+use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
@@ -151,4 +159,150 @@ fn repair_after_agent_stops() {
         "{up}"
     );
     assert_eq!(up["agent"]["is_isolated_session"], true, "{up}");
+}
+
+/// `dx11-spin.exe`, when the tests with two copies can run.
+fn spin() -> Option<String> {
+    if !enabled() {
+        eprintln!("skipped: set VINK_E2E=1 to run against a real Child Session");
+        return None;
+    }
+    let built = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        r"\examples\dx11-spin\target\release\dx11-spin.exe"
+    );
+    let exe = std::env::var_os("VINK_E2E_SPIN").map_or_else(|| built.into(), PathBuf::from);
+    if !exe.is_file() {
+        eprintln!("skipped: {} does not exist", exe.display());
+        return None;
+    }
+    Some(exe.display().to_string())
+}
+
+/// A running copy of dx11-spin, stopped when dropped.
+struct Copy {
+    run: String,
+}
+
+impl Drop for Copy {
+    fn drop(&mut self) {
+        let _ = Command::new(env!("CARGO_BIN_EXE_vink"))
+            .args(["stop", "--run", &self.run])
+            .output();
+    }
+}
+
+impl Copy {
+    fn launch(exe: &str, instance: &str, input: &str) -> Self {
+        let launch = vink(&["launch", exe, "--instance", instance, "--input", input]);
+        let run = launch["run_id"].as_str().expect("no run").to_string();
+        let copy = Self { run };
+        assert_eq!(launch["shim_injected"], true, "{launch}");
+        let warnings = launch["warnings"].as_array().map_or(0, Vec::len);
+        assert_eq!(warnings, 0, "{launch}");
+        copy.title();
+        copy
+    }
+
+    /// Runs `vink <args> --run <this copy>`.
+    fn vink(&self, args: &[&str]) -> Value {
+        vink(&[args, &["--run", &self.run]].concat())
+    }
+
+    fn title(&self) -> String {
+        let found = self.vink(&["wait-window", "--timeout-ms", "20000"]);
+        let title = found["window"]["title"].as_str();
+        title.unwrap_or_else(|| panic!("{found}")).to_string()
+    }
+
+    /// Waits for a title with every one of `parts`; it is refreshed twice a
+    /// second.
+    fn shows(&self, parts: &[&str]) -> String {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let title = self.title();
+            if parts.iter().all(|p| title.contains(p)) {
+                return title;
+            }
+            assert!(Instant::now() < deadline, "no {parts:?} in: {title}");
+            thread::sleep(Duration::from_millis(100));
+        }
+    }
+}
+
+/// Frames that polling saw the Left and Right arrow keys down.
+fn polled(title: &str) -> (u32, u32) {
+    let rest = title.split("| polled L").nth(1).expect(title);
+    let mut words = rest.split_whitespace();
+    let left = words.next().unwrap().parse().unwrap();
+    let right = words.next().unwrap().trim_start_matches('R').parse();
+    (left, right.unwrap())
+}
+
+/// Two copies that share the session's keyboard and mouse take turns: each
+/// one gets only what is sent to it.
+#[test]
+fn two_copies_take_turns_with_the_session_input() {
+    let Some(exe) = spin() else { return };
+    vink(&["up", "--wait-ms", "60000"]);
+    let a = Copy::launch(&exe, "e2e-a", "session");
+    let b = Copy::launch(&exe, "e2e-b", "session");
+    assert_ne!(a.run, b.run);
+
+    a.vink(&["key", "Right"]);
+    b.vink(&["key", "Down", "Down"]);
+    a.vink(&["click", "300", "200", "--client-area"]);
+    b.vink(&["click", "500", "400", "--client-area"]);
+    a.shows(&["player 220,200", "click 300,200", "input 2 "]);
+    b.shows(&["player 200,240", "click 500,400", "input 3 "]);
+}
+
+/// Two copies with their own keyboard and mouse are driven at the same time,
+/// and neither has to be in front.
+#[test]
+fn two_copies_get_their_own_input_at_once() {
+    let Some(exe) = spin() else { return };
+    vink(&["up", "--wait-ms", "60000"]);
+    let a = Copy::launch(&exe, "e2e-a", "shim");
+    let b = Copy::launch(&exe, "e2e-b", "shim");
+    let hold = Duration::from_millis(1500);
+    let hold_ms = hold.as_millis().to_string();
+
+    let started = Instant::now();
+    thread::scope(|s| {
+        for (copy, key) in [(&a, "Left"), (&b, "Right")] {
+            let hold_ms = &hold_ms;
+            s.spawn(move || copy.vink(&["key", key, "--hold-ms", hold_ms]));
+        }
+    });
+    let took = started.elapsed();
+    assert!(took < hold * 2, "they took turns: {took:?}");
+
+    thread::scope(|s| {
+        s.spawn(|| a.vink(&["mouse-move-relative", "120", "45", "--steps", "10"]));
+        s.spawn(|| b.vink(&["mouse-move-relative", "-30", "15", "--steps", "10"]));
+    });
+    thread::scope(|s| {
+        s.spawn(|| a.vink(&["click", "300", "200", "--client-area"]));
+        s.spawn(|| b.vink(&["click", "500", "400", "--client-area"]));
+    });
+
+    let seen = [
+        "player 180,200",
+        "click 300,200",
+        "input 2 ",
+        "raw 120,45",
+        "front 1",
+    ];
+    let a = polled(&a.shows(&seen));
+    let seen = [
+        "player 220,200",
+        "click 500,400",
+        "input 2 ",
+        "raw -30,15",
+        "front 1",
+    ];
+    let b = polled(&b.shows(&seen));
+    assert!(a.0 > 30 && a.1 == 0, "left key only: {a:?}");
+    assert!(b.1 > 30 && b.0 == 0, "right key only: {b:?}");
 }

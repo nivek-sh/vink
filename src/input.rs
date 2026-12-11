@@ -368,7 +368,7 @@ pub fn send_unicode_text(text: &str, hold_ms: u64, delay_ms: u64) -> Result<usiz
     Ok(count)
 }
 
-fn to_absolute_coords(x: i32, y: i32) -> (i32, i32) {
+pub(crate) fn to_absolute_coords(x: i32, y: i32) -> (i32, i32) {
     unsafe {
         let vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
         let vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
@@ -397,7 +397,7 @@ fn make_mouse_input(dx: i32, dy: i32, mouse_data: u32, flags: MOUSE_EVENT_FLAGS)
     }
 }
 
-fn resolve_screen_xy(x: i32, y: i32, relative_rect: Option<RECT>) -> (i32, i32) {
+pub(crate) fn resolve_screen_xy(x: i32, y: i32, relative_rect: Option<RECT>) -> (i32, i32) {
     match relative_rect {
         Some(r) => (r.left + x, r.top + y),
         None => (x, y),

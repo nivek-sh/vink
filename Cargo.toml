@@ -86,5 +86,7 @@ features = [
 ]
 
 [dev-dependencies]
+# For the shim's hooks, which the tests of app_input.rs run as well.
+iced-x86 = { version = "1.22", default-features = false, features = ["std", "decoder", "block_encoder"] }
 minisign = "0.10"
 schemars = { version = "1", default-features = false, features = ["derive", "std"] }

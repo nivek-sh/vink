@@ -311,7 +311,11 @@ pub fn requests(
                     release_on_disconnect: false,
                 })
             }
-            Step::KeyUp { keys } => push(AgentRequest::KeyUp { keys }),
+            Step::KeyUp { keys } => push(AgentRequest::KeyUp {
+                keys,
+                focus_process: t.process.clone(),
+                run_id: t.run_id.clone(),
+            }),
             Step::MouseMoveRelative {
                 dx,
                 dy,

@@ -43,6 +43,13 @@ pub struct AppSection {
     /// Inject `vink_shim.dll` with XInput virtual gamepad hooks at launch.
     #[serde(default)]
     pub gamepad: bool,
+    /// `"shim"` gives the app a keyboard and mouse of its own, so it can be
+    /// driven without the focus and at the same time as others.
+    #[serde(
+        default,
+        skip_serializing_if = "crate::protocol::InputSource::is_session"
+    )]
+    pub input: crate::protocol::InputSource,
     /// Connect the game to the Steam client on the user's desktop.
     #[serde(default)]
     pub steam: bool,
@@ -1118,6 +1125,7 @@ files = ["C:\\Games\\sider.log"]
                 wait_timeout_ms: 5000,
                 hide_rdp: true,
                 gamepad: false,
+                input: Default::default(),
                 steam: false,
                 run_as_invoker: false,
                 elevated: false,
@@ -1404,6 +1412,7 @@ files = ["C:\\Games\\sider.log"]
                 wait_timeout_ms: 5000,
                 hide_rdp: true,
                 gamepad: false,
+                input: Default::default(),
                 steam: false,
                 run_as_invoker: false,
                 elevated: false,

@@ -3,7 +3,8 @@
 //! Every request goes to a lane:
 //!
 //! - **input**: one at a time (keys, mouse, focus, UI Automation actions), so
-//!   two clients never interleave their input;
+//!   two clients never interleave their input. An app with its own keyboard
+//!   and mouse (see `app_input.rs`) has an input lane of its own;
 //! - **exec**: a pool of [`EXEC_SLOTS`] shell commands;
 //! - **free**: no waiting. Captures, queries, waits, launches, and `kill` and
 //!   `stop`, which therefore never queue behind input or a long command.
@@ -18,7 +19,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::{Condvar, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -118,9 +119,9 @@ struct GateState {
     waiting: usize,
 }
 
-struct Permit<'a>(&'a Gate);
+struct Permit(Arc<Gate>);
 
-impl Drop for Permit<'_> {
+impl Drop for Permit {
     fn drop(&mut self) {
         self.0.lock().busy -= 1;
         self.0.freed.notify_all();
@@ -141,14 +142,14 @@ impl Gate {
     }
 
     /// Waits for a slot until `deadline`; `None` when it passed first.
-    fn acquire(&self, deadline: Option<Instant>) -> Option<Permit<'_>> {
+    fn acquire(self: &Arc<Self>, deadline: Option<Instant>) -> Option<Permit> {
         let mut s = self.lock();
         s.waiting += 1;
         loop {
             if s.busy < self.size {
                 s.waiting -= 1;
                 s.busy += 1;
-                return Some(Permit(self));
+                return Some(Permit(Arc::clone(self)));
             }
             s = match deadline {
                 None => self.freed.wait(s).unwrap_or_else(|e| e.into_inner()),
@@ -285,8 +286,10 @@ impl Store {
 }
 
 pub struct Dispatcher {
-    input: Gate,
-    exec: Gate,
+    input: Arc<Gate>,
+    /// By process, for the apps with their own input.
+    apps: Mutex<HashMap<u32, Arc<Gate>>>,
+    exec: Arc<Gate>,
     store: Mutex<Store>,
     changed: Condvar,
 }
@@ -294,8 +297,9 @@ pub struct Dispatcher {
 impl Default for Dispatcher {
     fn default() -> Self {
         Self {
-            input: Gate::new(1),
-            exec: Gate::new(EXEC_SLOTS),
+            input: Arc::new(Gate::new(1)),
+            apps: Mutex::default(),
+            exec: Arc::new(Gate::new(EXEC_SLOTS)),
             store: Mutex::new(Store::default()),
             changed: Condvar::new(),
         }
@@ -314,13 +318,23 @@ impl Dispatcher {
         self.store.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// The input lane of one app.
+    fn app(&self, pid: u32) -> Arc<Gate> {
+        let mut apps = self.apps.lock().unwrap_or_else(|e| e.into_inner());
+        // Forget the lanes nobody uses: their apps may be gone.
+        apps.retain(|p, gate| *p == pid || Arc::strong_count(gate) > 1);
+        Arc::clone(apps.entry(pid).or_insert_with(|| Arc::new(Gate::new(1))))
+    }
+
     /// Runs `req` in its lane with `handler`, or returns the result of an
-    /// earlier request with the same id.
+    /// earlier request with the same id. `app_lane` names the process an
+    /// input request is for, if it has its own input.
     pub fn run(
         &self,
         id: Option<String>,
         deadline_ms: Option<u64>,
         req: AgentRequest,
+        app_lane: impl FnOnce(&AgentRequest) -> Option<u32>,
         handler: impl FnOnce(AgentRequest) -> AgentResponse,
     ) -> (AgentResponse, Option<Receipt>) {
         let received = Instant::now();
@@ -376,8 +390,11 @@ impl Dispatcher {
 
         let deadline = deadline_ms.map(|d| received + Duration::from_millis(d));
         let gate = match lane {
-            Lane::Input => Some(&self.input),
-            Lane::Exec => Some(&self.exec),
+            Lane::Input => Some(match app_lane(&req) {
+                Some(pid) => self.app(pid),
+                None => Arc::clone(&self.input),
+            }),
+            Lane::Exec => Some(Arc::clone(&self.exec)),
             Lane::Free => None,
         };
         let permit = match gate.map(|g| g.acquire(deadline)) {
@@ -460,10 +477,14 @@ impl Dispatcher {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use super::*;
+
+    /// No app has its own input.
+    fn session(_: &AgentRequest) -> Option<u32> {
+        None
+    }
 
     fn click() -> AgentRequest {
         AgentRequest::Click {
@@ -491,8 +512,8 @@ mod tests {
         let d = Dispatcher::default();
         let runs = AtomicUsize::new(0);
         let handler = |_| ok(runs.fetch_add(1, Ordering::SeqCst));
-        let (first, r1) = d.run(Some("a".into()), None, click(), handler);
-        let (again, r2) = d.run(Some("a".into()), None, click(), |_| ok(99));
+        let (first, r1) = d.run(Some("a".into()), None, click(), session, handler);
+        let (again, r2) = d.run(Some("a".into()), None, click(), session, |_| ok(99));
         assert_eq!(runs.load(Ordering::SeqCst), 1);
         assert_eq!(
             serde_json::to_value(&first).unwrap(),
@@ -508,8 +529,10 @@ mod tests {
     #[test]
     fn an_id_cannot_name_two_requests() {
         let d = Dispatcher::default();
-        d.run(Some("a".into()), None, click(), |_| ok(0));
-        let (resp, _) = d.run(Some("a".into()), None, AgentRequest::Ping, |_| ok(1));
+        d.run(Some("a".into()), None, click(), session, |_| ok(0));
+        let (resp, _) = d.run(Some("a".into()), None, AgentRequest::Ping, session, |_| {
+            ok(1)
+        });
         assert_eq!(resp.code(), Some("id_reused"));
     }
 
@@ -518,7 +541,7 @@ mod tests {
         let d = Arc::new(Dispatcher::default());
         let held = d.input.acquire(None).unwrap();
         let ran = AtomicUsize::new(0);
-        let (resp, receipt) = d.run(Some("late".into()), Some(50), click(), |_| {
+        let (resp, receipt) = d.run(Some("late".into()), Some(50), click(), session, |_| {
             ran.fetch_add(1, Ordering::SeqCst);
             ok(0)
         });
@@ -531,7 +554,7 @@ mod tests {
     #[test]
     fn a_failure_while_running_is_indeterminate() {
         let d = Dispatcher::default();
-        let (resp, receipt) = d.run(Some("p".into()), None, click(), |_| panic!("boom"));
+        let (resp, receipt) = d.run(Some("p".into()), None, click(), session, |_| panic!("boom"));
         assert_eq!(resp.code(), Some("indeterminate"));
         assert_eq!(receipt.unwrap().state, State::Indeterminate);
         // The lane is free again.
@@ -545,7 +568,7 @@ mod tests {
         let first = {
             let (d, runs) = (d.clone(), runs.clone());
             std::thread::spawn(move || {
-                d.run(Some("slow".into()), None, click(), |_| {
+                d.run(Some("slow".into()), None, click(), session, |_| {
                     std::thread::sleep(Duration::from_millis(200));
                     ok(runs.fetch_add(1, Ordering::SeqCst))
                 })
@@ -553,7 +576,7 @@ mod tests {
         };
         std::thread::sleep(Duration::from_millis(50));
         assert_eq!(d.receipt("slow").unwrap().0.state, State::Started);
-        let (_, retry) = d.run(Some("slow".into()), None, click(), |_| ok(99));
+        let (_, retry) = d.run(Some("slow".into()), None, click(), session, |_| ok(99));
         let (_, original) = first.join().unwrap();
         assert_eq!(runs.load(Ordering::SeqCst), 1);
         assert!(retry.unwrap().replayed);
@@ -565,12 +588,36 @@ mod tests {
         let d = Dispatcher::default();
         let _held = d.input.acquire(None).unwrap();
         let started = Instant::now();
-        let (resp, _) = d.run(None, Some(10), AgentRequest::Status, |_| ok(1));
+        let (resp, _) = d.run(None, Some(10), AgentRequest::Status, session, |_| ok(1));
         assert!(matches!(resp, AgentResponse::Ok { .. }));
         assert!(started.elapsed() < Duration::from_millis(500));
         assert_eq!(lane_of(&click()), Lane::Input);
         assert!(is_action(&click()));
         assert!(!is_action(&AgentRequest::Status));
+    }
+
+    #[test]
+    fn an_app_with_its_own_input_waits_only_for_itself() {
+        let d = Dispatcher::default();
+        let soon = Some(50);
+        let _session = d.input.acquire(None).unwrap();
+        let (first, _) = d.run(
+            None,
+            soon,
+            click(),
+            |_| Some(1),
+            |_| {
+                // While one app gets input, so can another, but not the same one.
+                let (other, _) = d.run(None, soon, click(), |_| Some(2), |_| ok(2));
+                assert!(matches!(other, AgentResponse::Ok { .. }));
+                let (same, _) = d.run(None, soon, click(), |_| Some(1), |_| ok(3));
+                assert!(matches!(same, AgentResponse::Error { .. }));
+                ok(1)
+            },
+        );
+        assert!(matches!(first, AgentResponse::Ok { .. }));
+        let (shared, _) = d.run(None, soon, click(), session, |_| ok(4));
+        assert!(matches!(shared, AgentResponse::Error { .. }));
     }
 
     #[test]
@@ -589,7 +636,7 @@ mod tests {
     fn old_finished_receipts_make_room() {
         let d = Dispatcher::default();
         for i in 0..KEEP_RECEIPTS + 10 {
-            d.run(Some(format!("r{i}")), None, click(), |_| ok(i));
+            d.run(Some(format!("r{i}")), None, click(), session, |_| ok(i));
         }
         assert!(d.receipt("r0").is_none());
         assert!(d.receipt(&format!("r{}", KEEP_RECEIPTS + 9)).is_some());

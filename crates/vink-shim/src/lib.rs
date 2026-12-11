@@ -3,6 +3,10 @@
 mod early;
 mod files;
 mod hook;
+mod input_hooks;
+// The agent uses the other half.
+#[allow(dead_code)]
+mod input_shm;
 mod instance;
 mod xinput;
 
@@ -44,6 +48,8 @@ pub const SHIM_FLAG_XINPUT: usize = 1 << 1;
 /// Apply the instance in `VINK_INSTANCE`, or hide the instances from a copy
 /// without one (see `instance.rs`).
 pub const SHIM_FLAG_INSTANCE: usize = 1 << 2;
+/// Give the app its own keyboard and mouse (see `input_hooks.rs`).
+pub const SHIM_FLAG_INPUT: usize = 1 << 3;
 
 #[repr(C)]
 struct PROCESS_INFORMATION {
@@ -589,8 +595,14 @@ pub unsafe extern "system" fn VinkShimInit(param: LPVOID) -> DWORD {
         None
     };
 
+    let input_hooks = if (flags & SHIM_FLAG_INPUT) != 0 {
+        unsafe { input_hooks::install() }
+    } else {
+        0
+    };
+
     shim_log(&format!(
-        "VinkShimInit(flags=0x{flags:x}): gsm={gsm_ok}, createproc={cpi_ok}, wts={wts_ok}, xinput_dlls={xinput_dlls}, xinput_watcher={xinput_watcher}, instance_hooks={instance_hooks:?}"
+        "VinkShimInit(flags=0x{flags:x}): gsm={gsm_ok}, createproc={cpi_ok}, wts={wts_ok}, xinput_dlls={xinput_dlls}, xinput_watcher={xinput_watcher}, instance_hooks={instance_hooks:?}, input_hooks={input_hooks}"
     ));
     1
 }

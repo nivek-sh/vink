@@ -2,6 +2,7 @@
 
 mod agent;
 mod allow;
+mod app_input;
 mod auth;
 mod autostart;
 mod base64;
@@ -25,10 +26,22 @@ mod events;
 mod frames;
 mod gamepad;
 mod health;
+#[cfg(test)]
+#[allow(non_snake_case, non_camel_case_types, clippy::upper_case_acronyms)]
+#[path = "../crates/vink-shim/src/hook.rs"]
+mod hook;
 mod host;
 mod imagediff;
 mod init;
 mod input;
+#[cfg(test)]
+#[path = "../crates/vink-shim/src/input_hooks.rs"]
+#[allow(dead_code)]
+mod input_hooks;
+// The shim uses the other half.
+#[allow(dead_code)]
+#[path = "../crates/vink-shim/src/input_shm.rs"]
+mod input_shm;
 mod instances;
 mod keys;
 mod mcp;
@@ -61,4 +74,10 @@ mod wire;
 
 fn main() -> anyhow::Result<()> {
     cli::run()
+}
+
+/// For the shim's hooks, which the tests run as well.
+#[cfg(test)]
+fn shim_log(message: &str) {
+    eprintln!("[shim] {message}");
 }

@@ -12,9 +12,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetSystemMetrics, GetWindowRect, SM_CXSCREEN, SM_CYSCREEN,
 };
 
+use crate::app_input::AppInput;
 use crate::capture::{CaptureRequest, capture_frame};
 use crate::input::{
-    send_key_sequence, send_mouse_click, send_mouse_drag, send_mouse_move,
+    resolve_screen_xy, send_key_sequence, send_mouse_click, send_mouse_drag, send_mouse_move,
     send_mouse_move_relative, send_mouse_scroll, send_unicode_text,
 };
 use crate::process::{
@@ -115,8 +116,8 @@ fn ensure_safe_for_input(allow_console_input: bool) -> Result<()> {
 }
 
 /// Focuses the main window of `process` and/or `run_id` before keyboard/mouse
-/// input. Fails, so no input is sent, when that window does not exist or cannot
-/// be focused.
+/// input, unless its app has its own. Fails, so no input is sent, when that
+/// window does not exist or cannot be focused.
 fn focus_target_window(process: Option<&str>, run_id: Option<&str>) -> Result<Option<isize>> {
     if process.is_none() && run_id.is_none() {
         return Ok(None);
@@ -131,9 +132,118 @@ fn focus_target_window(process: Option<&str>, run_id: Option<&str>) -> Result<Op
             (None, None) => unreachable!(),
         }
     };
-    focus_window(win.hwnd)?;
-    std::thread::sleep(Duration::from_millis(30));
+    if !crate::app_input::ready(win.hwnd) {
+        focus_window(win.hwnd)?;
+        std::thread::sleep(Duration::from_millis(30));
+    }
     Ok(Some(win.hwnd))
+}
+
+/// The input of the app that owns `hwnd`, if it has its own.
+fn app_of(hwnd: Option<isize>) -> Option<AppInput> {
+    hwnd.and_then(AppInput::of_window)
+}
+
+/// The app with its own input that a request is for. It waits only for other
+/// input to that app, not for the session's keyboard and mouse.
+fn app_lane(req: &AgentRequest) -> Option<u32> {
+    use AgentRequest as R;
+    let (frame, hwnd, process, title, run) = match req {
+        R::Key {
+            frame_id,
+            focus_process,
+            run_id,
+            ..
+        }
+        | R::TypeText {
+            frame_id,
+            focus_process,
+            run_id,
+            ..
+        }
+        | R::KeyDown {
+            frame_id,
+            focus_process,
+            run_id,
+            ..
+        }
+        | R::MouseMoveRelative {
+            frame_id,
+            focus_process,
+            run_id,
+            ..
+        } => (frame_id.as_deref(), None, focus_process, &None, run_id),
+        R::KeyUp {
+            focus_process,
+            run_id,
+            ..
+        } => (None, None, focus_process, &None, run_id),
+        R::MouseMove {
+            frame_id,
+            relative_to_hwnd,
+            relative_to_process,
+            run_id,
+            ..
+        }
+        | R::Click {
+            frame_id,
+            relative_to_hwnd,
+            relative_to_process,
+            run_id,
+            ..
+        }
+        | R::Drag {
+            frame_id,
+            relative_to_hwnd,
+            relative_to_process,
+            run_id,
+            ..
+        }
+        | R::Scroll {
+            frame_id,
+            relative_to_hwnd,
+            relative_to_process,
+            run_id,
+            ..
+        } => (
+            frame_id.as_deref(),
+            *relative_to_hwnd,
+            relative_to_process,
+            &None,
+            run_id,
+        ),
+        R::Gamepad { pid: Some(pid), .. } => {
+            return crate::app_input::has_own_input(*pid).then_some(*pid);
+        }
+        R::Gamepad {
+            hwnd,
+            process_name,
+            title_contains,
+            run_id,
+            ..
+        } => (None, *hwnd, process_name, title_contains, run_id),
+        // Only when all its input is for one app. Its waits are for no one.
+        R::Batch { steps, .. } => {
+            let mut inputs = steps
+                .iter()
+                .filter(|s| crate::dispatch::lane_of(s) == crate::dispatch::Lane::Input);
+            let app = app_lane(inputs.next()?)?;
+            return inputs.all(|s| app_lane(s) == Some(app)).then_some(app);
+        }
+        _ => return None,
+    };
+    let hwnd = match frame {
+        Some(id) => provenance::find(id).ok()?.info.hwnd?,
+        None if hwnd.is_none() && process.is_none() && title.is_none() && run.is_none() => {
+            return None;
+        }
+        None => {
+            find_window(hwnd, process.as_deref(), title.as_deref(), run.as_deref())
+                .ok()??
+                .hwnd
+        }
+    };
+    crate::app_input::pid_with_own_input(hwnd)
 }
 
 fn resolve_relative_rect(
@@ -149,7 +259,7 @@ fn resolve_relative_rect(
     let Some(win) = find_window(hwnd, process_name, None, run_id)? else {
         bail!("Target window for relative mouse coordinates not found");
     };
-    if focus {
+    if focus && !crate::app_input::ready(win.hwnd) {
         let _ = focus_window(win.hwnd);
         std::thread::sleep(Duration::from_millis(50));
     }
@@ -573,11 +683,14 @@ fn serve(
         ),
         req => {
             let mut attachment = Vec::new();
-            let (resp, receipt) = state.dispatcher.run(env.id, env.deadline_ms, req, |r| {
-                let (resp, bin) = handle_request(r, input, &state.config, conn_id);
-                attachment = bin;
-                resp
-            });
+            let (resp, receipt) =
+                state
+                    .dispatcher
+                    .run(env.id, env.deadline_ms, req, app_lane, |r| {
+                        let (resp, bin) = handle_request(r, input, &state.config, conn_id);
+                        attachment = bin;
+                        resp
+                    });
             (resp, receipt, attachment)
         }
     }
@@ -852,6 +965,7 @@ fn act(req: AgentRequest, config: &AgentConfig, conn_id: u64) -> AgentResponse {
             run_as_invoker,
             hide_rdp,
             gamepad,
+            input,
             steam,
             instance,
             capture_output,
@@ -916,6 +1030,7 @@ fn act(req: AgentRequest, config: &AgentConfig, conn_id: u64) -> AgentResponse {
                 run_as_invoker,
                 hide_rdp,
                 gamepad,
+                input,
                 steam,
                 instance: instance.as_ref(),
                 capture_output,
@@ -1049,7 +1164,11 @@ fn act(req: AgentRequest, config: &AgentConfig, conn_id: u64) -> AgentResponse {
                 Ok(h) => h,
                 Err(e) => return action_error(e),
             };
-            match send_key_sequence(&keys, hold_ms, delay_ms) {
+            let sent = match app_of(focused_hwnd) {
+                Some(app) => app.key_sequence(&keys, hold_ms, delay_ms),
+                None => send_key_sequence(&keys, hold_ms, delay_ms),
+            };
+            match sent {
                 Ok(()) => {
                     if let Some(h) = focused_hwnd {
                         crate::perf::note_input_for_hwnd(h);
@@ -1080,7 +1199,11 @@ fn act(req: AgentRequest, config: &AgentConfig, conn_id: u64) -> AgentResponse {
                 Ok(h) => h,
                 Err(e) => return action_error(e),
             };
-            match send_unicode_text(&text, hold_ms, delay_ms) {
+            let typed = match app_of(focused_hwnd) {
+                Some(app) => app.text(&text, hold_ms, delay_ms),
+                None => send_unicode_text(&text, hold_ms, delay_ms),
+            };
+            match typed {
                 Ok(chars) => {
                     if let Some(h) = focused_hwnd {
                         crate::perf::note_input_for_hwnd(h);
@@ -1111,11 +1234,18 @@ fn act(req: AgentRequest, config: &AgentConfig, conn_id: u64) -> AgentResponse {
                 run_id: run_id.as_deref(),
                 client_area,
             };
-            let (points, rect, _, checked) = match target.resolve(&[(x, y)], 1, false) {
+            let (points, rect, hwnd, checked) = match target.resolve(&[(x, y)], 1, false) {
                 Ok(t) => t,
                 Err(e) => return action_error(e),
             };
-            match send_mouse_move(points[0].0, points[0].1, rect) {
+            let moved = match app_of(hwnd) {
+                Some(app) => {
+                    let at = resolve_screen_xy(points[0].0, points[0].1, rect);
+                    app.move_to(at.0, at.1).map(|()| at)
+                }
+                None => send_mouse_move(points[0].0, points[0].1, rect),
+            };
+            match moved {
                 Ok((sx, sy)) => AgentResponse::ok(ReplyData::MouseMoveOrClick {
                     screen_x: sx,
                     screen_y: sy,
@@ -1150,7 +1280,14 @@ fn act(req: AgentRequest, config: &AgentConfig, conn_id: u64) -> AgentResponse {
                 Ok(t) => t,
                 Err(e) => return action_error(e),
             };
-            match send_mouse_click(points[0].0, points[0].1, button, double, rect, hold_ms) {
+            let clicked = match app_of(target_hwnd) {
+                Some(app) => {
+                    let at = resolve_screen_xy(points[0].0, points[0].1, rect);
+                    app.click(at, button, double, hold_ms).map(|()| at)
+                }
+                None => send_mouse_click(points[0].0, points[0].1, button, double, rect, hold_ms),
+            };
+            match clicked {
                 Ok((sx, sy)) => {
                     if let Some(h) = target_hwnd.or(relative_to_hwnd) {
                         crate::perf::note_input_for_hwnd(h);
@@ -1191,11 +1328,21 @@ fn act(req: AgentRequest, config: &AgentConfig, conn_id: u64) -> AgentResponse {
                 client_area,
             };
             // Only the start must be on the window: a drag may end elsewhere.
-            let (points, rect, _, checked) = match target.resolve(&[(x1, y1), (x2, y2)], 1, true) {
+            let resolved = target.resolve(&[(x1, y1), (x2, y2)], 1, true);
+            let (points, rect, hwnd, checked) = match resolved {
                 Ok(t) => t,
                 Err(e) => return action_error(e),
             };
-            match send_mouse_drag(points[0], points[1], button, steps, duration_ms, rect) {
+            let dragged = match app_of(hwnd) {
+                Some(app) => {
+                    let [from, to] =
+                        [0, 1].map(|i| resolve_screen_xy(points[i].0, points[i].1, rect));
+                    app.drag(from, to, button, steps, duration_ms)
+                        .map(|()| (from, to))
+                }
+                None => send_mouse_drag(points[0], points[1], button, steps, duration_ms, rect),
+            };
+            match dragged {
                 Ok(((sx1, sy1), (sx2, sy2))) => AgentResponse::ok(ReplyData::Drag {
                     from: [sx1, sy1],
                     to: [sx2, sy2],
@@ -1226,11 +1373,21 @@ fn act(req: AgentRequest, config: &AgentConfig, conn_id: u64) -> AgentResponse {
                 client_area,
             };
             let at: Vec<(i32, i32)> = x.zip(y).into_iter().collect();
-            let (points, rect, _, checked) = match target.resolve(&at, at.len(), false) {
+            let (points, rect, hwnd, checked) = match target.resolve(&at, at.len(), false) {
                 Ok(t) => t,
                 Err(e) => return action_error(e),
             };
-            match send_mouse_scroll(delta, horizontal, points.first().copied(), rect) {
+            let at = points.first().copied();
+            let scrolled = match app_of(hwnd) {
+                Some(app) => {
+                    let at = at.map(|(x, y)| resolve_screen_xy(x, y, rect));
+                    at.map_or(Ok(()), |(x, y)| app.move_to(x, y))
+                        .and_then(|()| app.scroll(delta, horizontal))
+                        .map(|()| at)
+                }
+                None => send_mouse_scroll(delta, horizontal, at, rect),
+            };
+            match scrolled {
                 Ok(moved) => AgentResponse::ok(ReplyData::Scroll {
                     delta,
                     horizontal,
@@ -1369,15 +1526,16 @@ fn act(req: AgentRequest, config: &AgentConfig, conn_id: u64) -> AgentResponse {
             if let Err(e) = ensure_safe_for_input(allow_console_input) {
                 return AgentResponse::err(format!("{e:#}"));
             }
-            if let Err(e) = focus_for_keys(
+            let app = match focus_for_keys(
                 frame_id.as_deref(),
                 focus_process.as_deref(),
                 run_id.as_deref(),
             ) {
-                return action_error(e);
-            }
+                Ok(hwnd) => app_of(hwnd),
+                Err(e) => return action_error(e),
+            };
             let owner = release_on_disconnect.then_some(conn_id);
-            match crate::keys::key_down(&keys, lease_ms, owner) {
+            match crate::keys::key_down(app.as_ref(), &keys, lease_ms, owner) {
                 Ok((clamped_ms, held_count)) => AgentResponse::ok(ReplyData::KeyDown {
                     held: &keys,
                     lease_ms: clamped_ms,
@@ -1386,11 +1544,25 @@ fn act(req: AgentRequest, config: &AgentConfig, conn_id: u64) -> AgentResponse {
                 Err(e) => AgentResponse::err(format!("{e:#}")),
             }
         }
-        AgentRequest::KeyUp { keys } => {
+        AgentRequest::KeyUp {
+            keys,
+            focus_process,
+            run_id,
+        } => {
             if let Err(e) = ensure_safe_for_input(allow_console_input) {
                 return AgentResponse::err(format!("{e:#}"));
             }
-            match crate::keys::key_up(&keys) {
+            // The target only says which app's own keyboard; a key held in the
+            // session's is released even if the window is gone.
+            let app = if focus_process.is_some() || run_id.is_some() {
+                find_window(None, focus_process.as_deref(), None, run_id.as_deref())
+                    .ok()
+                    .flatten()
+                    .and_then(|w| AppInput::of_window(w.hwnd))
+            } else {
+                None
+            };
+            match crate::keys::key_up(app.as_ref(), &keys) {
                 Ok((released_count, remaining_held)) => AgentResponse::ok(ReplyData::KeyUp {
                     released: &keys,
                     released_count,
@@ -1411,14 +1583,19 @@ fn act(req: AgentRequest, config: &AgentConfig, conn_id: u64) -> AgentResponse {
             if let Err(e) = ensure_safe_for_input(allow_console_input) {
                 return AgentResponse::err(format!("{e:#}"));
             }
-            if let Err(e) = focus_for_keys(
+            let app = match focus_for_keys(
                 frame_id.as_deref(),
                 focus_process.as_deref(),
                 run_id.as_deref(),
             ) {
-                return action_error(e);
-            }
-            match send_mouse_move_relative(dx, dy, steps, duration_ms) {
+                Ok(hwnd) => app_of(hwnd),
+                Err(e) => return action_error(e),
+            };
+            let moved = match app {
+                Some(app) => app.move_by(dx, dy, steps, duration_ms),
+                None => send_mouse_move_relative(dx, dy, steps, duration_ms),
+            };
+            match moved {
                 Ok(()) => AgentResponse::ok(ReplyData::MouseMoveRelative {
                     dx,
                     dy,
@@ -1672,6 +1849,7 @@ mod policy_tests {
                 run_as_invoker: false,
                 hide_rdp: false,
                 gamepad: false,
+                input: Default::default(),
                 steam: false,
                 instance: None,
                 capture_output: false,

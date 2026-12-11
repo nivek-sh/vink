@@ -367,6 +367,9 @@ pub enum Commands {
         /// Inject vink_shim.dll with virtual XInput gamepad hooks enabled at launch
         #[arg(long)]
         gamepad: bool,
+        /// Where its keyboard and mouse come from. `shim` injects vink_shim.dll and gives the app its own, so it needs no focus and several apps can be driven at once
+        #[arg(long, value_enum, default_value_t)]
+        input: crate::protocol::InputSource,
         /// Let a Steam game use the Steam client open on your desktop. Steam stays there
         #[arg(long)]
         steam: bool,

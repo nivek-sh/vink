@@ -3,7 +3,10 @@
 //! Every key held through `key_down` carries a lease deadline (capped at
 //! [`MAX_LEASE_MS`]) so a dead or forgetful client can never leave keys stuck
 //! down inside the Child Session. A single background watchdog wakes at the
-//! earliest deadline and sends `KEYEVENTF_KEYUP` for any expired key.
+//! earliest deadline and releases any expired key.
+//!
+//! An app with a keyboard of its own (see `app_input.rs`) has its own held
+//! keys: releasing a key in one app leaves it down in the others.
 //! Persistent clients (such as `vink mcp`) also set `release_on_disconnect`,
 //! releasing their held keys immediately if their pipe closes.
 
@@ -13,6 +16,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Result, bail};
 
+use crate::app_input::AppInput;
 use crate::input::{ScancodeKey, parse_key_combo, send_raw_key_down, send_raw_key_up};
 
 /// Default hold lease when the caller omits `lease_ms`.
@@ -29,24 +33,51 @@ struct HeldEntry {
     disconnect_owner: Option<u64>,
 }
 
+/// A held key, and the window of the app it is held in; `None` for the
+/// session's keyboard.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct HeldKey {
+    app: Option<isize>,
+    key: ScancodeKey,
+}
+
 struct LeaseTable {
-    held: HashMap<ScancodeKey, HeldEntry>,
+    held: HashMap<HeldKey, HeldEntry>,
 }
 
 struct Manager {
     table: Mutex<LeaseTable>,
     wake: Condvar,
-    releaser: fn(&[ScancodeKey]),
+    releaser: fn(&[HeldKey]) -> Result<()>,
 }
 
-fn send_release(keys: &[ScancodeKey]) {
-    if !keys.is_empty() {
-        let _ = send_raw_key_up(keys);
+/// Releases each key where it is held.
+fn send_release(keys: &[HeldKey]) -> Result<()> {
+    let mut places: Vec<Option<isize>> = Vec::new();
+    for k in keys {
+        if !places.contains(&k.app) {
+            places.push(k.app);
+        }
     }
+    let mut result = Ok(());
+    for app in places {
+        let keys: Vec<ScancodeKey> = keys
+            .iter()
+            .filter(|k| k.app == app)
+            .map(|k| k.key)
+            .collect();
+        let released = match app {
+            None => send_raw_key_up(&keys),
+            // A closed app holds nothing.
+            Some(window) => AppInput::of_window(window).map_or(Ok(()), |a| a.keys_up(&keys)),
+        };
+        result = result.and(released);
+    }
+    result
 }
 
 impl Manager {
-    fn new(releaser: fn(&[ScancodeKey])) -> Self {
+    fn new(releaser: fn(&[HeldKey]) -> Result<()>) -> Self {
         Self {
             table: Mutex::new(LeaseTable {
                 held: HashMap::new(),
@@ -56,13 +87,15 @@ impl Manager {
         }
     }
 
+    /// Returns how many keys are held in the same place.
     fn key_down_with(
         &self,
+        app: Option<isize>,
         scancodes: &[ScancodeKey],
         lease: Duration,
         disconnect_owner: Option<u64>,
         press: impl FnOnce(&[ScancodeKey]) -> Result<()>,
-    ) -> Result<Vec<ScancodeKey>> {
+    ) -> Result<usize> {
         if scancodes.is_empty() {
             bail!("No keys specified");
         }
@@ -71,40 +104,46 @@ impl Manager {
         let mut t = self.table.lock().unwrap_or_else(|e| e.into_inner());
         for &k in scancodes {
             t.held.insert(
-                k,
+                HeldKey { app, key: k },
                 HeldEntry {
                     expires,
                     disconnect_owner,
                 },
             );
         }
-        let all: Vec<ScancodeKey> = t.held.keys().copied().collect();
+        let held = t.held.keys().filter(|k| k.app == app).count();
         drop(t);
         self.wake.notify_one();
-        Ok(all)
+        Ok(held)
     }
 
-    fn key_up_with(
-        &self,
-        scancodes: &[ScancodeKey],
-        release: impl FnOnce(&[ScancodeKey]) -> Result<()>,
-    ) -> Result<(Vec<ScancodeKey>, usize)> {
+    /// Releases `scancodes`, or every held key, in `app` or everywhere.
+    /// Returns how many were released and how many stay held there.
+    fn key_up(&self, app: Option<isize>, scancodes: &[ScancodeKey]) -> Result<(usize, usize)> {
+        let here = |k: &HeldKey| app.is_none() || k.app == app;
         let mut t = self.table.lock().unwrap_or_else(|e| e.into_inner());
-        let to_release: Vec<ScancodeKey> = if scancodes.is_empty() {
-            t.held.drain().map(|(k, _)| k).collect()
-        } else {
-            for &k in scancodes {
-                t.held.remove(&k);
+        let mut release: Vec<HeldKey> = t
+            .held
+            .keys()
+            .filter(|k| here(k) && (scancodes.is_empty() || scancodes.contains(&k.key)))
+            .copied()
+            .collect();
+        // Named keys are released even if vink does not hold them.
+        for &key in scancodes {
+            if !release.iter().any(|k| k.key == key) {
+                release.push(HeldKey { app, key });
             }
-            scancodes.to_vec()
-        };
-        let remaining = t.held.len();
-        drop(t);
-        if !to_release.is_empty() {
-            release(&to_release)?;
         }
+        for k in &release {
+            t.held.remove(k);
+        }
+        let remaining = t.held.keys().filter(|k| here(k)).count();
+        drop(t);
         self.wake.notify_one();
-        Ok((to_release, remaining))
+        if !release.is_empty() {
+            (self.releaser)(&release)?;
+        }
+        Ok((release.len(), remaining))
     }
 
     fn release_expired(&self, now: Instant) -> Option<Duration> {
@@ -122,7 +161,7 @@ impl Manager {
         });
         drop(t);
         if !expired.is_empty() {
-            (self.releaser)(&expired);
+            let _ = (self.releaser)(&expired);
         }
         next.map(|deadline| deadline.saturating_duration_since(Instant::now()))
     }
@@ -141,7 +180,7 @@ impl Manager {
         drop(t);
         let count = owned.len();
         if !owned.is_empty() {
-            (self.releaser)(&owned);
+            let _ = (self.releaser)(&owned);
             self.wake.notify_one();
         }
         count
@@ -149,11 +188,11 @@ impl Manager {
 
     fn release_all(&self) -> usize {
         let mut t = self.table.lock().unwrap_or_else(|e| e.into_inner());
-        let all: Vec<ScancodeKey> = t.held.drain().map(|(k, _)| k).collect();
+        let all: Vec<HeldKey> = t.held.drain().map(|(k, _)| k).collect();
         drop(t);
         let count = all.len();
         if !all.is_empty() {
-            (self.releaser)(&all);
+            let _ = (self.releaser)(&all);
             self.wake.notify_one();
         }
         count
@@ -206,6 +245,7 @@ pub fn parse_keys(keys: &[String]) -> Result<Vec<ScancodeKey>> {
 /// Press and hold `keys` with a lease of `lease_ms` (clamped to 100..=60000 ms).
 /// Returns `(clamped_lease_ms, held_count)`.
 pub fn key_down(
+    app: Option<&AppInput>,
     keys: &[String],
     lease_ms: u64,
     disconnect_owner: Option<u64>,
@@ -213,24 +253,25 @@ pub fn key_down(
     let scancodes = parse_keys(keys)?;
     let clamped = lease_ms.clamp(MIN_LEASE_MS, MAX_LEASE_MS);
     let held = manager().key_down_with(
+        app.map(AppInput::window),
         &scancodes,
         Duration::from_millis(clamped),
         disconnect_owner,
-        send_raw_key_down,
+        |keys| app.map_or_else(|| send_raw_key_down(keys), |a| a.keys_down(keys)),
     )?;
-    Ok((clamped, held.len()))
+    Ok((clamped, held))
 }
 
-/// Release `keys`, or all currently held keys when `keys` is empty.
+/// Release `keys`, or all currently held keys when `keys` is empty, in one
+/// app with its own keyboard or everywhere.
 /// Returns `(released_count, remaining_held_count)`.
-pub fn key_up(keys: &[String]) -> Result<(usize, usize)> {
+pub fn key_up(app: Option<&AppInput>, keys: &[String]) -> Result<(usize, usize)> {
     let scancodes = if keys.is_empty() {
         Vec::new()
     } else {
         parse_keys(keys)?
     };
-    let (released, remaining) = manager().key_up_with(&scancodes, send_raw_key_up)?;
-    Ok((released.len(), remaining))
+    manager().key_up(app.map(AppInput::window), &scancodes)
 }
 
 /// Release every key owned by `conn_id` (when a client disconnects).
@@ -246,59 +287,84 @@ pub fn release_all() -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::cell::RefCell;
 
-    static RELEASED: AtomicUsize = AtomicUsize::new(0);
+    thread_local! {
+        static RELEASED: RefCell<Vec<HeldKey>> = const { RefCell::new(Vec::new()) };
+    }
 
-    fn count_release(keys: &[ScancodeKey]) {
-        RELEASED.fetch_add(keys.len(), Ordering::SeqCst);
+    fn note_release(keys: &[HeldKey]) -> Result<()> {
+        RELEASED.with_borrow_mut(|r| r.extend(keys));
+        Ok(())
+    }
+
+    fn released() -> usize {
+        RELEASED.with_borrow(Vec::len)
     }
 
     #[test]
     fn leases_expire_and_release_keys() {
-        RELEASED.store(0, Ordering::SeqCst);
-        let mgr = Manager::new(count_release);
+        let mgr = Manager::new(note_release);
         let w = parse_keys(&["W".into(), "Shift".into()]).unwrap();
         let held = mgr
-            .key_down_with(&w, Duration::from_millis(40), Some(7), |_| Ok(()))
+            .key_down_with(None, &w, Duration::from_millis(40), Some(7), |_| Ok(()))
             .unwrap();
-        assert_eq!(held.len(), 2);
+        assert_eq!(held, 2);
 
         // Before expiry nothing is released.
         assert!(mgr.release_expired(Instant::now()).is_some());
-        assert_eq!(RELEASED.load(Ordering::SeqCst), 0);
+        assert_eq!(released(), 0);
 
         // After expiry both keys are released.
         let future = Instant::now() + Duration::from_millis(100);
         assert!(mgr.release_expired(future).is_none());
-        assert_eq!(RELEASED.load(Ordering::SeqCst), 2);
+        assert_eq!(released(), 2);
     }
 
     #[test]
     fn disconnect_releases_only_owned_keys() {
-        RELEASED.store(0, Ordering::SeqCst);
-        let mgr = Manager::new(count_release);
+        let mgr = Manager::new(note_release);
         let w = parse_keys(&["W".into()]).unwrap();
         let s = parse_keys(&["S".into()]).unwrap();
-        mgr.key_down_with(&w, Duration::from_secs(10), Some(1), |_| Ok(()))
+        mgr.key_down_with(None, &w, Duration::from_secs(10), Some(1), |_| Ok(()))
             .unwrap();
-        mgr.key_down_with(&s, Duration::from_secs(10), None, |_| Ok(()))
+        mgr.key_down_with(None, &s, Duration::from_secs(10), None, |_| Ok(()))
             .unwrap();
 
         assert_eq!(mgr.release_for_connection(1), 1);
-        assert_eq!(RELEASED.load(Ordering::SeqCst), 1);
+        assert_eq!(released(), 1);
         assert_eq!(mgr.release_all(), 1);
-        assert_eq!(RELEASED.load(Ordering::SeqCst), 2);
+        assert_eq!(released(), 2);
     }
 
     #[test]
     fn empty_key_up_releases_all_held_keys() {
-        let mgr = Manager::new(|_| {});
+        let mgr = Manager::new(note_release);
         let keys = parse_keys(&["A".into(), "D".into()]).unwrap();
-        mgr.key_down_with(&keys, Duration::from_secs(5), None, |_| Ok(()))
+        mgr.key_down_with(None, &keys, Duration::from_secs(5), None, |_| Ok(()))
             .unwrap();
-        let (released, remaining) = mgr.key_up_with(&[], |_| Ok(())).unwrap();
-        assert_eq!(released.len(), 2);
-        assert_eq!(remaining, 0);
+        assert_eq!(mgr.key_up(None, &[]).unwrap(), (2, 0));
+        assert_eq!(released(), 2);
+    }
+
+    #[test]
+    fn each_app_holds_its_own_keys() {
+        let mgr = Manager::new(note_release);
+        let w = parse_keys(&["W".into()]).unwrap();
+        for app in [Some(1), Some(2), None] {
+            let held = mgr.key_down_with(app, &w, Duration::from_secs(5), None, |_| Ok(()));
+            assert_eq!(held.unwrap(), 1);
+        }
+        assert_eq!(mgr.key_up(Some(1), &w).unwrap(), (1, 0));
+        let expected = HeldKey {
+            app: Some(1),
+            key: w[0],
+        };
+        RELEASED.with_borrow(|r| assert_eq!(r[..], [expected]));
+        // Without an app, wherever it is still held.
+        assert_eq!(mgr.key_up(None, &w).unwrap(), (2, 0));
+        // A key vink does not hold goes to the session.
+        assert_eq!(mgr.key_up(None, &w).unwrap(), (1, 0));
+        RELEASED.with_borrow(|r| assert_eq!(r.last().unwrap().app, None));
     }
 }

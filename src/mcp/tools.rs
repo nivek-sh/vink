@@ -169,6 +169,8 @@ struct LaunchArgs {
     run_as_invoker: Option<bool>,
     hide_rdp: Option<bool>,
     gamepad: Option<bool>,
+    #[serde(default)]
+    input: crate::protocol::InputSource,
     steam: Option<bool>,
     instance: Option<String>,
     #[serde(default)]
@@ -730,6 +732,10 @@ fn logs(args: Value, ctx: &Ctx) -> Result<Value> {
 
 fn launch(args: Value, ctx: &Ctx) -> Result<Value> {
     let a: LaunchArgs = parse(args)?;
+    // An older agent would ignore it and use the session's input.
+    if !a.input.is_session() {
+        crate::client::require(ctx.default_port, "app_input")?;
+    }
     agent(
         ctx.default_port,
         AgentRequest::Launch {
@@ -742,6 +748,7 @@ fn launch(args: Value, ctx: &Ctx) -> Result<Value> {
             run_as_invoker: a.run_as_invoker.unwrap_or(false),
             hide_rdp: a.hide_rdp.unwrap_or(false),
             gamepad: a.gamepad.unwrap_or(false),
+            input: a.input,
             steam: a.steam.unwrap_or(false),
             instance: a.instance.map(|name| crate::protocol::Instance {
                 name,
@@ -1339,7 +1346,11 @@ fn key_down(args: Value, ctx: &Ctx) -> Result<Value> {
 fn key_up(args: Value, ctx: &Ctx) -> Result<Value> {
     let a: KeyUpArgs = parse(args)?;
     let t = a.target.resolve(ctx.default_port)?;
-    let req = AgentRequest::KeyUp { keys: a.keys };
+    let req = AgentRequest::KeyUp {
+        keys: a.keys,
+        focus_process: t.process.clone(),
+        run_id: t.run_id.clone(),
+    };
     input(t, &a.observe, req)
 }
 
@@ -1653,6 +1664,7 @@ pub static TOOLS: &[Tool] = &[
             "run_as_invoker": { "type": "boolean" },
             "hide_rdp": { "type": "boolean", "description": "Inject vink_shim.dll to hide SM_REMOTESESSION (default false). Only for apps that refuse to run in a remote session; avoid with anti-cheat games." },
             "gamepad": { "type": "boolean", "description": "Inject vink_shim.dll with virtual XInput gamepad hooks enabled at launch (default false). Avoid with anti-cheat games." },
+            "input": { "type": "string", "enum": ["session", "shim"], "description": "Where its keyboard and mouse come from. session (default): the session's, shared by every app, so input brings the window to the front first. shim: its own, through vink_shim.dll, so several apps can be driven at the same time without the focus. Avoid with anti-cheat games." },
             "steam": { "type": "boolean", "description": "For a Steam game: let it use the Steam client open on the user's desktop, which stays there (default false). Use the game's own executable. Fails when Steam is not running." },
             "instance": { "type": "string", "description": "Start another copy of an app that allows only one, as this instance (e.g. 'b'). Injects vink_shim.dll; avoid with anti-cheat games." },
             "instance_objects": { "type": "array", "items": { "type": "string" }, "description": "With instance: mutexes or other named objects the app uses to find its other copies; * matches any text" },
