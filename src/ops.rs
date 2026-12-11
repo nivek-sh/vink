@@ -440,10 +440,14 @@ pub fn run_profile(default_port: u16, spec: &str, opts: &RunOptions) -> Result<s
         check_instance_limit(&prof.app.name, prof.instances.max, &data["runs"], replacing)?;
     }
 
+    // Nothing below may change the instance's files unless it is known to have ended.
     let stopped = if replaces {
-        let s = stop_profile_runs(port, &prof, Some(&label), Duration::ZERO);
-        std::thread::sleep(Duration::from_millis(500));
-        Some(s)
+        Some(stop_profile_runs(
+            port,
+            &prof,
+            Some(&label),
+            Duration::ZERO,
+        )?)
     } else {
         None
     };
@@ -888,7 +892,7 @@ pub fn stop_profile(
         }
         None => None,
     };
-    let mut out = stop_profile_runs(port, &prof, only.as_deref(), grace);
+    let mut out = stop_profile_runs(port, &prof, only.as_deref(), grace)?;
     out["profile"] = prof.app.name.clone().into();
     Ok(out)
 }
@@ -916,54 +920,168 @@ fn profile_labels(runs: &serde_json::Value, name: &str) -> Vec<String> {
     labels
 }
 
+/// How long vink waits for a stopped copy to end when `[app] stop_timeout_ms` is unset.
+pub const DEFAULT_STOP_TIMEOUT_MS: u64 = 10_000;
+/// How often vink asks whether a stopped copy has ended.
+const STOP_POLL: Duration = Duration::from_millis(100);
+
+/// The agent's list of runs, or `None` when no agent serves `port`, so
+/// nothing runs in the session. An agent that is there and does not answer
+/// is an error: then nobody knows what runs.
+fn known_runs(port: u16) -> Result<Option<serde_json::Value>> {
+    let request = AgentRequest::Runs {
+        run_id: None,
+        label: None,
+    };
+    match send_request(port, &request) {
+        Ok(AgentResponse::Ok { data }) => Ok(Some(data["runs"].clone())),
+        Ok(AgentResponse::Error { message, .. }) => bail!("the agent said: {message}"),
+        Err(e) if crate::instances::no_agent(&e) => Ok(None),
+        Err(e) => Err(e).context("the agent did not answer"),
+    }
+}
+
+/// The labels in `labels` that some running run still has.
+fn still_running(runs: &serde_json::Value, labels: &[String]) -> Vec<String> {
+    let mut left: Vec<String> = runs
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|r| r["running"].as_bool() == Some(true))
+        .filter_map(|r| r["label"].as_str())
+        .filter(|l| labels.iter().any(|w| w == l))
+        .map(str::to_string)
+        .collect();
+    left.sort();
+    left.dedup();
+    left
+}
+
+/// Waits until no run labelled one of `labels` is running, asking `runs`
+/// every `poll`. Fails when that is not known, or not so by `timeout`.
+fn wait_until_ended(
+    mut runs: impl FnMut() -> Result<Option<serde_json::Value>>,
+    labels: &[String],
+    timeout: Duration,
+    poll: Duration,
+) -> Result<()> {
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        let left = match runs().context("Could not confirm that it stopped")? {
+            Some(runs) => still_running(&runs, labels),
+            // The agent went away, and its session with it.
+            None => Vec::new(),
+        };
+        if left.is_empty() {
+            return Ok(());
+        }
+        if std::time::Instant::now() >= deadline {
+            bail!(
+                "{} still running {} ms after it was stopped. Try again, or raise [app] stop_timeout_ms",
+                left.join(", "),
+                timeout.as_millis()
+            );
+        }
+        std::thread::sleep(poll);
+    }
+}
+
+/// Waits until none of the profile's processes runs in the session.
+fn wait_until_gone(port: u16, prof: &Profile, timeout: Duration) -> Result<()> {
+    let deadline = std::time::Instant::now() + timeout;
+    for name in prof.processes_to_stop() {
+        loop {
+            let request = AgentRequest::ProcessStatus {
+                pid: None,
+                process_name: Some(name.clone()),
+            };
+            let running = match send_request(port, &request) {
+                Ok(AgentResponse::Ok { data }) => data["running"].as_bool() == Some(true),
+                Ok(AgentResponse::Error { message, .. }) => {
+                    bail!("Could not confirm that {name} stopped: the agent said: {message}")
+                }
+                Err(e) if crate::instances::no_agent(&e) => false,
+                Err(e) => {
+                    return Err(e).context(format!(
+                        "Could not confirm that {name} stopped: the agent did not answer"
+                    ));
+                }
+            };
+            if !running {
+                break;
+            }
+            if std::time::Instant::now() >= deadline {
+                bail!(
+                    "{name} still running {} ms after it was stopped. Try again, or raise [app] stop_timeout_ms",
+                    timeout.as_millis()
+                );
+            }
+            std::thread::sleep(STOP_POLL);
+        }
+    }
+    Ok(())
+}
+
 /// Stops the runs a profile launched, instances included, or only those
-/// labelled `only`. Only when the agent knows no run of the profile, for
-/// example after it restarted, falls back to killing its processes by name.
+/// labelled `only`, and returns once they have ended. Only when the agent
+/// knows no run of the profile, for example after it restarted, falls back
+/// to killing its processes by name.
+///
+/// Fails when the agent refuses, does not answer, or the runs do not end
+/// within `[app] stop_timeout_ms`: callers must not change files then.
 pub fn stop_profile_runs(
     port: u16,
     prof: &Profile,
     only: Option<&str>,
     grace: Duration,
-) -> serde_json::Value {
-    let runs = send_request(
-        port,
-        &AgentRequest::Runs {
-            run_id: None,
-            label: None,
-        },
-    );
-    let labels = match runs {
-        Ok(AgentResponse::Ok { data }) => profile_labels(&data["runs"], &prof.app.name),
-        _ => Vec::new(),
+) -> Result<serde_json::Value> {
+    let what = only.unwrap_or(&prof.app.name);
+    let Some(runs) =
+        known_runs(port).with_context(|| format!("Could not tell whether {what} is running"))?
+    else {
+        return Ok(serde_json::json!({
+            "runs": [],
+            "note": "No agent is running, so nothing runs in the session.",
+        }));
     };
+    let timeout =
+        Duration::from_millis(prof.app.stop_timeout_ms.unwrap_or(DEFAULT_STOP_TIMEOUT_MS));
+    let labels: Vec<String> = profile_labels(&runs, &prof.app.name)
+        .into_iter()
+        .filter(|l| only.is_none_or(|o| o == l))
+        .collect();
     // By name, a restart of one instance would stop the others too.
     let is_instance = only.is_some_and(|l| l != prof.app.name);
     if !labels.is_empty() || is_instance {
         let mut stopped = Vec::new();
-        for label in labels.into_iter().filter(|l| only.is_none_or(|o| o == l)) {
-            match send_request(
-                port,
-                &AgentRequest::Stop {
-                    run_id: None,
-                    label: Some(label),
-                    grace_ms: grace.as_millis() as u64,
-                },
-            ) {
+        for label in &labels {
+            let request = AgentRequest::Stop {
+                run_id: None,
+                label: Some(label.clone()),
+                grace_ms: grace.as_millis() as u64,
+            };
+            match send_request(port, &request) {
                 Ok(AgentResponse::Ok { data }) => {
                     stopped.extend(data["stopped"].as_array().cloned().unwrap_or_default())
                 }
                 Ok(AgentResponse::Error { message, .. }) => {
-                    return serde_json::json!({ "error": message });
+                    bail!("The agent could not stop {label}: {message}")
                 }
-                Err(e) => return serde_json::json!({ "error": format!("{e:#}") }),
+                Err(e) => {
+                    return Err(e)
+                        .context(format!("The agent did not answer while stopping {label}"));
+                }
             }
         }
-        return serde_json::json!({ "runs": stopped });
+        wait_until_ended(|| known_runs(port), &labels, timeout, STOP_POLL)?;
+        return Ok(serde_json::json!({ "runs": stopped }));
     }
-    serde_json::json!({
-        "results": stop_profile_processes(port, prof),
+    let results = stop_profile_processes(port, prof);
+    wait_until_gone(port, prof, timeout)?;
+    Ok(serde_json::json!({
+        "results": results,
         "note": "No run launched from this profile is known to the agent, so its processes were stopped by name. Processes with those names outside vink were stopped too.",
-    })
+    }))
 }
 
 /// Trailing lines of a profile's log files.
@@ -1006,6 +1124,81 @@ mod verify_tests {
             ]
         );
         assert!(error_lines(&json!(null)).is_empty());
+    }
+
+    fn runs(list: &[(&str, bool)]) -> serde_json::Value {
+        json!(
+            list.iter()
+                .map(|(label, running)| json!({ "label": label, "running": running }))
+                .collect::<Vec<_>>()
+        )
+    }
+
+    #[test]
+    fn a_stopped_copy_counts_as_ended_only_when_the_agent_says_so() {
+        let b = vec!["fl27@b".to_string()];
+        let fast = Duration::from_millis(1);
+        // Ends after two answers; the other copy keeps running throughout.
+        let mut answers = vec![
+            runs(&[("fl27@b", true), ("fl27@a", true)]),
+            runs(&[("fl27@b", true), ("fl27@a", true)]),
+            runs(&[("fl27@b", false), ("fl27@a", true)]),
+        ]
+        .into_iter();
+        let mut asked = 0;
+        wait_until_ended(
+            || {
+                asked += 1;
+                Ok(answers.next())
+            },
+            &b,
+            Duration::from_secs(5),
+            fast,
+        )
+        .unwrap();
+        assert_eq!(asked, 3);
+
+        // Too slow: it gives up and says which copy.
+        let slow = wait_until_ended(
+            || Ok(Some(runs(&[("fl27@b", true)]))),
+            &b,
+            Duration::from_millis(20),
+            fast,
+        )
+        .unwrap_err();
+        assert!(
+            format!("{slow:#}").contains("fl27@b still running"),
+            "{slow:#}"
+        );
+
+        // An agent that does not answer is not an agent that stopped it.
+        let silent = wait_until_ended(
+            || bail!("the agent did not answer"),
+            &b,
+            Duration::from_secs(5),
+            fast,
+        )
+        .unwrap_err();
+        assert!(
+            format!("{silent:#}").contains("Could not confirm"),
+            "{silent:#}"
+        );
+
+        // An agent that went away took its session with it.
+        wait_until_ended(|| Ok(None), &b, Duration::from_secs(5), fast).unwrap();
+    }
+
+    #[test]
+    fn only_running_runs_with_the_stopped_labels_count() {
+        let list = runs(&[
+            ("fl27@b", false),
+            ("fl27@b", true),
+            ("fl27@bb", true),
+            ("fl27", true),
+        ]);
+        assert_eq!(still_running(&list, &["fl27@b".into()]), ["fl27@b"]);
+        assert!(still_running(&list, &["fl27@c".into()]).is_empty());
+        assert!(still_running(&json!(null), &["fl27@b".into()]).is_empty());
     }
 
     #[test]
