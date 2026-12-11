@@ -345,6 +345,7 @@ Cada punto empieza con un **spike de investigación** (¿existe ya? ¿se puede r
 - [ ] **8.5** Dos pilotos: un estudio indie/AA y un equipo de app nativa (CAD, audio o vídeo). Medir tiempo de diagnóstico antes/después.
 - [ ] **8.6** Comunidad de mods como canal de distribución (galería de perfiles y paquetes de habilidades de E7.3).
 - [ ] **8.7** Firmar los binarios con Authenticode y enviar a Microsoft los falsos positivos de Defender. Defender marcó el `vink.exe` sin firmar al inyectar en un juego con DRM de Steam. Venía del roadmap v1 («signed releases») y no tenía casilla aquí. Requisito de la versión estable.
+  - **Segundo caso (11-dic-2026).** Defender puso en cuarentena `vink.exe` como `Behavior:Win32/Persistence.A!ml` segundos después de `vink autostart install --elevated`, sin ningún juego de por medio. Dejó sin funcionar la CLI y el agente. El README avisa y explica qué hacer; la solución es la firma.
 - [ ] **8.8** Versión estable 0.1.0: congelar el protocolo 3 y los nombres de las herramientas MCP, y publicar en Scoop y winget (solo a partir de la estable). También venía del roadmap v1.
   - **Hecho (11-dic-2026).** `cargo test` comprueba el protocolo 3, incluidas las solicitudes, respuestas, códigos de error y eventos, y los nombres y esquemas de entrada de MCP. Las reglas y el comando de actualización están en [PROTOCOL.md](../PROTOCOL.md).
   - **Pendiente.** Resolver las inconsistencias de la API, aprobar el contrato definitivo y publicar la versión estable en Scoop y winget.

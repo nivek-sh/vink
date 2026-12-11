@@ -6,6 +6,15 @@
 
 vink is designed for testing software, games, and mods. It uses the host GPU through Windows Remote Desktop Services and shares the host's resources and file system. Manage a session from PowerShell, the Windows notification area, or an MCP client.
 
+> [!WARNING]
+> **Microsoft Defender may block vink and quarantine `vink.exe`.** When that happens, `vink` stops working: commands fail with "access denied" or "not found", and the agent does not start. [What to do](#microsoft-defender-blocks-vink).
+>
+> **When it has happened so far**
+> - Right after installing the elevated agent (`vink init --elevated` or `vink autostart install --elevated`), reported as `Behavior:Win32/Persistence.A!ml`.
+> - While vink was injecting its DLL into a game with Steam DRM, reported as `Trojan:Win32/Bearfoos.A!ml`.
+>
+> **Why:** the alpha binaries do not have a Windows code signature (Authenticode) yet, and vink does things that malware also does. It registers a task that starts by itself as administrator, injects a DLL into the apps it tests, captures windows, and sends keyboard and mouse input. Names that end in `!ml` come from Defender's machine learning, not from a match with a known virus. Signed binaries are planned before the first stable release.
+
 ## Compatibility
 
 - This alpha targets **Windows 11 Pro x64**. Initial setup requires administrator privileges. Hardware acceleration requires a WDDM-compatible graphics driver.
@@ -36,7 +45,7 @@ Microsoft documents the APIs and graphics support vink uses. [Windows Child Sess
 
 4. Some apps ask for administrator rights. Many launchers ask without needing them: try `run_as_invoker = true` in the profile (or `vink launch --run-as-invoker`) first, which starts them without elevation.
 
-   An app that really needs administrator rights needs the elevated agent, and everything that agent launches runs elevated, including the processes the app starts. Install it with `vink init --elevated`, or with `vink autostart install --elevated` when vink is already set up (Windows asks for administrator approval). This copies vink to `%ProgramFiles%\vink`, which only administrators can change, and registers a Scheduled Task that starts the agent from there. Run the same command again after `vink update` so the elevated copy matches your version.
+   An app that really needs administrator rights needs the elevated agent, and everything that agent launches runs elevated, including the processes the app starts. Install it with `vink init --elevated`, or with `vink autostart install --elevated` when vink is already set up (Windows asks for administrator approval; [Defender may block this step](#microsoft-defender-blocks-vink)). This copies vink to `%ProgramFiles%\vink`, which only administrators can change, and registers a Scheduled Task that starts the agent from there. Run the same command again after `vink update` so the elevated copy matches your version.
 
    Any process running as you can reach the elevated agent, so it only launches the apps you allow, and refuses `exec`. The allow list sits in `%ProgramFiles%\vink`, so changing it asks for administrator approval; the agent reads it at every launch, so no restart is needed:
 
@@ -53,6 +62,22 @@ Microsoft documents the APIs and graphics support vink uses. [Windows Child Sess
    Two options change what the elevated agent accepts: `vink autostart install --elevated --allow-exec` also allows `exec` (commands run as administrator), and `--admin-clients-only` lifts the limits but only lets elevated clients connect.
 
 The agent listens on a named pipe, `\\.\pipe\vink\<your SID>\<port>`, that only your Windows account can open; other accounts and low-integrity processes such as browser sandboxes are rejected, and clients refuse a pipe served by another account. Any process running as you can still send requests, and commands run through `exec` inherit the agent's privileges. Use elevated autostart only on a trusted machine when a test app requires it.
+
+### Microsoft Defender blocks vink
+
+1. **Check what was blocked.** Open **Windows Security** > **Virus & threat protection** > **Protection history**. The entry should name a file in one of vink's own folders, listed below. If it names something else, do not allow it.
+2. **Check where your copy came from.** Use only [this repository's releases](https://github.com/nivek-sh/vink/releases). `install.ps1` and `vink update` verify the SHA-256 checksum of what they download.
+3. **Decide whether to exclude vink's folders.** Defender stops scanning an excluded folder, so anything that gets into it later goes unnoticed too. If you accept that, run this in an administrator PowerShell window:
+
+   ```powershell
+   Add-MpPreference -ExclusionPath "$env:LOCALAPPDATA\Programs\vink"   # the vink command
+   Add-MpPreference -ExclusionPath "$env:ProgramFiles\vink"            # only for the elevated agent
+   ```
+
+   Only administrators can change the second folder. Any program you run can write to the first one, so it carries more risk. If you approve the administrator prompt with a different account, write the first path in full. Do not exclude whole drives or your user folder, and do not turn Defender off.
+4. **Install again**, because the quarantined file is gone: run the installer, and `vink autostart install --elevated` if you use the elevated agent.
+
+If you would rather not add exclusions, do not use vink until signed releases are available. You can report the file to Microsoft as a [false positive](https://www.microsoft.com/wdsi/filesubmission). To remove the exclusions later, run the same commands with `Remove-MpPreference`.
 
 ### Installer options
 
