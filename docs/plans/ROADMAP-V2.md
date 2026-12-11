@@ -28,8 +28,8 @@ Esta sección manda: dice qué está hecho, qué toca ahora y en qué orden. Se 
 | E0–E5 | Hechas y publicadas. |
 | Backends de sesión, fase 0 (investigación) | Hecha. |
 | Backends, fase 2c (varias copias de la misma app) | **Casi cerrada.** Lo principal salió en `v0.1.0-alpha.15`. 2c.1–2c.5 están en `main` (PR #34), sin publicar. Quedan las pruebas de 2c.6, y 2c.7 y 2c.8 cuando hagan falta. |
-| Backends, fase 2b | Solo lectura hecha: menú por app, espejo y mosaico. Queda el input desde el espejo y las vistas por escritorio, que esperan a la fase 2. |
-| Backends, fase 2 | En curso. Teclado y ratón por proceso, hechos: dos FL27 y dos juegos Unity se manejan a la vez. `vink doctor` dice cómo lee cada app el input. Siguiente: el input desde el espejo (2b). |
+| Backends, fase 2b | Menú por app, espejo y mosaico, y desde el 11-dic-2026 el input desde la vista (`vink view --control`), probado con un script y sin probar aún con un juego real en el escritorio. Quedan las vistas por escritorio, que esperan a la segunda mitad de la fase 2. |
+| Backends, fase 2 | En curso. Teclado y ratón por proceso, hechos: dos FL27 y dos juegos Unity se manejan a la vez. `vink doctor` dice cómo lee cada app el input. El input desde el espejo (2b) también está hecho. |
 | Backends, fases 1, 3 y 4 | Sin empezar. |
 | E6, E7 y E8 | Sin empezar. |
 | Control del tiempo y NDP | Sin empezar, tampoco su investigación. |
@@ -56,7 +56,7 @@ Y cambia dos etapas que venían después:
 | 1 | ✅ Publicar lo que ya está en `main` (alpha.15) | PR #25–#28 | S |
 | 2 | ✅ (quedan pruebas de 2c.6) Cerrar las instancias: elegir la copia, verlas y limpiarlas, compararlas, avisos, argumentos y entorno, pruebas que faltan | [Backends 2c.1–2c.6](PLAN-SESSION-BACKENDS.md#para-cerrarla-en-este-orden) | M, ~2 semanas |
 | 3 | ✅ Vistas de solo lectura: menú por app, espejo de una ventana y mosaico lado a lado | [Backends fase 2b](PLAN-SESSION-BACKENDS.md#fase-2b--ver-una-app-o-un-escritorio-desde-el-tray-m-23-semanas-tras-la-fase-2), los puntos que no piden la fase 2 | M, ~2 semanas |
-| 4 | Entrada por proceso: dos copias reciben teclado y ratón a la vez. Después, input desde el espejo | [Backends fase 2](PLAN-SESSION-BACKENDS.md#fase-2--input-por-proceso-y-escritorio-por-agente-ml-57-semanas-tras-e40), primera mitad, y el resto de la 2b | M–L, 4–5 semanas |
+| 4 | ✅ Entrada por proceso: dos copias reciben teclado y ratón a la vez. Después, input desde el espejo | [Backends fase 2](PLAN-SESSION-BACKENDS.md#fase-2--input-por-proceso-y-escritorio-por-agente-ml-57-semanas-tras-e40), primera mitad, y el resto de la 2b | M–L, 4–5 semanas |
 | 5 | Reproducibilidad sobre las instancias | E6 | M, 2–3 semanas |
 | 6 | Antes de la versión estable: demo, matriz de compatibilidad, congelar protocolo. La firma (E8.7) queda aplazada | E8.1, E8.4, E8.8 | M |
 | 7 | Después, a elegir entonces: control del tiempo, escritorio oculto y Windows Home (fase 2, segunda mitad), E7, VM con GPU-PV, NDP | planes aparte | L |
