@@ -2260,7 +2260,7 @@ pub static TOOLS: &[Tool] = &[
         "vink_health",
         HealthArgs,
         health,
-        "Summarize a run's health in one call: alive, hung (IsHungAppWindow), crashed (minidump path and module+offset), FPS/frametimes/stalls, GPU/VRAM (PDH), present-vs-capture diagnosis, recent stdout/stderr/OutputDebugString/log lines, and the last frame (pre-crash frame if crashed, else live frame).",
+        "Summarize a run's health in one call: alive, hung (IsHungAppWindow), crashed (minidump path and module+offset), FPS/frametimes/stalls, GPU/VRAM (PDH), present-vs-capture diagnosis, windows of other processes on top of the app (covered_by, e.g. a Windows Firewall prompt), recent stdout/stderr/OutputDebugString/log lines, and the last frame (pre-crash frame if crashed, else live frame).",
         [],
         {
             "run_id": { "type": "string", "description": "Run id from vink_launch or vink_run (default: newest run, or newest run of profile)" },

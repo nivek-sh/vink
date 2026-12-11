@@ -1300,6 +1300,9 @@ pub fn launch_app(spec: LaunchSpec) -> Result<LaunchResult> {
         result.target_ownership = crate::runs::adopt(&spawned.run_id, pid);
         if let Ok(info) = crate::runs::info(&spawned.run_id) {
             result.warnings.extend(info.warnings);
+            result
+                .warnings
+                .extend(info.covered_by.iter().map(crate::cover::describe));
         }
     }
     if let Some(hwnd) = target_hwnd {

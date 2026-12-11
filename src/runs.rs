@@ -145,6 +145,9 @@ pub struct RunInfo {
     pub hung: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub hung_windows: Vec<crate::crash::HungWindow>,
+    /// Windows of processes outside every run that are on top of the app.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub covered_by: Vec<crate::cover::CoveringWindow>,
 }
 
 /// What a run wrote, newest last: its captured output and the lines its log
@@ -358,6 +361,7 @@ impl Run {
             crash: self.crash.clone(),
             hung: false,
             hung_windows: Vec::new(),
+            covered_by: Vec::new(),
         }
     }
 
@@ -792,7 +796,7 @@ fn usage(process: HANDLE) -> (Option<f64>, Option<u64>) {
     (memory, cpu)
 }
 
-fn populate_hung(info: &mut RunInfo) {
+fn populate_windows(info: &mut RunInfo) {
     if !info.running || info.crash.is_some() {
         return;
     }
@@ -805,11 +809,12 @@ fn populate_hung(info: &mut RunInfo) {
     let hung = crate::crash::hung_windows_for_pids(&live);
     info.hung = !hung.is_empty();
     info.hung_windows = hung;
+    info.covered_by = crate::cover::covering_windows(&live);
 }
 
 pub fn info(run_id: &str) -> Result<RunInfo> {
     let mut info = registry().get(run_id)?.info();
-    populate_hung(&mut info);
+    populate_windows(&mut info);
     Ok(info)
 }
 
@@ -822,7 +827,7 @@ pub fn list(label: Option<&str>) -> Vec<RunInfo> {
         .map(Run::info)
         .collect();
     for info in &mut infos {
-        populate_hung(info);
+        populate_windows(info);
     }
     infos
 }

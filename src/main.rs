@@ -11,6 +11,7 @@ mod cli;
 mod client;
 mod clipboard;
 mod compare;
+mod cover;
 mod crash;
 mod dbwin;
 mod dispatch;

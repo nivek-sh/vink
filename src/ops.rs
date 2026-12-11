@@ -1149,6 +1149,9 @@ pub fn verify_change(
     if status["hung"] == true {
         problems.push("The app window is hung (Not Responding)".into());
     }
+    let covered_by: Vec<crate::cover::CoveringWindow> =
+        serde_json::from_value(status["covered_by"].clone()).unwrap_or_default();
+    notes.extend(covered_by.iter().map(crate::cover::describe));
     let log_errors = error_lines(&output);
     if !log_errors.is_empty() {
         problems.push(format!("{} log lines look like errors", log_errors.len()));
@@ -1191,6 +1194,7 @@ pub fn verify_change(
         "phases_ms": { "stop_deploy_launch": run_ms, "wait": wait_ms, "total": started.elapsed().as_millis() as u64 },
         "deploy": deploy,
         "launch": { "target_pid": launch["target_pid"], "target_hwnd": launch["target_hwnd"], "warnings": launch["warnings"] },
+        "covered_by": (!covered_by.is_empty()).then_some(&covered_by),
         "wait": wait,
         "status": { "running": status["running"], "exit_code": status["exit_code"], "hung": status["hung"], "crash": status["crash"], "processes": processes, "error": status["error"] },
         "logs": logs,
@@ -1558,6 +1562,7 @@ mod tests {
             crash: None,
             hung: false,
             hung_windows: Vec::new(),
+            covered_by: Vec::new(),
         }
     }
 
