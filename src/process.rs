@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::io::Read;
 use std::os::windows::process::CommandExt;
@@ -457,8 +458,9 @@ pub(crate) fn quote_win_arg(arg: &str) -> String {
 const CREATE_UNICODE_ENVIRONMENT_FLAG: u32 = 0x0000_0400;
 
 /// A UTF-16 environment block for `CreateProcessW`: `vars` with `overrides`
-/// replacing variables of the same name (case-insensitive), sorted by name as
-/// Windows expects, each `NAME=value\0`, ending with an extra `\0`.
+/// replacing variables of the same name (case-insensitive; later entries in
+/// `overrides` win), sorted by name as Windows expects, each `NAME=value\0`,
+/// ending with an extra `\0`.
 fn environment_block(
     vars: impl IntoIterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
     overrides: &[(&str, &str)],
@@ -466,14 +468,10 @@ fn environment_block(
     use std::os::windows::ffi::OsStrExt;
     let mut entries: Vec<(Vec<u16>, Vec<u16>)> = vars
         .into_iter()
-        .filter(|(k, _)| {
-            !overrides
-                .iter()
-                .any(|(o, _)| k.to_string_lossy().eq_ignore_ascii_case(o))
-        })
         .map(|(k, v)| (k.encode_wide().collect(), v.encode_wide().collect()))
         .collect();
     for (k, v) in overrides {
+        entries.retain(|(existing, _)| !String::from_utf16_lossy(existing).eq_ignore_ascii_case(k));
         entries.push((k.encode_utf16().collect(), v.encode_utf16().collect()));
     }
     entries.sort_by_key(|(k, _)| String::from_utf16_lossy(k).to_uppercase());
@@ -544,7 +542,6 @@ fn spawn_run(
     exe_path: &Path,
     args: &[String],
     cwd: Option<&Path>,
-    run_as_invoker: bool,
     hide_rdp: bool,
     gamepad: bool,
     capture_output: bool,
@@ -552,7 +549,8 @@ fn spawn_run(
     crash_monitor: bool,
     instance: bool,
     files: Option<&crate::instances::Files>,
-    extra_env: &[(&str, String)],
+    extra_env: &[(String, String)],
+    recorded_env: &BTreeMap<String, String>,
 ) -> Result<Spawned> {
     let started_ft = crate::runs::launch_time();
     // Backslashes in the program's own name: cmd.exe reads switches anywhere
@@ -578,10 +576,10 @@ fn spawn_run(
     // These go into the child's environment block only. Setting it on
     // the agent's own environment would leak into launches running on other
     // request threads at the same time.
-    let mut env: Vec<(&str, &str)> = extra_env.iter().map(|(k, v)| (*k, v.as_str())).collect();
-    if run_as_invoker {
-        env.push(("__COMPAT_LAYER", "RunAsInvoker"));
-    }
+    let env: Vec<(&str, &str)> = extra_env
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
     let env_block = (!env.is_empty()).then(|| environment_block(std::env::vars_os(), &env));
 
     let pipes = if capture_output {
@@ -821,6 +819,7 @@ fn spawn_run(
         pid,
         exe: &exe_path.to_string_lossy(),
         args,
+        env: recorded_env,
         label,
         output: pipes.map(|((out_r, _), (err_r, _), _)| (out_r, err_r)),
         started_ft,
@@ -851,6 +850,7 @@ fn spawn_run(
 pub struct LaunchSpec<'a> {
     pub exe: &'a str,
     pub args: &'a [String],
+    pub env: &'a BTreeMap<String, String>,
     pub working_dir: Option<&'a str>,
     pub wait_process: Option<&'a str>,
     pub timeout_ms: u64,
@@ -868,6 +868,7 @@ pub fn launch_app(spec: LaunchSpec) -> Result<LaunchResult> {
     let LaunchSpec {
         exe,
         args,
+        env: user_env,
         working_dir,
         wait_process,
         timeout_ms,
@@ -895,7 +896,7 @@ pub fn launch_app(spec: LaunchSpec) -> Result<LaunchResult> {
     };
 
     let crate::steam::Bridge {
-        mut env,
+        env: steam_env,
         mut warnings,
     } = if steam {
         crate::steam::connect(exe_path)?
@@ -906,14 +907,32 @@ pub fn launch_app(spec: LaunchSpec) -> Result<LaunchResult> {
         Some(instance) => crate::instances::Files::of(exe_path, instance)?,
         None => None,
     };
+    // Order matters: later entries win for the same variable name.
+    // Profile/instance env overrides steam and run_as_invoker; vink's own
+    // shim variables come last so the shim always sees what it expects.
+    let mut env: Vec<(String, String)> = steam_env
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v))
+        .collect();
+    if run_as_invoker {
+        env.push(("__COMPAT_LAYER".into(), "RunAsInvoker".into()));
+    }
+    for (k, v) in user_env {
+        env.push((k.clone(), v.clone()));
+    }
     if let Some(instance) = instance {
         instance.check()?;
         // Read by the shim; child processes inherit them.
-        env.push(("VINK_INSTANCE", instance.name.clone()));
-        env.push(("VINK_INSTANCE_OBJECTS", instance.objects.join("\n")));
+        env.push(("VINK_INSTANCE".into(), instance.name.clone()));
+        env.push(("VINK_INSTANCE_OBJECTS".into(), instance.objects.join("\n")));
     }
     if let Some(files) = &files {
-        env.extend(files.prepare()?);
+        env.extend(
+            files
+                .prepare()?
+                .into_iter()
+                .map(|(k, v)| (k.to_string(), v)),
+        );
     }
 
     // What already ran before the launch, so the wait prefers what it started.
@@ -926,7 +945,6 @@ pub fn launch_app(spec: LaunchSpec) -> Result<LaunchResult> {
         exe_path,
         args,
         cwd_owned.as_deref(),
-        run_as_invoker,
         hide_rdp,
         gamepad,
         capture_output,
@@ -935,6 +953,7 @@ pub fn launch_app(spec: LaunchSpec) -> Result<LaunchResult> {
         instance.is_some(),
         files.as_ref(),
         &env,
+        user_env,
     )?;
     if instance.is_some() && !spawned.shim_injected {
         warnings.push(format!(
@@ -955,6 +974,8 @@ pub fn launch_app(spec: LaunchSpec) -> Result<LaunchResult> {
         shim_note: spawned.shim_note,
         run_id: Some(spawned.run_id.clone()),
         target_ownership: None,
+        args: args.to_vec(),
+        env: user_env.clone(),
         instance_files: files.map(|f| f.store.display().to_string()),
         warnings,
     };
@@ -1312,6 +1333,76 @@ mod tests {
         assert_eq!(text, "A=1\0Path=C:\\bin\0__COMPAT_LAYER=RunAsInvoker\0\0");
         // The agent's own environment is untouched.
         assert!(std::env::var_os("__COMPAT_LAYER").is_none());
+    }
+
+    #[test]
+    fn environment_block_later_overrides_win_case_insensitively() {
+        let vars = [
+            ("Path", r"C:\bin"),
+            ("MYGAME_PROFILE", "default"),
+            ("__COMPAT_LAYER", "Old"),
+        ]
+        .map(|(k, v)| (k.into(), v.into()));
+        // Later overrides replace earlier ones with the same name (any case).
+        let block = environment_block(
+            vars,
+            &[
+                ("__COMPAT_LAYER", "RunAsInvoker"),
+                ("SteamAppId", "100"),
+                ("mygame_profile", "b"),
+                ("__compat_layer", "Custom"),
+                ("VINK_INSTANCE", "b"),
+            ],
+        );
+        let text = String::from_utf16(&block).unwrap();
+        assert_eq!(
+            text,
+            "mygame_profile=b\0Path=C:\\bin\0SteamAppId=100\0VINK_INSTANCE=b\0__compat_layer=Custom\0\0"
+        );
+    }
+
+    #[test]
+    fn launch_passes_args_and_env_and_reports_only_requested_env() {
+        let env = BTreeMap::from([("VINK_TEST_PROFILE".into(), "b".into())]);
+        let args = vec!["/c".into(), "echo %VINK_TEST_PROFILE%".into()];
+        let res = launch_app(LaunchSpec {
+            exe: r"C:\Windows\System32\cmd.exe",
+            args: &args,
+            env: &env,
+            working_dir: None,
+            wait_process: None,
+            timeout_ms: 5_000,
+            run_as_invoker: false,
+            hide_rdp: false,
+            gamepad: false,
+            steam: false,
+            instance: None,
+            capture_output: true,
+            label: Some("env-launch-test".into()),
+            crash_monitor: false,
+        })
+        .unwrap();
+
+        assert_eq!(res.args, args);
+        assert_eq!(res.env, env);
+        let run_id = res.run_id.unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let info = crate::runs::info(&run_id).unwrap();
+            if !info.running {
+                assert_eq!(info.args, args);
+                assert_eq!(info.env, env);
+                let out = crate::runs::output(&run_id, 10).unwrap();
+                assert!(
+                    out.stdout.iter().any(|l| l.trim() == "b"),
+                    "stdout: {:?}",
+                    out.stdout
+                );
+                break;
+            }
+            assert!(Instant::now() < deadline, "cmd.exe did not exit in time");
+            thread::sleep(Duration::from_millis(20));
+        }
     }
 
     #[test]

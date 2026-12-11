@@ -109,6 +109,7 @@ pub fn run(port: u16, command: Commands) -> Result<()> {
             AgentRequest::Launch {
                 exe,
                 args,
+                env: Default::default(),
                 working_dir: cwd,
                 wait_process,
                 timeout_ms,

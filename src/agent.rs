@@ -784,6 +784,7 @@ fn act(req: AgentRequest, config: &AgentConfig, conn_id: u64) -> AgentResponse {
         AgentRequest::Launch {
             exe,
             args,
+            env,
             working_dir,
             wait_process,
             timeout_ms,
@@ -797,6 +798,11 @@ fn act(req: AgentRequest, config: &AgentConfig, conn_id: u64) -> AgentResponse {
             log_files,
             crash_monitor,
         } => {
+            if config.restrict_launch && !env.is_empty() {
+                return AgentResponse::err(
+                    "This elevated vink-agent does not accept custom environment variables from standard clients. Register it with `vink autostart install --elevated --admin-clients-only` if an elevated app needs [instances] env.",
+                );
+            }
             // Held until the process exists, so the checked file is the one launched.
             let guard = if config.restrict_launch {
                 match crate::policy::check_launch_allowed(
@@ -841,6 +847,7 @@ fn act(req: AgentRequest, config: &AgentConfig, conn_id: u64) -> AgentResponse {
             match launch_app(LaunchSpec {
                 exe,
                 args: &args,
+                env: &env,
                 working_dir: working_dir.as_deref(),
                 wait_process: wait_process.as_deref(),
                 timeout_ms,
@@ -1517,5 +1524,37 @@ mod policy_tests {
     fn elevated_agent_for_admins_only_is_unrestricted() {
         let c = resolve(ExecFlags::default(), true, true);
         assert!(c.allow_exec && !c.restrict_launch);
+    }
+
+    #[test]
+    fn restricted_agent_refuses_custom_launch_env() {
+        let c = resolve(ExecFlags::default(), false, true);
+        let resp = act(
+            AgentRequest::Launch {
+                exe: r"C:\Windows\System32\cmd.exe".into(),
+                args: vec![],
+                env: std::collections::BTreeMap::from([("FOO".into(), "bar".into())]),
+                working_dir: None,
+                wait_process: None,
+                timeout_ms: 1000,
+                run_as_invoker: false,
+                hide_rdp: false,
+                gamepad: false,
+                steam: false,
+                instance: None,
+                capture_output: false,
+                label: None,
+                log_files: vec![],
+                crash_monitor: false,
+            },
+            &c,
+            0,
+        );
+        match resp {
+            AgentResponse::Error { message, .. } => {
+                assert!(message.contains("environment variables"), "{message}");
+            }
+            other => panic!("expected error, got {other:?}"),
+        }
     }
 }

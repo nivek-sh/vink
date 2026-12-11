@@ -144,6 +144,7 @@ fn detect_target_process(port: u16, exe: &Path, timeout: Duration) -> Result<Str
         &AgentRequest::Launch {
             exe: exe.display().to_string(),
             args: Vec::new(),
+            env: Default::default(),
             working_dir: exe.parent().map(|p| p.display().to_string()),
             wait_process: None,
             timeout_ms: 0,

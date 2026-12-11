@@ -253,10 +253,10 @@ pub enum Commands {
         /// Do not inject vink_shim.dll even if the profile sets hide_rdp = true
         #[arg(long)]
         no_hide_rdp: bool,
-        /// Start another copy of the app as this instance (e.g. b), next to the ones already running. --restart then stops only this instance, and --deploy only changes its own folders
+        /// Start another copy of the app as this instance (e.g. b), next to the ones already running. Applies [instances] args, env, objects and folders; --restart then stops only this instance, and --deploy only changes its own folders
         #[arg(long, value_name = "NAME")]
         instance: Option<String>,
-        /// With --instance: stop it and delete its own version of the profile's [instances] folders, so it starts from the originals
+        /// With --instance: stop it and delete its own files ([instances] folders and {instance_dir}), so it starts clean
         #[arg(long, requires = "instance")]
         fresh: bool,
     },

@@ -684,6 +684,7 @@ fn launch(args: Value, ctx: &Ctx) -> Result<Value> {
         AgentRequest::Launch {
             exe: a.exe,
             args: a.args,
+            env: Default::default(),
             working_dir: a.cwd,
             wait_process: a.wait_process,
             timeout_ms: a.timeout_ms.unwrap_or(30_000),
@@ -1433,8 +1434,8 @@ pub static TOOLS: &[Tool] = &[
             "force_deploy": { "type": "boolean", "description": "Like deploy, but copy files even if unchanged" },
             "restart": { "type": "boolean", "description": "Stop existing profile processes before launching" },
             "no_hide_rdp": { "type": "boolean", "description": "Do not inject vink_shim.dll even if the profile sets hide_rdp = true" },
-            "instance": { "type": "string", "description": "Start another copy of the app as this instance (e.g. 'b'), next to the ones already running. restart then stops only this instance, and deploy only changes its own folders ([instances] folders in the profile). Act on it with its run_id." },
-            "fresh": { "type": "boolean", "description": "With instance: stop it and delete its own version of those folders, so it starts from the originals (default false)" }
+            "instance": { "type": "string", "description": "Start another copy of the app as this instance (e.g. 'b'), next to the ones already running. Applies the profile's [instances] args, env, objects and folders (expanding {instance} and {instance_dir}). restart then stops only this instance, and deploy only changes its own folders. Act on it with its run_id." },
+            "fresh": { "type": "boolean", "description": "With instance: stop it and delete its own files ([instances] folders and {instance_dir}), so it starts clean (default false)" }
         }
     ),
     tool!(
