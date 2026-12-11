@@ -9,7 +9,7 @@ It includes two tracks:
 
 Both tracks run one realistic bug-reproduction, diagnosis, and fix-verification loop **without vink** (your normal workflow) and **with vink**, then record the measurements in the [results form](#8-results-form).
 
-> **Version note:** Every core command in this guide works in release `v0.1.0-alpha.15` and current `main`. Optional commands marked *(main / alpha.16+)* require a build from `main` or `v0.1.0-alpha.16` and later.
+> **Version note:** The commands in this guide exist in release `v0.1.0-alpha.15`. The few marked *(main only)* are newer than that release and need a build from `main`. We checked the commands against the source code, but nobody outside the project has followed this guide yet.
 
 ---
 
@@ -90,6 +90,8 @@ Run through the task once **using your normal workflow without vink**, and recor
 
 Then repeat the same task **with vink** using Track A or Track B below.
 
+> The second time is usually faster, because you already know the bug. To reduce that effect, use two similar bugs and swap the order for the second one, or have a different person do each run. Say in the results form which way you did it.
+
 ---
 
 ## 4. Track A — Indie / AA Windows game team
@@ -147,8 +149,20 @@ vink key Return --profile mygame
 vink mouse-move-relative -120 20 --steps 5 --duration-ms 50 --profile mygame
 
 # Example: virtual XInput gamepad sequence (requires gamepad = true or `--gamepad`)
-vink gamepad --profile mygame --sequence '[{"buttons":["a"],"hold_ms":120},{"buttons":["dpad_down"]},{"buttons":["a"],"hold_ms":120}]'
+vink gamepad --profile mygame --sequence "@gamepad.json"
 ```
+
+For the gamepad example, save this as `gamepad.json` in the current folder first:
+
+```json
+[
+  {"buttons": ["a"], "hold_ms": 120},
+  {"buttons": ["dpad_down"]},
+  {"buttons": ["a"], "hold_ms": 120}
+]
+```
+
+> Use a file for JSON, as shown here. Windows PowerShell 5.1, the one that comes with Windows, removes the double quotes from JSON written directly in the command. PowerShell 7 does not.
 
 If you want to replay the exact input sequence later without retyping it, wrap your reproduction steps with `vink record start repro.jsonl` and `vink record stop`.
 
@@ -194,7 +208,20 @@ vink stop --profile mygame
 vink shutdown
 ```
 
-> **Optional on `main` / `alpha.16+`:** If your team is testing a build from `main` (or `v0.1.0-alpha.16`+), you can also test two builds side by side from one installation by adding `[instances]` folders to the profile and running `vink run --profile mygame --instance b --deploy`, `vink compare --profile mygame --instance b --out side-by-side.png --highlight`, and `vink view --profile mygame --instance a --instance b`.
+> `vink diff` ends with exit code 1 when the images differ. That is normal here.
+
+#### Optional, *main only*: two builds side by side
+
+With a build from `main`, you can run the old and the new build at the same time. First add `[instances]` folders to the profile, as described in [Two copies of the same app](../README.md#two-copies-of-the-same-app). Then start two named copies and compare them:
+
+```powershell
+vink run --profile mygame --instance a
+vink run --profile mygame --instance b --deploy
+vink compare --profile mygame --instance a --instance b --out side-by-side.png --highlight
+vink view --profile mygame --instance a --instance b
+```
+
+Both copies have to fit in your GPU's memory.
 
 ---
 
@@ -247,12 +274,18 @@ Act on controls by name without guessing coordinates, or combine several steps i
 vink ui-act --profile myapp --name "New" --type button --action invoke
 
 # Batched plan: focus, fill a text box, press Enter, wait for the window to settle
-vink act --profile myapp '[
+vink act --profile myapp "@plan.json"
+```
+
+Save the plan as `plan.json` in the current folder first. Windows PowerShell 5.1 removes the double quotes from JSON written directly in the command, so use a file:
+
+```json
+[
   {"do": "focus"},
   {"do": "ui", "name": "Search", "control_type": "edit", "action": "set_value", "value": "test query"},
   {"do": "key", "keys": ["Return"]},
   {"do": "wait", "until": "stable", "quiet_ms": 500}
-]'
+]
 ```
 
 For custom-drawn UI that does not expose accessibility controls, find visible text with Windows OCR or capture a screenshot with a `frame_id`:
@@ -305,7 +338,7 @@ timeout_ms = 15000
 [[steps]]
 do = "ui"
 name = "New"
-control_type = "button"
+type = "button"
 action = "invoke"
 
 [[steps]]
@@ -337,9 +370,11 @@ vink shutdown
 
 ## 6. What data stays on your machine
 
-vink runs locally and does **not** send telemetry, screenshots, logs, profiles, or credentials to any server. The only network traffic occurs when you explicitly run `install.ps1` or `vink update` to download releases from GitHub.
+vink runs locally and does **not** send telemetry, screenshots, logs, profiles, or credentials to any server. vink itself only uses the network when you run `install.ps1` or `vink update`, which contact GitHub.
 
-Everything vink creates stays on your PC in these locations:
+**If you connect an AI agent through MCP, that changes.** vink gives the agent screenshots, window text and logs, and the agent may send them to its model provider. Check that provider's terms before you use a confidential build, or do the pilot with the CLI only. Your app, and any deploy command in your profile, can also use the network as usual.
+
+vink creates files and settings in these locations on your PC. Screenshots, reports and recordings that you save with `--out`, `--artifacts` or `vink record` go where you choose:
 
 | Location | Contents | Created when |
 |---|---|---|
@@ -348,7 +383,7 @@ Everything vink creates stays on your PC in these locations:
 | `%APPDATA%\vink\profiles\` | Your `.toml` profiles | Running `install.ps1` or `vink profile new` |
 | `%LOCALAPPDATA%\vink\dumps\` | Crash minidumps and pre-crash PNGs | Only when `crash_monitor = true` / `--crash-monitor` catches a crash |
 | `%LOCALAPPDATA%\vink\instances\` | Per-instance copy-on-write files | Only when using `--instance` with `[instances] folders` or `{instance_dir}` |
-| `%LOCALAPPDATA%\vink\states\` | Saved instance states | Only on `main` / `alpha.16+` when using `vink state` |
+| `%LOCALAPPDATA%\vink\states\` | Saved instance states | *Main only*, when using `vink state` |
 | `%LOCALAPPDATA%\vink\metrics.jsonl` | Command names, success, and duration (no arguments or paths) | Only if you explicitly ran `vink metrics enable` |
 | `%TEMP%\vink\` | Temporary agent/MCP files | During sessions |
 | Windows Credential Manager | Generic credential for Child Session logon (DPAPI-encrypted) | Running `vink init` or `vink auth save` |
@@ -401,6 +436,17 @@ Follow these steps to remove vink completely after the pilot:
    - `HKLM\SOFTWARE\Policies\Microsoft\Windows NT\Terminal Services` (`bEnumerateHWBeforeSW`, `fEnableWddmDriver`)
    - `HKLM\SYSTEM\CurrentControlSet\Control\Terminal Server\WinStations` (`DWMFRAMEINTERVAL`)
 
+   Only remove values that were not there before the pilot: your organization may set them too. Restart Windows afterwards.
+
+   Setup also turned on Child Sessions in Windows. vink has no command to turn them off again. An administrator can do it by calling the Windows function [`WTSEnableChildSessions`](https://learn.microsoft.com/en-us/windows/win32/api/wtsapi32/nf-wtsapi32-wtsenablechildsessions) with `FALSE`, from an Administrator PowerShell window:
+
+   ```powershell
+   Add-Type -Namespace Win32 -Name Wts -MemberDefinition '[DllImport("wtsapi32.dll", SetLastError = true)] public static extern bool WTSEnableChildSessions(bool enable);'
+   [Win32.Wts]::WTSEnableChildSessions($false)   # True means that it worked
+   ```
+
+7. Delete the screenshots, reports and recordings that you saved during the pilot.
+
 ---
 
 ## 8. Results form
@@ -416,6 +462,7 @@ Copy this Markdown block into an issue or feedback note after completing your tr
 - **Mode used:** Standard agent / Elevated agent (`--elevated`)
 - **Shim flags used:** None / `hide_rdp` / `gamepad` / `steam` / `instance` / `input=shim` / `crash_monitor`
 - **MCP agent used?** No (CLI only) / Yes (client name & version)
+- **Order of the runs:** Without vink first / With vink first / Different people / Two similar bugs
 
 ### Environment (`vink doctor --report`)
 
