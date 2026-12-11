@@ -570,6 +570,24 @@ struct BenchArgs {
     compare_path: Option<String>,
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum InstancesAction {
+    List,
+    Remove,
+}
+
+#[derive(Deserialize)]
+struct InstancesArgs {
+    action: InstancesAction,
+    target: Option<String>,
+    instance: Option<String>,
+    all: Option<bool>,
+    older_than_days: Option<u64>,
+    dry_run: Option<bool>,
+    warn_mb: Option<u64>,
+}
+
 // ---------------------------------------------------------------------------
 // Handlers
 // ---------------------------------------------------------------------------
@@ -1388,6 +1406,30 @@ fn bench(args: Value, ctx: &Ctx) -> Result<Value> {
     Ok(text_result(report))
 }
 
+fn instances(args: Value, ctx: &Ctx) -> Result<Value> {
+    let a: InstancesArgs = parse(args)?;
+    match a.action {
+        InstancesAction::List => {
+            let report = crate::instances::list_stores(ctx.default_port, a.warn_mb)?;
+            Ok(text_result(serde_json::to_value(report)?))
+        }
+        InstancesAction::Remove => {
+            let selector = crate::instances::resolve_remove_selector(
+                a.target,
+                a.instance,
+                a.all.unwrap_or(false),
+                a.older_than_days,
+            )?;
+            let report = crate::instances::remove_stores(
+                ctx.default_port,
+                &selector,
+                a.dry_run.unwrap_or(false),
+            )?;
+            Ok(text_result(serde_json::to_value(report)?))
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Registry
 // ---------------------------------------------------------------------------
@@ -2152,6 +2194,22 @@ pub static TOOLS: &[Tool] = &[
             "keep_running": { "type": "boolean", "description": "Leave the launched profile running afterwards" },
             "out_path": { "type": "string", "description": "Optional path to write the benchmark JSON report" },
             "compare_path": { "type": "string", "description": "Optional path to a previous benchmark JSON to compute FPS/VRAM deltas" }
+        }
+    ),
+    tool!(
+        "vink_instances",
+        InstancesArgs,
+        instances,
+        "List or remove per-instance file stores (%LOCALAPPDATA%\\vink\\instances). list returns every store with its app, profile, instance name, size, file count, last-used time, and whether it is running now (with a note if the agent is not running, and a warning when total size passes VINK_INSTANCES_WARN_MB). remove deletes stopped stores (by target + instance, all: true, or older_than_days), refuses running instances, and supports dry_run.",
+        ["action"],
+        {
+            "action": { "type": "string", "enum": ["list", "remove"], "description": "list stores or remove stopped stores" },
+            "target": { "type": "string", "description": "remove: profile name, executable path, or app store key (e.g. 'fl27' or 'game-1a2b3c4d')" },
+            "instance": { "type": "string", "description": "remove: instance name to remove (used with target)" },
+            "all": { "type": "boolean", "description": "remove: remove every stopped instance store" },
+            "older_than_days": { "type": "integer", "description": "remove: remove stopped stores not used for at least this many days" },
+            "dry_run": { "type": "boolean", "description": "remove: report what would be removed and how many bytes would be freed without deleting anything" },
+            "warn_mb": { "type": "integer", "description": "list: override the total size warning limit in MiB (0 disables; default from VINK_INSTANCES_WARN_MB or 5120)" }
         }
     ),
 ];

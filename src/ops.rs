@@ -446,14 +446,27 @@ pub fn run_profile(default_port: u16, spec: &str, opts: &RunOptions) -> Result<s
         AgentResponse::Error { message, .. } => bail!("Agent error: {message}"),
     };
 
-    Ok(serde_json::json!({
+    if let Some(files) = own_files {
+        let _ = files.record_metadata(
+            std::path::Path::new(&prof.app.launch_exe),
+            Some(&prof.app.name),
+        );
+    }
+
+    let mut out = serde_json::json!({
         "profile": prof.app.name,
         "profile_path": prof_path.display().to_string(),
         "up": up_result,
         "stopped": stopped,
         "deploy": deploy_report,
         "launch": launch,
-    }))
+    });
+    if opts.instance.is_some()
+        && let Some(warning) = crate::instances::default_size_warning()
+    {
+        out["warning"] = warning.into();
+    }
+    Ok(out)
 }
 
 /// Fails before anything changes, with the fix, when the agent cannot launch

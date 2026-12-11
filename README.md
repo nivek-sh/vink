@@ -359,6 +359,17 @@ vink run --profile mygame --instance b --deploy  # build b, next to it
 
 Nothing is copied up front, whatever the size of the game. The instance reads the original files, and those it changes, creates or deletes are kept in `%LOCALAPPDATA%\vink\instances` (`instance_files` in the output). The originals never change. An instance keeps its files between runs; `--fresh` starts it from the originals again. Without a profile, use `--instance-folder` (repeatable). Folders can start with `{app_dir}`, `{documents}`, `{appdata}`, `{localappdata}`, `{locallow}`, `{saved_games}` or `{user}`.
 
+To see what stores are on disk and clean up old ones:
+
+```powershell
+vink instances                                # app, profile, instance, size, files, last used, running
+vink instances rm mygame b                    # remove one stopped instance store
+vink instances rm --older-than 7 --dry-run    # preview stores unused for 7+ days and space freed
+vink instances rm --all                       # remove every stopped store (running ones are skipped)
+```
+
+`vink instances rm` refuses to remove a running instance; stop it first with `vink stop`. When all stores together pass 5 GiB (`VINK_INSTANCES_WARN_MB`, in MiB; set to `0` to disable, or override per call with `--warn-mb`), `vink instances` and `vink run --instance` print a warning naming the cleanup command. MCP clients have `vink_instances` (`action: "list"` or `"remove"`).
+
 Some limits:
 
 - Instances share the registry, and the programs (`.exe`) of the original folder.

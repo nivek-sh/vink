@@ -846,6 +846,13 @@ pub fn run_deploy(
         }
     }
 
+    if !dry_run
+        && let Some(files) = instance.and_then(|i| i.files.as_ref())
+        && files.store.is_dir()
+    {
+        files.record_metadata(Path::new(&profile.app.launch_exe), Some(&profile.app.name))?;
+    }
+
     Ok(report)
 }
 
