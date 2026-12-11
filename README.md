@@ -219,7 +219,7 @@ Launchers that hand off to another process, such as a game launcher that starts 
 
 ```powershell
 vink health --profile fl27 --out last-frame.png
-vink health --run r1234-1 --tail 40 --no-frame
+vink health --run r1234-1 --tail 40
 ```
 
 Crash monitoring runs inside the standard, non-elevated agent via a Win32 mini-debugger rather than `HKLM` WER `LocalDumps`, so no administrator rights are required. For frame timing, the agent opens a real-time `Microsoft-Windows-DXGI` ETW session when it has permission (Administrator or *Performance Log Users*) and otherwise falls back cleanly to WGC frame timestamps and DWM composition timing.
@@ -333,7 +333,7 @@ vink gamepad --process game.exe --reset
 vink launch "C:\Games\game.exe" --input shim
 ```
 
-By default, keys and mouse are the session's: every app shares them, and vink brings the target window to the front first. With `--input shim` (or `input = "shim"` in a profile) the app gets its own instead, so two copies of a game can receive different keys and mouse movement at the same time and no window has to be in front. The same commands work; vink picks the right one for each window. The app also believes that it is in front all the time, so it does not pause when another window takes the focus. It covers apps that read window messages, `GetAsyncKeyState` and similar, the cursor position, raw input or DirectInput. Not covered: GameInput, Windows.Gaming.Input and 32-bit apps. The app ignores your own keyboard and mouse in the session window: drive it with vink. It injects `vink_shim.dll`, so avoid it with anti-cheat games.
+By default, keys and mouse are the session's: every app shares them, and vink brings the target window to the front first. With `--input shim` (or `input = "shim"` in a profile) the app gets its own instead, so two copies of a game can receive different keys and mouse movement at the same time and no window has to be in front. The same commands work; vink picks the right one for each window. The app also believes that it is in front all the time, so it does not pause when another window takes the focus. It covers apps that read window messages, `GetAsyncKeyState` and similar, the cursor position, raw input or DirectInput. Not covered: GameInput, Windows.Gaming.Input and 32-bit apps. The app ignores your own keyboard and mouse in the session window: drive it with vink. If an app does not react, `vink doctor` and `vink health` (`own_input`) say how it has read vink's input so far, and warn when it may read it in a way that is not covered. It injects `vink_shim.dll`, so avoid it with anti-cheat games.
 
 The virtual gamepad works without administrator rights or a kernel driver by hooking XInput (`xinput1_4`, `xinput1_3`, `xinput9_1_0`, including `XInputGetStateEx` ordinal 100 and dynamically loaded XInput DLLs) inside the target x64 process via `vink_shim.dll` and feeding it through per-process shared memory (`Local\vink-xinput-<pid>`). Pass `--gamepad` to `vink launch` (or `gamepad = true` in a profile) to pre-attach before the first frame, or call `vink gamepad` directly to attach on demand. Avoid with anti-cheat games.
 

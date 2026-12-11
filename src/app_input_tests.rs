@@ -476,6 +476,12 @@ impl App {
 fn two_apps_get_different_input_at_the_same_time() {
     let (a, b) = (App::start(BY_MESSAGE), App::start(BY_THREAD));
     assert!(has_own_input(a.process.id()));
+    assert!(report(std::process::id()).is_none());
+    let unused = report(a.process.id()).unwrap();
+    assert!(
+        unused.read_through.is_empty() && unused.warning.is_none(),
+        "{unused:?}"
+    );
     assert!(!has_own_input(std::process::id()), "this one was not asked");
 
     let together = Barrier::new(2);
@@ -495,6 +501,14 @@ fn two_apps_get_different_input_at_the_same_time() {
     });
     // Let them read the last message.
     thread::sleep(Duration::from_millis(100));
+    for app in [&a, &b] {
+        let used = report(app.process.id()).unwrap();
+        assert_eq!(
+            used.read_through,
+            ["messages", "key_state", "cursor", "raw_input"]
+        );
+        assert_eq!(used.warning, None);
+    }
     let (a, b) = (a.close(), b.close());
 
     let check = |seen: &Seen, vk: u16, text: &str, at: (i32, i32), by: (i32, i32)| {
@@ -520,6 +534,25 @@ fn two_apps_get_different_input_at_the_same_time() {
     let (left, right) = (a.polled[&VK_LEFT.0], b.polled[&VK_RIGHT.0]);
     let both = left.1.min(right.1).saturating_sub(left.0.max(right.0));
     assert!(both > 200, "{left:?} and {right:?} overlap {both} ms");
+}
+
+#[test]
+fn warns_when_the_input_may_not_reach_the_app() {
+    let plain = ["game.exe".to_string(), "USER32.dll".into()];
+    let game_input = ["game.exe".to_string(), "GameInput.dll".into()];
+    assert_eq!(warning(false, 0, &game_input), None, "nothing sent yet");
+    assert!(warning(true, 0, &plain).unwrap().contains("not read any"));
+    assert_eq!(warning(true, TAKEN_MESSAGES, &plain), None);
+    let only_messages = TAKEN_MESSAGES | TAKEN_CURSOR;
+    assert!(
+        warning(true, only_messages, &game_input)
+            .unwrap()
+            .contains("GameInput")
+    );
+    // It loads it for something else, such as gamepads.
+    for plays in [TAKEN_RAW, TAKEN_KEY_STATE] {
+        assert_eq!(warning(true, only_messages | plays, &game_input), None);
+    }
 }
 
 #[test]

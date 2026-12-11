@@ -20,7 +20,8 @@ use std::sync::atomic::{AtomicPtr, AtomicU32, AtomicUsize, Ordering};
 
 use crate::hook::install_inline_hook;
 use crate::input_shm::{
-    KEY_DOWN, KEY_TOGGLED, MAGIC, RAW_MOUSE, RAW_REGISTERED, RawDevice, Shm, VERSION, mapping_name,
+    KEY_DOWN, KEY_TOGGLED, MAGIC, RAW_MOUSE, RAW_REGISTERED, RawDevice, Shm, TAKEN_CURSOR,
+    TAKEN_KEY_STATE, TAKEN_RAW, VERSION, mapping_name,
 };
 
 type Bool = i32;
@@ -348,6 +349,9 @@ unsafe extern "system" fn on_get_async_key_state(vk: i32) -> i16 {
     let presses = shm.presses[vk as usize].load(Ordering::Acquire);
     let pressed = SEEN_PRESSES[vk as usize].swap(presses, Ordering::AcqRel) != presses;
     let down = if shm.is_down(vk) { i16::MIN } else { 0 };
+    if pressed || down != 0 {
+        shm.take(TAKEN_KEY_STATE);
+    }
     down | i16::from(pressed)
 }
 
@@ -356,6 +360,9 @@ unsafe extern "system" fn on_get_key_state(vk: i32) -> i16 {
     let Ok(vk) = u8::try_from(vk) else { return 0 };
     let key = shm.keys[vk as usize].load(Ordering::Acquire);
     let down = if key & KEY_DOWN != 0 { i16::MIN } else { 0 };
+    if down != 0 {
+        shm.take(TAKEN_KEY_STATE);
+    }
     down | i16::from(key & KEY_TOGGLED)
 }
 
@@ -365,7 +372,11 @@ unsafe extern "system" fn on_get_keyboard_state(state: *mut u8) -> Bool {
         return 0;
     }
     for (i, key) in shm.keys.iter().enumerate() {
-        unsafe { *state.add(i) = key.load(Ordering::Acquire) };
+        let key = key.load(Ordering::Acquire);
+        if key & KEY_DOWN != 0 {
+            shm.take(TAKEN_KEY_STATE);
+        }
+        unsafe { *state.add(i) = key };
     }
     1
 }
@@ -391,6 +402,9 @@ unsafe fn write_cursor(out: *mut Point) -> Bool {
         return 0;
     }
     let (x, y) = shm.cursor();
+    if (x, y) != (0, 0) {
+        shm.take(TAKEN_CURSOR);
+    }
     unsafe { *out = Point { x, y } };
     1
 }
@@ -568,6 +582,9 @@ unsafe extern "system" fn on_get_raw_input_data(
         return u32::MAX;
     }
     unsafe { std::ptr::copy_nonoverlapping(record.as_ptr(), data.cast::<u8>(), needed) };
+    if let Some(shm) = shm() {
+        shm.take(TAKEN_RAW);
+    }
     needed as u32
 }
 

@@ -20,7 +20,8 @@ use windows::Win32::System::ProcessStatus::{
     EnumProcessModulesEx, GetModuleBaseNameW, LIST_MODULES_64BIT,
 };
 use windows::Win32::System::Threading::{
-    CreateRemoteThread, GetExitCodeThread, WaitForSingleObject,
+    CreateRemoteThread, GetExitCodeThread, OpenProcess, PROCESS_QUERY_INFORMATION, PROCESS_VM_READ,
+    WaitForSingleObject,
 };
 use windows::core::s;
 
@@ -114,9 +115,9 @@ pub(crate) fn pe64_export_rva(bytes: &[u8], symbol: &str) -> Result<usize> {
     bail!("Export '{symbol}' not found in DLL")
 }
 
-/// Find the 64-bit base address of `file_name` inside `h_process`.
-unsafe fn find_remote_module_base(h_process: HANDLE, file_name: &str) -> Result<usize> {
-    let mut modules = vec![HMODULE::default(); 512];
+/// The 64-bit modules loaded in `h_process`: file name and base address.
+unsafe fn remote_modules(h_process: HANDLE) -> Result<Vec<(String, usize)>> {
+    let mut modules = vec![HMODULE::default(); 1024];
     let mut needed = 0u32;
     unsafe {
         EnumProcessModulesEx(
@@ -130,19 +131,38 @@ unsafe fn find_remote_module_base(h_process: HANDLE, file_name: &str) -> Result<
     }
     let count = (needed as usize / std::mem::size_of::<HMODULE>()).min(modules.len());
     let mut buf = [0u16; 260];
-    for &hmod in &modules[..count] {
-        if hmod.0.is_null() {
-            continue;
-        }
-        let len = unsafe { GetModuleBaseNameW(h_process, Some(hmod), &mut buf) };
-        if len > 0 {
-            let name = String::from_utf16_lossy(&buf[..len as usize]);
-            if name.eq_ignore_ascii_case(file_name) {
-                return Ok(hmod.0 as usize);
-            }
-        }
+    Ok(modules[..count]
+        .iter()
+        .filter(|module| !module.0.is_null())
+        .filter_map(|&module| {
+            let len = unsafe { GetModuleBaseNameW(h_process, Some(module), &mut buf) } as usize;
+            (len > 0).then(|| (String::from_utf16_lossy(&buf[..len]), module.0 as usize))
+        })
+        .collect())
+}
+
+/// Find the 64-bit base address of `file_name` inside `h_process`.
+unsafe fn find_remote_module_base(h_process: HANDLE, file_name: &str) -> Result<usize> {
+    unsafe { remote_modules(h_process) }?
+        .into_iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case(file_name))
+        .map(|(_, base)| base)
+        .with_context(|| {
+            format!("Module {file_name} not found in target process after LoadLibraryW")
+        })
+}
+
+/// File names of the modules loaded in a process; none when it cannot be read.
+pub fn modules_of(pid: u32) -> Vec<String> {
+    unsafe {
+        let Ok(process) = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, false, pid)
+        else {
+            return Vec::new();
+        };
+        let modules = remote_modules(process).unwrap_or_default();
+        let _ = CloseHandle(process);
+        modules.into_iter().map(|(name, _)| name).collect()
     }
-    bail!("Module {file_name} not found in target process after LoadLibraryW")
 }
 
 /// Inject `dll_path` into `h_process` and call its exported `VinkShimInit(flags)`

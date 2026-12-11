@@ -1149,6 +1149,9 @@ pub fn verify_change(
     let covered_by: Vec<crate::cover::CoveringWindow> =
         serde_json::from_value(status["covered_by"].clone()).unwrap_or_default();
     notes.extend(covered_by.iter().map(crate::cover::describe));
+    let own_input: Vec<crate::app_input::OwnInput> =
+        serde_json::from_value(status["own_input"].clone()).unwrap_or_default();
+    notes.extend(own_input.into_iter().filter_map(|i| i.warning));
     let log_errors = error_lines(&output);
     if !log_errors.is_empty() {
         problems.push(format!("{} log lines look like errors", log_errors.len()));
@@ -1579,6 +1582,7 @@ mod tests {
             hung: false,
             hung_windows: Vec::new(),
             covered_by: Vec::new(),
+            own_input: Vec::new(),
         }
     }
 

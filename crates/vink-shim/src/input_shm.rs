@@ -25,6 +25,12 @@ pub const RAW_REGISTERED: u32 = 1 << 31;
 pub const RAW_MOUSE: u32 = 0;
 pub const RAW_KEYBOARD: u32 = 1;
 
+/// In [`Shm::taken`]: how the app got input that vink sent.
+pub const TAKEN_MESSAGES: u32 = 1;
+pub const TAKEN_KEY_STATE: u32 = 1 << 1;
+pub const TAKEN_CURSOR: u32 = 1 << 2;
+pub const TAKEN_RAW: u32 = 1 << 3;
+
 /// One raw mouse or keyboard event.
 ///
 /// Mouse: flags, button flags, button data, x, y.
@@ -59,7 +65,8 @@ pub struct Shm {
     /// How many times each key went down, so a short press is not missed.
     pub presses: [AtomicU32; 256],
     raw_next: AtomicU32,
-    _pad: u32,
+    /// `TAKEN_*`, written by the shim. Shims before this field leave it at 0.
+    pub taken: AtomicU32,
     raw: [RawEvent; RAW_EVENTS],
 
     // Written by the shim.
@@ -79,6 +86,20 @@ pub fn mapping_name(pid: u32) -> Vec<u16> {
 }
 
 impl Shm {
+    /// Notes down that the app got some of vink's input this way.
+    pub fn take(&self, how: u32) {
+        if self.taken.load(Ordering::Relaxed) & how != how {
+            self.taken.fetch_or(how, Ordering::Relaxed);
+        }
+    }
+
+    /// The agent has sent the app some input.
+    pub fn was_sent_input(&self) -> bool {
+        self.cursor() != (0, 0)
+            || self.raw_next.load(Ordering::Acquire) != 0
+            || self.presses.iter().any(|p| p.load(Ordering::Acquire) != 0)
+    }
+
     pub fn cursor(&self) -> (i32, i32) {
         let both = self.cursor.load(Ordering::Acquire);
         (both as u32 as i32, (both >> 32) as u32 as i32)
