@@ -27,7 +27,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SMTO_ABORTIFHUNG, SW_HIDE, SW_RESTORE, SW_SHOW, SW_SHOWNOACTIVATE, SWP_FRAMECHANGED,
     SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SendMessageTimeoutW, SendMessageW,
     SetForegroundWindow, SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowPos, ShowWindow,
-    TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu,
+    TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu,
     TranslateMessage, WINDOW_STYLE, WM_APP, WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_LBUTTONDBLCLK,
     WM_NULL, WM_RBUTTONUP, WM_SETICON, WM_SIZE, WNDCLASSW, WS_EX_APPWINDOW, WS_EX_LAYERED,
     WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_OVERLAPPEDWINDOW, WS_POPUP,
@@ -158,7 +158,7 @@ unsafe fn show_tray_context_menu(hwnd: HWND) {
         .map(apps::AppCacheHandle::snapshot)
         .unwrap_or_default();
     let rows = apps::build_menu_rows(&cache);
-    let mut actions: Vec<(usize, apps::MenuAction)> = Vec::new();
+    let mut actions = Vec::new();
 
     unsafe {
         let Ok(hmenu) = CreatePopupMenu() else {
@@ -177,7 +177,7 @@ unsafe fn show_tray_context_menu(hwnd: HWND) {
                 }
                 apps::MenuRow::Action { label, action } => {
                     let id = IDM_TRAY_APP_BASE + actions.len();
-                    actions.push((id, action));
+                    actions.push(action);
                     let wide = to_wide_null(&label);
                     let _ = AppendMenuW(hmenu, MF_STRING, id, PCWSTR(wide.as_ptr()));
                 }
@@ -208,7 +208,7 @@ unsafe fn show_tray_context_menu(hwnd: HWND) {
         // cache updates while the menu is open.
         let selected = TrackPopupMenu(
             hmenu,
-            TPM_LEFTALIGN | TPM_BOTTOMALIGN | TPM_RIGHTBUTTON | TPM_RETURNCMD,
+            TPM_LEFTALIGN | TPM_BOTTOMALIGN | TPM_RIGHTBUTTON | TPM_RETURNCMD | TPM_NONOTIFY,
             pt.x,
             pt.y,
             Some(0),
@@ -230,9 +230,11 @@ unsafe fn show_tray_context_menu(hwnd: HWND) {
                 PostQuitMessage(0);
             }
             _ => {
-                if let Some((_, action)) = actions.into_iter().find(|(id, _)| *id == cmd_id) {
+                if let Some(index) = cmd_id.checked_sub(IDM_TRAY_APP_BASE)
+                    && let Some(action) = actions.get(index)
+                {
                     let port = HOST_PORT.load(Ordering::Relaxed);
-                    if let Err(e) = apps::spawn_viewer(&action, port) {
+                    if let Err(e) = apps::spawn_viewer(action, port) {
                         eprintln!("[vink-host] Could not open app view: {e:#}");
                     }
                 }
