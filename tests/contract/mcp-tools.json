@@ -439,6 +439,7 @@
       "height": "integer",
       "profile": "string",
       "repair": "boolean",
+      "startup_apps": "boolean",
       "visible": "boolean",
       "wait_ms": "integer",
       "width": "integer"

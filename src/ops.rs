@@ -12,7 +12,7 @@ use windows::Win32::System::Console::{
 
 use crate::agent::{send_request, send_request_with_timeout};
 use crate::host::{find_running_host_hwnd, stop_running_host};
-use crate::profile::{Profile, load_profile};
+use crate::profile::{Profile, SessionSection, load_profile};
 use crate::protocol::{AgentRequest, AgentResponse, VisualCondition};
 use crate::setup::{find_user_child_sessions, logoff_child_session_safe};
 use serde_json::json;
@@ -274,9 +274,27 @@ pub struct UpOptions {
     pub visible: bool,
     pub audio: bool,
     pub clipboard: bool,
+    /// Let Windows start the user's startup programs in the session.
+    pub startup_apps: bool,
     pub wait_ms: u64,
     /// Close a session whose agent is gone or outdated before starting.
     pub repair: bool,
+}
+
+impl UpOptions {
+    /// The session to open: these options over the profile's.
+    fn session(&self, profile: Option<&SessionSection>) -> SessionSection {
+        let base = profile.cloned().unwrap_or_default();
+        SessionSection {
+            width: self.width.unwrap_or(base.width),
+            height: self.height.unwrap_or(base.height),
+            background: base.background && !self.visible,
+            audio: base.audio || self.audio,
+            clipboard: base.clipboard || self.clipboard,
+            startup_apps: base.startup_apps || self.startup_apps,
+            port: base.port,
+        }
+    }
 }
 
 pub fn up(default_port: u16, opts: &UpOptions) -> Result<serde_json::Value> {
@@ -285,31 +303,14 @@ pub fn up(default_port: u16, opts: &UpOptions) -> Result<serde_json::Value> {
         .as_ref()
         .map(|p| p.effective_port(default_port))
         .unwrap_or(default_port);
-    let width = opts
-        .width
-        .or_else(|| prof.as_ref().map(|p| p.session.width))
-        .unwrap_or(1280);
-    let height = opts
-        .height
-        .or_else(|| prof.as_ref().map(|p| p.session.height))
-        .unwrap_or(720);
-    let background = !opts.visible && prof.as_ref().map(|p| p.session.background).unwrap_or(true);
-    let audio = opts.audio || prof.as_ref().map(|p| p.session.audio).unwrap_or(false);
-    let clipboard = opts.clipboard || prof.as_ref().map(|p| p.session.clipboard).unwrap_or(false);
+    let session = opts.session(prof.as_ref().map(|p| &p.session));
+    let (width, height) = (session.width, session.height);
     let repaired = if opts.repair {
         repair_session(port)
     } else {
         None
     };
-    let mut res = ensure_session_up(
-        port,
-        width,
-        height,
-        background,
-        audio,
-        clipboard,
-        opts.wait_ms,
-    )?;
+    let mut res = ensure_session_up(port, &session, opts.wait_ms)?;
     if let Some(closed) = repaired {
         res["repaired"] = closed;
     }
@@ -366,15 +367,7 @@ pub fn run_profile(default_port: u16, spec: &str, opts: &RunOptions) -> Result<s
     let resolved = prof.resolve_launch(opts.instance.as_deref())?;
 
     let up_result = if opts.up {
-        let mut res = ensure_session_up(
-            port,
-            prof.session.width,
-            prof.session.height,
-            prof.session.background,
-            prof.session.audio,
-            prof.session.clipboard,
-            25_000,
-        )?;
+        let mut res = ensure_session_up(port, &prof.session, 25_000)?;
         if let Some(warning) = size_mismatch_warning(&res, prof.session.width, prof.session.height)
         {
             res["warning"] = warning.into();
@@ -1353,11 +1346,7 @@ fn newest_run_with_logs(port: u16, name: &str) -> Option<String> {
 
 pub fn ensure_session_up(
     port: u16,
-    width: i32,
-    height: i32,
-    background: bool,
-    audio: bool,
-    clipboard: bool,
+    session: &SessionSection,
     wait_ms: u64,
 ) -> Result<serde_json::Value> {
     if let Some(data) = probe_agent(port)? {
@@ -1378,18 +1367,21 @@ pub fn ensure_session_up(
             &port.to_string(),
             "host",
             "--width",
-            &width.to_string(),
+            &session.width.to_string(),
             "--height",
-            &height.to_string(),
+            &session.height.to_string(),
         ]);
-        if background {
+        if session.background {
             cmd.arg("--background");
         }
-        if audio {
+        if session.audio {
             cmd.arg("--audio");
         }
-        if clipboard {
+        if session.clipboard {
             cmd.arg("--clipboard");
+        }
+        if session.startup_apps {
+            cmd.arg("--startup-apps");
         }
         cmd.stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -1545,6 +1537,26 @@ pub fn shutdown_session(port: u16, keep_session: bool) -> serde_json::Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn up_options_go_over_the_profiles_session() {
+        let alone = UpOptions::default().session(None);
+        assert_eq!((alone.width, alone.height), (1280, 720));
+        assert!(alone.background && !alone.startup_apps);
+
+        let profile: SessionSection =
+            toml::from_str("width = 1920\nheight = 1080\nstartup_apps = true").unwrap();
+        let opts = UpOptions {
+            height: Some(900),
+            visible: true,
+            audio: true,
+            ..Default::default()
+        };
+        let both = opts.session(Some(&profile));
+        assert_eq!((both.width, both.height), (1920, 900));
+        assert!(both.startup_apps && both.audio);
+        assert!(!both.background && !both.clipboard);
+    }
     use crate::runs::RunInfo;
 
     fn run_info(id: &str, label: Option<&str>, running: bool) -> RunInfo {

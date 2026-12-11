@@ -72,7 +72,6 @@ fn notepad_round_trip() {
         "notepad.exe",
         "--timeout-ms",
         "20000",
-        "--no-hide-rdp",
     ]);
     assert!(launch["launched_pid"].as_u64().is_some(), "{launch}");
 

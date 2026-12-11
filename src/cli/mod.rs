@@ -312,6 +312,7 @@ fn dispatch(cli: Cli) -> Result<()> {
             visible,
             audio,
             clipboard,
+            startup_apps,
             wait_ms,
             repair,
         } => print_json(&crate::ops::up(
@@ -323,6 +324,7 @@ fn dispatch(cli: Cli) -> Result<()> {
                 visible,
                 audio,
                 clipboard,
+                startup_apps,
                 wait_ms,
                 repair,
             },
@@ -408,6 +410,7 @@ fn dispatch(cli: Cli) -> Result<()> {
             background,
             audio,
             clipboard,
+            startup_apps,
             no_start_agent,
             shell,
         } => crate::host::run_child_session_host(crate::host::HostOptions {
@@ -417,6 +420,7 @@ fn dispatch(cli: Cli) -> Result<()> {
             background,
             audio,
             clipboard,
+            startup_apps,
             start_agent: !no_start_agent,
             custom_shell: shell,
         }),

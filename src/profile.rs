@@ -82,6 +82,9 @@ pub struct SessionSection {
     pub audio: bool,
     #[serde(default)]
     pub clipboard: bool,
+    /// Let Windows start the user's startup programs in the session.
+    #[serde(default)]
+    pub startup_apps: bool,
     #[serde(default)]
     pub port: Option<u16>,
 }
@@ -94,6 +97,7 @@ impl Default for SessionSection {
             background: true,
             audio: false,
             clipboard: false,
+            startup_apps: false,
             port: None,
         }
     }

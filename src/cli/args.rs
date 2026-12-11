@@ -147,6 +147,9 @@ pub enum Commands {
         /// Share clipboard between host and Child Session
         #[arg(long)]
         clipboard: bool,
+        /// Also start your startup programs (Task Manager > Startup apps) in the session; skipped by default with the elevated agent
+        #[arg(long)]
+        startup_apps: bool,
         /// Max milliseconds to wait for vink-agent to come online
         #[arg(long, default_value_t = 25000)]
         wait_ms: u64,
@@ -1029,6 +1032,9 @@ pub enum Commands {
         /// Share clipboard between host and Child Session (disabled by default for isolation)
         #[arg(long)]
         clipboard: bool,
+        /// Let Windows start the user's startup programs in the session
+        #[arg(long)]
+        startup_apps: bool,
         /// Do NOT set StartProgram to auto-launch vink agent (boots full desktop instead)
         #[arg(long)]
         no_start_agent: bool,
