@@ -21,7 +21,7 @@ Esta sección fija la secuencia. Los identificadores E0–E8 y 2c.x siguen siend
 
 ### Orden de trabajo
 
-**Siguiente PR · A4.** Instalación verificable (A1–A3 hechos el 11-dic-2026). En paralelo se pueden preparar la matriz, los pilotos y la solicitud de firma del bloque D.
+**Siguiente · A5.** Publicar `alpha.16` (A1–A4 hechos el 11-dic-2026). En paralelo se pueden preparar la matriz, los pilotos y la solicitud de firma del bloque D.
 
 | Bloque | Orden y dependencias | Criterio de cierre |
 |---|---|---|
@@ -98,8 +98,16 @@ Los riesgos A1–A3 se identificaron al revisar el código. Las pruebas deben re
     - **En vivo** (agente elevado, dx11-spin con un crash real, `0xC0000005`): con un archivo bloqueado, `--clean-state`, `--fresh` y `--restart` fallaron sin lanzar nada ni cambiar el archivo. Al liberarlo, `--clean-state` guardó un único `failed-<run>` y después limpió. Con `keep_failures = 0` no se guardó nada.
   - *Sin probar en vivo:* `{instance_dir}`, porque el agente elevado no acepta perfiles con `env`, y un agente que no contesta.
   - *Límite:* Windows tardó unos 6 s en cerrar la app después del fallo. Si se para en ese intervalo, el agente la ve como parada y no como crash, y no se guarda nada. Se tratará en E6.4.
-- [ ] **A4 · Instalación verificable (M).** Alinear [el instalador](../../install.ps1), [el actualizador](../../src/update.rs) y [la publicación](../../.github/workflows/release.yml). Distribuir un instalador versionado y documentar cómo comprobarlo desde una referencia de confianza independiente antes de ejecutarlo. Verificar la firma minisign de las sumas y el SHA-256 del ZIP antes de sustituir archivos. Conservar las atestaciones y revisar las instrucciones de Defender con E8.7.
+- [x] **A4 · Instalación verificable (M).** Alinear [el instalador](../../install.ps1), [el actualizador](../../src/update.rs) y [la publicación](../../.github/workflows/release.yml). Distribuir un instalador versionado y documentar cómo comprobarlo desde una referencia de confianza independiente antes de ejecutarlo. Verificar la firma minisign de las sumas y el SHA-256 del ZIP antes de sustituir archivos. Conservar las atestaciones y revisar las instrucciones de Defender con E8.7.
   - **Prueba.** Completar una instalación limpia y una actualización válida. Rechazar una firma ausente o incorrecta y un archivo alterado sin modificar la instalación anterior.
+  - *Hecho (11-dic-2026):*
+    - `install.ps1` comprueba la firma minisign de las sumas antes de descargar el ZIP, y el SHA-256 del ZIP antes de tocar la instalación. Si la copia falla a medias, vuelven los archivos anteriores. `vink update` sigue el mismo orden.
+    - El verificador va dentro del script (Ed25519 y BLAKE2b en C#), porque .NET no los trae y bajar una herramienta obligaría a confiar en ella sin comprobarla.
+    - Cada versión publica también `vink-<tag>-install.ps1`, con su línea en las sumas firmadas y su atestación. El README explica cómo comprobarlo antes de ejecutarlo.
+    - Se rechazan las versiones sin firma (hasta `alpha.3`).
+  - *Probado:* en PowerShell 5.1 y 7 con claves de usar y tirar: instalación limpia, actualización, firma ausente, incorrecta o de otra clave, comentario firmado alterado, ZIP alterado y fallo de copia. La `alpha.15` publicada se instaló en una carpeta temporal y la `alpha.2` se rechazó.
+  - *Sin probar:* el flujo de publicación completo y `vink update` por la red, que se ensayan en A5.
+  - *Límite:* quien controle las publicaciones de GitHub, pero no la clave, aún puede ofrecer una versión antigua firmada como si fuera la última. `vink update` no baja de versión, pero `install.ps1` sí la aceptaría.
 - [ ] **A5 · Publicar `0.1.0-alpha.16` (S, tras A1–A4).** Revisar las notas desde `alpha.15`, las limitaciones y los dos roadmaps. Ejecutar formato, Clippy, pruebas del workspace, del contrato y de extremo a extremo con dx11-spin. Ensayar la actualización y la convivencia de cliente y agente de versiones distintas. Publicar, verificar los artefactos descargados y actualizar la CLI y la copia elevada de prueba. Confirmar versiones con `vink doctor` y registrar el resultado.
   - **Mantenimiento local independiente de la publicación.** Revisar las entradas temporales de `spinstate` y la copia `.old` antes de retirarlas.
 

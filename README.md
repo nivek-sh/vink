@@ -68,7 +68,7 @@ The agent listens on a named pipe, `\\.\pipe\vink\<your SID>\<port>`, that only 
 ### Microsoft Defender blocks vink
 
 1. **Check what was blocked.** Open **Windows Security** > **Virus & threat protection** > **Protection history**. The entry should name a file in one of vink's own folders, listed below. If it names something else, do not allow it.
-2. **Check where your copy came from.** Use only [this repository's releases](https://github.com/nivek-sh/vink/releases). `install.ps1` and `vink update` verify the SHA-256 checksum of what they download.
+2. **Check where your copy came from.** Use only [this repository's releases](https://github.com/nivek-sh/vink/releases). `install.ps1` and `vink update` verify the release signature and the SHA-256 checksum of what they download. That is not the Windows signature (Authenticode) that Defender looks at.
 3. **Decide whether to exclude vink's folders.** Defender stops scanning an excluded folder, so anything that gets into it later goes unnoticed too. If you accept that, run this in an administrator PowerShell window:
 
    ```powershell
