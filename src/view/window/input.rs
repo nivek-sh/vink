@@ -1,0 +1,652 @@
+//! What the view's window does with the mouse and keyboard: give them to the
+//! app of one cell, and keep the mouse for apps that want its movement.
+//!
+//! The window sends only while it is in front. Alt+Tab, Alt+F4, the Windows
+//! key and the media keys stay on the desktop.
+
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Graphics::Gdi::{ClientToScreen, ScreenToClient};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetKeyState, ReleaseCapture, SetCapture, VK_CONTROL, VK_MENU, VK_SHIFT,
+};
+use windows::Win32::UI::Input::{
+    GetRawInputData, HRAWINPUT, MOUSE_MOVE_ABSOLUTE, RAWINPUT, RAWINPUTDEVICE, RAWINPUTHEADER,
+    RID_INPUT, RIDEV_REMOVE, RIM_TYPEMOUSE, RegisterRawInputDevices,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    AppendMenuW, CheckMenuItem, ClipCursor, GetClientRect, GetCursorPos, GetSystemMenu,
+    GetSystemMetrics, HTCLIENT, IDC_ARROW, LoadCursorW, MF_BYCOMMAND, MF_CHECKED, MF_SEPARATOR,
+    MF_STRING, MF_UNCHECKED, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SetCursor, SetCursorPos,
+    WM_CHAR, WM_INPUT, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MBUTTONDBLCLK, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE,
+    WM_MOUSEWHEEL, WM_RBUTTONDBLCLK, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SETFOCUS,
+    WM_SYSKEYDOWN, WM_SYSKEYUP,
+};
+use windows::core::w;
+
+use super::WindowContext;
+use crate::protocol::{LiveEvent, MouseButton};
+use crate::view::control::{
+    ControlOptions, Hands, KeyPress, Modifiers, PointerMode, Pressed, absolute_delta, key_of,
+    title_note, to_app,
+};
+use crate::view::layout::{CellStatus, Rect, fit_letterbox};
+
+/// The command of the window's menu that turns input on and off. Windows keeps
+/// the numbers from 0xF000 and the low four bits.
+pub(super) const CONTROL_COMMAND: usize = 0x0010;
+
+const OLD_AGENT: &str =
+    "the agent is older than this vink; run `vink shutdown` and `vink up` to update it";
+
+/// The mouse, while the view keeps it.
+struct Captured {
+    /// Where the cursor was, to put it back.
+    from: POINT,
+    /// Last position of a mouse that only reports where it is.
+    last: Option<(i32, i32)>,
+}
+
+pub(super) struct WindowInput {
+    options: ControlOptions,
+    on: bool,
+    /// The window has the focus.
+    front: bool,
+    hands: Hands,
+    captured: Option<Captured>,
+    /// The release key: captured or not whatever the mode says. A click goes
+    /// back to what the mode says.
+    asked: Option<bool>,
+    /// The app got a click or key since the view came to the front.
+    engaged: bool,
+    last_move: Option<(i32, i32)>,
+    /// The next `WM_CHAR` is text without a key, and its first half.
+    character: bool,
+    half: Option<u16>,
+    problem: Option<&'static str>,
+}
+
+impl WindowInput {
+    /// With a single target, it has the keyboard from the start.
+    pub(super) fn new(options: ControlOptions, targets: usize) -> Self {
+        let mut hands = Hands::default();
+        hands.give_to((targets == 1).then_some(0));
+        Self {
+            on: options.on,
+            options,
+            front: false,
+            hands,
+            captured: None,
+            asked: None,
+            engaged: false,
+            last_move: None,
+            character: false,
+            half: None,
+            problem: None,
+        }
+    }
+
+    /// The cell that has the mouse and keyboard, when the view sends them.
+    pub(super) fn target(&self) -> Option<usize> {
+        self.hands.target().filter(|_| self.on)
+    }
+}
+
+/// Messages that [`WindowContext::on_input`] wants.
+pub(super) fn is_input(msg: u32) -> bool {
+    matches!(
+        msg,
+        WM_SETFOCUS
+            | WM_KILLFOCUS
+            | WM_SETCURSOR
+            | WM_INPUT
+            | WM_MOUSEMOVE
+            | WM_MOUSEWHEEL
+            | WM_MOUSEHWHEEL
+            | WM_KEYDOWN
+            | WM_KEYUP
+            | WM_SYSKEYDOWN
+            | WM_SYSKEYUP
+            | WM_CHAR
+    ) || button_of(msg).is_some()
+}
+
+/// The button of a message, whether it goes down and whether it is the second
+/// press of a double click.
+fn button_of(msg: u32) -> Option<(MouseButton, bool, bool)> {
+    use MouseButton as B;
+    Some(match msg {
+        WM_LBUTTONDOWN => (B::Left, true, false),
+        WM_LBUTTONDBLCLK => (B::Left, true, true),
+        WM_LBUTTONUP => (B::Left, false, false),
+        WM_RBUTTONDOWN => (B::Right, true, false),
+        WM_RBUTTONDBLCLK => (B::Right, true, true),
+        WM_RBUTTONUP => (B::Right, false, false),
+        WM_MBUTTONDOWN => (B::Middle, true, false),
+        WM_MBUTTONDBLCLK => (B::Middle, true, true),
+        WM_MBUTTONUP => (B::Middle, false, false),
+        _ => return None,
+    })
+}
+
+fn point_of(lparam: LPARAM) -> (i32, i32) {
+    let v = lparam.0 as u32;
+    (
+        i32::from((v & 0xFFFF) as i16),
+        i32::from((v >> 16) as u16 as i16),
+    )
+}
+
+fn modifiers() -> Modifiers {
+    let down = |vk: u16| unsafe { GetKeyState(vk.into()) } < 0;
+    Modifiers {
+        ctrl: down(VK_CONTROL.0),
+        alt: down(VK_MENU.0),
+        shift: down(VK_SHIFT.0),
+    }
+}
+
+/// Asks for the mouse's movement, or stops.
+fn raw_mouse(hwnd: HWND, on: bool) -> bool {
+    let device = RAWINPUTDEVICE {
+        usUsagePage: 1,
+        usUsage: 2,
+        dwFlags: if on { Default::default() } else { RIDEV_REMOVE },
+        hwndTarget: if on { hwnd } else { HWND::default() },
+    };
+    unsafe { RegisterRawInputDevices(&[device], size_of::<RAWINPUTDEVICE>() as u32) }.is_ok()
+}
+
+/// Adds the command to the window's menu.
+pub(super) fn add_menu(hwnd: HWND, on: bool) {
+    unsafe {
+        let menu = GetSystemMenu(hwnd, false);
+        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
+        let _ = AppendMenuW(
+            menu,
+            MF_STRING,
+            CONTROL_COMMAND,
+            w!("Control with mouse and keyboard"),
+        );
+    }
+    check_menu(hwnd, on);
+}
+
+fn check_menu(hwnd: HWND, on: bool) {
+    let state = if on { MF_CHECKED } else { MF_UNCHECKED };
+    unsafe {
+        let menu = GetSystemMenu(hwnd, false);
+        CheckMenuItem(menu, CONTROL_COMMAND as u32, (MF_BYCOMMAND | state).0);
+    }
+}
+
+impl WindowContext {
+    /// What the title says about input.
+    pub(super) fn input_note(&self) -> String {
+        let input = &self.input;
+        if let Some(problem) = input.problem {
+            return format!(" ({problem})");
+        }
+        let answer = input.target().map(|i| self.state.lanes[i].answer());
+        title_note(
+            input.on,
+            input.captured.is_some(),
+            answer.as_ref().and_then(|a| a.error.as_deref()),
+            &input.options.release_key,
+        )
+    }
+
+    /// The menu's command.
+    pub(super) fn toggle_control(&mut self, hwnd: HWND) {
+        let on = !self.input.on;
+        self.input.problem = None;
+        if on && !self.state.agents_take_input() {
+            self.input.problem = Some(OLD_AGENT);
+        } else {
+            if !on {
+                self.let_go();
+            }
+            self.input.on = on;
+            self.input.asked = None;
+            check_menu(hwnd, on);
+        }
+        self.update_input(hwnd);
+        super::notify_repaint(&self.state);
+    }
+
+    fn push(&self, event: LiveEvent) {
+        if let Some(i) = self.input.hands.target() {
+            self.state.lanes[i].push(event);
+        }
+    }
+
+    fn let_go(&mut self) {
+        for event in self.input.hands.let_go() {
+            self.push(event);
+        }
+    }
+
+    /// Where a live target is drawn, in the window's client area, and the size
+    /// of what it shows.
+    fn image(&self, hwnd: HWND, index: usize) -> Option<(Rect, (u32, u32))> {
+        let cell = self.cells(hwnd).into_iter().find(|c| c.index == index)?;
+        let data = self.state.cells.get(index)?.lock();
+        if data.status != CellStatus::Live {
+            return None;
+        }
+        let frame = data.frame.as_ref()?;
+        let image = fit_letterbox(cell.content, frame.width, frame.height);
+        (!image.is_empty()).then_some((image, data.known_size?))
+    }
+
+    /// Tells the targets who has the mouse, and captures or releases it. Also
+    /// after the window moved, or an app did something with its cursor.
+    pub(super) fn update_input(&mut self, hwnd: HWND) {
+        let target = self.input.target().filter(|_| self.input.front);
+        for (i, lane) in self.state.lanes.iter().enumerate() {
+            lane.set_active(target == Some(i));
+        }
+        let place = target.and_then(|i| Some((i, self.image(hwnd, i)?.0)));
+        let wanted = place.filter(|(i, _)| {
+            self.input
+                .asked
+                .unwrap_or_else(|| match self.input.options.pointer {
+                    PointerMode::Free => false,
+                    PointerMode::Capture => self.input.engaged,
+                    PointerMode::Auto => {
+                        let app = self.state.lanes[*i].answer();
+                        self.input.engaged && app.cursor_hidden && app.cursor_confined
+                    }
+                })
+        });
+        match wanted {
+            Some((_, image)) => self.capture(hwnd, image),
+            None => self.release(hwnd),
+        }
+    }
+
+    /// Keeps the cursor, hidden, in the middle of the image.
+    fn capture(&mut self, hwnd: HWND, image: Rect) {
+        let mut middle = POINT {
+            x: image.x + image.width / 2,
+            y: image.y + image.height / 2,
+        };
+        let mut from = POINT::default();
+        unsafe {
+            let _ = ClientToScreen(hwnd, &mut middle);
+            let _ = GetCursorPos(&mut from);
+        }
+        if self.input.captured.is_none() {
+            if !raw_mouse(hwnd, true) {
+                return;
+            }
+            self.input.captured = Some(Captured { from, last: None });
+            unsafe { SetCursor(None) };
+            super::notify_repaint(&self.state);
+        }
+        let pixel = RECT {
+            left: middle.x,
+            top: middle.y,
+            right: middle.x + 1,
+            bottom: middle.y + 1,
+        };
+        let _ = unsafe { ClipCursor(Some(&pixel)) };
+    }
+
+    fn release(&mut self, hwnd: HWND) {
+        let Some(captured) = self.input.captured.take() else {
+            return;
+        };
+        raw_mouse(hwnd, false);
+        unsafe {
+            let _ = ClipCursor(None);
+            let _ = SetCursorPos(captured.from.x, captured.from.y);
+            SetCursor(LoadCursorW(None, IDC_ARROW).ok());
+        }
+        super::notify_repaint(&self.state);
+    }
+
+    /// `None` leaves the message to Windows.
+    pub(super) fn on_input(
+        &mut self,
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> Option<LRESULT> {
+        const DONE: Option<LRESULT> = Some(LRESULT(0));
+        match msg {
+            WM_SETFOCUS | WM_KILLFOCUS => {
+                self.input.front = msg == WM_SETFOCUS;
+                if !self.input.front {
+                    self.let_go();
+                    self.input.engaged = false;
+                    self.input.asked = None;
+                    self.input.last_move = None;
+                }
+                self.update_input(hwnd);
+                return None;
+            }
+            WM_SETCURSOR => {
+                let here = lparam.0 as u32 & 0xFFFF == HTCLIENT;
+                if self.input.captured.is_none() || !here {
+                    return None;
+                }
+                unsafe { SetCursor(None) };
+                return Some(LRESULT(1));
+            }
+            _ if !self.input.on || !self.input.front => return None,
+            _ => {}
+        }
+        if let Some((button, down, double)) = button_of(msg) {
+            self.on_button(hwnd, button, down, double, point_of(lparam));
+            return DONE;
+        }
+        match msg {
+            WM_MOUSEMOVE => {
+                if self.input.captured.is_none() {
+                    self.move_to(hwnd, point_of(lparam), false);
+                }
+                DONE
+            }
+            WM_MOUSEWHEEL | WM_MOUSEHWHEEL => {
+                let (x, y) = point_of(lparam);
+                let mut at = POINT { x, y };
+                let _ = unsafe { ScreenToClient(hwnd, &mut at) };
+                if self.input.captured.is_some() || self.move_to(hwnd, (at.x, at.y), false) {
+                    self.push(LiveEvent::Wheel {
+                        units: i32::from((wparam.0 >> 16) as u16 as i16),
+                        horizontal: msg == WM_MOUSEHWHEEL,
+                    });
+                }
+                DONE
+            }
+            WM_INPUT => {
+                if let Some((dx, dy)) = self.raw_movement(lparam) {
+                    self.push(LiveEvent::MoveBy { dx, dy });
+                }
+                // Windows frees the event.
+                None
+            }
+            WM_CHAR => {
+                if std::mem::take(&mut self.input.character) {
+                    self.on_character(wparam.0 as u16);
+                }
+                DONE
+            }
+            WM_KEYDOWN | WM_SYSKEYDOWN | WM_KEYUP | WM_SYSKEYUP => {
+                let down = matches!(msg, WM_KEYDOWN | WM_SYSKEYDOWN);
+                self.on_key(hwnd, wparam.0 as u16, lparam, down)
+            }
+            _ => None,
+        }
+    }
+
+    /// Sends where the mouse is over the target. Returns whether it is.
+    /// `always` also sends a place it is at already, or outside.
+    fn move_to(&mut self, hwnd: HWND, at: (i32, i32), always: bool) -> bool {
+        let target = self.input.hands.target();
+        let Some((image, size)) = target.and_then(|i| self.image(hwnd, i)) else {
+            return false;
+        };
+        if !always && !image.contains(at) && !self.input.hands.holds_button() {
+            return false;
+        }
+        let (x, y) = to_app(image, size, at);
+        // Windows also says that the mouse moved when the window did.
+        if always || self.input.last_move != Some((x, y)) {
+            self.input.last_move = Some((x, y));
+            self.push(LiveEvent::Move { x, y });
+        }
+        true
+    }
+
+    fn on_button(
+        &mut self,
+        hwnd: HWND,
+        button: MouseButton,
+        down: bool,
+        double: bool,
+        at: (i32, i32),
+    ) {
+        let button = Pressed::Button(button);
+        let captured = self.input.captured.is_some();
+        if !down {
+            if let Some(event) = self.input.hands.release(button) {
+                if !captured {
+                    self.move_to(hwnd, at, true);
+                }
+                self.push(event);
+            }
+            if !self.input.hands.holds_button() {
+                let _ = unsafe { ReleaseCapture() };
+            }
+            return;
+        }
+        if !captured {
+            let hit = self.cells(hwnd).into_iter().find(|c| c.outer.contains(at));
+            let Some(hit) = hit else {
+                return;
+            };
+            if let Some((old, up)) = self.input.hands.give_to(Some(hit.index)) {
+                for event in up {
+                    self.state.lanes[old].push(event);
+                }
+            }
+            let inside = self
+                .image(hwnd, hit.index)
+                .is_some_and(|(image, _)| image.contains(at));
+            if inside {
+                // The app must see a drag that leaves the view.
+                unsafe { SetCapture(hwnd) };
+                self.move_to(hwnd, at, true);
+                self.input.engaged = true;
+                self.input.asked = None;
+            }
+            self.update_input(hwnd);
+            super::notify_repaint(&self.state);
+            if !inside {
+                return;
+            }
+        }
+        if let Some(event) = self.input.hands.press(button, false, double) {
+            self.push(event);
+        }
+    }
+
+    fn on_key(&mut self, hwnd: HWND, vk: u16, lparam: LPARAM, down: bool) -> Option<LRESULT> {
+        const DONE: Option<LRESULT> = Some(LRESULT(0));
+        let modifiers = modifiers();
+        let key = match key_of(vk, lparam.0, modifiers.alt) {
+            KeyPress::Ours => return None,
+            KeyPress::Character => {
+                self.input.character = down;
+                return DONE;
+            }
+            KeyPress::App(key) => key,
+        };
+        let pressed = Pressed::Key(key);
+        if !down {
+            if let Some(event) = self.input.hands.release(pressed) {
+                self.push(event);
+            }
+            return DONE;
+        }
+        let repeat = lparam.0 >> 30 & 1 != 0;
+        if self.input.options.release_key.is(key, modifiers) {
+            if !repeat {
+                self.let_go();
+                self.input.asked = Some(self.input.captured.is_none());
+                self.update_input(hwnd);
+            }
+            return DONE;
+        }
+        let target = self.input.hands.target();
+        if target.and_then(|i| self.image(hwnd, i)).is_none() {
+            return DONE;
+        }
+        if let Some(event) = self.input.hands.press(pressed, repeat, false) {
+            self.push(event);
+            if !self.input.engaged {
+                self.input.engaged = true;
+                self.update_input(hwnd);
+            }
+        }
+        DONE
+    }
+
+    fn on_character(&mut self, unit: u16) {
+        let units = match (self.input.half.take(), unit) {
+            (_, 0xD800..=0xDBFF) => {
+                self.input.half = Some(unit);
+                self.input.character = true;
+                return;
+            }
+            (Some(half), _) => vec![half, unit],
+            (None, _) => vec![unit],
+        };
+        if let Ok(text) = String::from_utf16(&units) {
+            self.push(LiveEvent::Text { text });
+        }
+    }
+
+    /// How far a `WM_INPUT` moved the captured mouse.
+    fn raw_movement(&mut self, lparam: LPARAM) -> Option<(i32, i32)> {
+        let captured = self.input.captured.as_mut()?;
+        let mut raw = RAWINPUT::default();
+        let mut size = size_of::<RAWINPUT>() as u32;
+        let read = unsafe {
+            GetRawInputData(
+                HRAWINPUT(lparam.0 as *mut _),
+                RID_INPUT,
+                Some((&raw mut raw).cast()),
+                &mut size,
+                size_of::<RAWINPUTHEADER>() as u32,
+            )
+        };
+        if read == u32::MAX || raw.header.dwType != RIM_TYPEMOUSE.0 {
+            return None;
+        }
+        // SAFETY: the header says it is the mouse's.
+        let mouse = unsafe { raw.data.mouse };
+        let at = (mouse.lLastX, mouse.lLastY);
+        let by = if mouse.usFlags.0 & MOUSE_MOVE_ABSOLUTE.0 == 0 {
+            at
+        } else {
+            let screen = unsafe {
+                (
+                    GetSystemMetrics(SM_CXVIRTUALSCREEN),
+                    GetSystemMetrics(SM_CYVIRTUALSCREEN),
+                )
+            };
+            absolute_delta(captured.last.replace(at)?, at, screen)
+        };
+        (by != (0, 0)).then_some(by)
+    }
+
+    /// Every cell of the window, as it is drawn.
+    fn cells(&self, hwnd: HWND) -> Vec<crate::view::layout::CellLayout> {
+        let mut client = RECT::default();
+        let _ = unsafe { GetClientRect(hwnd, &mut client) };
+        self.grid(client.right - client.left, client.bottom - client.top)
+            .cells
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::view::window::{create_window, get_ctx};
+    use windows::Win32::UI::WindowsAndMessaging::{DestroyWindow, SendMessageW, WM_SYSCOMMAND};
+
+    /// The window is never shown, and nothing captures the desktop's mouse.
+    #[test]
+    fn the_window_gives_input_to_the_app_that_was_clicked() {
+        let state = crate::view::tests::state_showing(&[Some((400, 200)), Some((800, 400))]);
+        let control = ControlOptions {
+            on: true,
+            pointer: PointerMode::Free,
+            ..Default::default()
+        };
+        let hwnd = create_window(&state, control).unwrap();
+        let send = |msg: u32, wparam: usize, lparam: isize| unsafe {
+            SendMessageW(hwnd, msg, Some(WPARAM(wparam)), Some(LPARAM(lparam)));
+        };
+        let image = |i| unsafe { get_ctx(hwnd) }.unwrap().image(hwnd, i).unwrap().0;
+        let middle = |i| {
+            let at: Rect = image(i);
+            (at.x + at.width / 2, at.y + at.height / 2)
+        };
+        let mouse = |msg: u32, (x, y): (i32, i32)| {
+            send(msg, 0, (y as isize) << 16 | (x as isize & 0xFFFF));
+        };
+        let taken = || [0, 1].map(|i| state.lanes[i].take());
+        let button = |down| LiveEvent::Button {
+            button: MouseButton::Left,
+            down,
+            double: false,
+        };
+        let w = |down| LiveEvent::Key {
+            scancode: 0x11,
+            extended: false,
+            down,
+        };
+        let is_near = |event: &LiveEvent, (x, y): (i32, i32)| match *event {
+            LiveEvent::Move { x: ex, y: ey } => (ex - x).abs() <= 3 && (ey - y).abs() <= 3,
+            _ => false,
+        };
+
+        // Nothing while another window is in front.
+        mouse(WM_LBUTTONDOWN, middle(1));
+        assert_eq!(taken(), [vec![], vec![]]);
+
+        send(WM_SETFOCUS, 0, 0);
+        mouse(WM_MOUSEMOVE, middle(1));
+        send(WM_KEYDOWN, 0x57, 0x11 << 16);
+        assert_eq!(taken(), [vec![], vec![]], "no app was clicked yet");
+
+        mouse(WM_LBUTTONDOWN, middle(1));
+        send(WM_KEYDOWN, 0x57, 0x11 << 16);
+        let [first, second] = taken();
+        assert_eq!(first, []);
+        assert!(is_near(&second[0], (400, 200)), "{second:?}");
+        assert_eq!(second[1..], [button(true), w(true)]);
+
+        // A drag may leave the app; over the other one it still belongs here.
+        mouse(WM_MOUSEMOVE, middle(0));
+        mouse(WM_LBUTTONUP, middle(0));
+        let [first, second] = taken();
+        assert_eq!(first, []);
+        assert!(
+            matches!(second[0], LiveEvent::Move { x, .. } if x < 0),
+            "{second:?}"
+        );
+        assert_eq!(second.last(), Some(&button(false)));
+
+        // W goes up where it was pressed.
+        mouse(WM_LBUTTONDOWN, middle(0));
+        mouse(WM_LBUTTONUP, middle(0));
+        let [first, second] = taken();
+        assert!(is_near(&first[0], (200, 100)), "{first:?}");
+        assert_eq!(second, [w(false)]);
+
+        send(WM_KEYDOWN, 0x57, 0x11 << 16);
+        send(WM_KILLFOCUS, 0, 0);
+        assert_eq!(taken()[0], [w(true), w(false)]);
+
+        // Turned off from the window's menu.
+        send(WM_SETFOCUS, 0, 0);
+        assert!(
+            unsafe { get_ctx(hwnd) }
+                .unwrap()
+                .input_note()
+                .contains("controlling")
+        );
+        send(WM_SYSCOMMAND, CONTROL_COMMAND, 0);
+        send(WM_KEYDOWN, 0x57, 0x11 << 16);
+        mouse(WM_LBUTTONDOWN, middle(0));
+        assert_eq!(taken(), [vec![], vec![]]);
+        assert_eq!(unsafe { get_ctx(hwnd) }.unwrap().input_note(), "");
+        unsafe { DestroyWindow(hwnd) }.unwrap();
+    }
+}

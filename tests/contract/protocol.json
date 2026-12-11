@@ -11,7 +11,8 @@
     "run_target",
     "launch_env",
     "gpu_memory",
-    "app_input"
+    "app_input",
+    "live_input"
   ],
   "requests": {
     "batch": {
@@ -122,6 +123,13 @@
       "timeout_ms": "integer",
       "wait_process": "null|string",
       "working_dir": "null|string"
+    },
+    "live_input": {
+      "area": "Area",
+      "events": "[LiveEvent]",
+      "hwnd": "integer!",
+      "lease_ms": "integer",
+      "run_id": "null|string"
     },
     "mouse_move": {
       "client_area": "boolean",
@@ -269,6 +277,9 @@
     "AgentRequest": {
       "(value)": "EventFilter|object"
     },
+    "Area": {
+      "(value)": "\"client\"|\"frame_bounds\"|\"screen\"|\"window\""
+    },
     "CaptureMethod": {
       "(value)": "\"auto\"|\"dxgi\"|\"gdi\"|\"print_window\"|\"wgc\""
     },
@@ -314,6 +325,21 @@
       "folders": "[string]",
       "name": "string!",
       "objects": "[string]"
+    },
+    "LiveEvent": {
+      "button.button": "MouseButton!",
+      "button.double": "boolean",
+      "button.down": "boolean!",
+      "key.down": "boolean!",
+      "key.extended": "boolean",
+      "key.scancode": "integer!",
+      "move.x": "integer!",
+      "move.y": "integer!",
+      "move_by.dx": "integer!",
+      "move_by.dy": "integer!",
+      "text.text": "string!",
+      "wheel.horizontal": "boolean",
+      "wheel.units": "integer!"
     },
     "MouseButton": {
       "(value)": "\"left\"|\"middle\"|\"right\""
@@ -404,6 +430,9 @@
     },
     "launch": {
       "(value)": "LaunchResult"
+    },
+    "live_input": {
+      "(value)": "LiveInputReply"
     },
     "mouse_move_or_click": {
       "client_area": "boolean",
@@ -530,6 +559,9 @@
     },
     "AgentResponse": {
       "(value)": "object"
+    },
+    "Area": {
+      "(value)": "\"client\"|\"frame_bounds\"|\"screen\"|\"window\""
     },
     "BatchStep": {
       "done.data": "any!",
@@ -739,6 +771,28 @@
       "target_ownership": "Ownership|null",
       "target_pid": "integer|null!",
       "warnings": "[string]"
+    },
+    "LiveEvent": {
+      "button.button": "MouseButton!",
+      "button.double": "boolean",
+      "button.down": "boolean!",
+      "key.down": "boolean!",
+      "key.extended": "boolean",
+      "key.scancode": "integer!",
+      "move.x": "integer!",
+      "move.y": "integer!",
+      "move_by.dx": "integer!",
+      "move_by.dy": "integer!",
+      "text.text": "string!",
+      "wheel.horizontal": "boolean",
+      "wheel.units": "integer!"
+    },
+    "LiveInputReply": {
+      "cursor_confined": "boolean!",
+      "cursor_hidden": "boolean!",
+      "held": "integer!",
+      "own_input": "boolean!",
+      "sent": "integer!"
     },
     "LogSince": {
       "exists": "boolean!",

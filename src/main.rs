@@ -44,6 +44,7 @@ mod input_hooks;
 mod input_shm;
 mod instances;
 mod keys;
+mod live_input;
 mod mcp;
 mod metrics;
 mod ocr;

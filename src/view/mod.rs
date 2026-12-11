@@ -1,10 +1,13 @@
-//! Live, read-only mirror window for one or more Child Session app windows
-//! (`vink view`).
+//! Live mirror window for one or more Child Session app windows (`vink view`).
 //!
 //! Each target runs its own pull thread using `AgentRequest::Screenshot` with
 //! `since_frame`, so one slow target cannot stall the others and unchanged
 //! windows transfer no image bytes. The UI thread only paints.
+//!
+//! With `--control`, or from the window's menu, the mouse and keyboard go to
+//! one of the apps (`control.rs`). A second thread per target sends them.
 
+pub mod control;
 pub mod layout;
 mod window;
 
@@ -18,14 +21,18 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail};
 use serde::Serialize;
 
+use crate::live_input::LiveInputReply;
 use crate::ops::{WindowTarget, fetch_runs, format_running_copies};
+use crate::protocol::LiveEvent;
 use crate::protocol::{
     AgentRequest, AgentResponse, CaptureMethod, CaptureResult, ImageFormat, ProcessStatusResult,
     WindowInfo,
 };
+use crate::provenance::Area;
 use crate::runs::RunInfo;
 use crate::wic::WicDecoder;
 
+use self::control::{ControlOptions, Lane};
 use self::layout::{
     CellStatus, FramePacer, TargetSpec, all_targets_closed, build_target_specs,
     format_target_label, is_minimized_origin, is_minimized_window, select_matching_window,
@@ -74,6 +81,7 @@ pub struct ViewOptions {
     pub format: ImageFormat,
     pub quality: Option<u8>,
     pub method: ViewCaptureMethod,
+    pub control: ControlOptions,
 }
 
 impl Default for ViewOptions {
@@ -89,6 +97,7 @@ impl Default for ViewOptions {
             format: ImageFormat::Jpeg,
             quality: None,
             method: ViewCaptureMethod::Auto,
+            control: ControlOptions::default(),
         }
     }
 }
@@ -134,6 +143,16 @@ pub struct TargetReport {
     pub state: &'static str,
     pub frames_received: u64,
     pub frames_unchanged: u64,
+    /// Mouse and keyboard events the agent took. Those that waited together
+    /// count as one.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub input_events: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub input_error: Option<String>,
+}
+
+fn is_zero(n: &u64) -> bool {
+    *n == 0
 }
 
 pub(crate) struct DecodedFrame {
@@ -147,6 +166,8 @@ pub(crate) struct CellData {
     pub status: CellStatus,
     pub frame: Option<DecodedFrame>,
     pub known_size: Option<(u32, u32)>,
+    /// The window the frame shows, and which part of it.
+    pub shows: Option<(isize, Area)>,
     pub frames_received: u64,
     pub frames_unchanged: u64,
     pub disconnected: bool,
@@ -170,6 +191,9 @@ impl CellSlot {
 
 pub(crate) struct ViewState {
     pub cells: Vec<Arc<CellSlot>>,
+    /// The input of each cell.
+    pub lanes: Vec<Arc<Lane>>,
+    ports: Vec<u16>,
     pub hwnd: AtomicIsize,
     pub repaint_pending: AtomicBool,
     stop: AtomicBool,
@@ -179,8 +203,10 @@ pub(crate) struct ViewState {
 }
 
 impl ViewState {
-    fn new(cells: Vec<Arc<CellSlot>>) -> Self {
+    fn new(cells: Vec<Arc<CellSlot>>, ports: Vec<u16>) -> Self {
         Self {
+            lanes: cells.iter().map(|_| Arc::default()).collect(),
+            ports,
             cells,
             hwnd: AtomicIsize::new(0),
             repaint_pending: AtomicBool::new(false),
@@ -195,8 +221,17 @@ impl ViewState {
         self.stop.load(Ordering::Acquire)
     }
 
+    /// Whether every target's agent knows `live_input`.
+    pub(crate) fn agents_take_input(&self) -> bool {
+        let takes = |&port: &u16| crate::client::has_feature(port, "live_input");
+        self.ports.iter().all(takes)
+    }
+
     pub(crate) fn request_stop(&self) {
         self.stop.store(true, Ordering::Release);
+        for lane in &self.lanes {
+            lane.stop();
+        }
         let _guard = self.stop_mu.lock().unwrap_or_else(|e| e.into_inner());
         self.stop_cv.notify_all();
     }
@@ -766,6 +801,11 @@ fn pull_target_loop(
                         && let Ok((width, height, bgra)) = decoder.decode_bgra(&reply.attachment)
                     {
                         since_frame = cap.frame.map(|f| f.id);
+                        let area = match cap.method_used.as_str() {
+                            _ if target.client_area => Area::Client,
+                            "wgc" => Area::FrameBounds,
+                            _ => Area::Window,
+                        };
                         has_seen_window = true;
                         {
                             let mut guard = cell.lock();
@@ -775,6 +815,7 @@ fn pull_target_loop(
                                 bgra,
                             });
                             guard.known_size = Some((cap.orig_width, cap.orig_height));
+                            guard.shows = Some((hwnd, area));
                             guard.status = CellStatus::Live;
                             guard.frames_received += 1;
                         }
@@ -843,12 +884,48 @@ fn pull_target_loop(
     }
 }
 
-/// Opens the native read-only mirror window and blocks until it closes or all
-/// targets end.
+/// Sends the mouse and keyboard of one cell to its app until the view ends.
+fn send_input_loop(port: u16, run_id: Option<String>, index: usize, state: &Arc<ViewState>) {
+    let send = |events: Vec<LiveEvent>| -> Result<LiveInputReply> {
+        let (status, shows) = {
+            let cell = state.cells[index].lock();
+            (cell.status, cell.shows)
+        };
+        let Some((hwnd, area)) = shows else {
+            return Ok(LiveInputReply::default());
+        };
+        // What was down may still have to go up.
+        if status != CellStatus::Live && events.is_empty() {
+            return Ok(LiveInputReply::default());
+        }
+        let request = AgentRequest::LiveInput {
+            hwnd,
+            run_id: run_id.clone(),
+            area,
+            events,
+            lease_ms: crate::live_input::DEFAULT_LEASE_MS,
+        };
+        match crate::client::send_request(port, &request)? {
+            AgentResponse::Ok { data } => {
+                serde_json::from_value(data).context("Invalid live_input response from agent")
+            }
+            AgentResponse::Error { message, .. } => bail!("{message}"),
+        }
+    };
+    state.lanes[index].run(send, || window::notify_input(state));
+}
+
+/// Opens the native mirror window and blocks until it closes or all targets
+/// end.
 pub fn run(default_port: u16, opts: &ViewOptions) -> Result<ViewReport> {
     let started = Instant::now();
     let pacer = FramePacer::new(opts.fps);
     let targets = resolve_view_targets(default_port, opts)?;
+    if opts.control.on {
+        for target in &targets {
+            crate::client::require(target.port, "live_input")?;
+        }
+    }
     let mode = if targets.len() == 1 { "single" } else { "grid" };
 
     let cells: Vec<Arc<CellSlot>> = targets
@@ -859,6 +936,7 @@ pub fn run(default_port: u16, opts: &ViewOptions) -> Result<ViewReport> {
                 status: t.initial_status,
                 frame: None,
                 known_size: t.initial_size,
+                shows: None,
                 frames_received: 0,
                 frames_unchanged: 0,
                 disconnected: false,
@@ -871,7 +949,8 @@ pub fn run(default_port: u16, opts: &ViewOptions) -> Result<ViewReport> {
         .map(|t| (t.run_id.clone(), t.hwnd, t.process.clone()))
         .collect();
 
-    let state = Arc::new(ViewState::new(cells.clone()));
+    let ports = targets.iter().map(|t| t.port).collect();
+    let state = Arc::new(ViewState::new(cells.clone(), ports));
 
     let capture = CaptureOptions {
         pacer,
@@ -885,16 +964,23 @@ pub fn run(default_port: u16, opts: &ViewOptions) -> Result<ViewReport> {
     for (idx, target) in targets.into_iter().enumerate() {
         let cell = Arc::clone(&cells[idx]);
         let st = Arc::clone(&state);
-        if let Err(err) = std::thread::Builder::new()
+        let for_input = (target.port, target.run_id.clone(), Arc::clone(&state));
+        let pull = std::thread::Builder::new()
             .name(format!("vink-view-{idx}"))
-            .spawn(move || pull_target_loop(target, cell, st, capture))
-        {
+            .spawn(move || pull_target_loop(target, cell, st, capture));
+        let send = std::thread::Builder::new()
+            .name(format!("vink-view-input-{idx}"))
+            .spawn(move || {
+                let (port, run_id, state) = for_input;
+                send_input_loop(port, run_id, idx, &state);
+            });
+        if let Err(err) = pull.and(send) {
             state.request_stop();
             return Err(err).context("Could not start viewer worker thread");
         }
     }
 
-    let window_result = window::run_window(Arc::clone(&state));
+    let window_result = window::run_window(Arc::clone(&state), opts.control.clone());
     state.request_stop();
     // A worker may still be waiting for a capture in the session. The view
     // process can exit as soon as its window closes.
@@ -902,8 +988,9 @@ pub fn run(default_port: u16, opts: &ViewOptions) -> Result<ViewReport> {
 
     let target_reports = cells
         .iter()
+        .zip(&state.lanes)
         .zip(report_meta)
-        .map(|(slot, (run_id, hwnd, process))| {
+        .map(|((slot, lane), (run_id, hwnd, process))| {
             let guard = slot.lock();
             let state_name = if guard.disconnected {
                 "disconnected"
@@ -918,6 +1005,8 @@ pub fn run(default_port: u16, opts: &ViewOptions) -> Result<ViewReport> {
                 state: state_name,
                 frames_received: guard.frames_received,
                 frames_unchanged: guard.frames_unchanged,
+                input_events: lane.sent(),
+                input_error: lane.answer().error,
             }
         })
         .collect();
@@ -940,16 +1029,44 @@ pub fn render_text(report: &ViewReport) -> String {
     );
     for t in &report.targets {
         out.push_str(&format!(
-            "  {}: {} ({} frames, {} unchanged)\n",
+            "  {}: {} ({} frames, {} unchanged)",
             t.label, t.state, t.frames_received, t.frames_unchanged
         ));
+        if let Some(error) = &t.input_error {
+            out.push_str(&format!(", input failed: {error}"));
+        }
+        out.push('\n');
     }
     out
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    /// One live cell for each size, or one that waits for its window.
+    pub(crate) fn state_showing(sizes: &[Option<(u32, u32)>]) -> Arc<ViewState> {
+        let cell = |size: &Option<(u32, u32)>| {
+            Arc::new(CellSlot::new(CellData {
+                label: "a".into(),
+                status: size.map_or(CellStatus::Waiting, |_| CellStatus::Live),
+                // Smaller than the app, as with --max-width.
+                frame: size.map(|(width, height)| DecodedFrame {
+                    width: width / 2,
+                    height: height / 2,
+                    bgra: Vec::new(),
+                }),
+                known_size: *size,
+                shows: None,
+                frames_received: 0,
+                frames_unchanged: 0,
+                disconnected: false,
+            }))
+        };
+        let cells: Vec<_> = sizes.iter().map(cell).collect();
+        let ports = vec![0; cells.len()];
+        Arc::new(ViewState::new(cells, ports))
+    }
 
     #[test]
     fn renders_concise_text_summary() {
@@ -967,6 +1084,8 @@ mod tests {
                     state: "closed",
                     frames_received: 120,
                     frames_unchanged: 5,
+                    input_events: 0,
+                    input_error: None,
                 },
                 TargetReport {
                     label: "fl27@b".into(),
@@ -976,6 +1095,8 @@ mod tests {
                     state: "closed",
                     frames_received: 118,
                     frames_unchanged: 7,
+                    input_events: 3,
+                    input_error: Some("gone".into()),
                 },
             ],
         };
@@ -987,22 +1108,14 @@ mod tests {
             "{text}"
         );
         assert!(
-            text.contains("fl27@b: closed (118 frames, 7 unchanged)"),
+            text.contains("fl27@b: closed (118 frames, 7 unchanged), input failed: gone"),
             "{text}"
         );
     }
 
     #[test]
     fn view_state_stop_wakes_waiter_immediately() {
-        let state = Arc::new(ViewState::new(vec![Arc::new(CellSlot::new(CellData {
-            label: "a".into(),
-            status: CellStatus::Waiting,
-            frame: None,
-            known_size: None,
-            frames_received: 0,
-            frames_unchanged: 0,
-            disconnected: false,
-        }))]));
+        let state = state_showing(&[None]);
         let st = Arc::clone(&state);
         let t0 = Instant::now();
         let waiter = std::thread::spawn(move || st.wait_or_stop(Duration::from_secs(10)));

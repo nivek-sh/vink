@@ -49,7 +49,9 @@ pub struct RawDevice {
     pub hwnd: AtomicU64,
     /// Its `RIDEV_*` flags, with [`RAW_REGISTERED`]; 0 when not registered.
     pub flags: AtomicU32,
-    _pad: u32,
+    /// For the mouse, 1 while the app hides the cursor. Shims before this
+    /// field leave it at 0.
+    pub note: AtomicU32,
 }
 
 #[repr(C)]

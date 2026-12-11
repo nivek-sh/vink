@@ -1326,7 +1326,7 @@ pub enum Commands {
         quality: Option<u8>,
     },
 
-    /// Watch app windows of the Child Session live, in a window on your desktop. View only: it sends no input to them
+    /// Watch app windows of the Child Session live, in a window on your desktop. With --control, your mouse and keyboard drive them
     ///
     /// One target fills the window; several share it in a grid. It ends when you close the window or when every app closed.
     View {
@@ -1360,6 +1360,15 @@ pub enum Commands {
         /// Capture the window with WGC or PrintWindow. Auto tries WGC first
         #[arg(long, value_enum, default_value_t = crate::view::ViewCaptureMethod::Auto)]
         method: crate::view::ViewCaptureMethod,
+        /// Send your mouse and keyboard to the app while the view is in front; with several, to the one you click. The menu of the view's title bar turns it on and off too
+        #[arg(long)]
+        control: bool,
+        /// When to keep the mouse and send its movement instead of its position, for games with a camera
+        #[arg(long, value_enum, default_value_t = crate::view::control::PointerMode::Auto)]
+        pointer: crate::view::control::PointerMode,
+        /// Keys that give you the mouse back, or capture it
+        #[arg(long, value_name = "KEYS", default_value = crate::view::control::DEFAULT_RELEASE_KEY)]
+        release_key: crate::view::control::ReleaseKey,
     },
 }
 

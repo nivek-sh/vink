@@ -139,6 +139,7 @@ pub enum ReplyData<'a> {
     },
     RunHealth(&'a crate::health::RunHealthReport),
     GpuMemory(&'a crate::perf::GpuMemoryReport),
+    LiveInput(&'a crate::live_input::LiveInputReply),
     Receipt {
         receipt: &'a Receipt,
         response: Option<&'a AgentResponse>,

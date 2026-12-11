@@ -59,6 +59,10 @@ impl Rect {
         self.y + self.height
     }
 
+    pub const fn contains(self, (x, y): (i32, i32)) -> bool {
+        x >= self.x && x < self.right() && y >= self.y && y < self.bottom()
+    }
+
     pub const fn is_empty(self) -> bool {
         self.width <= 0 || self.height <= 0
     }

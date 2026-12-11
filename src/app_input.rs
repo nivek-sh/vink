@@ -299,6 +299,17 @@ impl AppInput {
         self.window.0 as isize
     }
 
+    /// Whether the app shows no cursor. Not known of one that only hides it
+    /// when Windows asks which cursor to show (`WM_SETCURSOR`).
+    pub fn hides_cursor(&self) -> bool {
+        self.shm().raw_mouse.note.load(Ordering::Acquire) != 0
+    }
+
+    /// Whether the app keeps the cursor inside an area.
+    pub fn confines_cursor(&self) -> bool {
+        self.shm().clipped.load(Ordering::Acquire) != 0
+    }
+
     fn shm(&self) -> &Shm {
         // SAFETY: mapped until `drop`, and every field is atomic.
         unsafe { &*self.shm }
@@ -545,6 +556,11 @@ impl AppInput {
         self.post_mouse(message)
     }
 
+    /// Presses or releases a button where the app's cursor is.
+    pub fn press(&self, button: MouseButton, down: bool, double: bool) -> Result<()> {
+        self.button(&button_of(button), down, double)
+    }
+
     pub fn click(
         &self,
         (x, y): (i32, i32),
@@ -596,8 +612,12 @@ impl AppInput {
 
     /// Turns the wheel where the cursor is.
     pub fn scroll(&self, delta: i32, horizontal: bool) -> Result<()> {
+        self.wheel(delta.saturating_mul(120), horizontal)
+    }
+
+    /// The same in units: one notch is 120.
+    pub fn wheel(&self, units: i32, horizontal: bool) -> Result<()> {
         let shm = self.shm();
-        let units = delta.saturating_mul(120);
         let raw = if horizontal { 0x0800 } else { 0x0400 };
         if !self.raw(&shm.raw_mouse, RAW_MOUSE, [0, raw, units, 0, 0])? {
             return Ok(());

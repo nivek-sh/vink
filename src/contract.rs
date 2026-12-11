@@ -158,18 +158,24 @@ fn schema_of<T: JsonSchema>(reads: Reads) -> Value {
 
 fn add_definitions(schema: &Value, types: &mut Shapes) {
     for (name, def) in schema["$defs"].as_object().into_iter().flatten() {
-        let shape = if name == "BatchStep" {
-            external_variants(def)
-                .into_iter()
-                .flat_map(|(name, fields)| {
-                    fields
-                        .into_iter()
-                        .map(move |(field, ty)| (format!("{name}.{field}"), ty))
-                })
-                .collect()
-        } else {
-            shape_of(def)
+        let cases = match name.as_str() {
+            "BatchStep" => Some(external_variants(def)),
+            "LiveEvent" => Some(tagged_variants(def, "type")),
+            _ => None,
         };
+        let shape = cases.map_or_else(
+            || shape_of(def),
+            |cases| {
+                cases
+                    .into_iter()
+                    .flat_map(|(name, fields)| {
+                        fields
+                            .into_iter()
+                            .map(move |(field, ty)| (format!("{name}.{field}"), ty))
+                    })
+                    .collect()
+            },
+        );
         if let Some(old) = types.insert(name.clone(), shape.clone()) {
             assert_eq!(old, shape, "Conflicting schemas for {name}");
         }

@@ -527,6 +527,24 @@ pub fn send_mouse_drag(
     Ok(((sx1, sy1), (sx2, sy2)))
 }
 
+/// Presses or releases a button where the cursor is.
+pub(crate) fn send_mouse_button(button: MouseButton, down: bool) -> Result<()> {
+    let (down_flag, up_flag) = button_flags(button);
+    let flag = if down { down_flag } else { up_flag };
+    dispatch_inputs(&[make_mouse_input(0, 0, 0, flag)])
+}
+
+/// Turns the wheel where the cursor is. One notch is 120 units; touchpads send
+/// less.
+pub(crate) fn send_mouse_wheel(units: i32, horizontal: bool) -> Result<()> {
+    let flag = if horizontal {
+        MOUSEEVENTF_HWHEEL
+    } else {
+        MOUSEEVENTF_WHEEL
+    };
+    dispatch_inputs(&[make_mouse_input(0, 0, units as u32, flag)])
+}
+
 pub fn send_mouse_scroll(
     delta: i32,
     horizontal: bool,
@@ -541,13 +559,7 @@ pub fn send_mouse_scroll(
         None
     };
 
-    let flag = if horizontal {
-        MOUSEEVENTF_HWHEEL
-    } else {
-        MOUSEEVENTF_WHEEL
-    };
-    let wheel_units = (delta.saturating_mul(120)) as u32;
-    dispatch_inputs(&[make_mouse_input(0, 0, wheel_units, flag)])?;
+    send_mouse_wheel(delta.saturating_mul(120), horizontal)?;
     Ok(moved_to)
 }
 

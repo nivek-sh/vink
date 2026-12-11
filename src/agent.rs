@@ -224,6 +224,7 @@ fn app_lane(req: &AgentRequest) -> Option<u32> {
             run_id,
             ..
         } => (None, *hwnd, process_name, title_contains, run_id),
+        R::LiveInput { hwnd, run_id, .. } => (None, Some(*hwnd), &None, &None, run_id),
         // Only when all its input is for one app. Its waits are for no one.
         R::Batch { steps, .. } => {
             let mut inputs = steps
@@ -1683,6 +1684,29 @@ fn act(req: AgentRequest, config: &AgentConfig, conn_id: u64) -> AgentResponse {
                 crashed: info.crash.is_some(),
                 perf: &perf,
             })
+        }
+        AgentRequest::LiveInput {
+            hwnd,
+            run_id,
+            area,
+            events,
+            lease_ms,
+        } => {
+            if let Err(e) = ensure_safe_for_input(allow_console_input) {
+                return AgentResponse::err(format!("{e:#}"));
+            }
+            let sent = match find_window(Some(hwnd), None, None, run_id.as_deref()) {
+                Ok(Some(win)) => crate::live_input::run(win.hwnd, area, &events, lease_ms, conn_id),
+                Ok(None) => {
+                    crate::live_input::let_go(&events, conn_id);
+                    return AgentResponse::err("The window is no longer open");
+                }
+                Err(e) => Err(e),
+            };
+            match sent {
+                Ok(reply) => AgentResponse::ok(ReplyData::LiveInput(&reply)),
+                Err(e) => AgentResponse::err(format!("{e:#}")),
+            }
         }
         AgentRequest::GpuMemory => {
             AgentResponse::ok(ReplyData::GpuMemory(&crate::perf::query_gpu_memory()))

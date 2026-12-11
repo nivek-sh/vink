@@ -596,6 +596,57 @@ pub enum AgentRequest {
     /// Dedicated GPU memory of the adapter this session renders on: total,
     /// system-wide usage, free, and usage per live run (feature `gpu_memory`).
     GpuMemory,
+    /// The mouse and keyboard of a person who watches a window, as they
+    /// happen (feature `live_input`, see `live_input.rs`). What goes down
+    /// stays down until it goes up, the lease ends or the connection closes.
+    /// Every request renews the lease; one without events does only that, and
+    /// says what the app does with the cursor.
+    LiveInput {
+        hwnd: isize,
+        /// The window must belong to this run.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        run_id: Option<String>,
+        /// The part of the window that points are relative to.
+        #[serde(default)]
+        area: crate::provenance::Area,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        events: Vec<LiveEvent>,
+        /// Clamped to 100..=60000 ms.
+        #[serde(default = "default_live_lease_ms")]
+        lease_ms: u64,
+    },
+}
+
+/// One thing a hand did with the mouse or the keyboard.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum LiveEvent {
+    /// The cursor is at this pixel of the area.
+    Move { x: i32, y: i32 },
+    /// The mouse moved by this many counts.
+    MoveBy { dx: i32, dy: i32 },
+    Button {
+        button: MouseButton,
+        down: bool,
+        /// The second press of a double click.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        double: bool,
+    },
+    /// One notch of the wheel is 120 units.
+    Wheel {
+        units: i32,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        horizontal: bool,
+    },
+    Key {
+        scancode: u16,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        extended: bool,
+        down: bool,
+    },
+    /// Characters that no key made, such as those of an emoji panel.
+    Text { text: String },
 }
 
 /// One step of a virtual XInput gamepad input sequence.
@@ -751,6 +802,10 @@ fn default_tail_lines() -> usize {
     200
 }
 
+fn default_live_lease_ms() -> u64 {
+    crate::live_input::DEFAULT_LEASE_MS
+}
+
 fn default_key_lease_ms() -> u64 {
     5_000
 }
@@ -834,7 +889,9 @@ impl InputSource {
     }
 }
 
-#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, clap::ValueEnum)]
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize, clap::ValueEnum,
+)]
 #[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum MouseButton {
@@ -1327,6 +1384,31 @@ mod tests {
                 format: ImageFormat::Jpeg,
             },
             AgentRequest::GpuMemory,
+            AgentRequest::LiveInput {
+                hwnd: 9,
+                run_id: Some("r1-2".into()),
+                area: crate::provenance::Area::FrameBounds,
+                events: vec![
+                    LiveEvent::Move { x: 4, y: 5 },
+                    LiveEvent::MoveBy { dx: -3, dy: 2 },
+                    LiveEvent::Button {
+                        button: MouseButton::Right,
+                        down: true,
+                        double: true,
+                    },
+                    LiveEvent::Wheel {
+                        units: -30,
+                        horizontal: true,
+                    },
+                    LiveEvent::Key {
+                        scancode: 0x1D,
+                        extended: true,
+                        down: false,
+                    },
+                    LiveEvent::Text { text: "ñ".into() },
+                ],
+                lease_ms: 900,
+            },
         ]
     }
 
@@ -1391,7 +1473,7 @@ mod tests {
     #[test]
     fn every_request_round_trips_through_the_envelope() {
         let reqs = all_requests();
-        assert_eq!(reqs.len(), 36, "add new request kinds to all_requests()");
+        assert_eq!(reqs.len(), 37, "add new request kinds to all_requests()");
         for req in reqs {
             let sent = wire(&req);
             assert_eq!(sent["seq"], 7);
@@ -1446,7 +1528,8 @@ mod tests {
                 "gamepad",
                 "run_perf",
                 "run_health",
-                "gpu_memory"
+                "gpu_memory",
+                "live_input"
             ]
         );
     }
