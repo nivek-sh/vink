@@ -89,6 +89,14 @@ pub struct Record {
     pub method_used: String,
     pub blank: bool,
     pub non_black_ratio: f32,
+    /// Only looked at; the next frame of its chain takes its place.
+    pub transient: bool,
+    pub pixel_hash: Option<u64>,
+}
+
+pub struct TransientFrame<'a> {
+    pub replaces: Option<&'a str>,
+    pub pixel_hash: Option<u64>,
 }
 
 impl Record {
@@ -103,24 +111,35 @@ impl Record {
 struct Registry {
     next: u64,
     records: VecDeque<Record>,
+    transient: VecDeque<Record>,
 }
 
 impl Registry {
     fn push(&mut self, record: Record) {
-        if self.records.len() >= KEEP {
-            self.records.pop_front();
+        let records = if record.transient {
+            &mut self.transient
+        } else {
+            &mut self.records
+        };
+        if records.len() >= KEEP {
+            records.pop_front();
         }
-        self.records.push_back(record);
+        records.push_back(record);
     }
 
     fn get(&self, id: &str) -> Option<&Record> {
-        self.records.iter().rev().find(|r| r.info.id == id)
+        self.records
+            .iter()
+            .rev()
+            .chain(self.transient.iter().rev())
+            .find(|r| r.info.id == id)
     }
 }
 
 static REGISTRY: Mutex<Registry> = Mutex::new(Registry {
     next: 1,
     records: VecDeque::new(),
+    transient: VecDeque::new(),
 });
 
 fn registry() -> std::sync::MutexGuard<'static, Registry> {
@@ -208,6 +227,7 @@ pub fn register(
     blank: bool,
     non_black_ratio: f32,
     content_seq: Option<u64>,
+    transient: Option<TransientFrame<'_>>,
 ) -> FrameInfo {
     let identity = request.hwnd.and_then(identity);
     let source = (
@@ -233,6 +253,9 @@ pub fn register(
         qpc: qpc(),
         content_seq,
     };
+    if let Some(old) = transient.as_ref().and_then(|frame| frame.replaces) {
+        reg.transient.retain(|r| r.info.id != old);
+    }
     reg.push(Record {
         info: info.clone(),
         request,
@@ -242,6 +265,8 @@ pub fn register(
         method_used: method_used.to_string(),
         blank,
         non_black_ratio,
+        transient: transient.is_some(),
+        pixel_hash: transient.and_then(|frame| frame.pixel_hash),
     });
     info
 }
@@ -492,6 +517,7 @@ mod tests {
             false,
             1.0,
             None,
+            None,
         );
         assert_eq!(info.scale, [2.0, 2.0]);
         let rec = lookup(&info.id).unwrap();
@@ -528,6 +554,7 @@ mod tests {
             false,
             1.0,
             None,
+            None,
         );
         assert!(unchanged_since(&info.id, &request(), None).is_none());
         let info = register(
@@ -539,6 +566,7 @@ mod tests {
             false,
             1.0,
             Some(7),
+            None,
         );
         assert!(unchanged_since(&info.id, &request(), Some(7)).is_some());
         assert!(unchanged_since(&info.id, &request(), Some(8)).is_none());
@@ -547,6 +575,40 @@ mod tests {
             ..request()
         };
         assert!(unchanged_since(&info.id, &other, Some(7)).is_none());
+    }
+
+    #[test]
+    fn a_live_view_keeps_one_frame_and_spares_the_others() {
+        fn take(transient: Option<TransientFrame<'_>>) -> String {
+            let size = (10, 10);
+            register(
+                request(),
+                Area::Screen,
+                rect(10, 10),
+                size,
+                "t",
+                false,
+                1.0,
+                None,
+                transient,
+            )
+            .id
+        }
+        let for_actions = take(None);
+        let mut shown = take(Some(TransientFrame {
+            replaces: Some(&for_actions),
+            pixel_hash: None,
+        }));
+        for _ in 0..KEEP {
+            let next = take(Some(TransientFrame {
+                replaces: Some(&shown),
+                pixel_hash: None,
+            }));
+            assert!(lookup(&shown).is_none());
+            shown = next;
+        }
+        assert!(lookup(&shown).unwrap().transient);
+        assert!(lookup(&for_actions).is_some());
     }
 
     #[test]
@@ -560,11 +622,13 @@ mod tests {
             false,
             1.0,
             None,
+            None,
         );
         let record = lookup(&info.id).unwrap();
         let mut reg = Registry {
             next: 1,
             records: VecDeque::new(),
+            transient: VecDeque::new(),
         };
         for i in 0..=KEEP {
             let mut r = record.clone();

@@ -123,7 +123,7 @@ vink preview hide
 vink shutdown
 ```
 
-`up` opens the session with its preview hidden. Use the vink icon in the Windows notification area to show it. Clicking **X** hides the preview and keeps the session running. `stop --profile notepad` closes the app, while `shutdown` also logs off the Child Session.
+`up` opens the session with its preview hidden. Right-clicking the vink icon in the Windows notification area lists the apps open in the Child Session (vink runs by their label, such as `fl27` or `fl27@b`, and other windows by process name and title). Picking an app opens a separate `vink view` window for it without a console; when two or more runs are open, **Show side by side** opens them together. The menu also lets you show or hide the full RDP preview window (clicking **X** hides it and keeps the session running) or shut down and log off the Child Session. `stop --profile notepad` closes the app, while `shutdown` also logs off the Child Session.
 
 At a terminal, commands print readable text. When stdout is piped or redirected they print JSON, so scripts can parse it. `--output text` or `--output json` (or the `VINK_OUTPUT` environment variable) picks one explicitly. The MCP server always answers in JSON.
 
@@ -397,6 +397,15 @@ vink compare --run r1234-1 --run r1234-2 --no-image
 ```
 
 `vink compare` (MCP tool `vink_compare`) checks two running copies in one call: it captures both windows back to back, computes the pixel diff and changed region when their sizes match (or reports both sizes and skips pixel diffing without scaling), saves or returns a side-by-side image (`--highlight` adds a third panel with changed pixels in red), and compares health state, FPS/VRAM deltas (`--seconds <n>` samples over a window instead of taking an instantaneous snapshot), and error-like log lines that appear on one side only. Pass `--no-image` (`image: false` in MCP) for the numbers only.
+
+To watch the copies yourself, open a live view of them on your own desktop:
+
+```powershell
+vink view --profile mygame --instance a --instance b
+vink view --run r1234-1 --fps 60 --format png
+```
+
+`vink view` shows one app in a window, or several in a grid. It sends no keyboard or mouse input and plays no sound. It asks for up to 30 frames per second (`--fps`, 1 to 60), skips images for unchanged windows, and pauses requests while the view is minimized. The app's own title bar and borders are hidden; `--window-frame` shows them. Apps that draw their own title bar, such as browsers, keep it. `--max-width` sends smaller images, and `--format png` sends exact pixels instead of JPEG. By default, the view tries Windows Graphics Capture first and falls back to PrintWindow. Use `--method wgc` or `--method print-window` to pick one. The tray menu opens the same views.
 
 Nothing is copied up front, whatever the size of the game. The instance reads the original files, and those it changes, creates or deletes are kept in `%LOCALAPPDATA%\vink\instances` (`instance_files` in the output). The originals never change. An instance keeps its files between runs; `--fresh` starts it from the originals again. Without a profile, use `--instance-folder` (repeatable). Folders can start with `{app_dir}`, `{documents}`, `{appdata}`, `{localappdata}`, `{locallow}`, `{saved_games}` or `{user}`.
 

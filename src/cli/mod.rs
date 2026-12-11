@@ -20,7 +20,7 @@ fn print_json(value: &impl serde::Serialize) -> Result<()> {
 }
 
 /// Long-running or bookkeeping commands whose duration says nothing.
-const UNMETERED: &[&str] = &["agent", "host", "mcp", "metrics", "record"];
+const UNMETERED: &[&str] = &["agent", "host", "mcp", "metrics", "record", "view"];
 
 pub fn run() -> Result<()> {
     let matches = Cli::command().get_matches();
@@ -549,6 +549,35 @@ fn dispatch(cli: Cli) -> Result<()> {
             output::print_with(&outcome.report, |_| {
                 Some(crate::compare::render_text(&outcome.report))
             })
+        }
+        C::View {
+            profiles,
+            instances,
+            runs,
+            hwnds,
+            fps,
+            max_width,
+            window_frame,
+            format,
+            quality,
+            method,
+        } => {
+            let report = crate::view::run(
+                port,
+                &crate::view::ViewOptions {
+                    profiles,
+                    instances,
+                    runs,
+                    hwnds,
+                    fps,
+                    max_width,
+                    window_frame,
+                    format,
+                    quality,
+                    method,
+                },
+            )?;
+            output::print_with(&report, |_| Some(crate::view::render_text(&report)))
         }
 
         // Requests to the running agent.

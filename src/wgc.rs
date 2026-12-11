@@ -56,6 +56,10 @@ const MAX_CAPTURES: usize = 8;
 const RETRY_AFTER_FAILURE: Duration = Duration::from_secs(10);
 const PIXEL_FORMAT: DirectXPixelFormat = DirectXPixelFormat::B8G8R8A8UIntNormalized;
 const BUFFERS: i32 = 2;
+/// Least time between two frames Windows delivers. Its own default is about
+/// one 60 Hz frame. The session composes every 15 ms, so that default drops
+/// every other frame.
+const MIN_UPDATE_INTERVAL: Duration = Duration::from_millis(1);
 /// Frames whose redrawn region is remembered, for `changed since`.
 const HISTORY: usize = 512;
 /// Frame arrival timestamps kept per capture for FPS/frametime stats.
@@ -278,6 +282,26 @@ impl Shared {
         self.latest.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    fn wait_for_frame(&self) -> Result<()> {
+        let deadline = Instant::now() + FIRST_FRAME_TIMEOUT;
+        let mut latest = self.latest();
+        while latest.frames == 0 {
+            if let Some(e) = &latest.error {
+                bail!("Windows.Graphics.Capture failed: {e}");
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                bail!("Windows.Graphics.Capture delivered no frame within {FIRST_FRAME_TIMEOUT:?}");
+            }
+            latest = self
+                .arrived
+                .wait_timeout(latest, left)
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
+        }
+        Ok(())
+    }
+
     /// Called on a WGC thread for every new frame.
     fn on_frame(&self, pool: &Direct3D11CaptureFramePool) {
         let Ok(frame) = pool.TryGetNextFrame() else {
@@ -404,6 +428,7 @@ impl Capture {
         // Optional features of newer Windows builds.
         let _ = session.SetIsCursorCaptureEnabled(false);
         let _ = session.SetIsBorderRequired(false);
+        let _ = session.SetMinUpdateInterval(MIN_UPDATE_INTERVAL.into());
         session.StartCapture().context("StartCapture failed")?;
         let now = Instant::now();
         Ok(Self {
@@ -474,25 +499,9 @@ impl Capture {
         })
     }
 
-    /// Copies the newest frame to the CPU, waiting for the first one.
+    /// Copies the newest frame to the CPU after the first one arrived.
     fn read(&mut self, crop: Option<RECT>, since: Option<u64>) -> Result<RawImage> {
-        let deadline = Instant::now() + FIRST_FRAME_TIMEOUT;
-        let mut latest = self.shared.latest();
-        while latest.frames == 0 {
-            if let Some(e) = &latest.error {
-                bail!("Windows.Graphics.Capture failed: {e}");
-            }
-            let left = deadline.saturating_duration_since(Instant::now());
-            if left.is_zero() {
-                bail!("Windows.Graphics.Capture delivered no frame within {FIRST_FRAME_TIMEOUT:?}");
-            }
-            latest = self
-                .shared
-                .arrived
-                .wait_timeout(latest, left)
-                .unwrap_or_else(|e| e.into_inner())
-                .0;
-        }
+        let latest = self.shared.latest();
         let texture = latest.texture.clone().context("No frame texture")?;
         let desc = latest.desc;
         let (width, height, seq) = (latest.width, latest.height, latest.seq);
@@ -632,54 +641,26 @@ impl Engine {
         }
     }
 
-    fn capture(
-        &mut self,
-        target: Target,
-        client_area: bool,
-        since: Option<u64>,
-    ) -> Result<RawImage> {
+    fn prepare_capture(&mut self, target: Target) -> Result<Arc<Shared>> {
         let now = Instant::now();
         self.failed
             .retain(|_, at| now.duration_since(*at) < RETRY_AFTER_FAILURE);
         if self.failed.contains_key(&target) {
             bail!("Windows.Graphics.Capture failed on this target moments ago");
         }
-        let result = self.capture_now(target, client_area, since, now);
-        if result.is_err() {
-            self.failed.insert(target, now);
-        }
-        result
-    }
-
-    fn capture_now(
-        &mut self,
-        target: Target,
-        client_area: bool,
-        since: Option<u64>,
-        now: Instant,
-    ) -> Result<RawImage> {
         if !self.captures.contains_key(&target) {
             self.prune(now);
-            let gpu = self.gpu()?;
-            let capture = Capture::start(&gpu, target)?;
-            self.captures.insert(target, capture);
+            match self.gpu().and_then(|gpu| Capture::start(&gpu, target)) {
+                Ok(capture) => self.captures.insert(target, capture),
+                Err(err) => {
+                    self.failed.insert(target, Instant::now());
+                    return Err(err);
+                }
+            };
         }
-        let (crop, area) = match target {
-            Target::Window(h) if client_area => (Some(client_crop(h)?), Area::Client),
-            Target::Window(_) => (None, Area::FrameBounds),
-            Target::Monitor => (None, Area::Screen),
-        };
         let capture = self.captures.get_mut(&target).context("capture vanished")?;
         capture.last_used = now;
-        let result = capture.read(crop, since);
-        if result.is_err() {
-            // Start over next time (the window may have been recreated).
-            self.captures.remove(&target);
-        }
-        result.map(|img| RawImage {
-            area: Some(area),
-            ..img
-        })
+        Ok(Arc::clone(&capture.shared))
     }
 }
 
@@ -711,10 +692,36 @@ pub fn capture(hwnd: Option<isize>, client_area: bool, since: Option<u64>) -> Re
     }
     keep_mta_alive();
     let target = hwnd.map_or(Target::Monitor, Target::Window);
-    let mut engine = ENGINE.lock().unwrap_or_else(|e| e.into_inner());
-    engine
+    let shared = ENGINE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
         .get_or_insert_with(Engine::default)
-        .capture(target, client_area, since)
+        .prepare_capture(target)?;
+    // The first frame may take over a second. Other targets can capture while
+    // this request waits for its own frame pool.
+    let ready = shared.wait_for_frame();
+    let (crop, area) = match target {
+        Target::Window(h) if client_area => (Some(client_crop(h)?), Area::Client),
+        Target::Window(_) => (None, Area::FrameBounds),
+        Target::Monitor => (None, Area::Screen),
+    };
+    let mut engine = ENGINE.lock().unwrap_or_else(|e| e.into_inner());
+    let engine = engine.get_or_insert_with(Engine::default);
+    let capture = engine
+        .captures
+        .get_mut(&target)
+        .filter(|capture| Arc::ptr_eq(&capture.shared, &shared))
+        .context("capture vanished")?;
+    let result = ready.and_then(|()| capture.read(crop, since));
+    if result.is_err() {
+        // Start over next time (the window may have been recreated).
+        engine.captures.remove(&target);
+        engine.failed.insert(target, Instant::now());
+    }
+    result.map(|img| RawImage {
+        area: Some(area),
+        ..img
+    })
 }
 
 /// How many frames the target has presented, when vink is already capturing

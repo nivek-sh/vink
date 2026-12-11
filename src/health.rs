@@ -244,6 +244,7 @@ fn resolve_frame(
                 format,
                 quality: None,
                 since_frame: None,
+                transient: false,
             })
         {
             return (

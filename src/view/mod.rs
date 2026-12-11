@@ -1,0 +1,1014 @@
+//! Live, read-only mirror window for one or more Child Session app windows
+//! (`vink view`).
+//!
+//! Each target runs its own pull thread using `AgentRequest::Screenshot` with
+//! `since_frame`, so one slow target cannot stall the others and unchanged
+//! windows transfer no image bytes. The UI thread only paints.
+
+pub mod layout;
+mod window;
+
+use std::collections::HashMap;
+use std::collections::hash_map::Entry;
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result, bail};
+use serde::Serialize;
+
+use crate::ops::{WindowTarget, fetch_runs, format_running_copies};
+use crate::protocol::{
+    AgentRequest, AgentResponse, CaptureMethod, CaptureResult, ImageFormat, ProcessStatusResult,
+    WindowInfo,
+};
+use crate::runs::RunInfo;
+use crate::wic::WicDecoder;
+
+use self::layout::{
+    CellStatus, FramePacer, TargetSpec, all_targets_closed, build_target_specs,
+    format_target_label, is_minimized_origin, is_minimized_window, select_matching_window,
+    target_window_size,
+};
+
+/// How often a live worker refreshes window metadata (title changes and
+/// minimized state when `since_frame` reports `unchanged`).
+const META_REFRESH_INTERVAL: Duration = Duration::from_secs(1);
+
+/// How often a worker checks whether the minimized view was restored.
+const MINIMIZED_POLL: Duration = Duration::from_millis(250);
+
+/// How many consecutive transport errors a worker tolerates before treating
+/// the session as closed (~1.5 s, enough for a quick supervised restart).
+const MAX_DISCONNECT_RETRIES: u32 = 6;
+
+#[derive(Debug, Clone, Copy, Default, clap::ValueEnum)]
+pub enum ViewCaptureMethod {
+    #[default]
+    Auto,
+    Wgc,
+    PrintWindow,
+}
+
+impl ViewCaptureMethod {
+    fn preferred(self) -> CaptureMethod {
+        match self {
+            Self::Auto | Self::Wgc => CaptureMethod::Wgc,
+            Self::PrintWindow => CaptureMethod::PrintWindow,
+        }
+    }
+}
+
+/// CLI options for `vink view`.
+#[derive(Debug, Clone)]
+pub struct ViewOptions {
+    pub profiles: Vec<String>,
+    pub instances: Vec<String>,
+    pub runs: Vec<String>,
+    pub hwnds: Vec<isize>,
+    pub fps: u32,
+    pub max_width: Option<u32>,
+    /// Also show each app's own title bar and borders.
+    pub window_frame: bool,
+    pub format: ImageFormat,
+    pub quality: Option<u8>,
+    pub method: ViewCaptureMethod,
+}
+
+impl Default for ViewOptions {
+    fn default() -> Self {
+        Self {
+            profiles: Vec::new(),
+            instances: Vec::new(),
+            runs: Vec::new(),
+            hwnds: Vec::new(),
+            fps: layout::DEFAULT_FPS,
+            max_width: None,
+            window_frame: false,
+            format: ImageFormat::Jpeg,
+            quality: None,
+            method: ViewCaptureMethod::Auto,
+        }
+    }
+}
+
+/// Why `vink view` ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ViewExitReason {
+    WindowClosed,
+    AllTargetsClosed,
+    Interrupted,
+}
+
+impl ViewExitReason {
+    const fn text(self) -> &'static str {
+        match self {
+            Self::WindowClosed => "window closed",
+            Self::AllTargetsClosed => "all targets closed",
+            Self::Interrupted => "interrupted",
+        }
+    }
+}
+
+/// Final summary printed once `vink view` exits.
+#[derive(Debug, Clone, Serialize)]
+pub struct ViewReport {
+    pub exit_reason: ViewExitReason,
+    pub mode: &'static str,
+    pub fps: u32,
+    pub duration_ms: u64,
+    pub targets: Vec<TargetReport>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct TargetReport {
+    pub label: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hwnd: Option<isize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub process: Option<String>,
+    pub state: &'static str,
+    pub frames_received: u64,
+    pub frames_unchanged: u64,
+}
+
+pub(crate) struct DecodedFrame {
+    pub width: u32,
+    pub height: u32,
+    pub bgra: Vec<u8>,
+}
+
+pub(crate) struct CellData {
+    pub label: String,
+    pub status: CellStatus,
+    pub frame: Option<DecodedFrame>,
+    pub known_size: Option<(u32, u32)>,
+    pub frames_received: u64,
+    pub frames_unchanged: u64,
+    pub disconnected: bool,
+}
+
+pub(crate) struct CellSlot {
+    data: Mutex<CellData>,
+}
+
+impl CellSlot {
+    fn new(data: CellData) -> Self {
+        Self {
+            data: Mutex::new(data),
+        }
+    }
+
+    pub(crate) fn lock(&self) -> MutexGuard<'_, CellData> {
+        self.data.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+pub(crate) struct ViewState {
+    pub cells: Vec<Arc<CellSlot>>,
+    pub hwnd: AtomicIsize,
+    pub repaint_pending: AtomicBool,
+    stop: AtomicBool,
+    stop_mu: Mutex<()>,
+    stop_cv: Condvar,
+    exit_reason: Mutex<Option<ViewExitReason>>,
+}
+
+impl ViewState {
+    fn new(cells: Vec<Arc<CellSlot>>) -> Self {
+        Self {
+            cells,
+            hwnd: AtomicIsize::new(0),
+            repaint_pending: AtomicBool::new(false),
+            stop: AtomicBool::new(false),
+            stop_mu: Mutex::new(()),
+            stop_cv: Condvar::new(),
+            exit_reason: Mutex::new(None),
+        }
+    }
+
+    pub(crate) fn is_stopped(&self) -> bool {
+        self.stop.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn request_stop(&self) {
+        self.stop.store(true, Ordering::Release);
+        let _guard = self.stop_mu.lock().unwrap_or_else(|e| e.into_inner());
+        self.stop_cv.notify_all();
+    }
+
+    /// Sleeps for `duration` or returns `true` immediately when shutdown is
+    /// requested.
+    fn wait_or_stop(&self, duration: Duration) -> bool {
+        if self.is_stopped() {
+            return true;
+        }
+        if duration.is_zero() {
+            return false;
+        }
+        let guard = self.stop_mu.lock().unwrap_or_else(|e| e.into_inner());
+        if self.is_stopped() {
+            return true;
+        }
+        let _ = self.stop_cv.wait_timeout(guard, duration);
+        self.is_stopped()
+    }
+
+    pub(crate) fn record_exit_reason(&self, reason: ViewExitReason) {
+        let mut guard = self.exit_reason.lock().unwrap_or_else(|e| e.into_inner());
+        guard.get_or_insert(reason);
+    }
+
+    pub(crate) fn exit_reason(&self) -> ViewExitReason {
+        let guard = self.exit_reason.lock().unwrap_or_else(|e| e.into_inner());
+        guard.unwrap_or(ViewExitReason::WindowClosed)
+    }
+
+    pub(crate) fn all_closed(&self) -> bool {
+        let statuses: Vec<CellStatus> = self.cells.iter().map(|c| c.lock().status).collect();
+        all_targets_closed(&statuses)
+    }
+}
+
+struct ResolvedViewTarget {
+    port: u16,
+    hwnd: Option<isize>,
+    run_id: Option<String>,
+    process: Option<String>,
+    client_area: bool,
+    run_label: Option<String>,
+    fallback_label: String,
+    initial_label: String,
+    initial_status: CellStatus,
+    initial_size: Option<(u32, u32)>,
+    initially_found: bool,
+    initial_capture_hwnd: Option<isize>,
+}
+
+fn fetch_windows(port: u16) -> Result<Vec<WindowInfo>> {
+    let reply = crate::client::request(
+        port,
+        &AgentRequest::Windows {
+            only_visible: false,
+        },
+        Duration::from_secs(3),
+    )?;
+    let data = match reply.resp {
+        AgentResponse::Ok { data } => data,
+        AgentResponse::Error { message, .. } => bail!("Agent error: {message}"),
+    };
+    serde_json::from_value(data).context("Invalid windows response from agent")
+}
+
+fn fetch_single_run(port: u16, run_id: &str) -> Result<Option<RunInfo>> {
+    let reply = crate::client::request(
+        port,
+        &AgentRequest::Runs {
+            run_id: Some(run_id.to_string()),
+            label: None,
+        },
+        Duration::from_secs(3),
+    )?;
+    match reply.resp {
+        AgentResponse::Ok { data } => {
+            if data.get("run_id").is_some() {
+                Ok(serde_json::from_value(data).ok())
+            } else if let Some(arr) = data.get("runs").and_then(|v| v.as_array()) {
+                Ok(arr
+                    .iter()
+                    .rev()
+                    .find_map(|v| serde_json::from_value::<RunInfo>(v.clone()).ok())
+                    .filter(|r| r.run_id == run_id))
+            } else {
+                Ok(None)
+            }
+        }
+        AgentResponse::Error { .. } => Ok(None),
+    }
+}
+
+fn is_process_running(port: u16, process_name: &str) -> Result<bool> {
+    let reply = crate::client::request(
+        port,
+        &AgentRequest::ProcessStatus {
+            pid: None,
+            process_name: Some(process_name.to_string()),
+        },
+        Duration::from_secs(3),
+    )?;
+    let data = match reply.resp {
+        AgentResponse::Ok { data } => data,
+        AgentResponse::Error { .. } => return Ok(false),
+    };
+    let status: ProcessStatusResult =
+        serde_json::from_value(data).context("Invalid process_status response from agent")?;
+    Ok(status.running)
+}
+
+fn format_active_runs_hint(runs: &[RunInfo]) -> String {
+    let active: Vec<&RunInfo> = runs.iter().filter(|r| r.running).collect();
+    if active.is_empty() {
+        "No runs are currently running.".into()
+    } else {
+        format!("Running copies: {}.", format_running_copies(&active))
+    }
+}
+
+fn resolve_view_targets(default_port: u16, opts: &ViewOptions) -> Result<Vec<ResolvedViewTarget>> {
+    let specs = build_target_specs(&opts.profiles, &opts.instances, &opts.runs, &opts.hwnds)?;
+
+    let mut resolved_raw = Vec::with_capacity(specs.len());
+    for spec in specs {
+        let (target, fallback_label, explicit_run, explicit_hwnd) = match spec {
+            TargetSpec::Profile { profile } => (
+                WindowTarget {
+                    profile: Some(profile.clone()),
+                    client_area: Some(!opts.window_frame),
+                    ..Default::default()
+                },
+                profile,
+                false,
+                false,
+            ),
+            TargetSpec::ProfileInstance { profile, instance } => (
+                WindowTarget {
+                    profile: Some(profile.clone()),
+                    instance: Some(instance.clone()),
+                    client_area: Some(!opts.window_frame),
+                    ..Default::default()
+                },
+                format!("{profile}@{instance}"),
+                false,
+                false,
+            ),
+            TargetSpec::Run { run_id } => (
+                WindowTarget {
+                    run_id: Some(run_id.clone()),
+                    client_area: Some(!opts.window_frame),
+                    ..Default::default()
+                },
+                run_id,
+                true,
+                false,
+            ),
+            TargetSpec::Hwnd { hwnd } => (
+                WindowTarget {
+                    hwnd: Some(hwnd),
+                    client_area: Some(!opts.window_frame),
+                    ..Default::default()
+                },
+                format!("hwnd {hwnd}"),
+                false,
+                true,
+            ),
+        };
+        let mut resolved = target.resolve(default_port)?;
+        if resolved.hwnd.is_none() && resolved.run_id.is_none() && resolved.process.is_none() {
+            resolved.process = resolved
+                .profile
+                .as_ref()
+                .and_then(|profile| Path::new(&profile.app.launch_exe).file_name())
+                .and_then(|name| name.to_str())
+                .map(str::to_owned);
+            if resolved.process.is_none() {
+                bail!(
+                    "Profile '{fallback_label}' has no process to watch. Set app.target_process or use --run."
+                );
+            }
+        }
+        resolved_raw.push((resolved, fallback_label, explicit_run, explicit_hwnd));
+    }
+
+    // Query windows and runs once per unique agent port before opening the UI.
+    let mut windows_by_port: HashMap<u16, Vec<WindowInfo>> = HashMap::new();
+    let mut runs_by_port: HashMap<u16, Vec<RunInfo>> = HashMap::new();
+    for (t, _, explicit_run, _) in &resolved_raw {
+        if let Entry::Vacant(slot) = windows_by_port.entry(t.port) {
+            crate::client::require(t.port, "attachments")?;
+            slot.insert(fetch_windows(t.port)?);
+        }
+        if (*explicit_run || t.run_id.is_some())
+            && let Entry::Vacant(slot) = runs_by_port.entry(t.port)
+        {
+            slot.insert(fetch_runs(t.port)?);
+        }
+    }
+
+    let mut out = Vec::with_capacity(resolved_raw.len());
+    for (t, fallback_label, explicit_run, explicit_hwnd) in resolved_raw {
+        let windows = &windows_by_port[&t.port];
+        let mut run_label: Option<String> = None;
+
+        if let Some(id) = t.run_id.as_deref()
+            && let Some(runs) = runs_by_port.get(&t.port)
+        {
+            match runs.iter().rev().find(|r| r.run_id == id) {
+                Some(r) if r.running => {
+                    run_label = r.label.clone();
+                }
+                Some(r) if explicit_run => {
+                    let state = crate::health::classify_state(false, r.hung, r.crash.is_some());
+                    bail!(
+                        "Run '{}' is not running ({state}). {}",
+                        r.run_id,
+                        format_active_runs_hint(runs)
+                    );
+                }
+                None if explicit_run => {
+                    bail!(
+                        "Run '{id}' is not running (not known to this agent). {}",
+                        format_active_runs_hint(runs)
+                    );
+                }
+                _ => {}
+            }
+        }
+
+        let matched =
+            select_matching_window(windows, t.hwnd, t.run_id.as_deref(), t.process.as_deref());
+        if explicit_hwnd && matched.is_none() {
+            let h = t.hwnd.unwrap_or_default();
+            bail!(
+                "Window HWND {h} was not found in the Child Session. Run `vink windows` to list open windows."
+            );
+        }
+
+        if run_label.is_none() {
+            run_label = matched.and_then(|w| w.run_label.clone());
+        }
+        let initial_label = format_target_label(
+            run_label.as_deref(),
+            matched
+                .map(|w| w.process_name.as_str())
+                .or(t.process.as_deref()),
+            matched.map(|w| w.title.as_str()),
+            &fallback_label,
+        );
+        let initial_size = matched.and_then(|w| target_window_size(w, t.client_area));
+        let (initial_status, initial_capture_hwnd) = match matched {
+            Some(w) if is_minimized_window(w) => (CellStatus::Minimized, None),
+            Some(w) if w.visible => (CellStatus::Waiting, Some(w.hwnd)),
+            _ => (CellStatus::Waiting, None),
+        };
+
+        out.push(ResolvedViewTarget {
+            port: t.port,
+            hwnd: t.hwnd,
+            run_id: t.run_id,
+            process: t.process,
+            client_area: t.client_area,
+            run_label,
+            fallback_label,
+            initial_label,
+            initial_status,
+            initial_size,
+            initially_found: matched.is_some(),
+            initial_capture_hwnd,
+        });
+    }
+
+    Ok(out)
+}
+
+enum ProbeResult {
+    Ready { label: String, hwnd: isize },
+    Minimized { label: String },
+    Waiting,
+    Closed,
+    Disconnected,
+}
+
+fn probe_target(target: &ResolvedViewTarget, has_seen_window: bool) -> ProbeResult {
+    let windows = match fetch_windows(target.port) {
+        Ok(w) => w,
+        Err(_) => return ProbeResult::Disconnected,
+    };
+    if let Some(w) = select_matching_window(
+        &windows,
+        target.hwnd,
+        target.run_id.as_deref(),
+        target.process.as_deref(),
+    ) {
+        let label = format_target_label(
+            target.run_label.as_deref().or(w.run_label.as_deref()),
+            Some(w.process_name.as_str()),
+            Some(w.title.as_str()),
+            &target.fallback_label,
+        );
+        if is_minimized_window(w) {
+            return ProbeResult::Minimized { label };
+        }
+        return if w.visible {
+            ProbeResult::Ready {
+                label,
+                hwnd: w.hwnd,
+            }
+        } else {
+            ProbeResult::Waiting
+        };
+    }
+
+    // Window is not currently present: decide between Waiting and Closed.
+    if let Some(run_id) = target.run_id.as_deref() {
+        return match fetch_single_run(target.port, run_id) {
+            Ok(Some(r)) if r.running => ProbeResult::Waiting,
+            Ok(_) => ProbeResult::Closed,
+            Err(_) => ProbeResult::Disconnected,
+        };
+    }
+
+    if target.hwnd.is_some() {
+        // An explicit HWND does not come back once destroyed.
+        return ProbeResult::Closed;
+    }
+
+    if has_seen_window && let Some(proc_name) = target.process.as_deref() {
+        return match is_process_running(target.port, proc_name) {
+            Ok(true) => ProbeResult::Waiting,
+            Ok(false) => ProbeResult::Closed,
+            Err(_) => ProbeResult::Disconnected,
+        };
+    }
+
+    ProbeResult::Waiting
+}
+
+/// How every target is captured.
+#[derive(Clone, Copy)]
+struct CaptureOptions {
+    pacer: FramePacer,
+    max_width: Option<u32>,
+    format: ImageFormat,
+    quality: Option<u8>,
+    method: ViewCaptureMethod,
+}
+
+fn pull_target_loop(
+    target: ResolvedViewTarget,
+    cell: Arc<CellSlot>,
+    state: Arc<ViewState>,
+    capture: CaptureOptions,
+) {
+    let CaptureOptions {
+        pacer,
+        max_width,
+        format,
+        quality,
+        method,
+    } = capture;
+    let decoder = match WicDecoder::new() {
+        Ok(d) => d,
+        Err(_) => {
+            {
+                let mut guard = cell.lock();
+                guard.status = CellStatus::Closed;
+            }
+            window::notify_repaint(&state);
+            if state.all_closed() {
+                window::notify_all_closed(&state);
+            }
+            return;
+        }
+    };
+
+    let preferred_method = method.preferred();
+    let mut active_method = preferred_method;
+    let mut since_frame: Option<String> = None;
+    let mut has_seen_window = target.initially_found;
+    let mut capture_hwnd = target.initial_capture_hwnd;
+    let mut needs_probe = capture_hwnd.is_none();
+    let mut last_meta_check = Instant::now();
+    let mut consecutive_misses = 0u32;
+    let mut consecutive_disconnects = 0u32;
+
+    let mut due = Instant::now();
+
+    while !state.is_stopped() {
+        // Nobody sees a minimized view, so the session need not work for it.
+        if window::is_minimized(&state) {
+            if state.wait_or_stop(MINIMIZED_POLL) {
+                break;
+            }
+            continue;
+        }
+
+        if needs_probe || last_meta_check.elapsed() >= META_REFRESH_INTERVAL {
+            last_meta_check = Instant::now();
+            match probe_target(&target, has_seen_window) {
+                ProbeResult::Ready { label, hwnd } => {
+                    if capture_hwnd != Some(hwnd) {
+                        active_method = preferred_method;
+                        capture_hwnd = Some(hwnd);
+                    }
+                    has_seen_window = true;
+                    needs_probe = false;
+                    consecutive_misses = 0;
+                    consecutive_disconnects = 0;
+                    let mut guard = cell.lock();
+                    if guard.label != label {
+                        guard.label = label;
+                        drop(guard);
+                        window::notify_repaint(&state);
+                    }
+                }
+                ProbeResult::Minimized { label } => {
+                    has_seen_window = true;
+                    needs_probe = true;
+                    consecutive_disconnects = 0;
+                    let changed = {
+                        let mut guard = cell.lock();
+                        let c = guard.status != CellStatus::Minimized || guard.label != label;
+                        guard.status = CellStatus::Minimized;
+                        guard.label = label;
+                        c
+                    };
+                    if changed {
+                        window::notify_repaint(&state);
+                    }
+                    let delay = FramePacer::idle_backoff(consecutive_misses);
+                    consecutive_misses = consecutive_misses.saturating_add(1);
+                    if state.wait_or_stop(delay) {
+                        break;
+                    }
+                    continue;
+                }
+                ProbeResult::Waiting => {
+                    needs_probe = true;
+                    consecutive_disconnects = 0;
+                    let changed = {
+                        let mut guard = cell.lock();
+                        let c = guard.status != CellStatus::Waiting;
+                        guard.status = CellStatus::Waiting;
+                        c
+                    };
+                    if changed {
+                        window::notify_repaint(&state);
+                    }
+                    let delay = FramePacer::idle_backoff(consecutive_misses);
+                    consecutive_misses = consecutive_misses.saturating_add(1);
+                    if state.wait_or_stop(delay) {
+                        break;
+                    }
+                    continue;
+                }
+                ProbeResult::Closed => {
+                    {
+                        let mut guard = cell.lock();
+                        guard.status = CellStatus::Closed;
+                    }
+                    window::notify_repaint(&state);
+                    if state.all_closed() {
+                        window::notify_all_closed(&state);
+                    }
+                    break;
+                }
+                ProbeResult::Disconnected => {
+                    needs_probe = true;
+                    consecutive_disconnects = consecutive_disconnects.saturating_add(1);
+                    if consecutive_disconnects >= MAX_DISCONNECT_RETRIES {
+                        {
+                            let mut guard = cell.lock();
+                            guard.status = CellStatus::Closed;
+                            guard.disconnected = true;
+                        }
+                        window::notify_repaint(&state);
+                        if state.all_closed() {
+                            window::notify_all_closed(&state);
+                        }
+                        break;
+                    }
+                    let changed = {
+                        let mut guard = cell.lock();
+                        let c = guard.status != CellStatus::Disconnected;
+                        guard.status = CellStatus::Disconnected;
+                        c
+                    };
+                    if changed {
+                        window::notify_repaint(&state);
+                    }
+                    let delay = FramePacer::idle_backoff(consecutive_disconnects);
+                    if state.wait_or_stop(delay) {
+                        break;
+                    }
+                    continue;
+                }
+            }
+        }
+
+        let Some(hwnd) = capture_hwnd else {
+            continue;
+        };
+        let req = AgentRequest::Screenshot {
+            hwnd: Some(hwnd),
+            process_name: None,
+            title_contains: None,
+            run_id: target.run_id.clone(),
+            client_area: target.client_area,
+            max_width,
+            method: active_method,
+            format,
+            quality,
+            since_frame: since_frame.clone(),
+            transient: true,
+        };
+
+        match crate::client::request(target.port, &req, Duration::from_secs(3)) {
+            Ok(reply) => match reply.resp {
+                AgentResponse::Ok { data } => {
+                    consecutive_disconnects = 0;
+                    consecutive_misses = 0;
+                    let Ok(cap) = serde_json::from_value::<CaptureResult>(data) else {
+                        needs_probe = true;
+                        if state.wait_or_stop(FramePacer::idle_backoff(0)) {
+                            break;
+                        }
+                        continue;
+                    };
+                    if cap
+                        .frame
+                        .as_ref()
+                        .is_some_and(|f| is_minimized_origin(f.origin))
+                    {
+                        needs_probe = true;
+                        let changed = {
+                            let mut guard = cell.lock();
+                            let c = guard.status != CellStatus::Minimized;
+                            guard.status = CellStatus::Minimized;
+                            c
+                        };
+                        if changed {
+                            window::notify_repaint(&state);
+                        }
+                        if state.wait_or_stop(FramePacer::idle_backoff(0)) {
+                            break;
+                        }
+                        continue;
+                    }
+
+                    if cap.unchanged {
+                        let changed = {
+                            let mut guard = cell.lock();
+                            guard.frames_unchanged += 1;
+                            let c = guard.status != CellStatus::Live && guard.frame.is_some();
+                            if guard.frame.is_some() {
+                                guard.status = CellStatus::Live;
+                            }
+                            c
+                        };
+                        if changed {
+                            window::notify_repaint(&state);
+                        }
+                    } else if !reply.attachment.is_empty()
+                        && let Ok((width, height, bgra)) = decoder.decode_bgra(&reply.attachment)
+                    {
+                        since_frame = cap.frame.map(|f| f.id);
+                        has_seen_window = true;
+                        {
+                            let mut guard = cell.lock();
+                            guard.frame = Some(DecodedFrame {
+                                width,
+                                height,
+                                bgra,
+                            });
+                            guard.known_size = Some((cap.orig_width, cap.orig_height));
+                            guard.status = CellStatus::Live;
+                            guard.frames_received += 1;
+                        }
+                        window::notify_repaint(&state);
+                    }
+                }
+                AgentResponse::Error { .. } => {
+                    if matches!(method, ViewCaptureMethod::Auto)
+                        && active_method == CaptureMethod::Wgc
+                    {
+                        // Screen capture can include other apps that overlap this window.
+                        active_method = CaptureMethod::PrintWindow;
+                        needs_probe = true;
+                        continue;
+                    }
+                    active_method = preferred_method;
+                    needs_probe = true;
+                    consecutive_disconnects = 0;
+                    // Probe next, to tell minimized, waiting and closed apart.
+                    // The pause matters: a window that is there but cannot be
+                    // captured would otherwise be asked for without end.
+                    if state.wait_or_stop(FramePacer::idle_backoff(0)) {
+                        break;
+                    }
+                    continue;
+                }
+            },
+            Err(_) => {
+                needs_probe = true;
+                consecutive_disconnects = consecutive_disconnects.saturating_add(1);
+                if consecutive_disconnects >= MAX_DISCONNECT_RETRIES {
+                    {
+                        let mut guard = cell.lock();
+                        guard.status = CellStatus::Closed;
+                        guard.disconnected = true;
+                    }
+                    window::notify_repaint(&state);
+                    if state.all_closed() {
+                        window::notify_all_closed(&state);
+                    }
+                    break;
+                }
+                let changed = {
+                    let mut guard = cell.lock();
+                    let c = guard.status != CellStatus::Disconnected;
+                    guard.status = CellStatus::Disconnected;
+                    c
+                };
+                if changed {
+                    window::notify_repaint(&state);
+                }
+                if state.wait_or_stop(FramePacer::idle_backoff(consecutive_disconnects)) {
+                    break;
+                }
+                continue;
+            }
+        }
+
+        let now = Instant::now();
+        due = pacer.next_due(due, now);
+        // `sleep` uses a high-resolution timer. Waiting on the condition
+        // variable would wake only on Windows' 15.6 ms ticks, which turns
+        // 60 FPS into bursts that find the same frame twice. It is at most one
+        // frame long, and closing the view does not wait for this thread.
+        std::thread::sleep(due.saturating_duration_since(now));
+    }
+}
+
+/// Opens the native read-only mirror window and blocks until it closes or all
+/// targets end.
+pub fn run(default_port: u16, opts: &ViewOptions) -> Result<ViewReport> {
+    let started = Instant::now();
+    let pacer = FramePacer::new(opts.fps);
+    let targets = resolve_view_targets(default_port, opts)?;
+    let mode = if targets.len() == 1 { "single" } else { "grid" };
+
+    let cells: Vec<Arc<CellSlot>> = targets
+        .iter()
+        .map(|t| {
+            Arc::new(CellSlot::new(CellData {
+                label: t.initial_label.clone(),
+                status: t.initial_status,
+                frame: None,
+                known_size: t.initial_size,
+                frames_received: 0,
+                frames_unchanged: 0,
+                disconnected: false,
+            }))
+        })
+        .collect();
+
+    let report_meta: Vec<(Option<String>, Option<isize>, Option<String>)> = targets
+        .iter()
+        .map(|t| (t.run_id.clone(), t.hwnd, t.process.clone()))
+        .collect();
+
+    let state = Arc::new(ViewState::new(cells.clone()));
+
+    let capture = CaptureOptions {
+        pacer,
+        max_width: opts.max_width,
+        format: opts.format,
+        quality: opts.quality,
+        method: opts.method,
+    };
+    // Spawn one independent pull thread per target so one slow window cannot
+    // stall the others.
+    for (idx, target) in targets.into_iter().enumerate() {
+        let cell = Arc::clone(&cells[idx]);
+        let st = Arc::clone(&state);
+        if let Err(err) = std::thread::Builder::new()
+            .name(format!("vink-view-{idx}"))
+            .spawn(move || pull_target_loop(target, cell, st, capture))
+        {
+            state.request_stop();
+            return Err(err).context("Could not start viewer worker thread");
+        }
+    }
+
+    let window_result = window::run_window(Arc::clone(&state));
+    state.request_stop();
+    // A worker may still be waiting for a capture in the session. The view
+    // process can exit as soon as its window closes.
+    let exit_reason = window_result?;
+
+    let target_reports = cells
+        .iter()
+        .zip(report_meta)
+        .map(|(slot, (run_id, hwnd, process))| {
+            let guard = slot.lock();
+            let state_name = if guard.disconnected {
+                "disconnected"
+            } else {
+                guard.status.report_name()
+            };
+            TargetReport {
+                label: guard.label.clone(),
+                run_id,
+                hwnd,
+                process,
+                state: state_name,
+                frames_received: guard.frames_received,
+                frames_unchanged: guard.frames_unchanged,
+            }
+        })
+        .collect();
+
+    Ok(ViewReport {
+        exit_reason,
+        mode,
+        fps: pacer.fps(),
+        duration_ms: started.elapsed().as_millis() as u64,
+        targets: target_reports,
+    })
+}
+
+/// Concise human-readable summary printed when `vink view` exits at a terminal.
+pub fn render_text(report: &ViewReport) -> String {
+    let secs = report.duration_ms as f64 / 1000.0;
+    let mut out = format!(
+        "View closed ({}) after {secs:.1} s\n",
+        report.exit_reason.text()
+    );
+    for t in &report.targets {
+        out.push_str(&format!(
+            "  {}: {} ({} frames, {} unchanged)\n",
+            t.label, t.state, t.frames_received, t.frames_unchanged
+        ));
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn renders_concise_text_summary() {
+        let report = ViewReport {
+            exit_reason: ViewExitReason::AllTargetsClosed,
+            mode: "grid",
+            fps: 30,
+            duration_ms: 4_250,
+            targets: vec![
+                TargetReport {
+                    label: "fl27".into(),
+                    run_id: Some("r1-1".into()),
+                    hwnd: None,
+                    process: Some("FL_2027.exe".into()),
+                    state: "closed",
+                    frames_received: 120,
+                    frames_unchanged: 5,
+                },
+                TargetReport {
+                    label: "fl27@b".into(),
+                    run_id: Some("r1-2".into()),
+                    hwnd: None,
+                    process: Some("FL_2027.exe".into()),
+                    state: "closed",
+                    frames_received: 118,
+                    frames_unchanged: 7,
+                },
+            ],
+        };
+        let text = render_text(&report);
+        assert!(text.contains("all targets closed"), "{text}");
+        assert!(text.contains("4.2 s") || text.contains("4.3 s"), "{text}");
+        assert!(
+            text.contains("fl27: closed (120 frames, 5 unchanged)"),
+            "{text}"
+        );
+        assert!(
+            text.contains("fl27@b: closed (118 frames, 7 unchanged)"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn view_state_stop_wakes_waiter_immediately() {
+        let state = Arc::new(ViewState::new(vec![Arc::new(CellSlot::new(CellData {
+            label: "a".into(),
+            status: CellStatus::Waiting,
+            frame: None,
+            known_size: None,
+            frames_received: 0,
+            frames_unchanged: 0,
+            disconnected: false,
+        }))]));
+        let st = Arc::clone(&state);
+        let t0 = Instant::now();
+        let waiter = std::thread::spawn(move || st.wait_or_stop(Duration::from_secs(10)));
+        std::thread::sleep(Duration::from_millis(20));
+        state.request_stop();
+        assert!(waiter.join().unwrap());
+        assert!(t0.elapsed() < Duration::from_secs(1));
+    }
+}

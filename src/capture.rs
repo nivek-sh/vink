@@ -629,6 +629,8 @@ pub struct CaptureRequest<'a> {
     pub quality: Option<u8>,
     /// An earlier frame id: answer `unchanged` when nothing new was drawn.
     pub since_frame: Option<&'a str>,
+    /// Keep only the newest frame of this chain (see `AgentRequest::Screenshot`).
+    pub transient: bool,
 }
 
 impl CaptureRequest<'_> {
@@ -777,6 +779,7 @@ pub fn capture_frame(req: &CaptureRequest) -> Result<(CaptureResult, Vec<u8>)> {
     }
     // Only a frame of the same request has a comparable content counter.
     let since_seq = since
+        .as_ref()
         .filter(|r| r.request == key)
         .and_then(|r| r.info.content_seq);
 
@@ -807,6 +810,18 @@ pub fn capture_frame(req: &CaptureRequest) -> Result<(CaptureResult, Vec<u8>)> {
             Err(_) => capture_fallback(hwnd, client_area, crop_rect)?,
         },
     };
+    encode_capture(req, key, since, img)
+}
+
+fn encode_capture(
+    req: &CaptureRequest,
+    key: provenance::Request,
+    since: Option<provenance::Record>,
+    img: RawImage,
+) -> Result<(CaptureResult, Vec<u8>)> {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+
+    let (hwnd, client_area) = (req.hwnd, req.client_area);
     let area = img
         .area
         .unwrap_or_else(|| requested_area(hwnd, client_area));
@@ -833,6 +848,26 @@ pub fn capture_frame(req: &CaptureRequest) -> Result<(CaptureResult, Vec<u8>)> {
         }
         _ => (img.width, img.height, img.rgba),
     };
+    // PrintWindow has no presentation counter. Compare the pixels the viewer
+    // would receive so a static window needs no encoding or transfer.
+    let pixel_hash = (req.transient && img.content_seq.is_none()).then(|| {
+        let mut hash = DefaultHasher::new();
+        final_rgba.hash(&mut hash);
+        hash.finish()
+    });
+    if let Some(previous) = since
+        && pixel_hash.is_some()
+        && previous.pixel_hash == pixel_hash
+        && previous.request == key
+        && previous.rect == rect
+        && previous.area == area
+        && previous.method_used == img.method
+        && previous.image_size == (final_w, final_h)
+        && hwnd.and_then(provenance::identity)
+            == previous.info.pid.map(|pid| (pid, previous.info.generation))
+    {
+        return Ok((unchanged_result(previous), Vec::new()));
+    }
     let changed_region = img
         .changed
         .map(|r| scale_region(r, (orig_width, orig_height), (final_w, final_h)));
@@ -857,6 +892,10 @@ pub fn capture_frame(req: &CaptureRequest) -> Result<(CaptureResult, Vec<u8>)> {
         blank,
         non_black_ratio,
         img.content_seq,
+        req.transient.then_some(provenance::TransientFrame {
+            replaces: req.since_frame,
+            pixel_hash,
+        }),
     );
     let result = CaptureResult {
         width: final_w,
@@ -876,6 +915,48 @@ pub fn capture_frame(req: &CaptureRequest) -> Result<(CaptureResult, Vec<u8>)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unchanged_print_window_pixels_send_no_attachment_to_the_view() {
+        let mut request = CaptureRequest {
+            hwnd: None,
+            client_area: false,
+            max_width: None,
+            method: CaptureMethod::PrintWindow,
+            format: ImageFormat::Png,
+            quality: None,
+            since_frame: None,
+            transient: true,
+        };
+        let image = |red| RawImage {
+            width: 2,
+            height: 2,
+            rgba: [red, 0, 0, 255].repeat(4),
+            method: "print_window",
+            area: Some(Area::Window),
+            content_seq: None,
+            changed: None,
+        };
+
+        let (first, attachment) =
+            encode_capture(&request, request.key(), None, image(120)).unwrap();
+        assert!(!attachment.is_empty());
+        let first_id = first.frame.unwrap().id;
+        request.since_frame = Some(&first_id);
+        let previous = || provenance::lookup(&first_id);
+
+        let (same, attachment) =
+            encode_capture(&request, request.key(), previous(), image(120)).unwrap();
+        assert!(same.unchanged);
+        assert!(attachment.is_empty());
+        assert_eq!(same.frame.unwrap().id, first_id);
+
+        let (changed, attachment) =
+            encode_capture(&request, request.key(), previous(), image(121)).unwrap();
+        assert!(!changed.unchanged);
+        assert!(!attachment.is_empty());
+        assert!(previous().is_none());
+    }
 
     #[test]
     fn bilinear_resize_preserves_solid_color_and_dimensions() {

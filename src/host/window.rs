@@ -1,7 +1,8 @@
 //! Preview window, system tray icon and the messages `vink preview` sends.
 
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, Ordering};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, AtomicU16, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
@@ -20,18 +21,21 @@ use windows::Win32::UI::WindowsAndMessaging::{
     DestroyWindow, DispatchMessageW, FindWindowW, GWL_EXSTYLE, GWL_STYLE, GWLP_USERDATA,
     GetClientRect, GetCursorPos, GetMessageW, GetSystemMetrics, GetWindowLongPtrW, HICON,
     HWND_BOTTOM, HWND_NOTOPMOST, HWND_TOPMOST, ICON_BIG, ICON_SMALL, IDC_ARROW, IDI_APPLICATION,
-    IMAGE_ICON, LR_DEFAULTCOLOR, LWA_ALPHA, LoadCursorW, LoadIconW, LoadImageW, MF_SEPARATOR,
-    MF_STRING, MSG, MoveWindow, PM_REMOVE, PeekMessageW, PostMessageW, PostQuitMessage,
-    RegisterClassW, SM_CXICON, SM_CXSMICON, SM_CYICON, SM_CYSMICON, SMTO_ABORTIFHUNG, SW_HIDE,
-    SW_RESTORE, SW_SHOW, SW_SHOWNOACTIVATE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
-    SWP_NOSIZE, SWP_SHOWWINDOW, SendMessageTimeoutW, SendMessageW, SetForegroundWindow,
-    SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowPos, ShowWindow, TPM_BOTTOMALIGN,
-    TPM_LEFTALIGN, TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage, WINDOW_STYLE, WM_APP,
-    WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_LBUTTONDBLCLK, WM_NULL, WM_RBUTTONUP, WM_SETICON, WM_SIZE,
-    WNDCLASSW, WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-    WS_EX_TRANSPARENT, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_VISIBLE,
+    IMAGE_ICON, LR_DEFAULTCOLOR, LWA_ALPHA, LoadCursorW, LoadIconW, LoadImageW, MF_DISABLED,
+    MF_GRAYED, MF_SEPARATOR, MF_STRING, MSG, MoveWindow, PM_REMOVE, PeekMessageW, PostMessageW,
+    PostQuitMessage, RegisterClassW, SM_CXICON, SM_CXSMICON, SM_CYICON, SM_CYSMICON,
+    SMTO_ABORTIFHUNG, SW_HIDE, SW_RESTORE, SW_SHOW, SW_SHOWNOACTIVATE, SWP_FRAMECHANGED,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SendMessageTimeoutW, SendMessageW,
+    SetForegroundWindow, SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+    TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu,
+    TranslateMessage, WINDOW_STYLE, WM_APP, WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_LBUTTONDBLCLK,
+    WM_NULL, WM_RBUTTONUP, WM_SETICON, WM_SIZE, WNDCLASSW, WS_EX_APPWINDOW, WS_EX_LAYERED,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_OVERLAPPEDWINDOW, WS_POPUP,
+    WS_VISIBLE,
 };
 use windows::core::{BOOL, PCWSTR, w};
+
+use super::apps;
 
 const HOST_WINDOW_CLASS: PCWSTR = w!("VinkChildSessionHostWindow");
 const WM_VINK_PREVIEW_SHOW: u32 = WM_APP + 1;
@@ -46,6 +50,7 @@ const APP_ICON_RES_ID: usize = 1;
 const IDM_TRAY_SHOW: usize = 1001;
 const IDM_TRAY_HIDE: usize = 1002;
 const IDM_TRAY_SHUTDOWN: usize = 1003;
+const IDM_TRAY_APP_BASE: usize = 2000;
 
 #[derive(Clone, Copy, Debug, clap::ValueEnum)]
 pub enum PreviewAction {
@@ -60,6 +65,16 @@ static FULL_SHUTDOWN_FROM_TRAY: AtomicBool = AtomicBool::new(false);
 static PREVIEW_VISIBLE: AtomicBool = AtomicBool::new(true);
 static TARGET_WIDTH: AtomicI32 = AtomicI32::new(1280);
 static TARGET_HEIGHT: AtomicI32 = AtomicI32::new(720);
+static HOST_PORT: AtomicU16 = AtomicU16::new(crate::protocol::DEFAULT_PORT);
+static APP_CACHE: Mutex<Option<apps::AppCacheHandle>> = Mutex::new(None);
+
+pub(super) fn set_app_cache(cache: Option<apps::AppCacheHandle>) {
+    *APP_CACHE.lock().unwrap_or_else(|e| e.into_inner()) = cache;
+}
+
+fn to_wide_null(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
 
 unsafe extern "system" fn console_ctrl_handler(_ctrl_type: u32) -> BOOL {
     let raw = ACTIVE_HOST_HWND.load(Ordering::SeqCst);
@@ -77,7 +92,8 @@ unsafe extern "system" fn console_ctrl_handler(_ctrl_type: u32) -> BOOL {
     BOOL(0)
 }
 
-unsafe fn load_embedded_icon(small: bool) -> HICON {
+/// vink's icon, as embedded in the executable.
+pub(crate) unsafe fn load_embedded_icon(small: bool) -> HICON {
     unsafe {
         if let Ok(hmod) = GetModuleHandleW(None) {
             let (cx, cy) = if small {
@@ -111,7 +127,7 @@ unsafe fn add_tray_icon(hwnd: HWND) {
         hIcon: unsafe { load_embedded_icon(true) },
         ..Default::default()
     };
-    let tip: Vec<u16> = "vink Child Session (right-click: Show / Hide / Shutdown)"
+    let tip: Vec<u16> = "vink Child Session (right-click: Apps / Show / Hide / Shutdown)"
         .encode_utf16()
         .collect();
     let max_len = nid.szTip.len() - 1;
@@ -136,10 +152,40 @@ unsafe fn remove_tray_icon(hwnd: HWND) {
 }
 
 unsafe fn show_tray_context_menu(hwnd: HWND) {
+    let cache = APP_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .map(apps::AppCacheHandle::snapshot)
+        .unwrap_or_default();
+    let rows = apps::build_menu_rows(&cache);
+    let mut actions = Vec::new();
+
     unsafe {
         let Ok(hmenu) = CreatePopupMenu() else {
             return;
         };
+        for row in rows {
+            match row {
+                apps::MenuRow::Disabled(text) => {
+                    let wide = to_wide_null(text);
+                    let _ = AppendMenuW(
+                        hmenu,
+                        MF_STRING | MF_GRAYED | MF_DISABLED,
+                        0,
+                        PCWSTR(wide.as_ptr()),
+                    );
+                }
+                apps::MenuRow::Action { label, action } => {
+                    let id = IDM_TRAY_APP_BASE + actions.len();
+                    actions.push(action);
+                    let wide = to_wide_null(&label);
+                    let _ = AppendMenuW(hmenu, MF_STRING, id, PCWSTR(wide.as_ptr()));
+                }
+            }
+        }
+        let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
+
         let is_vis = PREVIEW_VISIBLE.load(Ordering::SeqCst);
         if is_vis {
             let _ = AppendMenuW(hmenu, MF_STRING, IDM_TRAY_HIDE, w!("Hide to Tray"));
@@ -158,9 +204,12 @@ unsafe fn show_tray_context_menu(hwnd: HWND) {
         let _ = GetCursorPos(&mut pt);
         // Required by Win32 so clicking outside the popup menu dismisses it cleanly.
         let _ = SetForegroundWindow(hwnd);
-        let _ = TrackPopupMenu(
+        // TPM_RETURNCMD returns the picked ID right here while `actions` still
+        // matches the snapshot shown in this menu, avoiding races with background
+        // cache updates while the menu is open.
+        let selected = TrackPopupMenu(
             hmenu,
-            TPM_LEFTALIGN | TPM_BOTTOMALIGN | TPM_RIGHTBUTTON,
+            TPM_LEFTALIGN | TPM_BOTTOMALIGN | TPM_RIGHTBUTTON | TPM_RETURNCMD | TPM_NONOTIFY,
             pt.x,
             pt.y,
             Some(0),
@@ -169,6 +218,29 @@ unsafe fn show_tray_context_menu(hwnd: HWND) {
         );
         let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
         let _ = DestroyMenu(hmenu);
+
+        if selected.0 <= 0 {
+            return;
+        }
+        let cmd_id = selected.0 as usize;
+        match cmd_id {
+            IDM_TRAY_SHOW => apply_preview_mode(hwnd, true),
+            IDM_TRAY_HIDE => apply_preview_mode(hwnd, false),
+            IDM_TRAY_SHUTDOWN => {
+                FULL_SHUTDOWN_FROM_TRAY.store(true, Ordering::SeqCst);
+                PostQuitMessage(0);
+            }
+            _ => {
+                if let Some(index) = cmd_id.checked_sub(IDM_TRAY_APP_BASE)
+                    && let Some(action) = actions.get(index)
+                {
+                    let port = HOST_PORT.load(Ordering::Relaxed);
+                    if let Err(e) = apps::spawn_viewer(action, port) {
+                        eprintln!("[vink-host] Could not open app view: {e:#}");
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -425,6 +497,7 @@ pub(super) fn create_host_window(
 ) -> Result<HWND> {
     TARGET_WIDTH.store(width, Ordering::Relaxed);
     TARGET_HEIGHT.store(height, Ordering::Relaxed);
+    HOST_PORT.store(port, Ordering::Relaxed);
     PREVIEW_VISIBLE.store(!background, Ordering::SeqCst);
 
     let hinstance = unsafe { GetModuleHandleW(None) }?;

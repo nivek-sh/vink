@@ -319,6 +319,7 @@ pub fn capture_last_frame(run_id: &str, pids: &[u32]) -> Option<StoredFrame> {
         format: crate::protocol::ImageFormat::Png,
         quality: None,
         since_frame: None,
+        transient: false,
     })
     .ok()?;
     let decoded = crate::imagediff::decode_png(&png).ok();

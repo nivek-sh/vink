@@ -265,6 +265,7 @@ pub fn request(
             format,
             quality,
             since_frame: since.map(str::to_string),
+            transient: false,
         },
         &path,
     )?;

@@ -423,6 +423,7 @@ pub fn run(port: u16, command: Commands) -> Result<()> {
                 format: format.unwrap_or_else(|| crate::frames::format_for_path(&out_path)),
                 quality,
                 since_frame,
+                transient: false,
             };
             let (data, _) = crate::frames::screenshot(t.port, &req, &out_path)?;
             super::print_json(&data)

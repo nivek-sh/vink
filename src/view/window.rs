@@ -1,0 +1,805 @@
+//! Native Win32 read-only mirror window for `vink view`.
+//!
+//! Draws live BGRA frames into a double-buffered offscreen bitmap with aspect
+//! ratio letterboxing (single target) or a labeled grid (multiple targets).
+//! Sends no keyboard or mouse input to the Child Session.
+
+use std::ffi::c_void;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicIsize, Ordering};
+
+use anyhow::{Context, Result};
+use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Graphics::Gdi::{
+    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BeginPaint, BitBlt, CLEARTYPE_QUALITY,
+    CLIP_DEFAULT_PRECIS, CreateCompatibleBitmap, CreateCompatibleDC, CreateFontW, CreateSolidBrush,
+    DEFAULT_CHARSET, DEFAULT_PITCH, DIB_RGB_COLORS, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT,
+    DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, DeleteDC, DeleteObject, DrawTextW, EndPaint, FF_SWISS,
+    FW_NORMAL, FW_SEMIBOLD, FillRect, FrameRect, GetMonitorInfoW, HALFTONE, HBITMAP, HBRUSH, HDC,
+    HFONT, HGDIOBJ, InvalidateRect, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromWindow,
+    OUT_DEFAULT_PRECIS, PAINTSTRUCT, SRCCOPY, SelectObject, SetBkMode, SetBrushOrgEx,
+    SetStretchBltMode, SetTextColor, StretchDIBits, TRANSPARENT,
+};
+use windows::Win32::System::Console::SetConsoleCtrlHandler;
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::HiDpi::{
+    AdjustWindowRectExForDpi, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow,
+    SetProcessDpiAwarenessContext,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, CreateWindowExW, DefWindowProcW, DestroyWindow,
+    DispatchMessageW, GWLP_USERDATA, GetClientRect, GetMessageW, GetWindowLongPtrW, ICON_BIG,
+    ICON_SMALL, IDC_ARROW, IsIconic, LoadCursorW, MINMAXINFO, MSG, PostMessageW, PostQuitMessage,
+    RegisterClassW, SW_SHOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SendMessageW,
+    SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow, TranslateMessage, WINDOW_EX_STYLE,
+    WM_APP, WM_CLOSE, WM_DESTROY, WM_DPICHANGED, WM_ENTERSIZEMOVE, WM_ERASEBKGND, WM_GETMINMAXINFO,
+    WM_PAINT, WM_SETICON, WM_SIZE, WNDCLASSW, WS_CLIPCHILDREN, WS_OVERLAPPEDWINDOW,
+};
+use windows::core::{BOOL, PCWSTR, w};
+
+use crate::host::load_embedded_icon;
+
+use super::layout::{
+    BASE_GRID_GAP, BASE_HEADER_HEIGHT, CellStatus, Rect, compute_grid, fit_letterbox,
+    format_window_title, initial_client_size, scale_for_dpi,
+};
+use super::{ViewExitReason, ViewState};
+
+const VIEW_WINDOW_CLASS: PCWSTR = w!("VinkAppViewWindow");
+
+pub(super) const WM_VINK_VIEW_UPDATE: u32 = WM_APP + 1;
+pub(super) const WM_VINK_VIEW_ALL_CLOSED: u32 = WM_APP + 2;
+const WM_VINK_VIEW_FORCE_CLOSE: u32 = WM_APP + 3;
+
+const COLOR_BG: COLORREF = COLORREF(0x0018_1818); // RGB(24, 24, 24)
+const COLOR_HEADER_BG: COLORREF = COLORREF(0x0026_2626); // RGB(38, 38, 38)
+const COLOR_BORDER: COLORREF = COLORREF(0x003A_3A3A); // RGB(58, 58, 58)
+const COLOR_LABEL_TEXT: COLORREF = COLORREF(0x00EB_EBEB); // RGB(235, 235, 235)
+const COLOR_STATUS_TEXT: COLORREF = COLORREF(0x00B4_B4B4); // RGB(180, 180, 180)
+const COLOR_CLOSED_TEXT: COLORREF = COLORREF(0x0078_78E0); // RGB(224, 120, 120)
+
+/// Active view HWND in this process so Ctrl+C closes the window cleanly.
+static ACTIVE_VIEW_HWND: AtomicIsize = AtomicIsize::new(0);
+
+unsafe extern "system" fn console_ctrl_handler(_ctrl_type: u32) -> BOOL {
+    let raw = ACTIVE_VIEW_HWND.load(Ordering::SeqCst);
+    if raw != 0 {
+        unsafe {
+            let _ = PostMessageW(
+                Some(HWND(raw as *mut c_void)),
+                WM_VINK_VIEW_FORCE_CLOSE,
+                WPARAM(0),
+                LPARAM(0),
+            );
+        }
+        return BOOL(1);
+    }
+    BOOL(0)
+}
+
+/// Reusable off-screen DC and bitmap so `WM_PAINT` presents atomically without
+/// flicker.
+#[derive(Default)]
+struct BackBuffer {
+    dc: HDC,
+    bitmap: HBITMAP,
+    old_bitmap: HGDIOBJ,
+    width: i32,
+    height: i32,
+}
+
+impl BackBuffer {
+    fn ensure(&mut self, screen_dc: HDC, width: i32, height: i32) -> Option<HDC> {
+        if width <= 0 || height <= 0 {
+            return None;
+        }
+        if !self.dc.0.is_null() && self.width == width && self.height == height {
+            return Some(self.dc);
+        }
+        self.destroy();
+        unsafe {
+            let dc = CreateCompatibleDC(Some(screen_dc));
+            if dc.0.is_null() {
+                return None;
+            }
+            let bitmap = CreateCompatibleBitmap(screen_dc, width, height);
+            if bitmap.0.is_null() {
+                let _ = DeleteDC(dc);
+                return None;
+            }
+            let old_bitmap = SelectObject(dc, HGDIOBJ(bitmap.0));
+            self.dc = dc;
+            self.bitmap = bitmap;
+            self.old_bitmap = old_bitmap;
+            self.width = width;
+            self.height = height;
+            Some(self.dc)
+        }
+    }
+
+    fn destroy(&mut self) {
+        unsafe {
+            if !self.dc.0.is_null() {
+                if !self.old_bitmap.0.is_null() {
+                    let _ = SelectObject(self.dc, self.old_bitmap);
+                }
+                if !self.bitmap.0.is_null() {
+                    let _ = DeleteObject(HGDIOBJ(self.bitmap.0));
+                }
+                let _ = DeleteDC(self.dc);
+            }
+        }
+        self.dc = HDC::default();
+        self.bitmap = HBITMAP::default();
+        self.old_bitmap = HGDIOBJ::default();
+        self.width = 0;
+        self.height = 0;
+    }
+}
+
+impl Drop for BackBuffer {
+    fn drop(&mut self) {
+        self.destroy();
+    }
+}
+
+struct PaintResources {
+    bg_brush: HBRUSH,
+    header_brush: HBRUSH,
+    border_brush: HBRUSH,
+    label_font: HFONT,
+    status_font: HFONT,
+}
+
+impl PaintResources {
+    fn new(dpi: u32) -> Self {
+        unsafe {
+            Self {
+                bg_brush: CreateSolidBrush(COLOR_BG),
+                header_brush: CreateSolidBrush(COLOR_HEADER_BG),
+                border_brush: CreateSolidBrush(COLOR_BORDER),
+                label_font: create_ui_font(13, FW_SEMIBOLD.0 as i32, dpi),
+                status_font: create_ui_font(15, FW_NORMAL.0 as i32, dpi),
+            }
+        }
+    }
+
+    fn rebuild_fonts(&mut self, dpi: u32) {
+        unsafe {
+            if !self.label_font.0.is_null() {
+                let _ = DeleteObject(HGDIOBJ(self.label_font.0));
+            }
+            if !self.status_font.0.is_null() {
+                let _ = DeleteObject(HGDIOBJ(self.status_font.0));
+            }
+            self.label_font = create_ui_font(13, FW_SEMIBOLD.0 as i32, dpi);
+            self.status_font = create_ui_font(15, FW_NORMAL.0 as i32, dpi);
+        }
+    }
+}
+
+impl Drop for PaintResources {
+    fn drop(&mut self) {
+        unsafe {
+            for obj in [
+                HGDIOBJ(self.bg_brush.0),
+                HGDIOBJ(self.header_brush.0),
+                HGDIOBJ(self.border_brush.0),
+                HGDIOBJ(self.label_font.0),
+                HGDIOBJ(self.status_font.0),
+            ] {
+                if !obj.0.is_null() {
+                    let _ = DeleteObject(obj);
+                }
+            }
+        }
+    }
+}
+
+unsafe fn create_ui_font(px_at_96: i32, weight: i32, dpi: u32) -> HFONT {
+    let height = -scale_for_dpi(px_at_96, dpi);
+    unsafe {
+        CreateFontW(
+            height,
+            0,
+            0,
+            0,
+            weight,
+            0,
+            0,
+            0,
+            DEFAULT_CHARSET,
+            OUT_DEFAULT_PRECIS,
+            CLIP_DEFAULT_PRECIS,
+            CLEARTYPE_QUALITY,
+            (DEFAULT_PITCH.0 | FF_SWISS.0) as u32,
+            w!("Segoe UI"),
+        )
+    }
+}
+
+struct WindowContext {
+    state: Arc<ViewState>,
+    dpi: u32,
+    back_buffer: BackBuffer,
+    res: PaintResources,
+    last_title: String,
+    /// Prevents auto-sizing from overriding a manual user resize.
+    user_resized: bool,
+    /// True once a single-target window has matched the app's size.
+    single_sized: bool,
+}
+
+impl WindowContext {
+    fn current_title(&self) -> String {
+        let labels: Vec<String> = self
+            .state
+            .cells
+            .iter()
+            .map(|slot| slot.lock().label.clone())
+            .collect();
+        format_window_title(&labels)
+    }
+
+    fn aspect_hint(&self) -> (u32, u32) {
+        for slot in &self.state.cells {
+            let guard = slot.lock();
+            if let Some(frame) = &guard.frame
+                && frame.width > 0
+                && frame.height > 0
+            {
+                return (frame.width, frame.height);
+            }
+            if let Some((w, h)) = guard.known_size
+                && w > 0
+                && h > 0
+            {
+                return (w, h);
+            }
+        }
+        (16, 9)
+    }
+
+    /// Resizes a single-target window once when its first frame arrives if the
+    /// target had no known size at startup and the user has not resized yet.
+    fn maybe_size_single_on_first_frame(&mut self, hwnd: HWND) {
+        if self.single_sized || self.user_resized || self.state.cells.len() != 1 {
+            return;
+        }
+        let frame_size = self.state.cells[0].lock().known_size;
+        let Some((fw, fh)) = frame_size else {
+            return;
+        };
+        self.single_sized = true;
+        let work = available_client_work_area(hwnd, self.dpi);
+        let (cw, ch) = initial_client_size(1, &[(fw, fh)], 0, 0, work);
+        let (win_w, win_h) = outer_size_for_client(cw, ch, self.dpi);
+        unsafe {
+            let _ = SetWindowPos(
+                hwnd,
+                None,
+                0,
+                0,
+                win_w,
+                win_h,
+                SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+        }
+    }
+
+    fn paint(&mut self, hwnd: HWND) {
+        let mut ps = PAINTSTRUCT::default();
+        let hdc = unsafe { BeginPaint(hwnd, &mut ps) };
+        if hdc.0.is_null() {
+            return;
+        }
+        let mut client = RECT::default();
+        let _ = unsafe { GetClientRect(hwnd, &mut client) };
+        let cw = client.right - client.left;
+        let ch = client.bottom - client.top;
+
+        if let Some(mem_dc) = self.back_buffer.ensure(hdc, cw, ch) {
+            unsafe {
+                let full_rect = RECT {
+                    left: 0,
+                    top: 0,
+                    right: cw,
+                    bottom: ch,
+                };
+                let _ = FillRect(mem_dc, &full_rect, self.res.bg_brush);
+                let _ = SetBkMode(mem_dc, TRANSPARENT);
+            }
+
+            let count = self.state.cells.len();
+            let header_h = if count > 1 {
+                scale_for_dpi(BASE_HEADER_HEIGHT, self.dpi)
+            } else {
+                0
+            };
+            let gap = if count > 1 {
+                scale_for_dpi(BASE_GRID_GAP, self.dpi)
+            } else {
+                0
+            };
+            let grid = compute_grid(count, cw, ch, header_h, gap, self.aspect_hint());
+
+            for cell_layout in &grid.cells {
+                let Some(slot) = self.state.cells.get(cell_layout.index) else {
+                    continue;
+                };
+                let guard = slot.lock();
+
+                if let Some(hdr) = cell_layout.header {
+                    unsafe {
+                        let hdr_rc = to_win_rect(hdr);
+                        let _ = FillRect(mem_dc, &hdr_rc, self.res.header_brush);
+                        let pad = scale_for_dpi(8, self.dpi);
+                        let mut text_rc = RECT {
+                            left: hdr_rc.left + pad,
+                            top: hdr_rc.top,
+                            right: (hdr_rc.right - pad).max(hdr_rc.left + pad),
+                            bottom: hdr_rc.bottom,
+                        };
+                        let old_font = SelectObject(mem_dc, HGDIOBJ(self.res.label_font.0));
+                        SetTextColor(mem_dc, COLOR_LABEL_TEXT);
+                        let mut wide: Vec<u16> = guard.label.encode_utf16().collect();
+                        DrawTextW(
+                            mem_dc,
+                            &mut wide,
+                            &mut text_rc,
+                            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+                        );
+                        let _ = SelectObject(mem_dc, old_font);
+                    }
+                }
+
+                if guard.status == CellStatus::Live
+                    && let Some(frame) = &guard.frame
+                    && frame.width > 0
+                    && frame.height > 0
+                {
+                    let dst = fit_letterbox(cell_layout.content, frame.width, frame.height);
+                    if !dst.is_empty() {
+                        draw_bgra_frame(mem_dc, dst, frame.width, frame.height, &frame.bgra);
+                    }
+                } else {
+                    let msg = guard.status.overlay_text();
+                    let color = if guard.status == CellStatus::Closed {
+                        COLOR_CLOSED_TEXT
+                    } else {
+                        COLOR_STATUS_TEXT
+                    };
+                    draw_centered_status(
+                        mem_dc,
+                        cell_layout.content,
+                        self.res.status_font,
+                        color,
+                        msg,
+                    );
+                }
+
+                if cell_layout.header.is_some() {
+                    let outer_rc = to_win_rect(cell_layout.outer);
+                    unsafe {
+                        let _ = FrameRect(mem_dc, &outer_rc, self.res.border_brush);
+                    }
+                }
+            }
+
+            unsafe {
+                let _ = BitBlt(hdc, 0, 0, cw, ch, Some(mem_dc), 0, 0, SRCCOPY);
+            }
+        }
+
+        unsafe {
+            let _ = EndPaint(hwnd, &ps);
+        }
+    }
+}
+
+fn to_win_rect(r: Rect) -> RECT {
+    RECT {
+        left: r.x,
+        top: r.y,
+        right: r.right(),
+        bottom: r.bottom(),
+    }
+}
+
+fn draw_bgra_frame(dc: HDC, dst: Rect, src_w: u32, src_h: u32, bgra: &[u8]) {
+    let expected = (src_w as usize)
+        .saturating_mul(src_h as usize)
+        .saturating_mul(4);
+    if bgra.len() < expected {
+        return;
+    }
+    let bmi = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: src_w as i32,
+            // Negative height tells GDI the BGRA rows are top-down.
+            biHeight: -(src_h as i32),
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    unsafe {
+        SetStretchBltMode(dc, HALFTONE);
+        let _ = SetBrushOrgEx(dc, 0, 0, None::<*mut POINT>);
+        let _ = StretchDIBits(
+            dc,
+            dst.x,
+            dst.y,
+            dst.width,
+            dst.height,
+            0,
+            0,
+            src_w as i32,
+            src_h as i32,
+            Some(bgra.as_ptr().cast()),
+            &bmi,
+            DIB_RGB_COLORS,
+            SRCCOPY,
+        );
+    }
+}
+
+fn draw_centered_status(dc: HDC, area: Rect, font: HFONT, color: COLORREF, text: &str) {
+    if area.is_empty() || text.is_empty() {
+        return;
+    }
+    let mut rc = to_win_rect(area);
+    let mut wide: Vec<u16> = text.encode_utf16().collect();
+    unsafe {
+        let old_font = SelectObject(dc, HGDIOBJ(font.0));
+        SetTextColor(dc, color);
+        DrawTextW(
+            dc,
+            &mut wide,
+            &mut rc,
+            DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+        );
+        let _ = SelectObject(dc, old_font);
+    }
+}
+
+fn outer_size_for_client(client_w: i32, client_h: i32, dpi: u32) -> (i32, i32) {
+    let mut rc = RECT {
+        left: 0,
+        top: 0,
+        right: client_w,
+        bottom: client_h,
+    };
+    let style = WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN;
+    unsafe {
+        let _ = AdjustWindowRectExForDpi(&mut rc, style, false, WINDOW_EX_STYLE(0), dpi);
+    }
+    (rc.right - rc.left, rc.bottom - rc.top)
+}
+
+/// Work area of `hwnd`'s monitor minus the window chrome, so the full frame
+/// fits on screen.
+fn available_client_work_area(hwnd: HWND, dpi: u32) -> Option<(i32, i32)> {
+    unsafe {
+        let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTOPRIMARY);
+        if monitor.0.is_null() {
+            return None;
+        }
+        let mut mi = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if !GetMonitorInfoW(monitor, &mut mi).as_bool() {
+            return None;
+        }
+        let (chrome_w, chrome_h) = outer_size_for_client(0, 0, dpi);
+        let avail_w = (mi.rcWork.right - mi.rcWork.left) - chrome_w;
+        let avail_h = (mi.rcWork.bottom - mi.rcWork.top) - chrome_h;
+        (avail_w > 0 && avail_h > 0).then_some((avail_w, avail_h))
+    }
+}
+
+unsafe fn get_ctx<'a>(hwnd: HWND) -> Option<&'a mut WindowContext> {
+    let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut WindowContext;
+    unsafe { ptr.as_mut() }
+}
+
+unsafe extern "system" fn view_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    unsafe {
+        match msg {
+            WM_ERASEBKGND => LRESULT(1),
+            WM_PAINT => {
+                if let Some(ctx) = get_ctx(hwnd) {
+                    ctx.paint(hwnd);
+                }
+                LRESULT(0)
+            }
+            WM_SIZE => {
+                let _ = InvalidateRect(Some(hwnd), None, false);
+                LRESULT(0)
+            }
+            WM_ENTERSIZEMOVE => {
+                if let Some(ctx) = get_ctx(hwnd) {
+                    ctx.user_resized = true;
+                }
+                DefWindowProcW(hwnd, msg, wparam, lparam)
+            }
+            WM_GETMINMAXINFO => {
+                // Not from the context: this arrives while another message,
+                // which holds it, resizes the window.
+                let dpi = GetDpiForWindow(hwnd).max(96);
+                if let Some(mmi) = (lparam.0 as *mut MINMAXINFO).as_mut() {
+                    mmi.ptMinTrackSize.x = scale_for_dpi(260, dpi);
+                    mmi.ptMinTrackSize.y = scale_for_dpi(180, dpi);
+                }
+                LRESULT(0)
+            }
+            WM_DPICHANGED => {
+                if let Some(ctx) = get_ctx(hwnd) {
+                    let new_dpi = (wparam.0 & 0xFFFF) as u32;
+                    if new_dpi > 0 {
+                        ctx.dpi = new_dpi;
+                        ctx.res.rebuild_fonts(new_dpi);
+                    }
+                    if let Some(suggested) = (lparam.0 as *const RECT).as_ref() {
+                        let _ = SetWindowPos(
+                            hwnd,
+                            None,
+                            suggested.left,
+                            suggested.top,
+                            suggested.right - suggested.left,
+                            suggested.bottom - suggested.top,
+                            SWP_NOZORDER | SWP_NOACTIVATE,
+                        );
+                    }
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                }
+                LRESULT(0)
+            }
+            WM_VINK_VIEW_UPDATE => {
+                if let Some(ctx) = get_ctx(hwnd) {
+                    ctx.state.repaint_pending.store(false, Ordering::Release);
+                    let title = ctx.current_title();
+                    if title != ctx.last_title {
+                        let wide: Vec<u16> =
+                            title.encode_utf16().chain(std::iter::once(0)).collect();
+                        let _ = SetWindowTextW(hwnd, PCWSTR(wide.as_ptr()));
+                        ctx.last_title = title;
+                    }
+                    ctx.maybe_size_single_on_first_frame(hwnd);
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                }
+                LRESULT(0)
+            }
+            WM_VINK_VIEW_ALL_CLOSED => {
+                if let Some(ctx) = get_ctx(hwnd) {
+                    ctx.state
+                        .record_exit_reason(ViewExitReason::AllTargetsClosed);
+                    ctx.state.request_stop();
+                }
+                let _ = DestroyWindow(hwnd);
+                LRESULT(0)
+            }
+            WM_VINK_VIEW_FORCE_CLOSE => {
+                if let Some(ctx) = get_ctx(hwnd) {
+                    ctx.state.record_exit_reason(ViewExitReason::Interrupted);
+                    ctx.state.request_stop();
+                }
+                let _ = DestroyWindow(hwnd);
+                LRESULT(0)
+            }
+            WM_CLOSE => {
+                if let Some(ctx) = get_ctx(hwnd) {
+                    ctx.state.record_exit_reason(ViewExitReason::WindowClosed);
+                    ctx.state.request_stop();
+                }
+                let _ = DestroyWindow(hwnd);
+                LRESULT(0)
+            }
+            WM_DESTROY => {
+                let ptr = SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0) as *mut WindowContext;
+                if !ptr.is_null() {
+                    drop(Box::from_raw(ptr));
+                }
+                PostQuitMessage(0);
+                LRESULT(0)
+            }
+            _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+        }
+    }
+}
+
+/// Whether the user minimized the view.
+pub(super) fn is_minimized(state: &ViewState) -> bool {
+    let raw = state.hwnd.load(Ordering::Acquire);
+    raw != 0 && unsafe { IsIconic(HWND(raw as *mut c_void)) }.as_bool()
+}
+
+/// Posts a coalesced repaint notification from any worker thread.
+pub(super) fn notify_repaint(state: &ViewState) {
+    let raw = state.hwnd.load(Ordering::Acquire);
+    if raw == 0 {
+        return;
+    }
+    if state
+        .repaint_pending
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_ok()
+    {
+        unsafe {
+            let _ = PostMessageW(
+                Some(HWND(raw as *mut c_void)),
+                WM_VINK_VIEW_UPDATE,
+                WPARAM(0),
+                LPARAM(0),
+            );
+        }
+    }
+}
+
+/// Asks the UI thread to close the window once every target has closed.
+pub(super) fn notify_all_closed(state: &ViewState) {
+    let raw = state.hwnd.load(Ordering::Acquire);
+    if raw == 0 {
+        return;
+    }
+    unsafe {
+        let _ = PostMessageW(
+            Some(HWND(raw as *mut c_void)),
+            WM_VINK_VIEW_ALL_CLOSED,
+            WPARAM(0),
+            LPARAM(0),
+        );
+    }
+}
+
+/// Creates the native viewer window, runs its message loop until closed (or all
+/// targets end), and returns why it exited.
+pub(super) fn run_window(state: Arc<ViewState>) -> Result<ViewExitReason> {
+    unsafe {
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    }
+
+    let hinstance = unsafe { GetModuleHandleW(None) }.context("GetModuleHandleW failed")?;
+    let big_icon = unsafe { load_embedded_icon(false) };
+    let small_icon = unsafe { load_embedded_icon(true) };
+
+    let wc = WNDCLASSW {
+        style: CS_HREDRAW | CS_VREDRAW,
+        lpfnWndProc: Some(view_wnd_proc),
+        hInstance: hinstance.into(),
+        hIcon: big_icon,
+        hCursor: unsafe { LoadCursorW(None, IDC_ARROW) }.unwrap_or_default(),
+        lpszClassName: VIEW_WINDOW_CLASS,
+        ..Default::default()
+    };
+    unsafe {
+        RegisterClassW(&wc);
+    }
+
+    let labels: Vec<String> = state
+        .cells
+        .iter()
+        .map(|slot| slot.lock().label.clone())
+        .collect();
+    let title = format_window_title(&labels);
+    let title_wide: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
+
+    let style = WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN;
+    let hwnd = unsafe {
+        CreateWindowExW(
+            WINDOW_EX_STYLE(0),
+            VIEW_WINDOW_CLASS,
+            PCWSTR(title_wide.as_ptr()),
+            style,
+            CW_USEDEFAULT,
+            CW_USEDEFAULT,
+            640,
+            480,
+            None,
+            None,
+            Some(hinstance.into()),
+            None,
+        )
+    }
+    .context("CreateWindowExW failed for vink view window")?;
+
+    let dpi = unsafe { GetDpiForWindow(hwnd) };
+    let dpi = if dpi == 0 { 96 } else { dpi };
+
+    let known_sizes: Vec<(u32, u32)> = state
+        .cells
+        .iter()
+        .filter_map(|slot| slot.lock().known_size)
+        .collect();
+    let single_sized = state.cells.len() == 1 && !known_sizes.is_empty();
+    let header_h = if state.cells.len() > 1 {
+        scale_for_dpi(BASE_HEADER_HEIGHT, dpi)
+    } else {
+        0
+    };
+    let gap = if state.cells.len() > 1 {
+        scale_for_dpi(BASE_GRID_GAP, dpi)
+    } else {
+        0
+    };
+    let work_area = available_client_work_area(hwnd, dpi);
+    let (client_w, client_h) =
+        initial_client_size(state.cells.len(), &known_sizes, header_h, gap, work_area);
+    let (win_w, win_h) = outer_size_for_client(client_w, client_h, dpi);
+
+    let ctx = Box::new(WindowContext {
+        state: Arc::clone(&state),
+        dpi,
+        back_buffer: BackBuffer::default(),
+        res: PaintResources::new(dpi),
+        last_title: title,
+        user_resized: false,
+        single_sized,
+    });
+    let ctx_ptr = Box::into_raw(ctx);
+
+    unsafe {
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, ctx_ptr as isize);
+        let _ = SendMessageW(
+            hwnd,
+            WM_SETICON,
+            Some(WPARAM(ICON_BIG as usize)),
+            Some(LPARAM(big_icon.0 as isize)),
+        );
+        let _ = SendMessageW(
+            hwnd,
+            WM_SETICON,
+            Some(WPARAM(ICON_SMALL as usize)),
+            Some(LPARAM(small_icon.0 as isize)),
+        );
+        let _ = SetWindowPos(
+            hwnd,
+            None,
+            0,
+            0,
+            win_w,
+            win_h,
+            SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+        );
+    }
+
+    state.hwnd.store(hwnd.0 as isize, Ordering::Release);
+    ACTIVE_VIEW_HWND.store(hwnd.0 as isize, Ordering::SeqCst);
+    unsafe {
+        let _ = SetConsoleCtrlHandler(Some(console_ctrl_handler), true);
+        // Normal window opening only; never steals focus again afterwards.
+        let _ = ShowWindow(hwnd, SW_SHOW);
+    }
+
+    // If every target already closed before the window finished initializing,
+    // exit cleanly right away.
+    if state.all_closed() {
+        notify_all_closed(&state);
+    }
+
+    let mut msg = MSG::default();
+    while unsafe { GetMessageW(&mut msg, None, 0, 0) }.as_bool() {
+        unsafe {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+
+    state.hwnd.store(0, Ordering::Release);
+    ACTIVE_VIEW_HWND.store(0, Ordering::SeqCst);
+    unsafe {
+        let _ = SetConsoleCtrlHandler(Some(console_ctrl_handler), false);
+    }
+    state.request_stop();
+
+    Ok(state.exit_reason())
+}
