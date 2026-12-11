@@ -365,7 +365,12 @@ to = "{app_dir}/mods"
 ```powershell
 vink run --profile mygame                        # the installed build
 vink run --profile mygame --instance b --deploy  # build b, next to it
+vink compare --profile mygame --instance b --out side-by-side.png --highlight
+vink compare --profile mygame --instance a --instance b --seconds 5
+vink compare --run r1234-1 --run r1234-2 --no-image
 ```
+
+`vink compare` (MCP tool `vink_compare`) checks two running copies in one call: it captures both windows back to back, computes the pixel diff and changed region when their sizes match (or reports both sizes and skips pixel diffing without scaling), saves or returns a side-by-side image (`--highlight` adds a third panel with changed pixels in red), and compares health state, FPS/VRAM deltas (`--seconds <n>` samples over a window instead of taking an instantaneous snapshot), and error-like log lines that appear on one side only. Pass `--no-image` (`image: false` in MCP) for the numbers only.
 
 Nothing is copied up front, whatever the size of the game. The instance reads the original files, and those it changes, creates or deletes are kept in `%LOCALAPPDATA%\vink\instances` (`instance_files` in the output). The originals never change. An instance keeps its files between runs; `--fresh` starts it from the originals again. Without a profile, use `--instance-folder` (repeatable). Folders can start with `{app_dir}`, `{documents}`, `{appdata}`, `{localappdata}`, `{locallow}`, `{saved_games}` or `{user}`.
 
@@ -429,7 +434,7 @@ vink also offers MCP resources, which a client can read or watch instead of poll
 
 A client that opens `subscriptions/listen` with `resourceSubscriptions` gets `notifications/resources/updated` when one changes. Window changes come from the agent's events, a run's logs from new lines in its log files, and the status from runs ending or the session going down. Changes closer together than 250 ms are announced once.
 
-To cut tool calls, `vink_act` runs a plan of input and waits in one call, `vink_wait_visual` replaces fixed sleeps, `vink_clipboard` pastes long text, `vink_verify_change` restarts, deploys, launches and checks an app in one call, `vink_health` summarizes run status, crash forensics, FPS/VRAM, logs and the last frame, and `vink_bench` exports and compares JSON performance reports (see the sections above).
+To cut tool calls, `vink_act` runs a plan of input and waits in one call, `vink_wait_visual` replaces fixed sleeps, `vink_clipboard` pastes long text, `vink_verify_change` restarts, deploys, launches and checks an app in one call, `vink_health` summarizes run status, crash forensics, FPS/VRAM, logs and the last frame, `vink_bench` exports and compares JSON performance reports, and `vink_compare` captures and compares two running copies side by side with pixel diff, FPS/VRAM deltas and one-sided log errors (see the sections above).
 
 ## Automated tests
 

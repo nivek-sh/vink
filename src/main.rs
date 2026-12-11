@@ -10,6 +10,7 @@ mod capture;
 mod cli;
 mod client;
 mod clipboard;
+mod compare;
 mod crash;
 mod dbwin;
 mod dispatch;

@@ -590,6 +590,31 @@ struct InstancesArgs {
     warn_mb: Option<u64>,
 }
 
+#[derive(Deserialize)]
+struct CompareArgs {
+    profile: Option<String>,
+    #[serde(default)]
+    instances: Vec<String>,
+    #[serde(default)]
+    run_ids: Vec<String>,
+    seconds: Option<u64>,
+    tail: Option<usize>,
+    image: Option<bool>,
+    highlight: Option<bool>,
+    threshold: Option<u8>,
+    #[serde(default)]
+    masks: Vec<String>,
+    max_ratio: Option<f64>,
+    client_area: Option<bool>,
+    max_width: Option<u32>,
+    #[serde(default)]
+    format: ImageFormat,
+    quality: Option<u8>,
+    #[serde(default)]
+    method: CaptureMethod,
+    out_path: Option<String>,
+}
+
 // ---------------------------------------------------------------------------
 // Handlers
 // ---------------------------------------------------------------------------
@@ -1436,6 +1461,60 @@ fn instances(args: Value, ctx: &Ctx) -> Result<Value> {
     }
 }
 
+fn compare(args: Value, ctx: &Ctx) -> Result<Value> {
+    let a: CompareArgs = parse(args)?;
+    let masks = a
+        .masks
+        .iter()
+        .map(|m| {
+            m.parse::<crate::imagediff::Rect>()
+                .map_err(anyhow::Error::msg)
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let want_image = a.image.unwrap_or(true);
+    let prof_max_width = a
+        .profile
+        .as_deref()
+        .and_then(|spec| load_profile(spec).ok())
+        .and_then(|(_, p)| p.capture.max_width);
+    let max_width = a.max_width.or(prof_max_width).or(Some(1024));
+    let outcome = crate::compare::run(
+        ctx.default_port,
+        &crate::compare::CompareOptions {
+            profile: a.profile,
+            instances: a.instances,
+            runs: a.run_ids,
+            seconds: a.seconds.unwrap_or(0),
+            tail: a.tail.unwrap_or(20),
+            no_image: !want_image,
+            highlight: a.highlight.unwrap_or(false),
+            threshold: a.threshold.unwrap_or(8),
+            masks,
+            max_ratio: a.max_ratio.unwrap_or(0.0),
+            client_area: a.client_area,
+            max_width,
+            method: a.method,
+            format: a.format,
+            quality: a.quality,
+            out_path: a.out_path,
+            encode_image: want_image,
+        },
+    )?;
+    let mut result = text_result(serde_json::to_value(&outcome.report)?);
+    if want_image
+        && let Some(bytes) = outcome.image_bytes
+        && !bytes.is_empty()
+        && let Some(content) = result["content"].as_array_mut()
+    {
+        content.push(json!({
+            "type": "image",
+            "data": crate::base64::encode(&bytes),
+            "mimeType": outcome.image_format.mime(),
+        }));
+    }
+    Ok(result)
+}
+
 // ---------------------------------------------------------------------------
 // Registry
 // ---------------------------------------------------------------------------
@@ -2220,6 +2299,31 @@ pub static TOOLS: &[Tool] = &[
             "warn_mb": { "type": "integer", "description": "list: override the total size warning limit in MiB (0 disables; default from VINK_INSTANCES_WARN_MB or 5120)" }
         }
     ),
+    tool!(
+        "vink_compare",
+        CompareArgs,
+        compare,
+        "Compare two running copies side by side in one call: capture both windows back to back, compute pixel diff when sizes match (skipping without scaling when they differ), attach a side-by-side image (with optional red diff highlight panel), and return each side's health summary, FPS/VRAM deltas, state differences, and error-like log lines present on one side only. Select exactly two copies with profile + instances (['b'] for unnamed vs b, or ['a', 'b'] for a vs b), or run_ids (['r1-1', 'r1-2'], with or without profile).",
+        [],
+        {
+            "profile": { "type": "string", "description": "Profile name or path (required with instances; optional with run_ids for capture defaults)" },
+            "instances": { "type": "array", "items": { "type": "string" }, "description": "With profile: 1 instance name (['b']) to compare the unnamed copy against b, or 2 (['a', 'b']) to compare a against b" },
+            "run_ids": { "type": "array", "items": { "type": "string" }, "description": "Exactly 2 run ids to compare (e.g. ['r1-1', 'r1-2']), with or without profile" },
+            "seconds": { "type": "integer", "description": "Sample FPS and VRAM over this many seconds before reporting (default 0: instantaneous health snapshot)" },
+            "tail": { "type": "integer", "description": "Trailing lines per output stream and log file inspected for error lines (default 20)" },
+            "image": { "type": "boolean", "description": "Capture windows, compute visual diff, and attach the side-by-side image inline (default true; false for numbers only)" },
+            "highlight": { "type": "boolean", "description": "Add a third panel highlighting changed pixels in red when window sizes match (default false)" },
+            "threshold": { "type": "integer", "description": "Largest per-channel pixel difference (0-255) still counted as equal (default 8)" },
+            "masks": { "type": "array", "items": { "type": "string" }, "description": "Regions to ignore during pixel comparison, each 'x,y,width,height'" },
+            "max_ratio": { "type": "number", "description": "Largest share of changed pixels (0.0-1.0) that still counts as a visual match (default 0)" },
+            "client_area": { "type": "boolean", "description": "Capture only each window's client area (default: from profile, else false)" },
+            "max_width": { "type": "integer", "description": "Downscale the side-by-side image proportionally to at most this width (default: from profile, else 1024)" },
+            "format": { "type": "string", "enum": ["png", "jpeg"], "description": "Image format for the side-by-side image (default png)" },
+            "quality": { "type": "integer", "description": "JPEG quality 1-100 (default 85)" },
+            "method": { "type": "string", "enum": ["auto", "dxgi", "print_window", "gdi", "wgc"], "description": "Window capture method (default auto)" },
+            "out_path": { "type": "string", "description": "Optional file path to also save the side-by-side image" }
+        }
+    ),
 ];
 
 #[cfg(test)]
@@ -2367,5 +2471,36 @@ mod tests {
     #[test]
     fn null_arguments_are_treated_as_empty() {
         assert!(check::<WindowsArgs>(Value::Null).is_ok());
+    }
+
+    #[test]
+    fn vink_compare_validates_arguments_before_contacting_agent() {
+        let err = call("vink_compare", json!({}), 47291)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("--profile") || err.contains("--run"), "{err}");
+
+        let err = call("vink_compare", json!({ "instances": ["b"] }), 47291)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("--profile"), "{err}");
+
+        let err = call(
+            "vink_compare",
+            json!({ "profile": "mygame", "instances": ["a", "b", "c"] }),
+            47291,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("got 3"), "{err}");
+
+        let err = call(
+            "vink_compare",
+            json!({ "run_ids": ["r1-1", "r1-2"], "image": false, "out_path": "x.png" }),
+            47291,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("--no-image"), "{err}");
     }
 }

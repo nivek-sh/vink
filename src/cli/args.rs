@@ -1257,6 +1257,57 @@ pub enum Commands {
         #[command(subcommand)]
         action: Option<InstancesCommand>,
     },
+
+    /// Compare two running copies side by side: screenshots, pixel diff, health, FPS/VRAM deltas, and one-sided log errors
+    Compare {
+        /// Profile name or path (with one --instance: unnamed vs named; with two --instance: a vs b; optional with --run for capture defaults)
+        #[arg(short = 'P', long)]
+        profile: Option<String>,
+        /// With --profile: instance name(s) to compare (pass once for unnamed vs named, or twice for a vs b)
+        #[arg(long = "instance", value_name = "NAME")]
+        instances: Vec<String>,
+        /// Two run ids to compare (from `vink launch` or `vink run`), with or without --profile
+        #[arg(long = "run", value_name = "RUN_ID")]
+        runs: Vec<String>,
+        /// Sample FPS and VRAM over this many seconds before reporting (0 = instantaneous health snapshot)
+        #[arg(short = 'd', long, default_value_t = 0)]
+        seconds: u64,
+        /// Trailing lines per output stream and log file inspected for error lines
+        #[arg(long, default_value_t = 20)]
+        tail: usize,
+        /// Numbers only: skip window capture, pixel comparison, and side-by-side image
+        #[arg(long, conflicts_with_all = ["out", "highlight"])]
+        no_image: bool,
+        /// Write the side-by-side image here (a .jpg/.jpeg extension selects JPEG)
+        #[arg(short, long, value_name = "PATH")]
+        out: Option<String>,
+        /// Include a third panel highlighting changed pixels in red when window sizes match
+        #[arg(long)]
+        highlight: bool,
+        /// Largest per-channel difference (0-255) still counted as equal
+        #[arg(long, default_value_t = 8)]
+        threshold: u8,
+        /// Region to ignore during pixel comparison, as x,y,width,height (repeatable)
+        #[arg(long, value_name = "X,Y,W,H")]
+        mask: Vec<crate::imagediff::Rect>,
+        /// Largest share of changed pixels (0.0-1.0) that still counts as a visual match
+        #[arg(long, default_value_t = 0.0)]
+        max_ratio: f64,
+        /// Capture only each window's client area (excludes Windows titlebar/borders)
+        #[arg(long)]
+        client_area: bool,
+        /// Downscale the saved side-by-side image proportionally to at most this width in pixels
+        #[arg(long)]
+        max_width: Option<u32>,
+        #[arg(long, value_enum, default_value_t = CaptureMethod::Auto)]
+        method: CaptureMethod,
+        /// Image format for --out (default: from the --out extension, else png)
+        #[arg(long, value_enum)]
+        format: Option<ImageFormat>,
+        /// JPEG quality, 1-100
+        #[arg(long, value_parser = clap::value_parser!(u8).range(1..=100))]
+        quality: Option<u8>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -1546,5 +1597,65 @@ mod tests {
             "7"
         ]));
         assert!(!parse(&["vink", "instances", "rm", "fl27", "b", "--all"]));
+        // vink compare syntax variants and conflicts.
+        assert!(parse(&[
+            "vink",
+            "compare",
+            "--profile",
+            "fl27",
+            "--instance",
+            "b"
+        ]));
+        assert!(parse(&[
+            "vink",
+            "compare",
+            "-P",
+            "fl27",
+            "--instance",
+            "a",
+            "--instance",
+            "b",
+            "--seconds",
+            "5",
+            "--out",
+            "side.png",
+            "--highlight",
+            "--threshold",
+            "12",
+            "--mask",
+            "0,0,100,40",
+            "--max-ratio",
+            "0.01"
+        ]));
+        assert!(parse(&[
+            "vink",
+            "compare",
+            "--run",
+            "r1-1",
+            "--run",
+            "r1-2",
+            "--no-image"
+        ]));
+        assert!(!parse(&[
+            "vink",
+            "compare",
+            "-P",
+            "fl27",
+            "--instance",
+            "b",
+            "--no-image",
+            "--out",
+            "side.png"
+        ]));
+        assert!(!parse(&[
+            "vink",
+            "compare",
+            "-P",
+            "fl27",
+            "--instance",
+            "b",
+            "--no-image",
+            "--highlight"
+        ]));
     }
 }
