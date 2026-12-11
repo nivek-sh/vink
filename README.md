@@ -98,7 +98,7 @@ vink preview hide
 vink shutdown
 ```
 
-`up` opens the session with its preview hidden. Use the vink icon in the Windows notification area to show it. Clicking **X** hides the preview and keeps the session running. `stop --profile notepad` closes the app, while `shutdown` also logs off the Child Session.
+`up` opens the session with its preview hidden. Right-clicking the vink icon in the Windows notification area lists the apps open in the Child Session (vink runs by their label, such as `fl27` or `fl27@b`, and other windows by process name and title). Picking an app opens a separate `vink view` window for it without a console; when two or more runs are open, **Show side by side** opens them together. The menu also lets you show or hide the full RDP preview window (clicking **X** hides it and keeps the session running) or shut down and log off the Child Session. `stop --profile notepad` closes the app, while `shutdown` also logs off the Child Session.
 
 At a terminal, commands print readable text. When stdout is piped or redirected they print JSON, so scripts can parse it. `--output text` or `--output json` (or the `VINK_OUTPUT` environment variable) picks one explicitly. The MCP server always answers in JSON.
 
