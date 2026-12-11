@@ -29,7 +29,7 @@ Esta sección manda: dice qué está hecho, qué toca ahora y en qué orden. Se 
 | Backends de sesión, fase 0 (investigación) | Hecha. |
 | Backends, fase 2c (varias copias de la misma app) | **Casi cerrada.** Lo principal salió en `v0.1.0-alpha.15`. 2c.1–2c.5 están en `main` (PR #34), sin publicar. Quedan las pruebas de 2c.6, y 2c.7 y 2c.8 cuando hagan falta. |
 | Backends, fase 2b | Solo lectura hecha: menú por app, espejo y mosaico. Queda el input desde el espejo y las vistas por escritorio, que esperan a la fase 2. |
-| Backends, fase 2 | En curso. El spike de teclado y ratón por proceso salió bien con dos dx11-spin. |
+| Backends, fase 2 | En curso. Teclado y ratón por proceso, hechos: dos FL27 y dos juegos Unity se manejan a la vez. De la primera mitad queda lo de `vink doctor`; después, el input desde el espejo (2b). |
 | Backends, fases 1, 3 y 4 | Sin empezar. |
 | E6, E7 y E8 | Sin empezar. |
 | Control del tiempo y NDP | Sin empezar, tampoco su investigación. |
@@ -78,7 +78,11 @@ El paso 6 puede avanzar en paralelo desde ya, porque no toca el mismo código.
 
 ### Sin planificar
 
-Ideas apuntadas que todavía no tienen fase. Vacío por ahora.
+Ideas apuntadas que todavía no tienen fase.
+
+- [ ] **Los programas de inicio del usuario arrancan también en la Child Session** (S–M, empieza con un spike de 1 día). Para Windows es otro inicio de sesión, así que Explorer lanza lo que haya en `Run` y en la carpeta Inicio. Gasta recursos y puede llegar al escritorio del usuario: el 11-dic-2026, la copia de Docker Desktop de la sesión encontró la que ya estaba abierta, le pidió mostrar su ventana y esta apareció en el escritorio del usuario. Rompe la promesa de no molestar.
+  - Opciones a mirar: arrancar la sesión sin Explorer o con otro shell, evitar que Explorer procese esas entradas solo en la Child Session, o cerrarlas al detectarlas (llega tarde para casos como Docker). Sin cambiar los programas de inicio del usuario.
+  - **Hecho cuando:** `vink up` no lanza ningún programa de inicio salvo el agente y los que permita una opción, y las apps que necesitan Explorer siguen funcionando.
 
 ## Mapa de etapas
 

@@ -54,16 +54,22 @@ Se hace en dos mitades:
 - **Primera mitad (M, 3–4 semanas): teclado y ratón por proceso.** Los cinco primeros puntos. El objetivo `--instance`/`--run` de 2c.1 es el que elige a qué proceso va cada orden. **Hecho cuando** dos copias del mismo juego reciben teclas y ratón distintos a la vez, sin cambiar el foco, y lo mismo con dos dx11-spin en un test.
 - **Segunda mitad (M, 2–3 semanas): escritorio oculto por run y modo sin Child Session.** Los puntos de `CreateDesktop` y Windows Home. Nada de lo anterior la necesita, así que se decide después (paso 7 del orden de trabajo).
 
-- [ ] *Spike (1 semana)*: hooks de `GetAsyncKeyState`/`GetKeyState`/`GetKeyboardState`, `GetCursorPos`, `GetForegroundWindow`/`GetActiveWindow`/`GetFocus`, más `PostMessage` de `WM_KEY*`/`WM_MOUSE*`. **Hecho cuando** dos dx11-spin en la misma Child Session reciben input distinto a la vez. Después, probar SDL3, Unity y Unreal.
+- [x] *Spike (1 semana)*: hooks de `GetAsyncKeyState`/`GetKeyState`/`GetKeyboardState`, `GetCursorPos`, `GetForegroundWindow`/`GetActiveWindow`/`GetFocus`, más `PostMessage` de `WM_KEY*`/`WM_MOUSE*`. **Hecho cuando** dos dx11-spin en la misma Child Session reciben input distinto a la vez. Después, probar SDL3, Unity y Unreal.
   - ✅ **El spike salió bien (11-dic-2026).** Con el agente elevado, dos dx11-spin recibieron a la vez teclas mantenidas, ratón relativo y clics distintos (`two_copies_get_their_own_input_at_once` en `tests/e2e.rs`, 3 de 3). También probado en vivo: una tercera copia con el input de la sesión no les llega a las otras, clic desde una captura sobre una copia tapada, soltar una tecla en una copia sin soltarla en la otra, arrastre y mando sin foco. Un test sin Child Session hace lo mismo con dos procesos de ventana oculta y los hooks reales (`src/app_input_tests.rs`), y además comprueba texto, doble clic, rueda, Mayús y `ClipCursor`.
   - No hizo falta enviar `WM_CHAR` aparte para las teclas: `TranslateMessage` sí traduce un `WM_KEYDOWN` enviado con `PostMessage`. El hook le pasa el estado de Mayús y AltGr de la app.
-  - **Falta:** SDL3, Unity, Unreal y un juego real (dos FL27).
+  - ✅ **Juegos reales (11-dic-2026), con el agente elevado.** Con esto se cumple el «hecho cuando» de esta primera mitad:
+    - **Dos FL27** con `input = "shim"`: Enter solo avanzó la copia tapada; después, flechas en una y mando en la otra a la vez, y un clic en la tapada. Cada orden llegó solo a su copia. Solo en los menús, no en un partido.
+    - **Dos Big Ambitions (Unity 2022.3, Input System nuevo)**: clics distintos a la vez, Escape en la copia tapada y rueda en la otra.
+  - **Unreal, sin probar.** Little Nightmares (UE4) se quedó en su pantalla de carga, también con el input de la sesión y sin `--instance`, así que no es por esto. El 10-dic llegaba a su pantalla de inicio. Causa sin encontrar (ver 2c.6).
+  - **Falta:** SDL3 y Unreal.
 - [x] Estado de input por PID en memoria compartida (`Local\vink-input-<pid>`, junto a `vink-xinput-<pid>` de E4.2). Lo crea el shim y el agente lo abre, así que existe solo mientras la app puede leerlo.
-- [ ] Raw input: `GetRawInputData`, `GetRawInputBuffer`, `GetRawInputDeviceList/Info` y `RegisterRawInputDevices`. DirectInput 8 por vtable.
-  - Hecho: `GetRawInputData` y `RegisterRawInputDevices`. Falta `GetRawInputBuffer` (SDL3), la lista de dispositivos y DirectInput. El teclado por raw input está escrito pero sin probar.
-- [ ] Foco falso: activar al lanzar, filtrar `WM_ACTIVATEAPP(FALSE)`/`WM_KILLFOCUS`, virtualizar `ClipCursor`/`SetCursorPos`.
-  - Hecho: `ClipCursor` y `SetCursorPos`. Hoy la app cree tener el foco a partir de su primer input, no desde que abre, y aún recibe los `WM_KILLFOCUS` y `WM_ACTIVATEAPP` reales.
-  - Una app con input propio puede tener además el foco real (al abrirse, por ejemplo). Entonces le llegan las teclas que vink envíe a la sesión sin decir a qué ventana. Decidir si se filtran.
+- [x] Raw input: `GetRawInputData`, `GetRawInputBuffer`, `GetRawInputDeviceList/Info` y `RegisterRawInputDevices`. DirectInput 8 por vtable.
+  - ✅ 11-dic-2026. `GetRawInputData`, `GetRawInputBuffer` y `RegisterRawInputDevices`. DirectInput 8 no necesitó hooks propios: lee por raw input y le llegan los nuestros. Los tests sin Child Session (`src/app_input_tests.rs`) comprueban teclado y ratón por mensaje, en un hilo aparte con `GetRawInputBuffer` (como hace SDL3) y por DirectInput 8.
+  - La lista de dispositivos (`GetRawInputDeviceList/Info`) se deja como está: la app ve los de la sesión. Nada de lo probado pidió cambiarla.
+- [x] Foco falso: activar al lanzar, filtrar `WM_ACTIVATEAPP(FALSE)`/`WM_KILLFOCUS`, virtualizar `ClipCursor`/`SetCursorPos`.
+  - ✅ 11-dic-2026. La app cree tener el foco desde que abre su ventana y no se entera cuando lo pierde.
+  - **Decidido: se filtran.** Si la app tiene además el foco real, el teclado y el ratón de la sesión no le llegan. Lo que se envía a vink sin decir a qué ventana va a la app de delante, por su propio input si lo tiene.
+  - Probado en vivo con dos dx11-spin (`the_session_mouse_stays_away_from_an_app_with_its_own`, 3 de 3). El filtro del **teclado** de la sesión está escrito pero sin probar: vink no puede enviar una tecla de la sesión a una app con input propio.
 - [ ] Perfil `input = "shim"`; carril de input **por PID objetivo**, con `SendInput` como respaldo en el carril compartido. `vink doctor` dice si la app lee input por una API cubierta.
   - Hecho: `input = "shim"` (y `--input shim`) y un carril por proceso, que se elige solo según la ventana de destino. Un lote que mezcla varias apps sigue en el carril compartido. Falta lo de `vink doctor`.
 - [ ] Escritorio oculto por run (`CreateDesktop`), con un hilo del agente por escritorio para UIA y captura. Verificar WGC sobre esas ventanas, que hoy solo está probado con `PrintWindow`.
@@ -197,10 +203,11 @@ registry = ["HKCU/Software/MyGame"]              # 2c.8, opcional
 - [ ] **2c.6 Pruebas que faltan** (S).
   - **Hecho el 11-dic-2026:** dos FL27 a la vez con Sider. La copia `b` llegó hasta las alineaciones de un partido rápido, con 2375 MB de VRAM de pico; la otra siguió a 66 fps. Los guardados de `Documents/SPGAME` no cambiaron. No se llegó a jugar.
   - Un partido en FL27 con dos copias, y el deploy real del mod (con compilación) en una copia.
-  - Carpetas separadas en KCD, Skyrim, un juego Unity y uno Unreal. Hasta ahora solo se probaron en FL27 y en la app de prueba.
+  - Carpetas separadas en KCD, Skyrim y un juego Unreal.
   - ✅ 11-dic-2026: test e2e con dos dx11-spin, que se turnan con el input de la sesión (`two_copies_take_turns_with_the_session_input`, en vivo con el agente elevado). Se salta si no está compilado dx11-spin.
   - Overlay de Steam y Steam Input con el puente.
-  - Little Nightmares (`0xC0000409` en la segunda copia): encontrar la causa o anotarlo como no compatible.
+  - Little Nightmares (`0xC0000409` en la segunda copia): encontrar la causa o anotarlo como no compatible. Además, el 11-dic-2026 ni una sola copia pasó de la pantalla de carga con el agente elevado y `--steam --hide-rdp`.
+  - ✅ 11-dic-2026: carpetas separadas en un juego Unity. Dos copias de Big Ambitions desde la misma carpeta necesitan su propia versión de `{app_dir}` y `{locallow}/Hovgaard Games/Big Ambitions`: sin ellas, la segunda se cuelga al cargar (con y sin Steam, con y sin input propio). Las partidas originales no cambiaron. No se separó cuál de las dos carpetas hace falta.
   - Los resultados van a `COMPATIBILITY.md` (E8.4).
 - [ ] **2c.7 `vink instances discover <perfil>`** (M, ~1 semana). El modo descubrimiento como comando; hoy es `docs/research/scripts/instance-discovery.ps1`. Lanza la app registrando los mutex, las rutas que escribe y las claves de registro que toca, y propone el bloque `[instances]`.
 - [ ] **2c.8 Límites: decidir o documentar.**
