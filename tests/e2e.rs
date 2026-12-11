@@ -280,7 +280,7 @@ fn two_copies_get_their_own_input_at_once() {
 
     thread::scope(|s| {
         s.spawn(|| a.vink(&["mouse-move-relative", "120", "45", "--steps", "10"]));
-        s.spawn(|| b.vink(&["mouse-move-relative", "--steps", "10", "--", "-30", "15"]));
+        s.spawn(|| b.vink(&["mouse-move-relative", "-30", "15", "--steps", "10"]));
     });
     thread::scope(|s| {
         s.spawn(|| a.vink(&["click", "300", "200", "--client-area"]));
