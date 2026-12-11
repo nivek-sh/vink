@@ -159,21 +159,27 @@ registry = ["HKCU/Software/MyGame"]              # 2c.8, opcional
 
 2c.1–2c.5 son el paso 2 del [orden de trabajo](ROADMAP-V2.md#orden-de-trabajo). 2c.6 se hace a la vez, porque casi no pide código. 2c.7 y 2c.8 esperan a que alguien los necesite.
 
-- [ ] **2c.1 Elegir la copia en cada orden** (S, 2–3 días). Hoy las órdenes buscan la ventana por nombre de proceso y toman la más grande, así que con dos copias solo `--hwnd` las distingue.
+- [x] **2c.1 Elegir la copia en cada orden** (S, 2–3 días). Hoy las órdenes buscan la ventana por nombre de proceso y toman la más grande, así que con dos copias solo `--hwnd` las distingue.
   - Objetivo nuevo `--run <id>` y `--instance <nombre>` (este junto a `--profile`) en todas las órdenes que apuntan a una ventana: capturas, teclado, ratón, foco, esperas, OCR, UI Automation, planes (`act`), mando, eventos y `verify`. En MCP, `run_id` e `instance` en las mismas herramientas.
   - El agente busca la ventana entre los procesos del run, no por nombre. Sirve para cualquier app.
   - `vink windows` dice de qué run y de qué copia es cada ventana.
   - Con `--profile` y varias copias abiertas, sin `--instance` se toma la copia sin nombre. Si no la hay, error con la lista de copias. Nunca se elige una al azar.
   - **Hecho cuando:** con dos FL27 abiertos, `vink key -P fl27 --instance b Enter` y `vink screenshot -P fl27 --instance b` actúan sobre la copia pedida sin usar HWND, y un test lo repite con dos dx11-spin.
-- [ ] **2c.2 Ver y limpiar las copias** (S, 1–2 días). `vink instances` lista app, copia, tamaño de sus archivos, último uso y si está abierta. `vink instances rm` borra las que no corren. Hoy los archivos se quedan en `%LOCALAPPDATA%\vink\instances` hasta un `--fresh`. **Hecho cuando** no hace falta abrir esa carpeta a mano.
-- [ ] **2c.3 Comparar dos copias en una llamada** (S–M, 3–5 días). `vink compare -P mygame --instance a --instance b` y `vink_compare`: captura de las dos en una imagen lado a lado, cuánto difieren, y las diferencias de FPS, VRAM y errores del log. Reutiliza `diff`, `health` y `bench --compare`. También `vink verify --instance`, para el ciclo «cambio → comprobación» por copia. Es la entrega del caso de uso para el agente (el plan original decía «comparan las dos lado a lado»); la vista para la persona es la fase 2b.
-- [ ] **2c.4 Avisar antes de que falle** (S, 3–4 días).
+  - ✅ 11-dic-2026 (PR #34). Probado a mano con el agente elevado: dos dx11-spin (teclado, ratón y mando, cada uno a su copia) y dos FL27 (teclado a `b`). `vink stop --profile X --instance b` para solo esa copia. El test automático queda en 2c.6.
+- [x] **2c.2 Ver y limpiar las copias** (S, 1–2 días). `vink instances` lista app, copia, tamaño de sus archivos, último uso y si está abierta. `vink instances rm` borra las que no corren. Hoy los archivos se quedan en `%LOCALAPPDATA%\vink\instances` hasta un `--fresh`. **Hecho cuando** no hace falta abrir esa carpeta a mano.
+  - ✅ 11-dic-2026 (PR #34). También avisa cuando las copias ocupan más de `VINK_INSTANCES_WARN_MB`. Probado con FL27: no borra la copia abierta y, ya parada, borró sus 26 archivos (8,7 MB).
+- [x] **2c.3 Comparar dos copias en una llamada** (S–M, 3–5 días). `vink compare -P mygame --instance a --instance b` y `vink_compare`: captura de las dos en una imagen lado a lado, cuánto difieren, y las diferencias de FPS, VRAM y errores del log. Reutiliza `diff`, `health` y `bench --compare`. También `vink verify --instance`, para el ciclo «cambio → comprobación» por copia. Es la entrega del caso de uso para el agente (el plan original decía «comparan las dos lado a lado»); la vista para la persona es la fase 2b.
+  - ✅ 11-dic-2026 (PR #34 y #35). Probado con dos dx11-spin (CLI, MCP y `verify --instance`) y dos FL27 (CLI).
+- [x] **2c.4 Avisar antes de que falle** (S, 3–4 días).
   - VRAM libre antes de lanzar otra copia (E5): aviso o rechazo según un umbral del perfil o un flag. Dos juegos AAA en partida no caben en 8 GB.
   - Máximo de copias por perfil.
   - La app pasó la orden a otra copia y salió (MO2 sin `--multiple`): avisar que no corre la copia pedida.
   - Aviso del Firewall de Windows (sale con cada ruta de exe nueva): detectarlo y explicarlo en `vink run` y `vink verify`, sin aceptarlo.
-- [ ] **2c.5 Argumentos y entorno por copia** (S, 2 días). Plantillas en el perfil (`args = ["-userpath", "{instance_dir}/user"]`, `env`). Es la vía preferida cuando la app tiene la opción (BeamNG `-userpath`, apps Chromium `--user-data-dir`), porque no necesita el shim.
+  - ✅ 11-dic-2026 (PR #34). El del Firewall se hizo general: `covered_by` en `vink health` y `vink runs`, y un aviso en `run` y `verify`, para cualquier ventana de un proceso ajeno que tape la app. Se comprobó con el cuadro Ejecutar de Windows, **no con un aviso real del Firewall**. La orden pasada a otra copia se comprobó con Notepad (la copia `b` abre su ventana en la primera); el caso de la app que sale (MO2) solo tiene tests.
+- [x] **2c.5 Argumentos y entorno por copia** (S, 2 días). Plantillas en el perfil (`args = ["-userpath", "{instance_dir}/user"]`, `env`). Es la vía preferida cuando la app tiene la opción (BeamNG `-userpath`, apps Chromium `--user-data-dir`), porque no necesita el shim.
+  - ✅ 11-dic-2026 (PR #34). Con el agente elevado, los argumentos de cada copia se permiten con `vink allow add X --instance b`; probado con dx11-spin. `env` no se acepta en el agente elevado desde clientes estándar (hace falta `--admin-clients-only`) y solo tiene tests. Falta probarlo con una app que use `{instance_dir}`.
 - [ ] **2c.6 Pruebas que faltan** (S).
+  - **Hecho el 11-dic-2026:** dos FL27 a la vez con Sider. La copia `b` llegó hasta las alineaciones de un partido rápido, con 2375 MB de VRAM de pico; la otra siguió a 66 fps. Los guardados de `Documents/SPGAME` no cambiaron. No se llegó a jugar.
   - Un partido en FL27 con dos copias, y el deploy real del mod (con compilación) en una copia.
   - Carpetas separadas en KCD, Skyrim, un juego Unity y uno Unreal. Hasta ahora solo se probaron en FL27 y en la app de prueba.
   - Test e2e opcional con dos dx11-spin; `tests/e2e.rs` no cubre las copias.

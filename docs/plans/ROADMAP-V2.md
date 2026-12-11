@@ -25,9 +25,9 @@ Esta sección manda: dice qué está hecho, qué toca ahora y en qué orden. Se 
 
 | Bloque | Estado |
 |---|---|
-| E0–E5 | Hechas y publicadas (hasta `v0.1.0-alpha.14`). |
+| E0–E5 | Hechas y publicadas. |
 | Backends de sesión, fase 0 (investigación) | Hecha. |
-| Backends, fase 2c (varias copias de la misma app) | **Adelantada.** Lo principal está en `main` (PR #25–#28) y sin publicar. Quedan los puntos 2c.1–2c.8. |
+| Backends, fase 2c (varias copias de la misma app) | **Casi cerrada.** Lo principal salió en `v0.1.0-alpha.15`. 2c.1–2c.5 están en `main` (PR #34), sin publicar. Quedan las pruebas de 2c.6, y 2c.7 y 2c.8 cuando hagan falta. |
 | Backends, fases 1, 2, 2b, 3 y 4 | Sin empezar. |
 | E6, E7 y E8 | Sin empezar. |
 | Control del tiempo y NDP | Sin empezar, tampoco su investigación. |
@@ -36,10 +36,10 @@ Esta sección manda: dice qué está hecho, qué toca ahora y en qué orden. Se 
 
 Después de E5 tocaba E6, o las fases 1 y 2 de los backends. Se hizo antes la fase 2c (dos builds de un mod a la vez), porque el spike dio que no dependía de la fase 2. De paso salieron dos arreglos que no estaban en el plan: el puente a Steam y los procesos que salen del Job.
 
-Esto deja tres huecos, que son el trabajo inmediato:
+Esto dejó tres huecos:
 
-- **No se puede elegir la copia.** Las órdenes buscan la ventana por nombre de proceso. Con dos copias abiertas solo `--hwnd` las distingue (2c.1).
-- **No se ven lado a lado.** El agente no tiene una orden que compare dos copias (2c.3) y la persona solo ve el escritorio entero (fase 2b).
+- ~~No se puede elegir la copia.~~ Resuelto: `--instance` y `--run` (2c.1).
+- **No se ven lado a lado.** El agente ya las compara con `vink compare` (2c.3); la persona solo ve el escritorio entero (fase 2b).
 - **Las copias se turnan el teclado y el ratón.** Van a la ventana en primer plano. Para manejar dos a la vez hace falta la entrada por proceso (fase 2).
 
 Y cambia dos etapas que venían después:
@@ -51,8 +51,8 @@ Y cambia dos etapas que venían después:
 
 | # | Qué | Punto del plan | Tamaño |
 |---|---|---|---|
-| 1 | Publicar lo que ya está en `main` (alpha.15) | PR #25–#28 | S |
-| 2 | Cerrar las instancias: elegir la copia, verlas y limpiarlas, compararlas, avisos, argumentos y entorno, pruebas que faltan | [Backends 2c.1–2c.6](PLAN-SESSION-BACKENDS.md#para-cerrarla-en-este-orden) | M, ~2 semanas |
+| 1 | ✅ Publicar lo que ya está en `main` (alpha.15) | PR #25–#28 | S |
+| 2 | ✅ (quedan pruebas de 2c.6) Cerrar las instancias: elegir la copia, verlas y limpiarlas, compararlas, avisos, argumentos y entorno, pruebas que faltan | [Backends 2c.1–2c.6](PLAN-SESSION-BACKENDS.md#para-cerrarla-en-este-orden) | M, ~2 semanas |
 | 3 | Vistas de solo lectura: menú por app, espejo de una ventana y mosaico lado a lado | [Backends fase 2b](PLAN-SESSION-BACKENDS.md#fase-2b--ver-una-app-o-un-escritorio-desde-el-tray-m-23-semanas-tras-la-fase-2), los puntos que no piden la fase 2 | M, ~2 semanas |
 | 4 | Entrada por proceso: dos copias reciben teclado y ratón a la vez. Después, input desde el espejo | [Backends fase 2](PLAN-SESSION-BACKENDS.md#fase-2--input-por-proceso-y-escritorio-por-agente-ml-57-semanas-tras-e40), primera mitad, y el resto de la 2b | M–L, 4–5 semanas |
 | 5 | Reproducibilidad sobre las instancias | E6 | M, 2–3 semanas |
