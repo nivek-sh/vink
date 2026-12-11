@@ -457,7 +457,9 @@ vink state list --profile mygame                            # newest first
 vink state rm level3 --profile mygame
 ```
 
-Without `[state] paths`, the state is all of the instance's own files, so `--clean-state` does what `--fresh` does. A saved state holds only what the instance changed, created or deleted, never the game, and lives in `%LOCALAPPDATA%\vink\states`. `--state` runs after `--fresh` and before `--deploy`. Saving a running instance works, but files it is writing may be cut short, and locked ones are listed as skipped.
+Without `[state] paths`, the state is all of the instance's own files, so `--clean-state` does what `--fresh` does. A saved state holds only what the instance changed, created or deleted, never the game, and lives in `%LOCALAPPDATA%\vink\states`. `--state` runs after `--fresh` and before `--deploy`. Saving a running instance works, but files it is writing may be cut short.
+
+A state is saved whole or not at all: if a file cannot be read, because the app has it locked for example, the save fails, and with `--force` the state it was going to replace stays. Links are the exception: they are never followed, and the save lists them as skipped. Each state keeps a list of its files with their SHA-256, and vink checks it before it stops or deletes anything, so a damaged state is never restored. Restoring and `--clean-state` change all the parts or none. If vink is killed halfway, the next `vink run`, `vink launch` or `vink state save|restore` with that instance puts back what it had. States saved by earlier versions still work, and are checked by their number of files and bytes.
 
 When a run of an instance crashes, what it left stays in the instance until something touches it again. So before `vink run` or `vink state restore` change the instance, vink keeps that state as `failed-<run>`, and `vink state list` shows the crash next to it. It only knows about crashes the running agent saw, so not after the agent restarted. MCP clients have `vink_state` (`action: "save"`, `"restore"`, `"list"` or `"remove"`), and `vink_run` takes `state` and `clean_state`. Registry keys are not part of the state yet.
 

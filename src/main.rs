@@ -65,6 +65,7 @@ mod shim;
 mod state;
 mod steam;
 mod supervise;
+mod swap;
 mod transport;
 mod uia;
 mod update;
