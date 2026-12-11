@@ -15,10 +15,12 @@ use schemars::JsonSchema;
 use schemars::generate::SchemaSettings;
 use serde_json::{Map, Value, json};
 
+use crate::events::{EventBody, EventFrame, EventStamp};
 use crate::protocol::{
-    AgentRequest, AgentResponse, AgentStatus, CaptureResult, ExecResult, LaunchResult,
-    PROTOCOL_VERSION, ProcessStatusResult, RequestEnvelopeRef, ResponseEnvelope, WindowInfo,
+    AgentRequest, AgentResponse, ErrorCode, PROTOCOL_VERSION, ReplyData, RequestEnvelope,
+    RequestEnvelopeRef, ResponseEnvelope,
 };
+use crate::wire::{Hello, HelloError, HelloFrame};
 
 /// Set to `1` to write the snapshots instead of checking them.
 const UPDATE_VAR: &str = "VINK_UPDATE_CONTRACT";
@@ -40,7 +42,7 @@ enum Reads {
 // ---------------------------------------------------------------------------
 
 /// The alternatives of a schema's type, e.g. `integer`, `null`, `"left"`,
-/// `WindowInfo[]`. Named types stay names; their own shape is listed apart.
+/// `[WindowInfo]`. Named types stay names; their own shape is listed apart.
 fn alternatives(schema: &Value) -> BTreeSet<String> {
     let mut out = BTreeSet::new();
     if let Some(r) = schema["$ref"].as_str() {
@@ -69,11 +71,30 @@ fn alternatives(schema: &Value) -> BTreeSet<String> {
     };
     for t in types {
         if t == "array" {
-            let items = match schema.get("items").or_else(|| schema["prefixItems"].get(0)) {
-                Some(items) => join(&alternatives(items)),
-                None => "any".into(),
-            };
-            out.insert(format!("[{items}]"));
+            if let Some(items) = schema["prefixItems"].as_array() {
+                let types = items
+                    .iter()
+                    .map(|i| join(&alternatives(i)))
+                    .collect::<Vec<_>>();
+                out.insert(format!("tuple[{}]", types.join(", ")));
+            } else {
+                let items = schema
+                    .get("items")
+                    .map_or_else(|| "any".into(), |i| join(&alternatives(i)));
+                if let Some(size) = schema
+                    .get("maxItems")
+                    .filter(|size| **size == schema["minItems"])
+                {
+                    out.insert(format!("[{items}; {size}]"));
+                } else {
+                    out.insert(format!("[{items}]"));
+                }
+            }
+        } else if let ("object", Some(values)) = (
+            t,
+            schema.get("additionalProperties").filter(|v| v.is_object()),
+        ) {
+            out.insert(format!("map[{}]", join(&alternatives(values))));
         } else {
             out.insert(t.to_string());
         }
@@ -105,8 +126,10 @@ fn add_properties(schema: &Value, prefix: &str, shape: &mut Shape) {
         };
         shape.insert(path.clone(), format!("{}{mark}", join(&alternatives(prop))));
         add_properties(prop, &format!("{path}."), shape);
-        if let Some(items) = prop.get("items") {
-            add_properties(items, &format!("{path}[]."), shape);
+        for (keyword, suffix) in [("items", "[]"), ("additionalProperties", "{}")] {
+            if let Some(items) = prop.get(keyword) {
+                add_properties(items, &format!("{path}{suffix}."), shape);
+            }
         }
     }
 }
@@ -135,106 +158,104 @@ fn schema_of<T: JsonSchema>(reads: Reads) -> Value {
 
 fn add_definitions(schema: &Value, types: &mut Shapes) {
     for (name, def) in schema["$defs"].as_object().into_iter().flatten() {
-        types.insert(name.clone(), shape_of(def));
-    }
-}
-
-/// `requests.<op>` and the types their fields use.
-fn requests() -> (Shapes, Shapes) {
-    let schema = schema_of::<AgentRequest>(Reads::Vink);
-    let mut types = Shapes::new();
-    add_definitions(&schema, &mut types);
-    let mut ops = Shapes::new();
-    for variant in schema["oneOf"].as_array().expect("one schema per request") {
-        let op = variant["properties"]["op"]["const"]
-            .as_str()
-            .expect("the request's op")
-            .to_string();
-        let mut shape = Shape::new();
-        add_properties(variant, "", &mut shape);
-        // A variant that holds a struct (`subscribe`) takes its fields.
-        if let Some(r) = variant["$ref"].as_str() {
-            let name = r.rsplit('/').next().unwrap_or_default();
-            add_properties(&schema["$defs"][name], "", &mut shape);
+        let shape = if name == "BatchStep" {
+            external_variants(def)
+                .into_iter()
+                .flat_map(|(name, fields)| {
+                    fields
+                        .into_iter()
+                        .map(move |(field, ty)| (format!("{name}.{field}"), ty))
+                })
+                .collect()
+        } else {
+            shape_of(def)
+        };
+        if let Some(old) = types.insert(name.clone(), shape.clone()) {
+            assert_eq!(old, shape, "Conflicting schemas for {name}");
         }
-        shape.remove("op");
-        ops.insert(op, shape);
     }
-    (ops, types)
 }
 
-/// The types of the answers' `data`, by name, and those they use.
-fn responses() -> Shapes {
-    let mut types = Shapes::new();
-    fn add<T: JsonSchema>(types: &mut Shapes) {
-        let schema = schema_of::<T>(Reads::Client);
-        types.insert(T::schema_name().into_owned(), shape_of(&schema));
-        add_definitions(&schema, types);
-    }
-    add::<AgentStatus>(&mut types);
-    add::<CaptureResult>(&mut types);
-    add::<ExecResult>(&mut types);
-    add::<LaunchResult>(&mut types);
-    add::<ProcessStatusResult>(&mut types);
-    add::<WindowInfo>(&mut types);
-    add::<crate::dispatch::Receipt>(&mut types);
-    add::<crate::health::RunHealthReport>(&mut types);
-    add::<crate::perf::GpuMemoryReport>(&mut types);
-    add::<crate::perf::PerfSnapshot>(&mut types);
-    add::<crate::runs::RunInfo>(&mut types);
-    add::<crate::runs::RunOutput>(&mut types);
-    add::<crate::runs::StopResult>(&mut types);
-    add::<crate::uia::UiNode>(&mut types);
-    add::<crate::visual::WaitVisualResult>(&mut types);
-    add::<crate::wire::Hello>(&mut types);
-    types
-}
-
-fn keys(v: &Value) -> Vec<&String> {
-    v.as_object()
-        .into_iter()
-        .flatten()
-        .map(|(k, _)| k)
+/// The fields of each case of an internally tagged enum.
+fn tagged_variants(schema: &Value, tag: &str) -> Shapes {
+    variants(schema)
+        .map(|variant| {
+            let name = variant["properties"][tag]["const"]
+                .as_str()
+                .expect("variant tag");
+            let mut shape = Shape::new();
+            if let Some(name) = variant["$ref"]
+                .as_str()
+                .and_then(|r| r.strip_prefix("#/$defs/"))
+            {
+                let body = schema["$defs"]
+                    .get(name)
+                    .expect("variant's referenced fields");
+                add_properties(body, "", &mut shape);
+            }
+            add_properties(variant, "", &mut shape);
+            shape.remove(tag);
+            (name.into(), shape)
+        })
         .collect()
 }
 
-/// The fields around every request and answer.
-fn envelope() -> Value {
-    let request = serde_json::to_value(RequestEnvelopeRef {
-        seq: 1,
-        id: Some("a"),
-        deadline_ms: Some(1),
-        req: &AgentRequest::Ping,
-    })
-    .unwrap();
-    let receipt: crate::dispatch::Receipt = serde_json::from_value(json!({
-        "id": "a", "op": "ping", "lane": "free", "state": "done", "queued_ms": 0
-    }))
-    .unwrap();
-    let answer = |resp: AgentResponse| {
-        serde_json::to_value(ResponseEnvelope {
-            seq: Some(1),
-            resp: &resp,
-            receipt: Some(&receipt),
+fn variants(schema: &Value) -> impl Iterator<Item = &Value> {
+    schema["oneOf"]
+        .as_array()
+        .expect("one schema per variant")
+        .iter()
+}
+
+fn external_variants(schema: &Value) -> Shapes {
+    variants(schema)
+        .map(|variant| {
+            let props = variant["properties"].as_object().expect("variant wrapper");
+            assert_eq!(props.len(), 1, "expected a single variant wrapper");
+            let (name, payload) = props.iter().next().unwrap();
+            (name.clone(), shape_of(payload))
         })
-        .unwrap()
-    };
-    json!({
-        "request": keys(&request),
-        "ok": keys(&answer(AgentResponse::ok(1))),
-        "error": keys(&answer(AgentResponse::err_code("c", "m"))),
-    })
+        .collect()
+}
+
+fn add<T: JsonSchema>(reads: Reads, types: &mut Shapes) {
+    let schema = schema_of::<T>(reads);
+    types.insert(T::schema_name().into_owned(), shape_of(&schema));
+    add_definitions(&schema, types);
 }
 
 fn protocol_contract() -> Value {
-    let (requests, request_types) = requests();
+    let request = schema_of::<AgentRequest>(Reads::Vink);
+    let mut request_types = Shapes::new();
+    add_definitions(&request, &mut request_types);
+    add::<RequestEnvelope>(Reads::Vink, &mut request_types);
+    add::<Hello>(Reads::Vink, &mut request_types);
+
+    let reply = schema_of::<ReplyData>(Reads::Client);
+    let mut response_types = Shapes::new();
+    add_definitions(&reply, &mut response_types);
+    add::<RequestEnvelopeRef>(Reads::Client, &mut response_types);
+    add::<ResponseEnvelope>(Reads::Client, &mut response_types);
+    add::<HelloFrame>(Reads::Client, &mut response_types);
+    add::<HelloError>(Reads::Client, &mut response_types);
+    add::<EventFrame>(Reads::Client, &mut response_types);
+    add::<EventStamp>(Reads::Client, &mut response_types);
+    add::<ErrorCode>(Reads::Client, &mut response_types);
+    // Receipt lookup embeds an ordinary response in its data.
+    let answer = schema_of::<AgentResponse>(Reads::Client);
+    let events = schema_of::<EventBody>(Reads::Client);
+    add_definitions(&events, &mut response_types);
+
     json!({
         "version": PROTOCOL_VERSION,
+        "magic": std::str::from_utf8(&crate::wire::MAGIC).unwrap(),
         "features": crate::wire::FEATURES,
-        "envelope": envelope(),
-        "requests": requests,
+        "requests": tagged_variants(&request, "op"),
         "request_types": request_types,
-        "response_types": responses(),
+        "reply_data": external_variants(&reply),
+        "response_status": tagged_variants(&answer, "status"),
+        "response_types": response_types,
+        "events": tagged_variants(&events, "type"),
     })
 }
 
@@ -254,6 +275,10 @@ fn mcp_contract() -> Value {
 fn tool_shape(schema: &Value) -> Shape {
     let mut shape = Shape::new();
     add_properties(schema, "", &mut shape);
+    assert_eq!(
+        schema["type"], "object",
+        "expected an object schema for tool arguments"
+    );
     shape
 }
 
@@ -269,9 +294,15 @@ struct Changes {
 
 /// Splits `a|[b|c]|d` at the bars outside brackets and quotes.
 fn split_type(ty: &str) -> BTreeSet<&str> {
-    let (mut out, mut depth, mut quoted, mut start) = (BTreeSet::new(), 0, false, 0);
+    let (mut out, mut depth, mut quoted, mut escaped, mut start) =
+        (BTreeSet::new(), 0, false, false, 0);
     for (i, c) in ty.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
         match c {
+            '\\' if quoted => escaped = true,
             '"' => quoted = !quoted,
             '[' if !quoted => depth += 1,
             ']' if !quoted => depth -= 1,
@@ -286,20 +317,43 @@ fn split_type(ty: &str) -> BTreeSet<&str> {
     out
 }
 
+fn collection_items(ty: &str) -> Option<(&str, &str)> {
+    let (kind, items) = ty.split_once('[')?;
+    matches!(kind, "" | "map").then_some((kind, items.strip_suffix(']')?))
+}
+
 /// Whether everything `old` allowed is still allowed by `new`.
 fn keeps(old: &str, new: &str) -> bool {
     let new = split_type(new);
     split_type(old).into_iter().all(|o| {
         new.contains(o)
-            || o.strip_prefix('[')
-                .and_then(|o| o.strip_suffix(']'))
-                .is_some_and(|o| {
-                    new.iter().any(|n| {
-                        n.strip_prefix('[')
-                            .and_then(|n| n.strip_suffix(']'))
-                            .is_some_and(|n| keeps(o, n))
+            || collection_items(o).is_some_and(|(kind, old_items)| {
+                new.iter().any(|n| {
+                    collection_items(n).is_some_and(|(new_kind, new_items)| {
+                        kind == new_kind && keeps(old_items, new_items)
                     })
                 })
+            })
+    })
+}
+
+/// Response enum values can grow. New JSON types can surprise a reader
+/// even when all of the old types are still possible.
+fn adds_response_type(old: &str, new: &str) -> bool {
+    let old = split_type(old);
+    split_type(new).difference(&old).any(|ty| {
+        if ty.starts_with('"') && old.iter().any(|t| t.starts_with('"')) {
+            return false;
+        }
+        !collection_items(ty).is_some_and(|(kind, new_items)| {
+            old.iter().any(|t| {
+                collection_items(t).is_some_and(|(old_kind, old_items)| {
+                    kind == old_kind
+                        && keeps(old_items, new_items)
+                        && !adds_response_type(old_items, new_items)
+                })
+            })
+        })
     })
 }
 
@@ -309,14 +363,9 @@ fn compare_field(path: &str, old: &str, new: &str, reads: Reads, out: &mut Chang
     }
     let (old_ty, new_ty) = (old.trim_end_matches('!'), new.trim_end_matches('!'));
     let (was_required, is_required) = (old.ends_with('!'), new.ends_with('!'));
-    if !keeps(old_ty, new_ty) {
+    if !keeps(old_ty, new_ty) || reads == Reads::Client && adds_response_type(old_ty, new_ty) {
         out.breaking
             .push(format!("{path}: was {old_ty}, now {new_ty}"));
-    } else if reads == Reads::Client
-        && !old_ty.contains("null")
-        && split_type(new_ty).contains("null")
-    {
-        out.breaking.push(format!("{path}: may now be null"));
     } else if old_ty != new_ty {
         out.added.push(format!("{path}: {old_ty} -> {new_ty}"));
     }
@@ -331,9 +380,11 @@ fn compare_field(path: &str, old: &str, new: &str, reads: Reads, out: &mut Chang
 /// Compares `group.name.field` entries.
 fn compare_shapes(group: &str, old: &Value, new: &Value, reads: Reads, out: &mut Changes) {
     let empty = Map::new();
-    let map = |v: &Value| v.as_object().cloned().unwrap_or_default();
-    let (old, new) = (map(old), map(new));
-    for (name, old_shape) in &old {
+    let (old, new) = (
+        old.as_object().unwrap_or(&empty),
+        new.as_object().unwrap_or(&empty),
+    );
+    for (name, old_shape) in old {
         let Some(new_shape) = new.get(name) else {
             out.breaking.push(format!("{group}.{name}: removed"));
             continue;
@@ -359,13 +410,12 @@ fn compare_shapes(group: &str, old: &Value, new: &Value, reads: Reads, out: &mut
         {
             let ty = ty.as_str().unwrap_or_default();
             let path = format!("{group}.{name}.{field}");
-            // Inside an object that is itself new or optional, a required
-            // field asks nothing of the clients there are.
+            // A new optional object can have required fields of its own.
             let asks_more = reads == Reads::Vink && ty.ends_with('!') && {
                 let parent = field
                     .rsplit_once('.')
                     .map(|(p, _)| p.trim_end_matches("[]"));
-                parent.is_none_or(|p| old_shape.contains_key(p))
+                parent.is_none_or(|p| old_shape.contains_key(p.trim_end_matches("{}")))
             };
             if asks_more {
                 out.breaking
@@ -400,25 +450,26 @@ fn compare_names(group: &str, old: &Value, new: &Value, out: &mut Changes) {
 
 fn compare_protocol(old: &Value, new: &Value) -> Changes {
     let mut out = Changes::default();
-    if old["version"] != new["version"] {
+    if new["version"].as_u64() > old["version"].as_u64() {
         // A new version is the one way to break the protocol on purpose.
         out.added
             .push(format!("version: {} -> {}", old["version"], new["version"]));
         return out;
     }
-    compare_names("features", &old["features"], &new["features"], &mut out);
-    for part in ["request", "ok", "error"] {
-        compare_names(
-            &format!("envelope.{part}"),
-            &old["envelope"][part],
-            &new["envelope"][part],
-            &mut out,
-        );
+    for field in ["version", "magic"] {
+        if old[field] != new[field] {
+            out.breaking
+                .push(format!("{field}: was {}, now {}", old[field], new[field]));
+        }
     }
+    compare_names("features", &old["features"], &new["features"], &mut out);
     for (group, reads) in [
         ("requests", Reads::Vink),
         ("request_types", Reads::Vink),
+        ("reply_data", Reads::Client),
+        ("response_status", Reads::Client),
         ("response_types", Reads::Client),
+        ("events", Reads::Client),
     ] {
         compare_shapes(group, &old[group], &new[group], reads, &mut out);
     }
@@ -526,6 +577,8 @@ fn required_matters_on_the_side_that_reads() {
     assert!(change("string!", "string", Reads::Client));
     assert!(!change("string", "string!", Reads::Client));
     assert!(change("string!", "null|string!", Reads::Client));
+    assert!(change("integer", "integer|string", Reads::Client));
+    assert!(!change(r#"["a"]"#, r#"["a"|"b"]"#, Reads::Client));
     assert!(!change("string", "null|string", Reads::Vink));
 }
 
@@ -556,17 +609,95 @@ fn a_new_protocol_version_may_change_everything() {
     let c = compare_protocol(&old, &new);
     assert!(c.breaking.is_empty());
     assert_eq!(c.added, ["version: 3 -> 4"]);
+    assert!(
+        compare_protocol(&new, &old)
+            .breaking
+            .iter()
+            .any(|msg| msg.starts_with("version:"))
+    );
+    let v3 = json!({ "version": 3, "magic": "VNK3\n" });
+    let changed_magic = json!({ "version": 3, "magic": "VINK\n" });
+    assert_eq!(compare_protocol(&v3, &changed_magic).breaking.len(), 1);
 }
 
 #[test]
 fn the_snapshot_covers_every_request_and_tool() {
-    let (ops, _) = requests();
-    let subscribe = &ops["subscribe"];
-    assert!(subscribe.contains_key("log_paths"), "{subscribe:?}");
+    let snapshot = protocol_contract();
+    let ops = &snapshot["requests"];
+    assert_eq!(ops["subscribe"]["log_paths"], "[string]");
     assert_eq!(ops["click"]["x"], "integer!");
     assert_eq!(ops["launch"]["args"], "[string]");
+    assert_eq!(snapshot["reply_data"]["status"]["event_seq"], "integer!");
+    assert_eq!(snapshot["reply_data"]["status"]["pid"], "integer!");
+    assert_eq!(snapshot["reply_data"]["scroll"]["frame_id"], "string");
+    assert_eq!(
+        snapshot["reply_data"]["clipboard_set"]["image"],
+        "[integer; 2]|null!"
+    );
+    assert_eq!(
+        snapshot["response_types"]["BatchStep"]["failed.code"],
+        "null|string!"
+    );
+    assert_eq!(
+        snapshot["events"]["window_shown"]["run_label"],
+        "null|string"
+    );
+    assert_eq!(
+        snapshot["events"]["process_crashed"]["exception_code"],
+        "string!"
+    );
+    assert_eq!(
+        snapshot["request_types"]["RequestEnvelope"]["seq"],
+        "integer|null"
+    );
+    assert_eq!(
+        snapshot["response_types"]["ResponseEnvelope"]["seq"],
+        "integer|null!"
+    );
     assert_eq!(
         mcp_contract()["tools"].as_object().unwrap().len(),
         crate::mcp::tools::TOOLS.len()
     );
+}
+
+#[test]
+fn retiring_a_request_or_event_breaks_the_protocol() {
+    let old = json!({
+        "version": 3,
+        "requests": { "ping": {} },
+        "events": { "process_crashed": { "pid": "integer!" } },
+        "reply_data": { "ping": { "pong": "boolean!" } },
+    });
+    let new = json!({
+        "version": 3,
+        "requests": { "probe": {} },
+        "events": { "run_crashed": { "pid": "integer!" } },
+        "reply_data": { "ping": { "is_alive": "boolean!" } },
+    });
+    let changes = compare_protocol(&old, &new);
+    assert_eq!(
+        changes.breaking,
+        [
+            "requests.ping: removed",
+            "reply_data.ping.pong: removed",
+            "events.process_crashed: removed"
+        ]
+    );
+}
+
+#[test]
+fn additions_record_the_new_contract_without_a_break() {
+    let old = json!({ "version": 3, "features": ["events"], "requests": { "ping": {} } });
+    let new = json!({
+        "version": 3,
+        "features": ["events", "probe"],
+        "requests": { "ping": {}, "probe": { "path": "string!" } },
+    });
+    let changes = compare_protocol(&old, &new);
+    assert!(changes.breaking.is_empty());
+    assert_eq!(changes.added, ["features.probe", "requests.probe"]);
+
+    let changes = compare_mcp(&json!({ "tools": {} }), &tools(json!({ "a": "string!" })));
+    assert!(changes.breaking.is_empty());
+    assert_eq!(changes.added, ["tools.vink_x"]);
 }

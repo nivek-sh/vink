@@ -508,11 +508,13 @@ fn read_job_events(port: HANDLE) {
                         fallback_crash =
                             Some((run_id.clone(), pid, p.name.clone(), code, all_pids));
                     }
-                    let fields = serde_json::json!({
-                        "run_id": run_id, "label": label, "pid": pid,
-                        "process_name": p.name, "exit_code": p.exit_code,
-                    });
-                    ("process_exited", fields)
+                    crate::events::EventBody::ProcessExited {
+                        run_id,
+                        label,
+                        pid,
+                        process_name: p.name.clone(),
+                        exit_code: p.exit_code,
+                    }
                 })
             }
             MSG_ACTIVE_PROCESS_ZERO => {
@@ -520,12 +522,12 @@ fn read_job_events(port: HANDLE) {
                 run.close_logs();
                 unpin = Some(run_id.clone());
                 let first = run.procs.first();
-                let fields = serde_json::json!({
-                    "run_id": run_id, "label": label,
-                    "process_name": first.map(|p| p.name.clone()),
-                    "exit_code": first.and_then(|p| p.exit_code),
-                });
-                Some(("run_ended", fields))
+                Some(crate::events::EventBody::RunEnded {
+                    run_id,
+                    label,
+                    process_name: first.map(|p| p.name.clone()),
+                    exit_code: first.and_then(|p| p.exit_code),
+                })
             }
             _ => None,
         };
@@ -543,8 +545,8 @@ fn read_job_events(port: HANDLE) {
         if let Some(uid) = unpin {
             crate::wgc::unpin_run(&uid);
         }
-        if let Some((kind, fields)) = event {
-            crate::events::publish(kind, fields);
+        if let Some(body) = event {
+            crate::events::publish(body);
         }
     }
 }
@@ -1017,21 +1019,18 @@ pub fn record_crash(run_id: &str, report: crate::crash::CrashReport) {
         (run.label.clone(), replace)
     };
     if should_publish {
-        crate::events::publish(
-            "process_crashed",
-            serde_json::json!({
-                "run_id": run_id,
-                "label": label,
-                "pid": report.pid,
-                "process_name": report.process_name,
-                "exception_code": report.exception_code,
-                "exception_name": report.exception_name,
-                "location": report.location,
-                "minidump_path": report.minidump_path,
-                "last_frame_path": report.last_frame_path,
-                "summary": report.summary,
-            }),
-        );
+        crate::events::publish(crate::events::EventBody::ProcessCrashed {
+            run_id,
+            label,
+            pid: report.pid,
+            process_name: report.process_name,
+            exception_code: report.exception_code,
+            exception_name: report.exception_name,
+            location: report.location,
+            minidump_path: report.minidump_path,
+            last_frame_path: report.last_frame_path,
+            summary: report.summary,
+        });
     }
 }
 

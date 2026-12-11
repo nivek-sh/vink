@@ -74,6 +74,24 @@ impl Hello {
     }
 }
 
+#[derive(Serialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+pub struct HelloFrame {
+    pub hello: Hello,
+}
+
+#[derive(Serialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+pub struct HelloError {
+    pub error: HelloErrorMessage,
+}
+
+#[derive(Serialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+pub struct HelloErrorMessage {
+    pub message: String,
+}
+
 pub struct Frame {
     pub json: Value,
     pub bin: Vec<u8>,

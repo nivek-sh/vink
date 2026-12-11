@@ -216,13 +216,16 @@ impl Session {
     }
 }
 
+#[derive(Serialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+pub struct TreeResult {
+    coordinates: &'static str,
+    truncated: bool,
+    nodes: Vec<UiNode>,
+}
+
 /// Lists the controls of a window, or only those matching `query`.
-pub fn tree(
-    hwnd: isize,
-    query: &UiQuery,
-    max_depth: u32,
-    max_nodes: usize,
-) -> Result<serde_json::Value> {
+pub fn tree(hwnd: isize, query: &UiQuery, max_depth: u32, max_nodes: usize) -> Result<TreeResult> {
     let (session, root) = Session::new(hwnd)?;
     let filtering = query.name.is_some() || query.control_type.is_some();
     let mut nodes = Vec::new();
@@ -238,11 +241,11 @@ pub fn tree(
         true
     })?;
     drop(session.automation);
-    Ok(serde_json::json!({
-        "coordinates": "relative to the window client area; click them with client_area: true",
-        "truncated": truncated,
-        "nodes": nodes,
-    }))
+    Ok(TreeResult {
+        coordinates: "relative to the window client area; click them with client_area: true",
+        truncated,
+        nodes,
+    })
 }
 
 fn pattern<T: windows::core::Interface>(
@@ -252,13 +255,33 @@ fn pattern<T: windows::core::Interface>(
     unsafe { el.GetCurrentPatternAs::<T>(id) }.ok()
 }
 
+#[derive(Serialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+pub struct ActResult {
+    action: PerformedAction,
+    control: UiNode,
+}
+
+#[derive(Serialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+enum PerformedAction {
+    Focus,
+    SetValue,
+    Invoke,
+    Toggle,
+    Select,
+    Expand,
+    Click,
+}
+
 /// Finds the first control matching `query` and performs `action` on it.
 pub fn act(
     hwnd: isize,
     query: &UiQuery,
     action: UiAction,
     value: Option<&str>,
-) -> Result<serde_json::Value> {
+) -> Result<ActResult> {
     if query.name.is_none() && query.control_type.is_none() {
         bail!("Give a control name or type to act on");
     }
@@ -282,46 +305,49 @@ pub fn act(
         match action {
             UiAction::Focus => {
                 el.SetFocus()?;
-                "focus"
+                PerformedAction::Focus
             }
             UiAction::SetValue => {
                 let v = value.context("set_value needs a value")?;
                 let p: IUIAutomationValuePattern = pattern(&el, UIA_ValuePatternId)
                     .context("This control does not accept a value; use focus and type instead")?;
                 p.SetValue(&BSTR::from(v))?;
-                "set_value"
+                PerformedAction::SetValue
             }
             UiAction::Invoke => {
                 if let Some(p) = pattern::<IUIAutomationInvokePattern>(&el, UIA_InvokePatternId) {
                     p.Invoke()?;
-                    "invoke"
+                    PerformedAction::Invoke
                 } else if let Some(p) =
                     pattern::<IUIAutomationTogglePattern>(&el, UIA_TogglePatternId)
                 {
                     p.Toggle()?;
-                    "toggle"
+                    PerformedAction::Toggle
                 } else if let Some(p) =
                     pattern::<IUIAutomationSelectionItemPattern>(&el, UIA_SelectionItemPatternId)
                 {
                     p.Select()?;
-                    "select"
+                    PerformedAction::Select
                 } else if let Some(p) =
                     pattern::<IUIAutomationExpandCollapsePattern>(&el, UIA_ExpandCollapsePatternId)
                 {
                     p.Expand()?;
-                    "expand"
+                    PerformedAction::Expand
                 } else {
                     click_center(&session, &node)?;
-                    "click"
+                    PerformedAction::Click
                 }
             }
             UiAction::Click => {
                 click_center(&session, &node)?;
-                "click"
+                PerformedAction::Click
             }
         }
     };
-    Ok(serde_json::json!({ "action": done, "control": node }))
+    Ok(ActResult {
+        action: done,
+        control: node,
+    })
 }
 
 fn click_center(session: &Session, node: &UiNode) -> Result<()> {
@@ -398,7 +424,8 @@ mod tests {
             eprintln!("skipped: no console window");
             return;
         }
-        let out = tree(hwnd.0 as isize, &UiQuery::default(), 2, 50).unwrap();
+        let out = serde_json::to_value(tree(hwnd.0 as isize, &UiQuery::default(), 2, 50).unwrap())
+            .unwrap();
         assert!(out["nodes"].as_array().is_some());
     }
 }
