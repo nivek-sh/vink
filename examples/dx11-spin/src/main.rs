@@ -8,6 +8,9 @@
 //!   (white = 1, least significant bit on the left);
 //! - the arrow keys move a green square (game-style keyboard input);
 //! - a left click draws a red marker centred on the click, in client pixels;
+//! - the title ends with what the app reads by polling, as many games do:
+//!   the arrow keys that `GetAsyncKeyState` has seen down and how many frames
+//!   they lasted, the cursor, and whether the app believes it is in front;
 //! - the title shows the frame number, FPS, green square, last click and the
 //!   number of inputs received; it is refreshed every 30 frames and on the
 //!   first frame after each key press or click.
@@ -35,7 +38,7 @@ use std::ffi::c_void;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use windows::Win32::Foundation::{HMODULE, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Foundation::{HMODULE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct3D::{
     D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1,
 };
@@ -53,17 +56,20 @@ use windows::Win32::Graphics::Dxgi::{
 };
 use windows::Win32::System::Diagnostics::Debug::OutputDebugStringW;
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
-use windows::Win32::UI::Input::KeyboardAndMouse::{VK_DOWN, VK_ESCAPE, VK_LEFT, VK_RIGHT, VK_UP};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetAsyncKeyState, VK_DOWN, VK_ESCAPE, VK_LEFT, VK_RIGHT, VK_UP,
+};
 use windows::Win32::UI::Input::{
     GetRawInputData, HRAWINPUT, RAWINPUT, RAWINPUTDEVICE, RAWINPUTHEADER, RID_INPUT,
     RIDEV_INPUTSINK, RIM_TYPEMOUSE, RegisterRawInputDevices,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AdjustWindowRect, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, CreateWindowExW, DefWindowProcW,
-    DestroyWindow, DispatchMessageW, GetClientRect, GetSystemMetrics, IDC_ARROW, LoadCursorW, MSG,
-    PM_REMOVE, PeekMessageW, PostQuitMessage, RegisterClassW, SM_REMOTESESSION, SetWindowTextW,
-    TranslateMessage, WINDOW_EX_STYLE, WM_DESTROY, WM_INPUT, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN,
-    WM_QUIT, WNDCLASSW, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
+    DestroyWindow, DispatchMessageW, GetClientRect, GetCursorPos, GetForegroundWindow,
+    GetSystemMetrics, IDC_ARROW, LoadCursorW, MSG, PM_REMOVE, PeekMessageW, PostQuitMessage,
+    RegisterClassW, SM_REMOTESESSION, SetWindowTextW, TranslateMessage, WINDOW_EX_STYLE,
+    WM_DESTROY, WM_INPUT, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_QUIT, WNDCLASSW,
+    WS_OVERLAPPEDWINDOW, WS_VISIBLE,
 };
 use windows::core::{HSTRING, Interface, Result, s, w};
 
@@ -494,6 +500,8 @@ fn main() -> Result<()> {
         let mut fps_mark = (Instant::now(), 0u64, 0.0f64);
         let mut msg = MSG::default();
         let mut hung_once = false;
+        // Frames each arrow key was seen down: left, right, up, down.
+        let mut polled = [0u32; 4];
 
         loop {
             while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
@@ -502,6 +510,10 @@ fn main() -> Result<()> {
                 }
                 let _ = TranslateMessage(&msg);
                 DispatchMessageW(&msg);
+            }
+
+            for (count, vk) in polled.iter_mut().zip([VK_LEFT, VK_RIGHT, VK_UP, VK_DOWN]) {
+                *count += u32::from(GetAsyncKeyState(vk.0.into()) < 0);
             }
 
             let mut pad_dirty = false;
@@ -682,9 +694,11 @@ fn main() -> Result<()> {
                     .map(|(x, y)| format!("{x},{y}"))
                     .unwrap_or_else(|| "none".into());
                 let rdp = GetSystemMetrics(SM_REMOTESESSION);
+                let mut cursor = POINT::default();
+                let _ = GetCursorPos(&mut cursor);
                 let pad_flag = if pad_connected { "on" } else { "off" };
                 let title = format!(
-                    "vink dx11-spin | frame {frame} | {:.0} fps | player {},{} | click {click} | input {inputs} | {}s | rdp {rdp} | held {held_count} vk=0x{last_vk:02X} | raw {},{} | pad {pad_flag} cur=0x{:04X} last=0x{:04X} lx={} rt={} hits={pad_hits}",
+                    "vink dx11-spin | frame {frame} | {:.0} fps | player {},{} | click {click} | input {inputs} | {}s | rdp {rdp} | held {held_count} vk=0x{last_vk:02X} | raw {},{} | pad {pad_flag} cur=0x{:04X} last=0x{:04X} lx={} rt={} hits={pad_hits} | polled L{} R{} U{} D{} cursor {},{} front {}",
                     fps_mark.2,
                     player.0,
                     player.1,
@@ -695,6 +709,13 @@ fn main() -> Result<()> {
                     pad_last_active.buttons,
                     pad_last_active.thumb_lx,
                     pad_last_active.right_trigger,
+                    polled[0],
+                    polled[1],
+                    polled[2],
+                    polled[3],
+                    cursor.x,
+                    cursor.y,
+                    u8::from(GetForegroundWindow() == hwnd),
                 );
                 let _ = SetWindowTextW(hwnd, &HSTRING::from(title));
             }
