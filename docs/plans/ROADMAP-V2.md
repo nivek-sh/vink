@@ -29,7 +29,8 @@ Esta sección manda: dice qué está hecho, qué toca ahora y en qué orden. Se 
 | Backends de sesión, fase 0 (investigación) | Hecha. |
 | Backends, fase 2c (varias copias de la misma app) | **Casi cerrada.** Lo principal salió en `v0.1.0-alpha.15`. 2c.1–2c.5 están en `main` (PR #34), sin publicar. Quedan las pruebas de 2c.6, y 2c.7 y 2c.8 cuando hagan falta. |
 | Backends, fase 2b | Solo lectura hecha: menú por app, espejo y mosaico. Queda el input desde el espejo y las vistas por escritorio, que esperan a la fase 2. |
-| Backends, fases 1, 2, 3 y 4 | Sin empezar. |
+| Backends, fase 2 | En curso. El spike de teclado y ratón por proceso salió bien con dos dx11-spin. |
+| Backends, fases 1, 3 y 4 | Sin empezar. |
 | E6, E7 y E8 | Sin empezar. |
 | Control del tiempo y NDP | Sin empezar, tampoco su investigación. |
 
@@ -57,7 +58,7 @@ Y cambia dos etapas que venían después:
 | 3 | ✅ Vistas de solo lectura: menú por app, espejo de una ventana y mosaico lado a lado | [Backends fase 2b](PLAN-SESSION-BACKENDS.md#fase-2b--ver-una-app-o-un-escritorio-desde-el-tray-m-23-semanas-tras-la-fase-2), los puntos que no piden la fase 2 | M, ~2 semanas |
 | 4 | Entrada por proceso: dos copias reciben teclado y ratón a la vez. Después, input desde el espejo | [Backends fase 2](PLAN-SESSION-BACKENDS.md#fase-2--input-por-proceso-y-escritorio-por-agente-ml-57-semanas-tras-e40), primera mitad, y el resto de la 2b | M–L, 4–5 semanas |
 | 5 | Reproducibilidad sobre las instancias | E6 | M, 2–3 semanas |
-| 6 | Antes de la versión estable: firma, demo, matriz de compatibilidad, congelar protocolo | E8.1, E8.4, E8.7, E8.8 | M |
+| 6 | Antes de la versión estable: demo, matriz de compatibilidad, congelar protocolo. La firma (E8.7) queda aplazada | E8.1, E8.4, E8.8 | M |
 | 7 | Después, a elegir entonces: control del tiempo, escritorio oculto y Windows Home (fase 2, segunda mitad), E7, VM con GPU-PV, NDP | planes aparte | L |
 
 Los pasos 2, 3 y 4 juntos entregan el objetivo que motivó la fase 2c: abrir dos builds, verlas lado a lado y manejarlas a la vez. Van de menor a mayor riesgo, y cada uno entrega algo que se puede usar:
@@ -344,8 +345,9 @@ Cada punto empieza con un **spike de investigación** (¿existe ya? ¿se puede r
 - [ ] **8.4** Matriz de compatibilidad con 20 apps verificadas (ampliar `COMPATIBILITY.md` del v1). Punto de partida: las 10 apps del [spike de instancias](../research/instance-spike.md), que hoy no están en `COMPATIBILITY.md`, con una columna para «dos copias a la vez».
 - [ ] **8.5** Dos pilotos: un estudio indie/AA y un equipo de app nativa (CAD, audio o vídeo). Medir tiempo de diagnóstico antes/después.
 - [ ] **8.6** Comunidad de mods como canal de distribución (galería de perfiles y paquetes de habilidades de E7.3).
-- [ ] **8.7** Firmar los binarios con Authenticode y enviar a Microsoft los falsos positivos de Defender. Defender marcó el `vink.exe` sin firmar al inyectar en un juego con DRM de Steam. Venía del roadmap v1 («signed releases») y no tenía casilla aquí. Requisito de la versión estable.
+- [ ] **8.7** Firmar los binarios con Authenticode y enviar a Microsoft los falsos positivos de Defender. Defender marcó el `vink.exe` sin firmar al inyectar en un juego con DRM de Steam. Venía del roadmap v1 («signed releases») y no tenía casilla aquí. Era requisito de la versión estable.
   - **Segundo caso (11-dic-2026).** Defender puso en cuarentena `vink.exe` como `Behavior:Win32/Persistence.A!ml` segundos después de `vink autostart install --elevated`, sin ningún juego de por medio. Dejó sin funcionar la CLI y el agente. El README avisa y explica qué hacer; la solución es la firma.
+  - **Aplazado (11-dic-2026).** No se firma por ahora: no hay presupuesto y vink lo usa una sola persona. Deja de ser requisito de la versión estable hasta que se decida otra cosa; mientras, valen el aviso del README y las exclusiones de Defender. La comparación de opciones está en el PR #39, abierto y sin fusionar.
 - [ ] **8.8** Versión estable 0.1.0: congelar el protocolo 3 y los nombres de las herramientas MCP, y publicar en Scoop y winget (solo a partir de la estable). También venía del roadmap v1.
   - **Hecho (11-dic-2026).** `cargo test` comprueba el protocolo 3, incluidas las solicitudes, respuestas, códigos de error y eventos, y los nombres y esquemas de entrada de MCP. Las reglas y el comando de actualización están en [PROTOCOL.md](../PROTOCOL.md).
   - **Pendiente.** Resolver las inconsistencias de la API, aprobar el contrato definitivo y publicar la versión estable en Scoop y winget.

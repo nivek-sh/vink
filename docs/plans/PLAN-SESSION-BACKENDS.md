@@ -10,13 +10,13 @@
 |---|---|
 | 0 — Investigación | Hecha. |
 | 1 — Abstracción `SessionBackend` | Sin empezar. Recortada: ahora solo lo que piden las fases 2b y 2. |
-| 2 — Input por proceso y escritorio por agente | Sin empezar. La primera mitad (teclado y ratón por proceso) va después de las vistas de solo lectura. |
+| 2 — Input por proceso y escritorio por agente | **En curso.** El spike salió bien: dos dx11-spin reciben teclado y ratón distintos a la vez en la Child Session. Faltan el resto del raw input, DirectInput, el foco falso completo y los motores reales. |
 | 2b — Vistas por app y por escritorio | Solo lectura hecha y probada en vivo: menú por app, espejo y mosaico. El input en el espejo y las vistas de escritorios ocultos esperan a la fase 2. |
 | 2c — Varias copias de la misma app | **Adelantada.** Lo principal está hecho; quedan 2c.1–2c.8. |
 | 3 — VM con GPU-PV | Sin empezar. Falta medir. |
 | 4 — Runners de CI | Sin empezar. |
 
-El orden real fue 0 → 2c, en vez de 0 → 1 → 2 → 2b → 2c. Por eso las copias ya se abren con sus propios archivos, pero aún no se puede elegir una al enviar teclas o capturar (2c.1), no se ven lado a lado (2c.3 para el agente, fase 2b para la persona) y no reciben teclado y ratón a la vez (fase 2). El orden que queda es 2c.1–2c.6 → 2b de solo lectura → 2 (primera mitad) → resto de la 2b. El orden entre este plan y el resto está en [ROADMAP-V2](ROADMAP-V2.md#estado-y-orden-de-trabajo-11-dic-2026).
+El orden real fue 0 → 2c, en vez de 0 → 1 → 2 → 2b → 2c. Las copias ya se abren con sus propios archivos, se eligen por su nombre (2c.1) y se ven lado a lado (2c.3 y fase 2b). Lo que queda es 2 (primera mitad) → resto de la 2b, y las pruebas de 2c.6. El orden entre este plan y el resto está en [ROADMAP-V2](ROADMAP-V2.md#estado-y-orden-de-trabajo-11-dic-2026).
 
 ## Fase 0 — Investigación ✅ (10-dic-2026)
 
@@ -38,6 +38,7 @@ Resultado en [`docs/research/session-backends.md`](../research/session-backends.
 
 - [ ] Extraer de `ops.rs` y `host/` un trait con: arrancar, comprobar identidad, importar artefactos, lanzar, controlar, capturar, cerrar.
 - [ ] Separar dos ejes que hoy van juntos: **dónde viven las ventanas** (Child Session, escritorio oculto, VM) y **por dónde entra el input** (`SendInput` o shim por PID).
+  - El segundo eje ya está separado (11-dic-2026): el agente mira si el proceso tiene su propio input (`src/app_input.rs`) y si no, usa el de la sesión (`src/input.rs`).
 - [ ] Cada backend **declara capacidades verificadas** (GPU, input aislado, audio, portapapeles, paralelismo). Un perfil puede exigir capacidades (`requires = ["gpu", "isolated_input"]`).
 - [ ] Quitar supuestos del backend actual: disco compartido (`out_path`), mismo SID en el nombre del pipe (`src/transport.rs:122`), clase de ventana singleton del host (permitir varios hosts por puerto).
 - [ ] `ChildSessionBackend` = comportamiento actual, sin regresiones.
@@ -46,7 +47,7 @@ Resultado en [`docs/research/session-backends.md`](../research/session-backends.
 
 La vía propia de vink: varias apps con GPU real en paralelo, sin admin ni licencias. Comparte los hooks con E4.2.
 
-**Con las copias ya hechas (2c), esta fase es la que permite manejar dos a la vez.** Hoy el teclado y el ratón van a la ventana en primer plano, así que dos copias se turnan. El mando virtual ya se envía por proceso (E4.2); falta comprobar que una copia sin foco lo atiende.
+**Con las copias ya hechas (2c), esta fase es la que permite manejar dos a la vez.** Hoy el teclado y el ratón van a la ventana en primer plano, así que dos copias se turnan. El mando virtual ya se envía por proceso (E4.2), y una copia de dx11-spin sin foco lo atiende (11-dic-2026).
 
 Se hace en dos mitades:
 
@@ -54,10 +55,17 @@ Se hace en dos mitades:
 - **Segunda mitad (M, 2–3 semanas): escritorio oculto por run y modo sin Child Session.** Los puntos de `CreateDesktop` y Windows Home. Nada de lo anterior la necesita, así que se decide después (paso 7 del orden de trabajo).
 
 - [ ] *Spike (1 semana)*: hooks de `GetAsyncKeyState`/`GetKeyState`/`GetKeyboardState`, `GetCursorPos`, `GetForegroundWindow`/`GetActiveWindow`/`GetFocus`, más `PostMessage` de `WM_KEY*`/`WM_MOUSE*`. **Hecho cuando** dos dx11-spin en la misma Child Session reciben input distinto a la vez. Después, probar SDL3, Unity y Unreal.
-- [ ] Estado de input por PID en memoria compartida (`Local\vink-input-<pid>`, junto a `vink-xinput-<pid>` de E4.2).
+  - ✅ **El spike salió bien (11-dic-2026).** Con el agente elevado, dos dx11-spin recibieron a la vez teclas mantenidas, ratón relativo y clics distintos (`two_copies_get_their_own_input_at_once` en `tests/e2e.rs`, 3 de 3). También probado en vivo: una tercera copia con el input de la sesión no les llega a las otras, clic desde una captura sobre una copia tapada, soltar una tecla en una copia sin soltarla en la otra, arrastre y mando sin foco. Un test sin Child Session hace lo mismo con dos procesos de ventana oculta y los hooks reales (`src/app_input_tests.rs`), y además comprueba texto, doble clic, rueda, Mayús y `ClipCursor`.
+  - No hizo falta enviar `WM_CHAR` aparte para las teclas: `TranslateMessage` sí traduce un `WM_KEYDOWN` enviado con `PostMessage`. El hook le pasa el estado de Mayús y AltGr de la app.
+  - **Falta:** SDL3, Unity, Unreal y un juego real (dos FL27).
+- [x] Estado de input por PID en memoria compartida (`Local\vink-input-<pid>`, junto a `vink-xinput-<pid>` de E4.2). Lo crea el shim y el agente lo abre, así que existe solo mientras la app puede leerlo.
 - [ ] Raw input: `GetRawInputData`, `GetRawInputBuffer`, `GetRawInputDeviceList/Info` y `RegisterRawInputDevices`. DirectInput 8 por vtable.
+  - Hecho: `GetRawInputData` y `RegisterRawInputDevices`. Falta `GetRawInputBuffer` (SDL3), la lista de dispositivos y DirectInput. El teclado por raw input está escrito pero sin probar.
 - [ ] Foco falso: activar al lanzar, filtrar `WM_ACTIVATEAPP(FALSE)`/`WM_KILLFOCUS`, virtualizar `ClipCursor`/`SetCursorPos`.
+  - Hecho: `ClipCursor` y `SetCursorPos`. Hoy la app cree tener el foco a partir de su primer input, no desde que abre, y aún recibe los `WM_KILLFOCUS` y `WM_ACTIVATEAPP` reales.
+  - Una app con input propio puede tener además el foco real (al abrirse, por ejemplo). Entonces le llegan las teclas que vink envíe a la sesión sin decir a qué ventana. Decidir si se filtran.
 - [ ] Perfil `input = "shim"`; carril de input **por PID objetivo**, con `SendInput` como respaldo en el carril compartido. `vink doctor` dice si la app lee input por una API cubierta.
+  - Hecho: `input = "shim"` (y `--input shim`) y un carril por proceso, que se elige solo según la ventana de destino. Un lote que mezcla varias apps sigue en el carril compartido. Falta lo de `vink doctor`.
 - [ ] Escritorio oculto por run (`CreateDesktop`), con un hilo del agente por escritorio para UIA y captura. Verificar WGC sobre esas ventanas, que hoy solo está probado con `PrintWindow`.
 - [ ] Modo **sin Child Session** para Windows Home: escritorio oculto en la sesión del usuario.
 - [ ] Fuera de alcance: anti-cheat de kernel, procesos protegidos, GameInput y Windows.Gaming.Input (posponer).
@@ -190,7 +198,7 @@ registry = ["HKCU/Software/MyGame"]              # 2c.8, opcional
   - **Hecho el 11-dic-2026:** dos FL27 a la vez con Sider. La copia `b` llegó hasta las alineaciones de un partido rápido, con 2375 MB de VRAM de pico; la otra siguió a 66 fps. Los guardados de `Documents/SPGAME` no cambiaron. No se llegó a jugar.
   - Un partido en FL27 con dos copias, y el deploy real del mod (con compilación) en una copia.
   - Carpetas separadas en KCD, Skyrim, un juego Unity y uno Unreal. Hasta ahora solo se probaron en FL27 y en la app de prueba.
-  - Test e2e opcional con dos dx11-spin; `tests/e2e.rs` no cubre las copias.
+  - ✅ 11-dic-2026: test e2e con dos dx11-spin, que se turnan con el input de la sesión (`two_copies_take_turns_with_the_session_input`, en vivo con el agente elevado). Se salta si no está compilado dx11-spin.
   - Overlay de Steam y Steam Input con el puente.
   - Little Nightmares (`0xC0000409` en la segunda copia): encontrar la causa o anotarlo como no compatible.
   - Los resultados van a `COMPATIBILITY.md` (E8.4).
@@ -226,5 +234,5 @@ registry = ["HKCU/Software/MyGame"]              # 2c.8, opcional
 - Microsoft puede cambiar o no publicar las APIs de Agent Workspace/MXC: mantener Child Session como backend de referencia.
 - Licencias de Windows para multi-sesión: resuelto en la fase 0. Hace falta una licencia por VM invitada; Server + RDS necesita CAL; RDPWrap queda excluido.
 - El input por shim depende de inyectar y enganchar: falla con anti-cheat y procesos protegidos, y hay que mantener la cobertura por motor.
-- Los antivirus marcan la inyección: Defender detectó `Trojan:Win32/Bearfoos.A!ml` en el `vink.exe` sin firmar al inyectar en un juego con DRM de Steam (spike de la fase 2c). Hace falta firmar con Authenticode antes de la versión estable y enviar los falsos positivos a Microsoft (ROADMAP-V2 E8.7).
+- Los antivirus marcan la inyección: Defender detectó `Trojan:Win32/Bearfoos.A!ml` en el `vink.exe` sin firmar al inyectar en un juego con DRM de Steam (spike de la fase 2c). La firma con Authenticode, que ayudaría, está aplazada (ROADMAP-V2 E8.7).
 - GPU-PV en cliente no es una configuración documentada por Microsoft y puede romperse con una actualización del controlador.
