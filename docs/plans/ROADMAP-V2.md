@@ -348,7 +348,8 @@ Lo que convierte a vink en herramienta de diagnóstico y habilita la demo viral.
       - nombres y partes que se salen;
       - cuántos `failed-<run>` quedan;
       - qué run cuenta como crash.
-  - *Sin probar:* el snapshot tras un crash real. Las copias de dx11-spin permitidas al agente elevado no llevan los argumentos que lo hacen crashear, y añadir otra pide UAC. La parte que habla con el agente (leer los runs y elegir el último de la instancia) se probó contra el agente real con runs sin crash, y con crash solo en la prueba unitaria. Tampoco se probó con un juego real ni con `{instance_dir}`.
+    - Crash real: con la copia `b` permitida con `--crash-after-ms 3000`, la app murió con `0xC0000005`. Al relanzar `b` con `--clean-state`, vink guardó antes `failed-<run>` con la partida que dejó el crash y el resumen de la excepción, y `state list` lo mostró. Un segundo relanzamiento no repitió el snapshot.
+  - *Sin probar:* un juego real y `{instance_dir}` como ruta de estado.
 - [ ] **6.2 Deploy por generaciones**: manifiesto SHA-256 de binarios, assets y config; `vink rollback <gen>`. Cada run registra qué generación probó.
   - *Propuesta:* cada generación es una instancia. El deploy va a sus archivos y el original no cambia, así que volver atrás es lanzar la generación anterior.
   - `ReplaceFileW` y el diario recuperable quedan solo para las apps que no admiten el shim (anti-cheat, 32 bits).
