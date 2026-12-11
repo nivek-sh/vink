@@ -834,9 +834,11 @@ fn pull_target_loop(
 
         let now = Instant::now();
         due = pacer.next_due(due, now);
-        if state.wait_or_stop(due.saturating_duration_since(now)) {
-            break;
-        }
+        // `sleep` uses a high-resolution timer. Waiting on the condition
+        // variable would wake only on Windows' 15.6 ms ticks, which turns
+        // 60 FPS into bursts that find the same frame twice. It is at most one
+        // frame long, and closing the view does not wait for this thread.
+        std::thread::sleep(due.saturating_duration_since(now));
     }
 }
 
