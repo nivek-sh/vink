@@ -9,6 +9,7 @@ pub mod layout;
 mod window;
 
 use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -33,6 +34,9 @@ use self::layout::{
 /// How often a live worker refreshes window metadata (title changes and
 /// minimized state when `since_frame` reports `unchanged`).
 const META_REFRESH_INTERVAL: Duration = Duration::from_secs(1);
+
+/// How often a worker checks whether the minimized view was restored.
+const MINIMIZED_POLL: Duration = Duration::from_millis(250);
 
 /// How many consecutive transport errors a worker tolerates before treating
 /// the session as closed (~1.5 s, enough for a quick supervised restart).
@@ -351,12 +355,14 @@ fn resolve_view_targets(default_port: u16, opts: &ViewOptions) -> Result<Vec<Res
     let mut windows_by_port: HashMap<u16, Vec<WindowInfo>> = HashMap::new();
     let mut runs_by_port: HashMap<u16, Vec<RunInfo>> = HashMap::new();
     for (t, _, explicit_run, _) in &resolved_raw {
-        if !windows_by_port.contains_key(&t.port) {
+        if let Entry::Vacant(slot) = windows_by_port.entry(t.port) {
             crate::client::require(t.port, "attachments")?;
-            windows_by_port.insert(t.port, fetch_windows(t.port)?);
+            slot.insert(fetch_windows(t.port)?);
         }
-        if !runs_by_port.contains_key(&t.port) && (*explicit_run || t.run_id.is_some()) {
-            runs_by_port.insert(t.port, fetch_runs(t.port)?);
+        if (*explicit_run || t.run_id.is_some())
+            && let Entry::Vacant(slot) = runs_by_port.entry(t.port)
+        {
+            slot.insert(fetch_runs(t.port)?);
         }
     }
 
@@ -390,12 +396,8 @@ fn resolve_view_targets(default_port: u16, opts: &ViewOptions) -> Result<Vec<Res
             }
         }
 
-        let matched = select_matching_window(
-            windows,
-            t.hwnd,
-            t.run_id.as_deref(),
-            t.process.as_deref(),
-        );
+        let matched =
+            select_matching_window(windows, t.hwnd, t.run_id.as_deref(), t.process.as_deref());
         if explicit_hwnd && matched.is_none() {
             let h = t.hwnd.unwrap_or_default();
             bail!(
@@ -496,16 +498,29 @@ fn probe_target(target: &ResolvedViewTarget, has_seen_window: bool) -> ProbeResu
     ProbeResult::Waiting
 }
 
-fn pull_target_loop(
-    target: ResolvedViewTarget,
-    cell: Arc<CellSlot>,
-    state: Arc<ViewState>,
+/// How every target is captured.
+#[derive(Clone, Copy)]
+struct CaptureOptions {
     pacer: FramePacer,
     max_width: Option<u32>,
     format: ImageFormat,
     quality: Option<u8>,
     method: CaptureMethod,
+}
+
+fn pull_target_loop(
+    target: ResolvedViewTarget,
+    cell: Arc<CellSlot>,
+    state: Arc<ViewState>,
+    capture: CaptureOptions,
 ) {
+    let CaptureOptions {
+        pacer,
+        max_width,
+        format,
+        quality,
+        method,
+    } = capture;
     let decoder = match WicDecoder::new() {
         Ok(d) => d,
         Err(_) => {
@@ -530,6 +545,14 @@ fn pull_target_loop(
 
     while !state.is_stopped() {
         let iter_start = Instant::now();
+
+        // Nobody sees a minimized view, so the session need not work for it.
+        if window::is_minimized(&state) {
+            if state.wait_or_stop(MINIMIZED_POLL) {
+                break;
+            }
+            continue;
+        }
 
         if needs_probe || last_meta_check.elapsed() >= META_REFRESH_INTERVAL {
             last_meta_check = Instant::now();
@@ -644,6 +667,7 @@ fn pull_target_loop(
             format,
             quality,
             since_frame: since_frame.clone(),
+            transient: true,
         };
 
         match crate::client::request(target.port, &req, Duration::from_secs(3)) {
@@ -713,8 +737,12 @@ fn pull_target_loop(
                     since_frame = None;
                     needs_probe = true;
                     consecutive_disconnects = 0;
-                    // Immediately re-probe on the next iteration to tell
-                    // minimized vs waiting vs closed without delay.
+                    // Probe next, to tell minimized, waiting and closed apart.
+                    // The pause matters: a window that is there but cannot be
+                    // captured would otherwise be asked for without end.
+                    if state.wait_or_stop(FramePacer::idle_backoff(0)) {
+                        break;
+                    }
                     continue;
                 }
             },
@@ -787,23 +815,22 @@ pub fn run(default_port: u16, opts: &ViewOptions) -> Result<ViewReport> {
 
     let state = Arc::new(ViewState::new(cells.clone()));
 
+    let capture = CaptureOptions {
+        pacer,
+        max_width: opts.max_width,
+        format: opts.format,
+        quality: opts.quality,
+        method: opts.method,
+    };
     // Spawn one independent pull thread per target so one slow window cannot
     // stall the others.
     let mut handles = Vec::with_capacity(targets.len());
     for (idx, target) in targets.into_iter().enumerate() {
         let cell = Arc::clone(&cells[idx]);
         let st = Arc::clone(&state);
-        let max_width = opts.max_width;
-        let format = opts.format;
-        let quality = opts.quality;
-        let method = opts.method;
         let handle = std::thread::Builder::new()
             .name(format!("vink-view-{idx}"))
-            .spawn(move || {
-                pull_target_loop(
-                    target, cell, st, pacer, max_width, format, quality, method,
-                )
-            })
+            .spawn(move || pull_target_loop(target, cell, st, capture))
             .context("Could not start viewer worker thread")?;
         handles.push(handle);
     }
@@ -897,8 +924,14 @@ mod tests {
         let text = render_text(&report);
         assert!(text.contains("all targets closed"), "{text}");
         assert!(text.contains("4.2 s") || text.contains("4.3 s"), "{text}");
-        assert!(text.contains("fl27: closed (120 frames, 5 unchanged)"), "{text}");
-        assert!(text.contains("fl27@b: closed (118 frames, 7 unchanged)"), "{text}");
+        assert!(
+            text.contains("fl27: closed (120 frames, 5 unchanged)"),
+            "{text}"
+        );
+        assert!(
+            text.contains("fl27@b: closed (118 frames, 7 unchanged)"),
+            "{text}"
+        );
     }
 
     #[test]

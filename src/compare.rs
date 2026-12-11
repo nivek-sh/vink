@@ -741,6 +741,7 @@ fn capture_run_window(
         format: ImageFormat::Png,
         quality: None,
         since_frame: None,
+        transient: false,
     };
     let reply = crate::client::request(port, &req, Duration::from_secs(5))?;
     let label = run.label.as_deref().unwrap_or(&run.run_id);

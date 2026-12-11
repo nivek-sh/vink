@@ -451,10 +451,6 @@ impl FramePacer {
         self.fps
     }
 
-    pub const fn interval(self) -> Duration {
-        self.interval
-    }
-
     /// How long to sleep after a pull iteration that took `elapsed`.
     pub fn sleep_after(self, elapsed: Duration) -> Duration {
         self.interval.saturating_sub(elapsed)
@@ -662,13 +658,9 @@ mod tests {
             ]
         );
 
-        let combined = build_target_specs(
-            &["fl27".into()],
-            &["b".into()],
-            &["r1-2".into()],
-            &[0x1234],
-        )
-        .unwrap();
+        let combined =
+            build_target_specs(&["fl27".into()], &["b".into()], &["r1-2".into()], &[0x1234])
+                .unwrap();
         assert_eq!(
             combined,
             vec![
@@ -693,7 +685,8 @@ mod tests {
         assert!(build_target_specs(&[], &[], &[], &[]).is_err());
         assert!(build_target_specs(&[], &["b".into()], &[], &[]).is_err());
         assert!(
-            build_target_specs(&["fl27".into(), "notepad".into()], &["b".into()], &[], &[]).is_err()
+            build_target_specs(&["fl27".into(), "notepad".into()], &["b".into()], &[], &[])
+                .is_err()
         );
         assert!(build_target_specs(&["fl27".into()], &["a".into(), "A".into()], &[], &[]).is_err());
         assert!(build_target_specs(&["fl27".into()], &["bad name".into()], &[], &[]).is_err());
@@ -721,10 +714,7 @@ mod tests {
         );
         assert_eq!(format_target_label(None, None, None, "hwnd 99"), "hwnd 99");
 
-        assert_eq!(
-            format_window_title(&["fl27".into()]),
-            "vink view - fl27"
-        );
+        assert_eq!(format_window_title(&["fl27".into()]), "vink view - fl27");
         assert_eq!(
             format_window_title(&["fl27".into(), "fl27@b".into()]),
             "vink view - fl27, fl27@b"
@@ -818,7 +808,8 @@ mod tests {
         );
 
         // Two 1280x720 targets clamp proportionally to 85% of work area.
-        let (gw, gh) = initial_client_size(2, &[(1280, 720), (1280, 720)], 26, 6, Some((1920, 1040)));
+        let (gw, gh) =
+            initial_client_size(2, &[(1280, 720), (1280, 720)], 26, 6, Some((1920, 1040)));
         assert!(gw <= (1920 * 85) / 100 + 1);
         assert!(gh <= (1040 * 85) / 100 + 1);
     }
@@ -829,7 +820,7 @@ mod tests {
         assert_eq!(FramePacer::new(120).fps(), MAX_FPS);
 
         let p30 = FramePacer::new(30);
-        assert_eq!(p30.interval(), Duration::from_micros(33_333));
+        assert_eq!(p30.interval, Duration::from_micros(33_333));
         assert_eq!(
             p30.sleep_after(Duration::from_millis(10)),
             Duration::from_micros(23_333)

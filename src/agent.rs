@@ -695,6 +695,7 @@ fn handle_request(
             format,
             quality,
             since_frame,
+            transient,
         } => {
             let resolved_hwnd = if hwnd.is_some()
                 || process_name.is_some()
@@ -727,6 +728,7 @@ fn handle_request(
                 format,
                 quality,
                 since_frame: since_frame.as_deref(),
+                transient,
             };
             // The image travels as the answer's attachment, so the agent
             // never writes files for its clients.

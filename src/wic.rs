@@ -50,11 +50,7 @@ impl WicDecoder {
             let stream = SHCreateMemStream(Some(bytes)).context("SHCreateMemStream failed")?;
             let decoder = self
                 .factory
-                .CreateDecoderFromStream(
-                    &stream,
-                    std::ptr::null(),
-                    WICDecodeMetadataCacheOnDemand,
-                )
+                .CreateDecoderFromStream(&stream, std::ptr::null(), WICDecodeMetadataCacheOnDemand)
                 .context("WIC could not decode image stream")?;
             let frame = decoder.GetFrame(0).context("WIC image has no frame 0")?;
             let (mut width, mut height) = (0u32, 0u32);
@@ -177,7 +173,7 @@ mod tests {
         let (dw, dh, bgra) = decode_bgra(&jpeg).unwrap();
         assert_eq!((dw, dh), (w, h));
         assert_eq!(bgra.len(), (w * h * 4) as usize);
-        assert!(bgra.chunks_exact(4).all(|px| px[3] == 255));
+        assert!(bgra.as_chunks::<4>().0.iter().all(|px| px[3] == 255));
     }
 
     #[test]

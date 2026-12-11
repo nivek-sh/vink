@@ -233,6 +233,11 @@ pub enum AgentRequest {
         /// without an image.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         since_frame: Option<String>,
+        /// The frame is only to be looked at: no action will name it. The
+        /// agent then keeps one such frame per `since_frame` chain, so a
+        /// live view does not push out the frames that actions rely on.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        transient: bool,
     },
     /// Steps run in order as one request, holding the input lane the whole
     /// time, so no other client's input lands between them. Steps are input
@@ -1067,6 +1072,7 @@ mod tests {
                 format: ImageFormat::Jpeg,
                 quality: Some(70),
                 since_frame: Some("1-2".into()),
+                transient: true,
             },
             AgentRequest::WaitVisual {
                 hwnd: Some(1),

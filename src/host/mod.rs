@@ -26,6 +26,7 @@ use crate::setup::{
     logoff_child_session_safe,
 };
 
+pub(crate) use window::load_embedded_icon;
 pub use window::{PreviewAction, control_preview, find_running_host_hwnd, stop_running_host};
 
 pub struct HostOptions {

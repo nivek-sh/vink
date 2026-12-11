@@ -373,6 +373,15 @@ vink compare --run r1234-1 --run r1234-2 --no-image
 
 `vink compare` (MCP tool `vink_compare`) checks two running copies in one call: it captures both windows back to back, computes the pixel diff and changed region when their sizes match (or reports both sizes and skips pixel diffing without scaling), saves or returns a side-by-side image (`--highlight` adds a third panel with changed pixels in red), and compares health state, FPS/VRAM deltas (`--seconds <n>` samples over a window instead of taking an instantaneous snapshot), and error-like log lines that appear on one side only. Pass `--no-image` (`image: false` in MCP) for the numbers only.
 
+To watch the copies yourself, open a live view of them on your own desktop:
+
+```powershell
+vink view --profile mygame --instance a --instance b
+vink view --run r1234-1 --fps 60 --format png
+```
+
+`vink view` shows one app in a window, or several in a grid, without the rest of the Child Session's desktop. It is view only: it sends no keyboard or mouse input and plays no sound. It asks for up to 30 frames per second (`--fps`, 1 to 60), receives an image only when the app's window changed, and stops asking while the view is minimized. `--max-width` sends smaller images, and `--format png` sends exact pixels instead of JPEG. The tray menu opens the same views.
+
 Nothing is copied up front, whatever the size of the game. The instance reads the original files, and those it changes, creates or deletes are kept in `%LOCALAPPDATA%\vink\instances` (`instance_files` in the output). The originals never change. An instance keeps its files between runs; `--fresh` starts it from the originals again. Without a profile, use `--instance-folder` (repeatable). Folders can start with `{app_dir}`, `{documents}`, `{appdata}`, `{localappdata}`, `{locallow}`, `{saved_games}` or `{user}`.
 
 To see what stores are on disk and clean up old ones:

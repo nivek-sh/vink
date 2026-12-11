@@ -51,6 +51,7 @@ mod supervise;
 mod transport;
 mod uia;
 mod update;
+mod view;
 mod visual;
 mod wgc;
 mod wic;

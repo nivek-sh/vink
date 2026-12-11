@@ -14,11 +14,11 @@ use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BeginPaint, BitBlt, CLEARTYPE_QUALITY,
     CLIP_DEFAULT_PRECIS, CreateCompatibleBitmap, CreateCompatibleDC, CreateFontW, CreateSolidBrush,
     DEFAULT_CHARSET, DEFAULT_PITCH, DIB_RGB_COLORS, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT,
-    DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, DeleteDC, DeleteObject, DrawTextW, EndPaint,
-    FF_SWISS, FW_NORMAL, FW_SEMIBOLD, FillRect, FrameRect, GetMonitorInfoW, HALFTONE, HBITMAP,
-    HBRUSH, HDC, HFONT, HGDIOBJ, InvalidateRect, MONITOR_DEFAULTTOPRIMARY, MONITORINFO,
-    MonitorFromWindow, OUT_DEFAULT_PRECIS, PAINTSTRUCT, SRCCOPY, SelectObject, SetBkMode,
-    SetBrushOrgEx, SetStretchBltMode, SetTextColor, StretchDIBits, TRANSPARENT,
+    DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, DeleteDC, DeleteObject, DrawTextW, EndPaint, FF_SWISS,
+    FW_NORMAL, FW_SEMIBOLD, FillRect, FrameRect, GetMonitorInfoW, HALFTONE, HBITMAP, HBRUSH, HDC,
+    HFONT, HGDIOBJ, InvalidateRect, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromWindow,
+    OUT_DEFAULT_PRECIS, PAINTSTRUCT, SRCCOPY, SelectObject, SetBkMode, SetBrushOrgEx,
+    SetStretchBltMode, SetTextColor, StretchDIBits, TRANSPARENT,
 };
 use windows::Win32::System::Console::SetConsoleCtrlHandler;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -28,16 +28,16 @@ use windows::Win32::UI::HiDpi::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, CreateWindowExW, DefWindowProcW, DestroyWindow,
-    DispatchMessageW, GWLP_USERDATA, GetClientRect, GetMessageW, GetSystemMetrics,
-    GetWindowLongPtrW, HICON, ICON_BIG, ICON_SMALL, IDC_ARROW, IDI_APPLICATION, IMAGE_ICON,
-    LR_DEFAULTCOLOR, LoadCursorW, LoadIconW, LoadImageW, MINMAXINFO, MSG, PostMessageW,
-    PostQuitMessage, RegisterClassW, SM_CXICON, SM_CXSMICON, SM_CYICON, SM_CYSMICON, SW_SHOW,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SendMessageW, SetWindowLongPtrW, SetWindowPos,
-    SetWindowTextW, ShowWindow, TranslateMessage, WINDOW_EX_STYLE, WM_APP, WM_CLOSE, WM_DESTROY,
-    WM_DPICHANGED, WM_ENTERSIZEMOVE, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_PAINT, WM_SETICON,
-    WM_SIZE, WNDCLASSW, WS_CLIPCHILDREN, WS_OVERLAPPEDWINDOW,
+    DispatchMessageW, GWLP_USERDATA, GetClientRect, GetMessageW, GetWindowLongPtrW, ICON_BIG,
+    ICON_SMALL, IDC_ARROW, IsIconic, LoadCursorW, MINMAXINFO, MSG, PostMessageW, PostQuitMessage,
+    RegisterClassW, SW_SHOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SendMessageW,
+    SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow, TranslateMessage, WINDOW_EX_STYLE,
+    WM_APP, WM_CLOSE, WM_DESTROY, WM_DPICHANGED, WM_ENTERSIZEMOVE, WM_ERASEBKGND, WM_GETMINMAXINFO,
+    WM_PAINT, WM_SETICON, WM_SIZE, WNDCLASSW, WS_CLIPCHILDREN, WS_OVERLAPPEDWINDOW,
 };
 use windows::core::{BOOL, PCWSTR, w};
+
+use crate::host::load_embedded_icon;
 
 use super::layout::{
     BASE_GRID_GAP, BASE_HEADER_HEIGHT, CellStatus, Rect, compute_grid, fit_letterbox,
@@ -46,7 +46,6 @@ use super::layout::{
 use super::{ViewExitReason, ViewState};
 
 const VIEW_WINDOW_CLASS: PCWSTR = w!("VinkAppViewWindow");
-const APP_ICON_RES_ID: usize = 1;
 
 pub(super) const WM_VINK_VIEW_UPDATE: u32 = WM_APP + 1;
 pub(super) const WM_VINK_VIEW_ALL_CLOSED: u32 = WM_APP + 2;
@@ -78,32 +77,9 @@ unsafe extern "system" fn console_ctrl_handler(_ctrl_type: u32) -> BOOL {
     BOOL(0)
 }
 
-unsafe fn load_embedded_icon(small: bool) -> HICON {
-    unsafe {
-        if let Ok(hmod) = GetModuleHandleW(None) {
-            let (cx, cy) = if small {
-                (GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON))
-            } else {
-                (GetSystemMetrics(SM_CXICON), GetSystemMetrics(SM_CYICON))
-            };
-            if let Ok(handle) = LoadImageW(
-                Some(hmod.into()),
-                PCWSTR(APP_ICON_RES_ID as *const u16),
-                IMAGE_ICON,
-                cx,
-                cy,
-                LR_DEFAULTCOLOR,
-            ) && !handle.0.is_null()
-            {
-                return HICON(handle.0);
-            }
-        }
-        LoadIconW(None, IDI_APPLICATION).unwrap_or_default()
-    }
-}
-
 /// Reusable off-screen DC and bitmap so `WM_PAINT` presents atomically without
 /// flicker.
+#[derive(Default)]
 struct BackBuffer {
     dc: HDC,
     bitmap: HBITMAP,
@@ -158,18 +134,6 @@ impl BackBuffer {
         self.old_bitmap = HGDIOBJ::default();
         self.width = 0;
         self.height = 0;
-    }
-}
-
-impl Default for BackBuffer {
-    fn default() -> Self {
-        Self {
-            dc: HDC::default(),
-            bitmap: HBITMAP::default(),
-            old_bitmap: HGDIOBJ::default(),
-            width: 0,
-            height: 0,
-        }
     }
 }
 
@@ -408,7 +372,13 @@ impl WindowContext {
                     } else {
                         COLOR_STATUS_TEXT
                     };
-                    draw_centered_status(mem_dc, cell_layout.content, self.res.status_font, color, msg);
+                    draw_centered_status(
+                        mem_dc,
+                        cell_layout.content,
+                        self.res.status_font,
+                        color,
+                        msg,
+                    );
                 }
 
                 if cell_layout.header.is_some() {
@@ -440,7 +410,9 @@ fn to_win_rect(r: Rect) -> RECT {
 }
 
 fn draw_bgra_frame(dc: HDC, dst: Rect, src_w: u32, src_h: u32, bgra: &[u8]) {
-    let expected = (src_w as usize).saturating_mul(src_h as usize).saturating_mul(4);
+    let expected = (src_w as usize)
+        .saturating_mul(src_h as usize)
+        .saturating_mul(4);
     if bgra.len() < expected {
         return;
     }
@@ -564,14 +536,14 @@ unsafe extern "system" fn view_wnd_proc(
                 DefWindowProcW(hwnd, msg, wparam, lparam)
             }
             WM_GETMINMAXINFO => {
-                if let Some(ctx) = get_ctx(hwnd)
-                    && let Some(mmi) = (lparam.0 as *mut MINMAXINFO).as_mut()
-                {
-                    mmi.ptMinTrackSize.x = scale_for_dpi(260, ctx.dpi);
-                    mmi.ptMinTrackSize.y = scale_for_dpi(180, ctx.dpi);
-                    return LRESULT(0);
+                // Not from the context: this arrives while another message,
+                // which holds it, resizes the window.
+                let dpi = GetDpiForWindow(hwnd).max(96);
+                if let Some(mmi) = (lparam.0 as *mut MINMAXINFO).as_mut() {
+                    mmi.ptMinTrackSize.x = scale_for_dpi(260, dpi);
+                    mmi.ptMinTrackSize.y = scale_for_dpi(180, dpi);
                 }
-                DefWindowProcW(hwnd, msg, wparam, lparam)
+                LRESULT(0)
             }
             WM_DPICHANGED => {
                 if let Some(ctx) = get_ctx(hwnd) {
@@ -600,7 +572,8 @@ unsafe extern "system" fn view_wnd_proc(
                     ctx.state.repaint_pending.store(false, Ordering::Release);
                     let title = ctx.current_title();
                     if title != ctx.last_title {
-                        let wide: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
+                        let wide: Vec<u16> =
+                            title.encode_utf16().chain(std::iter::once(0)).collect();
                         let _ = SetWindowTextW(hwnd, PCWSTR(wide.as_ptr()));
                         ctx.last_title = title;
                     }
@@ -611,7 +584,8 @@ unsafe extern "system" fn view_wnd_proc(
             }
             WM_VINK_VIEW_ALL_CLOSED => {
                 if let Some(ctx) = get_ctx(hwnd) {
-                    ctx.state.record_exit_reason(ViewExitReason::AllTargetsClosed);
+                    ctx.state
+                        .record_exit_reason(ViewExitReason::AllTargetsClosed);
                     ctx.state.request_stop();
                 }
                 let _ = DestroyWindow(hwnd);
@@ -644,6 +618,12 @@ unsafe extern "system" fn view_wnd_proc(
             _ => DefWindowProcW(hwnd, msg, wparam, lparam),
         }
     }
+}
+
+/// Whether the user minimized the view.
+pub(super) fn is_minimized(state: &ViewState) -> bool {
+    let raw = state.hwnd.load(Ordering::Acquire);
+    raw != 0 && unsafe { IsIconic(HWND(raw as *mut c_void)) }.as_bool()
 }
 
 /// Posts a coalesced repaint notification from any worker thread.

@@ -629,6 +629,8 @@ pub struct CaptureRequest<'a> {
     pub quality: Option<u8>,
     /// An earlier frame id: answer `unchanged` when nothing new was drawn.
     pub since_frame: Option<&'a str>,
+    /// Keep only the newest frame of this chain (see `AgentRequest::Screenshot`).
+    pub transient: bool,
 }
 
 impl CaptureRequest<'_> {
@@ -775,6 +777,10 @@ pub fn capture_frame(req: &CaptureRequest) -> Result<(CaptureResult, Vec<u8>)> {
     {
         return Ok((unchanged_result(rec), Vec::new()));
     }
+    let replaces = since
+        .as_ref()
+        .filter(|r| req.transient && r.transient)
+        .map(|r| r.info.id.clone());
     // Only a frame of the same request has a comparable content counter.
     let since_seq = since
         .filter(|r| r.request == key)
@@ -858,6 +864,9 @@ pub fn capture_frame(req: &CaptureRequest) -> Result<(CaptureResult, Vec<u8>)> {
         non_black_ratio,
         img.content_seq,
     );
+    if req.transient {
+        provenance::mark_transient(&frame.id, replaces.as_deref());
+    }
     let result = CaptureResult {
         width: final_w,
         height: final_h,

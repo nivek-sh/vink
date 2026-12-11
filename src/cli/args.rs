@@ -1316,6 +1316,41 @@ pub enum Commands {
         #[arg(long, value_parser = clap::value_parser!(u8).range(1..=100))]
         quality: Option<u8>,
     },
+
+    /// Watch app windows of the Child Session live, in a window on your desktop. View only: it sends no input to them
+    ///
+    /// One target fills the window; several share it in a grid. It ends when you close the window or when every app closed.
+    View {
+        /// Profile to watch (repeatable)
+        #[arg(short = 'P', long = "profile", value_name = "PROFILE")]
+        profiles: Vec<String>,
+        /// With one --profile: the copies to watch (repeatable)
+        #[arg(long = "instance", value_name = "NAME", requires = "profiles")]
+        instances: Vec<String>,
+        /// Run to watch, from `vink run`, `vink launch` or `vink runs` (repeatable)
+        #[arg(long = "run", value_name = "RUN_ID")]
+        runs: Vec<String>,
+        /// Window to watch, from `vink windows` (repeatable)
+        #[arg(long = "hwnd", value_name = "HWND")]
+        hwnds: Vec<isize>,
+        /// Most frames per second to ask for; a window that does not change sends none
+        #[arg(long, default_value_t = crate::view::layout::DEFAULT_FPS, value_parser = clap::value_parser!(u32).range(1..=60))]
+        fps: u32,
+        /// Downscale each app's image to at most this width in pixels, to send less
+        #[arg(long)]
+        max_width: Option<u32>,
+        /// Show only each window's client area (no title bar or borders)
+        #[arg(long)]
+        client_area: bool,
+        /// How images travel from the session: JPEG is lighter, PNG is exact
+        #[arg(long, value_enum, default_value_t = ImageFormat::Jpeg)]
+        format: ImageFormat,
+        /// JPEG quality, 1-100
+        #[arg(long, value_parser = clap::value_parser!(u8).range(1..=100))]
+        quality: Option<u8>,
+        #[arg(long, value_enum, default_value_t = CaptureMethod::Auto)]
+        method: CaptureMethod,
+    },
 }
 
 #[derive(Subcommand)]
@@ -1475,6 +1510,38 @@ mod tests {
     #[test]
     fn the_cli_definition_is_consistent() {
         Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn view_takes_several_targets_and_bounds_its_numbers() {
+        let parse = |args: &[&str]| Cli::try_parse_from(args).is_ok();
+        assert!(parse(&[
+            "vink",
+            "view",
+            "-P",
+            "fl27",
+            "--instance",
+            "a",
+            "--instance",
+            "b"
+        ]));
+        assert!(parse(&[
+            "vink", "view", "--run", "r1-1", "--run", "r1-2", "--fps", "60"
+        ]));
+        assert!(parse(&[
+            "vink", "view", "--hwnd", "1234", "--format", "png"
+        ]));
+        assert!(!parse(&[
+            "vink",
+            "view",
+            "--run",
+            "r1-1",
+            "--instance",
+            "b"
+        ]));
+        assert!(!parse(&["vink", "view", "--hwnd", "1", "--fps", "0"]));
+        assert!(!parse(&["vink", "view", "--hwnd", "1", "--fps", "61"]));
+        assert!(!parse(&["vink", "view", "--hwnd", "1", "--quality", "0"]));
     }
 
     #[test]

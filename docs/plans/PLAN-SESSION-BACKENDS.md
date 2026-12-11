@@ -11,7 +11,7 @@
 | 0 — Investigación | Hecha. |
 | 1 — Abstracción `SessionBackend` | Sin empezar. Recortada: ahora solo lo que piden las fases 2b y 2. |
 | 2 — Input por proceso y escritorio por agente | Sin empezar. La primera mitad (teclado y ratón por proceso) va después de las vistas de solo lectura. |
-| 2b — Vistas por app y por escritorio | Sin empezar. Las vistas de solo lectura son lo siguiente después de cerrar la 2c. |
+| 2b — Vistas por app y por escritorio | Empezada: menú por app, espejo de solo lectura y mosaico escritos, sin probar en vivo. El input en el espejo y las vistas de escritorios ocultos esperan a la fase 2. |
 | 2c — Varias copias de la misma app | **Adelantada.** Lo principal está hecho; quedan 2c.1–2c.8. |
 | 3 — VM con GPU-PV | Sin empezar. Falta medir. |
 | 4 — Runners de CI | Sin empezar. |
@@ -83,18 +83,21 @@ Apagar
 - [ ] **Menú por escritorio**: el host pide las ventanas al agente (`windows`) y se actualiza con los eventos de ventana de E2. Hasta que existan los escritorios por agente, una sola lista con las apps de la sesión. Unos 2–3 días.
   - **Primera forma hecha (11-dic-2026, lista única de la sesión):** el menú del tray (`src/host/window.rs`, `src/host/apps.rs`) lista las ventanas visibles con título y tamaño real (filtrando escritorio, inicio y barra de tareas), muestra `run_label` para runs o proceso y título para el resto, añade **Show side by side** cuando hay dos o más runs distintos, y lanza `vink view` en proceso aparte sin consola (`vinkw.exe` si existe junto al ejecutable). Un hilo en segundo plano refresca la caché con el flujo de eventos (`window`, `foreground`, `process`), sondeo lento de respaldo y reconexión al reiniciar el agente, para que el menú se abra al instante.
   - **Probado:** tests unitarios de filtrado, etiquetas, duplicados, acortado, escape de `&`, argumentos de `view`, resolución de `vinkw.exe` y ciclo del hilo en segundo plano (eventos, debounce, sondeo de respaldo y reconexión).
-  - **Sin probar todavía:** prueba en vivo en una Child Session real (clic derecho en el tray con 0, 1 y 2+ apps/runs, agente parado o reiniciado, y apertura real de `vink view --hwnd` / `--run` una vez integrado `src/view.rs`), además de la agrupación por escritorio de la fase 2.
+  - **Sin probar todavía:** prueba en vivo en una Child Session real (clic derecho en el tray con 0, 1 y 2+ apps/runs, agente parado o reiniciado, y apertura real de `vink view --hwnd` / `--run`), además de la agrupación por escritorio de la fase 2.
 - [ ] **Vista de una app (espejo de ventana)**: el agente captura la ventana con WGC/`PrintWindow` y envía los frames al host, que los pinta en una ventana propia con el título y el tamaño de la app. Es la vía principal porque funciona con cualquier app y es la única que llega a escritorios ocultos, que RDP no puede mostrar.
   - Primero solo lectura (~1 semana): solo regiones cambiadas (`changed_region`); 30 FPS por defecto y 60 si da el ancho de banda (720p sin comprimir ≈ 220 MB/s por el pipe local).
+  - **Solo lectura escrita (11-dic-2026):** `vink view` acepta `--profile` con `--instance`, `--run` y `--hwnd`. Un hilo por app pide capturas con `since_frame`: si la ventana no cambió, no viaja imagen. Las capturas son `transient`: cada una sustituye a la anterior en el registro del agente, para no echar las que usan las acciones de la IA. No pide nada con la vista minimizada. Opciones: `--fps` (1–60, 30 por defecto), `--max-width`, `--client-area`, `--format`, `--quality` y `--method`.
+  - **Cambio frente al plan:** se envía la ventana entera cuando cambia, no solo la región. En JPEG a 720p son 266 KB por frame (unos 8 MB/s a 30 FPS), y codificar más decodificar tarda 7 ms; en PNG, 1,8 MB y 14 ms. Medido con una imagen sintética. Las regiones quedan para cuando una medición real lo pida.
+  - **Probado:** tests unitarios (objetivos, cuadrícula, ritmo, capturas `transient`, argumentos, ida y vuelta de JPEG y PNG). **Sin probar:** en vivo con una app de la sesión, los FPS y la latencia reales.
   - Después con input (~1 semana): el host traduce el ratón y el teclado a coordenadas de la ventana y los envía al agente, por el shim de la fase 2 si el perfil lo usa o por `SendInput`. Hay que capturar el puntero (pointer lock) para juegos con ratón relativo.
   - Sin audio. Latencia esperada: 1–2 frames.
 - [ ] **Vista de un escritorio**: al pulsar «Desktop 2», una ventana muestra todas las apps de ese escritorio. Dos modos:
   - *Composición*: vink pinta cada ventana capturada en su posición y orden Z, como se vería ese escritorio. Un escritorio oculto no lo compone DWM, así que lo compone vink.
-  - *Mosaico*: una cuadrícula con una celda por app, cada una con su espejo. Más claro cuando las ventanas se solapan o están maximizadas.
+  - *Mosaico*: una cuadrícula con una celda por app, cada una con su espejo. Más claro cuando las ventanas se solapan o están maximizadas. **Escrito (11-dic-2026)** para las apps que se elijan: `vink view` con varios objetivos, o «Show side by side» en el tray. Falta probarlo en vivo.
 
   El clic en una celda o ventana va a esa app (mismo input que la vista de una app). Para el escritorio de la Child Session, la vista RDP actual sigue siendo la opción de mayor calidad.
 - [ ] *Spike RemoteApp (RAIL), 1–2 días*: MsTscAx puede mostrar cada ventana remota como una ventana nativa del escritorio del usuario (modo RemoteProgram), con calidad RDP. Hay que comprobar si la Child Session lo soporta (en Windows cliente RemoteApp no es oficial). Aun así, solo cubre el escritorio activo de la sesión, no los ocultos: sería una mejora para «Desktop 1», no un sustituto del espejo.
-- [ ] Ventanas del host por app: hoy la clase de ventana del host es singleton (ver la fase 1), así que hace falta permitir varias ventanas de vista a la vez.
+- [x] Ventanas del host por app: la clase de ventana del host es singleton (ver la fase 1). Resuelto sin tocarla: cada vista es un proceso `vink view` aparte, así que puede haber varias a la vez y un fallo en una no cierra la sesión.
 
 ## Fase 2c — Varias copias de la misma app (adelantada; quedan 2c.1–2c.8)
 

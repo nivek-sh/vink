@@ -89,6 +89,8 @@ pub struct Record {
     pub method_used: String,
     pub blank: bool,
     pub non_black_ratio: f32,
+    /// Only looked at; the next frame of its chain takes its place.
+    pub transient: bool,
 }
 
 impl Record {
@@ -242,8 +244,22 @@ pub fn register(
         method_used: method_used.to_string(),
         blank,
         non_black_ratio,
+        transient: false,
     });
     info
+}
+
+/// Marks frame `id` as only looked at, and forgets `replaces`, the one before
+/// it in the same live view. Otherwise a view at 30 FPS would push out, in
+/// seconds, the frames that actions name.
+pub fn mark_transient(id: &str, replaces: Option<&str>) {
+    let mut reg = registry();
+    if let Some(r) = reg.records.iter_mut().rev().find(|r| r.info.id == id) {
+        r.transient = true;
+    }
+    if let Some(old) = replaces {
+        reg.records.retain(|r| r.info.id != old);
+    }
 }
 
 pub fn lookup(id: &str) -> Option<Record> {
@@ -547,6 +563,35 @@ mod tests {
             ..request()
         };
         assert!(unchanged_since(&info.id, &other, Some(7)).is_none());
+    }
+
+    #[test]
+    fn a_live_view_keeps_one_frame_and_spares_the_others() {
+        let take = || {
+            let size = (10, 10);
+            register(
+                request(),
+                Area::Screen,
+                rect(10, 10),
+                size,
+                "t",
+                false,
+                1.0,
+                None,
+            )
+            .id
+        };
+        let for_actions = take();
+        let mut shown = take();
+        mark_transient(&shown, None);
+        for _ in 0..KEEP {
+            let next = take();
+            mark_transient(&next, Some(&shown));
+            assert!(lookup(&shown).is_none());
+            shown = next;
+        }
+        assert!(lookup(&shown).unwrap().transient);
+        assert!(lookup(&for_actions).is_some());
     }
 
     #[test]

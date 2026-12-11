@@ -92,7 +92,8 @@ unsafe extern "system" fn console_ctrl_handler(_ctrl_type: u32) -> BOOL {
     BOOL(0)
 }
 
-unsafe fn load_embedded_icon(small: bool) -> HICON {
+/// vink's icon, as embedded in the executable.
+pub(crate) unsafe fn load_embedded_icon(small: bool) -> HICON {
     unsafe {
         if let Ok(hmod) = GetModuleHandleW(None) {
             let (cx, cy) = if small {

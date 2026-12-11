@@ -28,7 +28,8 @@ Esta sección manda: dice qué está hecho, qué toca ahora y en qué orden. Se 
 | E0–E5 | Hechas y publicadas. |
 | Backends de sesión, fase 0 (investigación) | Hecha. |
 | Backends, fase 2c (varias copias de la misma app) | **Casi cerrada.** Lo principal salió en `v0.1.0-alpha.15`. 2c.1–2c.5 están en `main` (PR #34), sin publicar. Quedan las pruebas de 2c.6, y 2c.7 y 2c.8 cuando hagan falta. |
-| Backends, fases 1, 2, 2b, 3 y 4 | Sin empezar. |
+| Backends, fase 2b | Empezada: menú por app, espejo de solo lectura y mosaico escritos; falta probarlos en vivo. |
+| Backends, fases 1, 2, 3 y 4 | Sin empezar. |
 | E6, E7 y E8 | Sin empezar. |
 | Control del tiempo y NDP | Sin empezar, tampoco su investigación. |
 
@@ -39,7 +40,7 @@ Después de E5 tocaba E6, o las fases 1 y 2 de los backends. Se hizo antes la fa
 Esto dejó tres huecos:
 
 - ~~No se puede elegir la copia.~~ Resuelto: `--instance` y `--run` (2c.1).
-- **No se ven lado a lado.** El agente ya las compara con `vink compare` (2c.3); la persona solo ve el escritorio entero (fase 2b).
+- **No se ven lado a lado.** El agente ya las compara con `vink compare` (2c.3); para la persona está escrito `vink view` (fase 2b), sin probar en vivo.
 - **Las copias se turnan el teclado y el ratón.** Van a la ventana en primer plano. Para manejar dos a la vez hace falta la entrada por proceso (fase 2).
 
 Y cambia dos etapas que venían después:
