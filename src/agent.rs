@@ -22,7 +22,8 @@ use crate::process::{
     query_process_status, wait_for_window, window_client_screen_rect,
 };
 use crate::protocol::{
-    AgentRequest, AgentResponse, AgentStatus, PROTOCOL_VERSION, RequestEnvelope, ResponseEnvelope,
+    ActionFrame, AgentRequest, AgentResponse, AgentStatus, BatchStep, ErrorCode, PROTOCOL_VERSION,
+    ReplyData, RequestEnvelope, ResponseEnvelope,
 };
 use crate::provenance::{self, Checked, Plan};
 use crate::setup::{
@@ -99,9 +100,6 @@ fn build_agent_status() -> AgentStatus {
         screen_height,
         vink_version: env!("CARGO_PKG_VERSION").to_string(),
         protocol_version: PROTOCOL_VERSION,
-        exec_enabled: None,
-        launch_restricted: None,
-        lanes: None,
     }
 }
 
@@ -237,7 +235,7 @@ fn focus_for_keys(
 /// A failed action; a stale frame carries the `stale_frame` code.
 fn action_error(e: anyhow::Error) -> AgentResponse {
     if e.downcast_ref::<provenance::StaleFrame>().is_some() {
-        AgentResponse::err_code("stale_frame", format!("{e:#}"))
+        AgentResponse::err_code(ErrorCode::StaleFrame, format!("{e:#}"))
     } else {
         AgentResponse::err(format!("{e:#}"))
     }
@@ -245,18 +243,16 @@ fn action_error(e: anyhow::Error) -> AgentResponse {
 
 /// Adds the frame an action used and its points relative to the window, so
 /// a recording can replay the action without the frame.
-fn with_frame(mut data: serde_json::Value, checked: Option<&Checked>) -> AgentResponse {
-    if let Some(c) = checked {
-        data["frame_id"] = serde_json::json!(c.record.info.id);
-        data["client_area"] = serde_json::json!(c.record.info.client_area);
-        data["window_points"] = serde_json::json!(
-            c.window_points()
-                .iter()
-                .map(|&(x, y)| [x, y])
-                .collect::<Vec<_>>()
-        );
+fn action_frame(checked: &Checked) -> ActionFrame<'_> {
+    ActionFrame {
+        frame_id: &checked.record.info.id,
+        client_area: checked.record.info.client_area,
+        window_points: checked
+            .window_points()
+            .into_iter()
+            .map(|(x, y)| [x, y])
+            .collect(),
     }
-    AgentResponse::ok(data)
 }
 
 struct AgentState {
@@ -349,7 +345,7 @@ struct Connection {
 
 impl Connection {
     fn send_event(&self, sub: u64, event: &serde_json::Value) -> Result<()> {
-        let json = serde_json::json!({ "sub": sub, "event": event });
+        let json = serde_json::to_value(crate::events::EventFrame { sub, event })?;
         let _turn = self.write.lock().unwrap_or_else(|e| e.into_inner());
         wire::write_frame(&self.pipe, &json, &[], Some(Duration::from_secs(30)))
     }
@@ -373,7 +369,10 @@ impl Connection {
         let stop = Arc::new(AtomicBool::new(false));
         self.subs().insert(sub, Arc::clone(&stop));
         let subscription = crate::events::subscribe(filter);
-        let answer = AgentResponse::ok(serde_json::json!({ "sub": sub, "seq": subscription.seq }));
+        let answer = AgentResponse::ok(ReplyData::Subscribe {
+            sub,
+            seq: subscription.seq,
+        });
         let mut open = self.reply(seq, &answer, None, &[]).is_ok();
         while open && !stop.load(Ordering::SeqCst) && !self.closed.load(Ordering::SeqCst) {
             match subscription.events.recv_timeout(Duration::from_millis(500)) {
@@ -389,10 +388,10 @@ impl Connection {
         match self.subs().remove(&sub) {
             Some(stop) => {
                 stop.store(true, Ordering::SeqCst);
-                AgentResponse::ok(serde_json::json!({ "unsubscribed": sub }))
+                AgentResponse::ok(ReplyData::Unsubscribe { unsubscribed: sub })
             }
             None => AgentResponse::err_code(
-                "unknown_sub",
+                ErrorCode::UnknownSub,
                 format!("This connection has no subscription {sub}."),
             ),
         }
@@ -445,7 +444,9 @@ fn greet(pipe: &Pipe) -> Result<bool> {
         );
         wire::write_frame(
             pipe,
-            &serde_json::json!({ "error": { "message": message } }),
+            &serde_json::to_value(wire::HelloError {
+                error: wire::HelloErrorMessage { message },
+            })?,
             &[],
             Some(Duration::from_secs(2)),
         )?;
@@ -455,7 +456,7 @@ fn greet(pipe: &Pipe) -> Result<bool> {
     let hello = wire::Hello::new(theirs.shared_features());
     wire::write_frame(
         pipe,
-        &serde_json::json!({ "hello": hello }),
+        &serde_json::to_value(wire::HelloFrame { hello })?,
         &[],
         Some(HELLO_TIMEOUT),
     )?;
@@ -503,7 +504,7 @@ fn serve_requests(conn: &Arc<Connection>, state: &Arc<AgentState>) -> Result<()>
             conn.reply(
                 seq,
                 &AgentResponse::err_code(
-                    "busy",
+                    ErrorCode::Busy,
                     format!("This connection already has {MAX_IN_FLIGHT} requests running."),
                 ),
                 None,
@@ -559,15 +560,17 @@ fn serve(
             None,
             Vec::new(),
         ),
-        AgentRequest::Status => {
-            let (mut resp, _) =
-                handle_request(AgentRequest::Status, Vec::new(), &state.config, conn_id);
-            if let AgentResponse::Ok { data } = &mut resp {
-                data["lanes"] = state.dispatcher.lanes();
-                data["event_seq"] = crate::events::last_seq().into();
-            }
-            (resp, None, Vec::new())
-        }
+        AgentRequest::Status => (
+            AgentResponse::ok(ReplyData::Status {
+                agent: &build_agent_status(),
+                exec_enabled: state.config.allow_exec,
+                launch_restricted: state.config.restrict_launch,
+                lanes: state.dispatcher.lanes(),
+                event_seq: crate::events::last_seq(),
+            }),
+            None,
+            Vec::new(),
+        ),
         req => {
             let mut attachment = Vec::new();
             let (resp, receipt) = state.dispatcher.run(env.id, env.deadline_ms, req, |r| {
@@ -583,11 +586,12 @@ fn serve(
 /// The `receipt` op: what happened to a request, without waiting for it.
 fn receipt_response(dispatcher: &crate::dispatch::Dispatcher, id: &str) -> AgentResponse {
     match dispatcher.receipt(id) {
-        Some((receipt, response)) => {
-            AgentResponse::ok(serde_json::json!({ "receipt": receipt, "response": response }))
-        }
+        Some((receipt, response)) => AgentResponse::ok(ReplyData::Receipt {
+            receipt: &receipt,
+            response: response.as_ref(),
+        }),
         None => AgentResponse::err_code(
-            "unknown_id",
+            ErrorCode::UnknownId,
             format!(
                 "This agent knows no request with id {id}: it restarted since, or the request is older than the receipts it keeps."
             ),
@@ -638,6 +642,7 @@ fn run_batch(
     let started = std::time::Instant::now();
     let mut results = Vec::with_capacity(steps.len());
     let mut failed_step = None;
+    let mut completed = 0;
     for (i, step) in steps.into_iter().enumerate() {
         let op = crate::dispatch::op_name(&step);
         let t = std::time::Instant::now();
@@ -647,32 +652,50 @@ fn run_batch(
             // A wait that timed out did not do what the plan needs.
             AgentResponse::Ok { data } if data["met"].as_bool() == Some(false) => (
                 false,
-                serde_json::json!({ "op": op, "ok": false, "ms": ms, "data": data,
-                    "error": data["note"].as_str().unwrap_or("The wait timed out") }),
+                BatchStep::WaitTimedOut {
+                    op,
+                    ok: false,
+                    ms,
+                    error: data["note"].as_str().unwrap_or("The wait timed out").into(),
+                    data,
+                },
             ),
             AgentResponse::Ok { data } => (
                 true,
-                serde_json::json!({ "op": op, "ok": true, "ms": ms, "data": data }),
+                BatchStep::Done {
+                    op,
+                    ok: true,
+                    ms,
+                    data,
+                },
             ),
             AgentResponse::Error { message, code } => (
                 false,
-                serde_json::json!({ "op": op, "ok": false, "ms": ms, "error": message, "code": code }),
+                BatchStep::Failed {
+                    op,
+                    ok: false,
+                    ms,
+                    error: message,
+                    code,
+                },
             ),
         };
         results.push(result);
-        if !ok {
+        if ok {
+            completed += 1;
+        } else {
             failed_step.get_or_insert(i);
             if stop_on_error {
                 break;
             }
         }
     }
-    AgentResponse::ok(serde_json::json!({
-        "completed": results.iter().filter(|r| r["ok"] == true).count(),
-        "failed_step": failed_step,
-        "elapsed_ms": started.elapsed().as_millis() as u64,
-        "steps": results,
-    }))
+    AgentResponse::ok(ReplyData::Batch {
+        completed,
+        failed_step,
+        elapsed_ms: started.elapsed().as_millis() as u64,
+        steps: &results,
+    })
 }
 
 /// Runs `req`; `input` is the binary data that came with it. Returns the
@@ -731,7 +754,7 @@ fn handle_request(
             // The image travels as the answer's attachment, so the agent
             // never writes files for its clients.
             match capture_frame(&req) {
-                Ok((res, image)) => (AgentResponse::ok(res), image),
+                Ok((res, image)) => (AgentResponse::ok(ReplyData::Screenshot(&res)), image),
                 Err(e) => (AgentResponse::err(format!("{e:#}")), Vec::new()),
             }
         }
@@ -745,7 +768,7 @@ fn handle_request(
                     Ok(png) => png.unwrap_or_default(),
                     Err(e) => return (AgentResponse::err(format!("{e:#}")), Vec::new()),
                 };
-                (AgentResponse::ok(contents), png)
+                (AgentResponse::ok(ReplyData::ClipboardGet(&contents)), png)
             }
             Err(e) => (AgentResponse::err(format!("{e:#}")), Vec::new()),
         },
@@ -772,11 +795,11 @@ fn handle_request(
                 None
             };
             let resp = match crate::clipboard::set(text.as_deref(), img.as_ref()) {
-                Ok(sequence) => AgentResponse::ok(serde_json::json!({
-                    "text_chars": text.as_ref().map(|t| t.chars().count()),
-                    "image": img.as_ref().map(|i| [i.width, i.height]),
-                    "sequence": sequence,
-                })),
+                Ok(sequence) => AgentResponse::ok(ReplyData::ClipboardSet {
+                    text_chars: text.as_ref().map(|t| t.chars().count()),
+                    image: img.as_ref().map(|i| [i.width, i.height]),
+                    sequence,
+                }),
                 Err(e) => AgentResponse::err(format!("{e:#}")),
             };
             (resp, Vec::new())
@@ -796,7 +819,7 @@ fn handle_request(
             max_width,
             format,
         ) {
-            Ok((report, frame)) => (AgentResponse::ok(report), frame),
+            Ok((report, frame)) => (AgentResponse::ok(ReplyData::RunHealth(&report)), frame),
             Err(e) => (AgentResponse::err(format!("{e:#}")), Vec::new()),
         },
         req => (act(req, config, conn_id), Vec::new()),
@@ -807,17 +830,16 @@ fn act(req: AgentRequest, config: &AgentConfig, conn_id: u64) -> AgentResponse {
     let allow_console_input = config.allow_console_input;
     let allow_exec = config.allow_exec;
     match req {
-        AgentRequest::Ping => AgentResponse::ok(serde_json::json!({ "pong": true })),
+        AgentRequest::Ping => AgentResponse::ok(ReplyData::Ping { pong: true }),
         AgentRequest::Receipt { .. } => {
             AgentResponse::err("receipt is answered before requests are dispatched")
         }
         AgentRequest::Status => {
-            let mut status = build_agent_status();
-            status.exec_enabled = Some(config.allow_exec);
-            status.launch_restricted = Some(config.restrict_launch);
-            AgentResponse::ok(status)
+            AgentResponse::err("status is answered before requests are dispatched")
         }
-        AgentRequest::Windows { only_visible } => AgentResponse::ok(list_windows(only_visible)),
+        AgentRequest::Windows { only_visible } => {
+            AgentResponse::ok(ReplyData::Windows(&list_windows(only_visible)))
+        }
         AgentRequest::Launch {
             exe,
             args,
@@ -905,7 +927,7 @@ fn act(req: AgentRequest, config: &AgentConfig, conn_id: u64) -> AgentResponse {
                     {
                         let _ = crate::runs::set_log_marks(run_id, marks);
                     }
-                    AgentResponse::ok(res)
+                    AgentResponse::ok(ReplyData::Launch(&res))
                 }
                 Err(e) => AgentResponse::err(format!("{e:#}")),
             }
@@ -924,7 +946,7 @@ fn act(req: AgentRequest, config: &AgentConfig, conn_id: u64) -> AgentResponse {
                 });
             }
             match exec_command(&command, shell, working_dir.as_deref(), timeout_ms) {
-                Ok(res) => AgentResponse::ok(res),
+                Ok(res) => AgentResponse::ok(ReplyData::Exec(&res)),
                 Err(e) => AgentResponse::err(format!("{e:#}")),
             }
         }
@@ -948,7 +970,7 @@ fn act(req: AgentRequest, config: &AgentConfig, conn_id: u64) -> AgentResponse {
                 Err(e) => return AgentResponse::err(format!("{e:#}")),
             };
             match focus_window(win.hwnd) {
-                Ok(()) => AgentResponse::ok(win),
+                Ok(()) => AgentResponse::ok(ReplyData::Focus(&win)),
                 Err(e) => AgentResponse::err(format!("{e:#}")),
             }
         }
@@ -965,8 +987,11 @@ fn act(req: AgentRequest, config: &AgentConfig, conn_id: u64) -> AgentResponse {
             gone,
             timeout_ms,
         ) {
-            Ok(Some(win)) => AgentResponse::ok(serde_json::json!({ "found": true, "window": win })),
-            Ok(None) => AgentResponse::ok(serde_json::json!({ "gone": true })),
+            Ok(Some(win)) => AgentResponse::ok(ReplyData::WaitWindowFound {
+                found: true,
+                window: &win,
+            }),
+            Ok(None) => AgentResponse::ok(ReplyData::WaitWindowGone { gone: true }),
             Err(e) => AgentResponse::err(format!("{e:#}")),
         },
         AgentRequest::WaitVisual {
@@ -986,13 +1011,13 @@ fn act(req: AgentRequest, config: &AgentConfig, conn_id: u64) -> AgentResponse {
                 run_id: run_id.as_deref(),
             };
             match crate::visual::wait(&target, condition, quiet_ms, threshold, timeout_ms) {
-                Ok(res) => AgentResponse::ok(res),
+                Ok(res) => AgentResponse::ok(ReplyData::WaitVisual(&res)),
                 Err(e) => AgentResponse::err(format!("{e:#}")),
             }
         }
         AgentRequest::ProcessStatus { pid, process_name } => {
             match query_process_status(pid, process_name.as_deref()) {
-                Ok(res) => AgentResponse::ok(res),
+                Ok(res) => AgentResponse::ok(ReplyData::ProcessStatus(&res)),
                 Err(e) => AgentResponse::err(format!("{e:#}")),
             }
         }
@@ -1029,7 +1054,7 @@ fn act(req: AgentRequest, config: &AgentConfig, conn_id: u64) -> AgentResponse {
                     } else if let Some(p) = focus_process.as_deref() {
                         crate::perf::note_input_for_process(p);
                     }
-                    AgentResponse::ok(serde_json::json!({ "sent": keys }))
+                    AgentResponse::ok(ReplyData::Key { sent: &keys })
                 }
                 Err(e) => AgentResponse::err(format!("{e:#}")),
             }
@@ -1060,7 +1085,7 @@ fn act(req: AgentRequest, config: &AgentConfig, conn_id: u64) -> AgentResponse {
                     } else if let Some(p) = focus_process.as_deref() {
                         crate::perf::note_input_for_process(p);
                     }
-                    AgentResponse::ok(serde_json::json!({ "typed_chars": chars }))
+                    AgentResponse::ok(ReplyData::TypeText { typed_chars: chars })
                 }
                 Err(e) => AgentResponse::err(format!("{e:#}")),
             }
@@ -1089,10 +1114,11 @@ fn act(req: AgentRequest, config: &AgentConfig, conn_id: u64) -> AgentResponse {
                 Err(e) => return action_error(e),
             };
             match send_mouse_move(points[0].0, points[0].1, rect) {
-                Ok((sx, sy)) => with_frame(
-                    serde_json::json!({ "screen_x": sx, "screen_y": sy }),
-                    checked.as_ref(),
-                ),
+                Ok((sx, sy)) => AgentResponse::ok(ReplyData::MouseMoveOrClick {
+                    screen_x: sx,
+                    screen_y: sy,
+                    frame: checked.as_ref().map(action_frame),
+                }),
                 Err(e) => AgentResponse::err(format!("{e:#}")),
             }
         }
@@ -1129,10 +1155,11 @@ fn act(req: AgentRequest, config: &AgentConfig, conn_id: u64) -> AgentResponse {
                     } else if let Some(p) = relative_to_process.as_deref() {
                         crate::perf::note_input_for_process(p);
                     }
-                    with_frame(
-                        serde_json::json!({ "screen_x": sx, "screen_y": sy }),
-                        checked.as_ref(),
-                    )
+                    AgentResponse::ok(ReplyData::MouseMoveOrClick {
+                        screen_x: sx,
+                        screen_y: sy,
+                        frame: checked.as_ref().map(action_frame),
+                    })
                 }
                 Err(e) => AgentResponse::err(format!("{e:#}")),
             }
@@ -1167,13 +1194,11 @@ fn act(req: AgentRequest, config: &AgentConfig, conn_id: u64) -> AgentResponse {
                 Err(e) => return action_error(e),
             };
             match send_mouse_drag(points[0], points[1], button, steps, duration_ms, rect) {
-                Ok(((sx1, sy1), (sx2, sy2))) => with_frame(
-                    serde_json::json!({
-                        "from": [sx1, sy1],
-                        "to": [sx2, sy2],
-                    }),
-                    checked.as_ref(),
-                ),
+                Ok(((sx1, sy1), (sx2, sy2))) => AgentResponse::ok(ReplyData::Drag {
+                    from: [sx1, sy1],
+                    to: [sx2, sy2],
+                    frame: checked.as_ref().map(action_frame),
+                }),
                 Err(e) => AgentResponse::err(format!("{e:#}")),
             }
         }
@@ -1204,14 +1229,12 @@ fn act(req: AgentRequest, config: &AgentConfig, conn_id: u64) -> AgentResponse {
                 Err(e) => return action_error(e),
             };
             match send_mouse_scroll(delta, horizontal, points.first().copied(), rect) {
-                Ok(moved) => with_frame(
-                    serde_json::json!({
-                        "delta": delta,
-                        "horizontal": horizontal,
-                        "at": moved,
-                    }),
-                    checked.as_ref(),
-                ),
+                Ok(moved) => AgentResponse::ok(ReplyData::Scroll {
+                    delta,
+                    horizontal,
+                    at: moved,
+                    frame: checked.as_ref().map(action_frame),
+                }),
                 Err(e) => AgentResponse::err(format!("{e:#}")),
             }
         }
@@ -1219,13 +1242,15 @@ fn act(req: AgentRequest, config: &AgentConfig, conn_id: u64) -> AgentResponse {
             run_id: Some(run_id),
             ..
         } => match crate::runs::stop(&run_id, Duration::ZERO) {
-            Ok(res) => AgentResponse::ok(res),
+            Ok(res) => AgentResponse::ok(ReplyData::KillRun(&res)),
             Err(e) => AgentResponse::err(format!("{e:#}")),
         },
         AgentRequest::Kill {
             pid, process_name, ..
         } => match kill_process(pid, process_name.as_deref()) {
-            Ok(killed) => AgentResponse::ok(serde_json::json!({ "killed_pids": killed })),
+            Ok(killed) => AgentResponse::ok(ReplyData::Kill {
+                killed_pids: &killed,
+            }),
             Err(e) => AgentResponse::err(format!("{e:#}")),
         },
         AgentRequest::Stop {
@@ -1242,22 +1267,22 @@ fn act(req: AgentRequest, config: &AgentConfig, conn_id: u64) -> AgentResponse {
             let results: Result<Vec<_>> =
                 ids.iter().map(|id| crate::runs::stop(id, grace)).collect();
             match results {
-                Ok(stopped) => AgentResponse::ok(serde_json::json!({ "stopped": stopped })),
+                Ok(stopped) => AgentResponse::ok(ReplyData::Stop { stopped: &stopped }),
                 Err(e) => AgentResponse::err(format!("{e:#}")),
             }
         }
         AgentRequest::Runs { run_id, label } => match run_id {
             Some(id) => match crate::runs::info(&id) {
-                Ok(info) => AgentResponse::ok(info),
+                Ok(info) => AgentResponse::ok(ReplyData::RunsOne(&info)),
                 Err(e) => AgentResponse::err(format!("{e:#}")),
             },
-            None => AgentResponse::ok(serde_json::json!({
-                "runs": crate::runs::list(label.as_deref())
-            })),
+            None => AgentResponse::ok(ReplyData::Runs {
+                runs: &crate::runs::list(label.as_deref()),
+            }),
         },
         AgentRequest::RunOutput { run_id, tail_lines } => {
             match crate::runs::output(&run_id, tail_lines) {
-                Ok(out) => AgentResponse::ok(out),
+                Ok(out) => AgentResponse::ok(ReplyData::RunOutput(&out)),
                 Err(e) => AgentResponse::err(format!("{e:#}")),
             }
         }
@@ -1287,7 +1312,7 @@ fn act(req: AgentRequest, config: &AgentConfig, conn_id: u64) -> AgentResponse {
                 exact: false,
             };
             match crate::uia::tree(win.hwnd, &query, max_depth, max_nodes) {
-                Ok(v) => AgentResponse::ok(v),
+                Ok(v) => AgentResponse::ok(ReplyData::UiTree(&v)),
                 Err(e) => AgentResponse::err(format!("{e:#}")),
             }
         }
@@ -1321,11 +1346,13 @@ fn act(req: AgentRequest, config: &AgentConfig, conn_id: u64) -> AgentResponse {
                 exact,
             };
             match crate::uia::act(win.hwnd, &query, action, value.as_deref()) {
-                Ok(v) => AgentResponse::ok(v),
+                Ok(v) => AgentResponse::ok(ReplyData::UiAct(&v)),
                 Err(e) => AgentResponse::err(format!("{e:#}")),
             }
         }
-        AgentRequest::Shutdown => AgentResponse::ok(serde_json::json!({ "shutting_down": true })),
+        AgentRequest::Shutdown => AgentResponse::ok(ReplyData::Shutdown {
+            shutting_down: true,
+        }),
         AgentRequest::Subscribe(_) | AgentRequest::Unsubscribe { .. } => {
             AgentResponse::err("subscriptions are served by their connection")
         }
@@ -1349,11 +1376,11 @@ fn act(req: AgentRequest, config: &AgentConfig, conn_id: u64) -> AgentResponse {
             }
             let owner = release_on_disconnect.then_some(conn_id);
             match crate::keys::key_down(&keys, lease_ms, owner) {
-                Ok((clamped_ms, held_count)) => AgentResponse::ok(serde_json::json!({
-                    "held": keys,
-                    "lease_ms": clamped_ms,
-                    "held_count": held_count,
-                })),
+                Ok((clamped_ms, held_count)) => AgentResponse::ok(ReplyData::KeyDown {
+                    held: &keys,
+                    lease_ms: clamped_ms,
+                    held_count,
+                }),
                 Err(e) => AgentResponse::err(format!("{e:#}")),
             }
         }
@@ -1362,11 +1389,11 @@ fn act(req: AgentRequest, config: &AgentConfig, conn_id: u64) -> AgentResponse {
                 return AgentResponse::err(format!("{e:#}"));
             }
             match crate::keys::key_up(&keys) {
-                Ok((released_count, remaining_held)) => AgentResponse::ok(serde_json::json!({
-                    "released": keys,
-                    "released_count": released_count,
-                    "remaining_held": remaining_held,
-                })),
+                Ok((released_count, remaining_held)) => AgentResponse::ok(ReplyData::KeyUp {
+                    released: &keys,
+                    released_count,
+                    remaining_held,
+                }),
                 Err(e) => AgentResponse::err(format!("{e:#}")),
             }
         }
@@ -1390,11 +1417,11 @@ fn act(req: AgentRequest, config: &AgentConfig, conn_id: u64) -> AgentResponse {
                 return action_error(e);
             }
             match send_mouse_move_relative(dx, dy, steps, duration_ms) {
-                Ok(()) => AgentResponse::ok(serde_json::json!({
-                    "dx": dx,
-                    "dy": dy,
-                    "steps": steps.max(1),
-                })),
+                Ok(()) => AgentResponse::ok(ReplyData::MouseMoveRelative {
+                    dx,
+                    dy,
+                    steps: steps.max(1),
+                }),
                 Err(e) => AgentResponse::err(format!("{e:#}")),
             }
         }
@@ -1463,16 +1490,18 @@ fn act(req: AgentRequest, config: &AgentConfig, conn_id: u64) -> AgentResponse {
             let window = window_ms.map(Duration::from_millis);
             let perf =
                 crate::perf::snapshot_for_run(&resolved_id, &pids, info.running, info.hung, window);
-            AgentResponse::ok(serde_json::json!({
-                "run_id": resolved_id,
-                "label": info.label,
-                "running": info.running,
-                "hung": info.hung,
-                "crashed": info.crash.is_some(),
-                "perf": perf,
-            }))
+            AgentResponse::ok(ReplyData::RunPerf {
+                run_id: &resolved_id,
+                label: info.label.as_deref(),
+                running: info.running,
+                hung: info.hung,
+                crashed: info.crash.is_some(),
+                perf: &perf,
+            })
         }
-        AgentRequest::GpuMemory => AgentResponse::ok(crate::perf::query_gpu_memory()),
+        AgentRequest::GpuMemory => {
+            AgentResponse::ok(ReplyData::GpuMemory(&crate::perf::query_gpu_memory()))
+        }
     }
 }
 
@@ -1527,7 +1556,9 @@ mod tests {
         let reply = conn
             .send(&AgentRequest::Ping, Duration::from_secs(5))
             .unwrap();
-        assert!(matches!(reply.resp, AgentResponse::Ok { .. }));
+        assert!(
+            matches!(reply.resp, AgentResponse::Ok { data } if data == serde_json::json!({"pong": true}))
+        );
         assert!(started.elapsed() < Duration::from_millis(500));
         assert!(slow.join().unwrap() >= Duration::from_millis(700));
         conn.close();

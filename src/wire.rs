@@ -42,6 +42,7 @@ pub const FEATURES: &[&str] = &[
 ];
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 pub struct Hello {
     pub protocol: u32,
     pub vink_version: String,
@@ -71,6 +72,24 @@ impl Hello {
             .cloned()
             .collect()
     }
+}
+
+#[derive(Serialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+pub struct HelloFrame {
+    pub hello: Hello,
+}
+
+#[derive(Serialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+pub struct HelloError {
+    pub error: HelloErrorMessage,
+}
+
+#[derive(Serialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+pub struct HelloErrorMessage {
+    pub message: String,
 }
 
 pub struct Frame {

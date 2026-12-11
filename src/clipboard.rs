@@ -19,6 +19,7 @@ use crate::imagediff::Image;
 
 /// What the clipboard holds.
 #[derive(Debug, Clone, Default, serde::Serialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 pub struct Contents {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,

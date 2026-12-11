@@ -23,7 +23,7 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
-use crate::protocol::{AgentRequest, AgentResponse};
+use crate::protocol::{AgentRequest, AgentResponse, ErrorCode};
 
 /// Shell commands that may run at the same time.
 pub const EXEC_SLOTS: usize = 4;
@@ -31,6 +31,7 @@ pub const EXEC_SLOTS: usize = 4;
 const KEEP_RECEIPTS: usize = 512;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum Lane {
     Input,
@@ -166,13 +167,33 @@ impl Gate {
         }
     }
 
-    fn report(&self) -> serde_json::Value {
+    fn report(&self) -> LaneCounts {
         let s = *self.lock();
-        serde_json::json!({ "size": self.size, "busy": s.busy, "waiting": s.waiting })
+        LaneCounts {
+            size: self.size,
+            busy: s.busy,
+            waiting: s.waiting,
+        }
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+pub struct LaneStatus {
+    input: LaneCounts,
+    exec: LaneCounts,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+struct LaneCounts {
+    size: usize,
+    busy: usize,
+    waiting: usize,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum State {
     Queued,
@@ -192,6 +213,7 @@ impl State {
 
 /// What the agent remembers about a request with an id.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 pub struct Receipt {
     pub id: String,
     pub op: String,
@@ -311,13 +333,13 @@ impl Dispatcher {
             if let Some(e) = store.entries.get(id) {
                 if e.fingerprint != fingerprint {
                     return (
-                        AgentResponse::Error {
-                            message: format!(
+                        AgentResponse::err_code(
+                            ErrorCode::IdReused,
+                            format!(
                                 "Request id {id} was already used for a different request ({}). Give every request its own id.",
                                 e.op
                             ),
-                            code: Some("id_reused".into()),
-                        },
+                        ),
                         None,
                     );
                 }
@@ -360,15 +382,15 @@ impl Dispatcher {
         };
         let permit = match gate.map(|g| g.acquire(deadline)) {
             Some(None) => {
-                let resp = AgentResponse::Error {
-                    message: format!(
+                let resp = AgentResponse::err_code(
+                    ErrorCode::Expired,
+                    format!(
                         "Not started: {op} waited {} ms for the {} lane, past its deadline of {} ms. Nothing was done.",
                         ms(received.elapsed()),
                         lane.name(),
                         deadline_ms.unwrap_or_default()
                     ),
-                    code: Some("expired".into()),
-                };
+                );
                 return self.finish(id.as_deref(), State::Expired, resp);
             }
             Some(Some(p)) => Some(p),
@@ -388,12 +410,12 @@ impl Dispatcher {
             Err(p) => {
                 let message = panic_message(p.as_ref());
                 eprintln!("[vink-agent] {op} failed: {message}");
-                let resp = AgentResponse::Error {
-                    message: format!(
+                let resp = AgentResponse::err_code(
+                    ErrorCode::Indeterminate,
+                    format!(
                         "The agent failed while running {op} ({message}); it may have partly happened. Check the session before trying again."
                     ),
-                    code: Some("indeterminate".into()),
-                };
+                );
                 self.finish(id.as_deref(), State::Indeterminate, resp)
             }
         }
@@ -428,11 +450,11 @@ impl Dispatcher {
     }
 
     /// Busy and waiting requests per lane, for `status`.
-    pub fn lanes(&self) -> serde_json::Value {
-        serde_json::json!({
-            "input": self.input.report(),
-            "exec": self.exec.report(),
-        })
+    pub fn lanes(&self) -> LaneStatus {
+        LaneStatus {
+            input: self.input.report(),
+            exec: self.exec.report(),
+        }
     }
 }
 
@@ -459,7 +481,9 @@ mod tests {
     }
 
     fn ok(n: usize) -> AgentResponse {
-        AgentResponse::ok(serde_json::json!({ "n": n }))
+        AgentResponse::Ok {
+            data: serde_json::json!({ "n": n }),
+        }
     }
 
     #[test]
@@ -556,9 +580,9 @@ mod tests {
             .map(|_| d.exec.acquire(Some(Instant::now())).unwrap())
             .collect();
         assert!(d.exec.acquire(Some(Instant::now())).is_none());
-        assert_eq!(d.lanes()["exec"]["busy"], EXEC_SLOTS);
+        assert_eq!(d.lanes().exec.busy, EXEC_SLOTS);
         drop(permits);
-        assert_eq!(d.lanes()["exec"]["busy"], 0);
+        assert_eq!(d.lanes().exec.busy, 0);
     }
 
     #[test]

@@ -2,6 +2,9 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
+mod replies;
+pub use replies::{ActionFrame, BatchStep, ErrorCode, ReplyData};
+
 /// Default agent instance number. It selects the agent's named pipe; the name
 /// `port` is kept from the TCP transport used before protocol 2.
 pub const DEFAULT_PORT: u16 = 47291;
@@ -19,6 +22,7 @@ pub const PROTOCOL_VERSION: u32 = 3;
 /// result instead of acting twice (see `dispatch.rs`). `deadline_ms` bounds
 /// how long the request may wait for its lane before it expires unrun.
 #[derive(Debug, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 pub struct RequestEnvelope {
     #[serde(default)]
     pub seq: Option<u64>,
@@ -31,6 +35,7 @@ pub struct RequestEnvelope {
 }
 
 #[derive(Debug, Serialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 pub struct RequestEnvelopeRef<'a> {
     pub seq: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -44,6 +49,7 @@ pub struct RequestEnvelopeRef<'a> {
 /// A response as it travels in a frame: the request's `seq`, the response,
 /// and the receipt when the request had an id.
 #[derive(Debug, Serialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 pub struct ResponseEnvelope<'a> {
     pub seq: Option<u64>,
     #[serde(flatten)]
@@ -55,6 +61,7 @@ pub struct ResponseEnvelope<'a> {
 /// Launches another copy of an app that normally allows only one, next to
 /// the copies already running.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 pub struct Instance {
     /// Letters, digits, `-` and `_`.
     pub name: String,
@@ -87,6 +94,7 @@ impl Instance {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum AgentRequest {
     Ping,
@@ -578,6 +586,7 @@ pub enum AgentRequest {
 
 /// One step of a virtual XInput gamepad input sequence.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 pub struct GamepadStep {
     /// Buttons to press during this step (e.g. `["a"]`, `["rb", "dpad_right"]`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -610,6 +619,7 @@ pub struct GamepadStep {
 
 /// What `wait_visual` waits for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum VisualCondition {
     /// Nothing changed for `quiet_ms`.
@@ -622,6 +632,7 @@ pub enum VisualCondition {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum EventKind {
     /// Windows shown and closed.
@@ -638,6 +649,7 @@ pub enum EventKind {
 
 /// What a subscription streams.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 pub struct EventFilter {
     /// Kinds to stream. Empty: window, foreground and process events, plus
     /// log and screen events when `log_paths` or `quiet_ms` is given.
@@ -746,6 +758,7 @@ fn default_health_tail_lines() -> usize {
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum ExecShell {
     /// Prefer PowerShell 7+ (pwsh) if installed, otherwise fall back to Windows PowerShell 5.1
@@ -757,6 +770,7 @@ pub enum ExecShell {
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum CaptureMethod {
     #[default]
@@ -769,6 +783,7 @@ pub enum CaptureMethod {
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum ImageFormat {
     /// Lossless; what diffs compare.
@@ -788,6 +803,7 @@ impl ImageFormat {
 }
 
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, clap::ValueEnum)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum MouseButton {
     #[default]
@@ -797,6 +813,7 @@ pub enum MouseButton {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 pub struct WindowInfo {
     pub hwnd: isize,
     pub pid: u32,
@@ -820,6 +837,7 @@ pub struct WindowInfo {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 pub struct AgentStatus {
     pub pid: u32,
     pub session_id: u32,
@@ -834,16 +852,10 @@ pub struct AgentStatus {
     pub vink_version: String,
     #[serde(default)]
     pub protocol_version: u32,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub exec_enabled: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub launch_restricted: Option<bool>,
-    /// Busy and waiting requests in the input and exec lanes.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub lanes: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 pub struct CaptureResult {
     pub width: u32,
     pub height: u32,
@@ -873,6 +885,7 @@ pub struct CaptureResult {
 
 /// Provenance of a captured frame.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 pub struct FrameInfo {
     /// `<agent pid>-<n>`; actions given this id are checked against it.
     pub id: String,
@@ -899,6 +912,7 @@ pub struct FrameInfo {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 pub struct LaunchResult {
     pub launched_pid: u32,
     pub target_pid: Option<u32>,
@@ -927,6 +941,7 @@ pub struct LaunchResult {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 pub struct ProcessStatusResult {
     pub running: bool,
     pub pids: Vec<u32>,
@@ -935,6 +950,7 @@ pub struct ProcessStatusResult {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 pub struct ExecResult {
     pub shell_used: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -951,6 +967,7 @@ pub struct ExecResult {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum AgentResponse {
     Ok {
@@ -966,7 +983,7 @@ pub enum AgentResponse {
 }
 
 impl AgentResponse {
-    pub fn ok<T: Serialize>(data: T) -> Self {
+    pub fn ok(data: ReplyData<'_>) -> Self {
         match serde_json::to_value(data) {
             Ok(v) => Self::Ok { data: v },
             Err(e) => Self::Error {
@@ -992,10 +1009,10 @@ impl AgentResponse {
         }
     }
 
-    pub fn err_code(code: &str, msg: impl Into<String>) -> Self {
+    pub fn err_code(code: ErrorCode, msg: impl Into<String>) -> Self {
         Self::Error {
             message: msg.into(),
-            code: Some(code.to_string()),
+            code: Some(serde_json::to_value(code).unwrap().as_str().unwrap().into()),
         }
     }
 }
@@ -1309,7 +1326,9 @@ mod tests {
 
     #[test]
     fn responses_carry_the_receipt_next_to_the_status() {
-        let resp = AgentResponse::ok(json!({"x": 1}));
+        let resp = AgentResponse::Ok {
+            data: json!({"x": 1}),
+        };
         let receipt = crate::dispatch::Receipt {
             id: "c1-1".into(),
             op: "click".into(),
@@ -1454,7 +1473,10 @@ mod tests {
 
     #[test]
     fn responses_use_a_status_tag() {
-        let ok = serde_json::to_value(AgentResponse::ok(json!({"a": 1}))).unwrap();
+        let ok = serde_json::to_value(AgentResponse::Ok {
+            data: json!({"a": 1}),
+        })
+        .unwrap();
         assert_eq!(ok, json!({"status": "ok", "data": {"a": 1}}));
         let err = serde_json::to_value(AgentResponse::err("nope")).unwrap();
         assert_eq!(err, json!({"status": "error", "message": "nope"}));
@@ -1469,7 +1491,7 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(status.protocol_version, 0);
-        assert!(status.exec_enabled.is_none());
+        assert!(status.vink_version.is_empty());
     }
 
     #[test]

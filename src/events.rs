@@ -2,7 +2,7 @@
 //!
 //! - `window_shown`, `window_closed` and `foreground`, from WinEvent hooks
 //!   on top-level windows with a title;
-//! - `process_exited` and `run_ended`, from the Job of each run;
+//! - `process_exited`, `process_crashed` and `run_ended`, from runs;
 //! - `log_line`, for new lines in files a subscriber follows;
 //! - `screen_stable` and `screen_changed`, when what a subscriber watches
 //!   stops or starts changing.
@@ -20,7 +20,8 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex, Once};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use serde_json::{Value, json};
+use serde::Serialize;
+use serde_json::Value;
 use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook};
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -30,6 +31,87 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::protocol::{EventFilter, EventKind};
+
+#[derive(Serialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+pub struct EventFrame<'a> {
+    pub sub: u64,
+    pub event: &'a Value,
+}
+
+#[derive(Serialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+pub struct EventStamp {
+    seq: u64,
+    at_ms: u64,
+}
+
+#[derive(Serialize)]
+struct StampedEvent<'a> {
+    #[serde(flatten)]
+    stamp: EventStamp,
+    #[serde(flatten)]
+    body: EventBody<'a>,
+}
+
+#[derive(Serialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum EventBody<'a> {
+    WindowShown(WindowEvent),
+    WindowClosed(WindowEvent),
+    Foreground(WindowEvent),
+    ProcessExited {
+        run_id: String,
+        label: Option<String>,
+        pid: u32,
+        process_name: String,
+        exit_code: Option<u32>,
+    },
+    ProcessCrashed {
+        run_id: &'a str,
+        label: Option<String>,
+        pid: u32,
+        process_name: String,
+        exception_code: String,
+        exception_name: Option<String>,
+        location: Option<String>,
+        minidump_path: Option<String>,
+        last_frame_path: Option<String>,
+        summary: String,
+    },
+    RunEnded {
+        run_id: String,
+        label: Option<String>,
+        process_name: Option<String>,
+        exit_code: Option<u32>,
+    },
+    LogLine {
+        path: &'a str,
+        line: &'a str,
+    },
+    ScreenStable {
+        hwnd: Option<isize>,
+        quiet_ms: u64,
+    },
+    ScreenChanged {
+        hwnd: Option<isize>,
+        quiet_ms: u64,
+    },
+}
+
+#[derive(Clone, Serialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+pub struct WindowEvent {
+    hwnd: isize,
+    pid: u32,
+    process_name: String,
+    title: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    run_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    run_label: Option<String>,
+}
 
 /// Recent window, foreground and process events kept for replay.
 const KEEP: usize = 1024;
@@ -65,14 +147,13 @@ fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
-/// An event of `kind` with `fields`, numbered.
-fn stamp(hub: &mut Hub, kind: &str, fields: Value) -> Value {
-    let mut ev = json!({ "seq": hub.next_seq, "at_ms": now_ms(), "type": kind });
+fn stamp(hub: &mut Hub, body: EventBody<'_>) -> Value {
+    let stamp = EventStamp {
+        seq: hub.next_seq,
+        at_ms: now_ms(),
+    };
     hub.next_seq += 1;
-    if let (Some(ev), Value::Object(fields)) = (ev.as_object_mut(), fields) {
-        ev.extend(fields);
-    }
-    ev
+    serde_json::to_value(StampedEvent { stamp, body }).unwrap()
 }
 
 /// The newest event's seq (0 before the first).
@@ -81,9 +162,9 @@ pub fn last_seq() -> u64 {
 }
 
 /// Records an event and sends it to every subscriber that wants it.
-pub fn publish(kind: &str, fields: Value) {
+pub fn publish(body: EventBody<'_>) {
     let mut hub = hub();
-    let ev = stamp(&mut hub, kind, fields);
+    let ev = stamp(&mut hub, body);
     hub.subscribers
         .retain(|s| !wants(&s.filter, &ev) || s.tx.send(ev.clone()).is_ok());
     if hub.recent.len() == KEEP {
@@ -218,8 +299,8 @@ pub fn subscribe(filter: EventFilter) -> Subscription {
 
 /// Sends a worker's event to its own subscriber. `false` once nobody
 /// listens.
-fn deliver(tx: &Sender<Value>, kind: &str, fields: Value) -> bool {
-    let ev = stamp(&mut hub(), kind, fields);
+fn deliver(tx: &Sender<Value>, body: EventBody<'_>) -> bool {
+    let ev = stamp(&mut hub(), body);
     tx.send(ev).is_ok()
 }
 
@@ -269,7 +350,7 @@ fn follow_log(
             if contains.as_deref().is_some_and(|c| !contains_ci(line, c)) {
                 continue;
             }
-            if !deliver(&tx, "log_line", json!({ "path": shown, "line": line })) {
+            if !deliver(&tx, EventBody::LogLine { path: &shown, line }) {
                 return;
             }
         }
@@ -316,16 +397,16 @@ fn watch_screen(
             None
         };
         if let Ok(print) = crate::capture::fingerprint(hwnd) {
-            let fields = json!({ "hwnd": hwnd, "quiet_ms": quiet.as_millis() as u64 });
+            let quiet_ms = quiet.as_millis() as u64;
             if last != Some(print) {
-                if stable && !deliver(&tx, "screen_changed", fields) {
+                if stable && !deliver(&tx, EventBody::ScreenChanged { hwnd, quiet_ms }) {
                     return;
                 }
                 last = Some(print);
                 since = Instant::now();
                 stable = false;
             } else if !stable && since.elapsed() >= quiet {
-                if !deliver(&tx, "screen_stable", fields) {
+                if !deliver(&tx, EventBody::ScreenStable { hwnd, quiet_ms }) {
                     return;
                 }
                 stable = true;
@@ -349,24 +430,21 @@ pub fn start() {
 thread_local! {
     /// Windows announced as shown, to announce when they close (a closed
     /// window can no longer say what it was).
-    static SHOWN: std::cell::RefCell<HashMap<isize, Value>> = Default::default();
+    static SHOWN: std::cell::RefCell<HashMap<isize, WindowEvent>> = Default::default();
 }
 
-fn window_fields(hwnd: isize) -> Option<Value> {
+fn window_fields(hwnd: isize) -> Option<WindowEvent> {
     let win = crate::process::window_info(hwnd)?;
-    let mut fields = json!({
-        "hwnd": win.hwnd,
-        "pid": win.pid,
-        "process_name": win.process_name,
-        "title": win.title,
-    });
-    if let Some((run_id, label)) = crate::runs::run_for_pid(win.pid) {
-        fields["run_id"] = json!(run_id);
-        if let Some(label) = label {
-            fields["run_label"] = json!(label);
-        }
-    }
-    Some(fields)
+    let (run_id, run_label) =
+        crate::runs::run_for_pid(win.pid).map_or((None, None), |(id, label)| (Some(id), label));
+    Some(WindowEvent {
+        hwnd: win.hwnd,
+        pid: win.pid,
+        process_name: win.process_name,
+        title: win.title,
+        run_id,
+        run_label,
+    })
 }
 
 unsafe extern "system" fn on_window_event(
@@ -392,13 +470,11 @@ unsafe extern "system" fn on_window_event(
             let Some(fields) = window_fields(raw) else {
                 return;
             };
-            if fields["title"].as_str().is_none_or(|t| t.trim().is_empty()) {
+            if fields.title.trim().is_empty() {
                 return;
             }
             SHOWN.with(|s| s.borrow_mut().insert(raw, fields.clone()));
-            if let Some(pid) = fields["pid"].as_u64().map(|p| p as u32)
-                && let Some(run_id) = crate::runs::run_id_for_pid(pid)
-            {
+            if let Some(run_id) = crate::runs::run_id_for_pid(fields.pid) {
                 // Arm WGC capture off the WinEvent callback thread after a brief
                 // pause so D3D/DXGI apps finish creating their swap chain first.
                 std::thread::spawn(move || {
@@ -406,16 +482,16 @@ unsafe extern "system" fn on_window_event(
                     crate::wgc::arm_window(raw, Some(&run_id));
                 });
             }
-            publish("window_shown", fields);
+            publish(EventBody::WindowShown(fields));
         }
         EVENT_OBJECT_DESTROY => {
             if let Some(fields) = SHOWN.with(|s| s.borrow_mut().remove(&raw)) {
-                publish("window_closed", fields);
+                publish(EventBody::WindowClosed(fields));
             }
         }
         EVENT_SYSTEM_FOREGROUND => {
             if let Some(fields) = window_fields(raw) {
-                publish("foreground", fields);
+                publish(EventBody::Foreground(fields));
             }
         }
         _ => {}
@@ -459,6 +535,7 @@ fn watch_windows() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     fn filter(v: Value) -> EventFilter {
         serde_json::from_value(v).unwrap()
@@ -505,24 +582,24 @@ mod tests {
     #[test]
     fn subscribers_get_kept_events_after_their_seq_then_new_ones() {
         let tag = format!("vink-test-{}.exe", std::process::id());
-        publish(
-            "window_shown",
-            json!({ "process_name": tag, "title": "one" }),
-        );
+        let window = |title: &str| WindowEvent {
+            hwnd: 0,
+            pid: 0,
+            process_name: tag.clone(),
+            title: title.into(),
+            run_id: None,
+            run_label: None,
+        };
+        publish(EventBody::WindowShown(window("one")));
         let first = last_seq();
-        publish(
-            "window_shown",
-            json!({ "process_name": tag, "title": "two" }),
-        );
+        publish(EventBody::WindowShown(window("two")));
         let sub = subscribe(filter(json!({ "process_name": tag, "after_seq": first })));
-        publish(
-            "window_closed",
-            json!({ "process_name": tag, "title": "two" }),
-        );
+        publish(EventBody::WindowClosed(window("two")));
         let got: Vec<Value> = sub.events.try_iter().collect();
         let titles: Vec<&str> = got.iter().map(|e| e["title"].as_str().unwrap()).collect();
         assert_eq!(titles, ["two", "two"]);
         assert_eq!(got[1]["type"], "window_closed");
+        assert!(got[0].get("run_label").is_none());
         assert!(got[0]["seq"].as_u64().unwrap() > first);
     }
 

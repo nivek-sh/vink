@@ -78,6 +78,7 @@ static DBGHELP_LOCK: Mutex<()> = Mutex::new(());
 
 /// Structured crash forensics captured for a run.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 pub struct CrashReport {
     pub pid: u32,
     pub process_name: String,
@@ -122,6 +123,7 @@ pub struct CrashReport {
 
 /// A top-level window reported as unresponsive by `IsHungAppWindow`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 pub struct HungWindow {
     pub hwnd: isize,
     pub pid: u32,
