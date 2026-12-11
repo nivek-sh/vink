@@ -106,7 +106,7 @@ pub(crate) enum ProfileRunChoice {
     NoRuns,
 }
 
-fn format_running_copies(runs: &[&crate::runs::RunInfo]) -> String {
+pub(crate) fn format_running_copies(runs: &[&crate::runs::RunInfo]) -> String {
     runs.iter()
         .map(|r| match &r.label {
             Some(l) => format!("{l} ({})", r.run_id),
@@ -185,7 +185,7 @@ pub(crate) fn select_profile_run(
     }
 }
 
-fn fetch_runs(port: u16) -> Result<Vec<crate::runs::RunInfo>> {
+pub(crate) fn fetch_runs(port: u16) -> Result<Vec<crate::runs::RunInfo>> {
     let data = match send_request(
         port,
         &AgentRequest::Runs {
@@ -823,7 +823,7 @@ pub fn stop_profile(default_port: u16, spec: &str, grace: Duration) -> Result<se
 
 /// Whether `label` is of a run of profile `name`: its own, or
 /// `<name>@<instance>`.
-fn is_label_of(name: &str, label: &str) -> bool {
+pub(crate) fn is_label_of(name: &str, label: &str) -> bool {
     label
         .strip_prefix(name)
         .is_some_and(|rest| rest.is_empty() || rest.starts_with('@'))
@@ -964,21 +964,23 @@ mod verify_tests {
     }
 }
 
+/// Whether a log or stderr line looks like a failure.
+pub(crate) fn looks_like_error(line: &str) -> bool {
+    let l = line.to_lowercase();
+    [
+        "error",
+        "exception",
+        "fatal",
+        "panic",
+        "traceback",
+        "assert",
+    ]
+    .iter()
+    .any(|w| l.contains(w))
+}
+
 /// Log lines that look like a failure.
 fn error_lines(output: &serde_json::Value) -> Vec<String> {
-    let looks_bad = |l: &str| {
-        let l = l.to_lowercase();
-        [
-            "error",
-            "exception",
-            "fatal",
-            "panic",
-            "traceback",
-            "assert",
-        ]
-        .iter()
-        .any(|w| l.contains(w))
-    };
     let mut found: Vec<String> = output["stderr"]
         .as_array()
         .into_iter()
@@ -991,7 +993,7 @@ fn error_lines(output: &serde_json::Value) -> Vec<String> {
                 .flat_map(|f| f["lines"].as_array().into_iter().flatten()),
         )
         .filter_map(|l| l.as_str())
-        .filter(|l| looks_bad(l))
+        .filter(|l| looks_like_error(l))
         .map(str::to_string)
         .collect();
     found.truncate(20);

@@ -497,6 +497,55 @@ fn dispatch(cli: Cli) -> Result<()> {
                 })
             }
         },
+        C::Compare {
+            profile,
+            instances,
+            runs,
+            seconds,
+            tail,
+            no_image,
+            out,
+            highlight,
+            threshold,
+            mask,
+            max_ratio,
+            client_area,
+            max_width,
+            method,
+            format,
+            quality,
+        } => {
+            let format = format.unwrap_or_else(|| {
+                out.as_deref()
+                    .map(crate::frames::format_for_path)
+                    .unwrap_or_default()
+            });
+            let outcome = crate::compare::run(
+                port,
+                &crate::compare::CompareOptions {
+                    profile,
+                    instances,
+                    runs,
+                    seconds,
+                    tail,
+                    no_image,
+                    highlight,
+                    threshold,
+                    masks: mask,
+                    max_ratio,
+                    client_area: client_area.then_some(true),
+                    max_width,
+                    method,
+                    format,
+                    quality,
+                    out_path: out,
+                    encode_image: false,
+                },
+            )?;
+            output::print_with(&outcome.report, |_| {
+                Some(crate::compare::render_text(&outcome.report))
+            })
+        }
 
         // Requests to the running agent.
         command => control::run(port, command),

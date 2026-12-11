@@ -42,11 +42,11 @@ pub(crate) struct AvgPeak {
     pub peak: f64,
 }
 
-fn round1(v: f64) -> f64 {
+pub(crate) fn round1(v: f64) -> f64 {
     (v * 10.0).round() / 10.0
 }
 
-fn round2(v: f64) -> f64 {
+pub(crate) fn round2(v: f64) -> f64 {
     (v * 100.0).round() / 100.0
 }
 
@@ -72,25 +72,33 @@ pub(crate) fn summarize_series(values: impl Iterator<Item = f64>) -> Option<AvgP
     })
 }
 
+/// Computes `(delta, delta_pct)` for `current` relative to `baseline`,
+/// returning `(None, None)` when either side is unknown (`None`), and
+/// `delta_pct = None` when `baseline` is zero.
+pub(crate) fn metric_delta(
+    current: Option<f64>,
+    baseline: Option<f64>,
+) -> (Option<f64>, Option<f64>) {
+    match (current, baseline) {
+        (Some(c), Some(b)) if c.is_finite() && b.is_finite() => {
+            let d = round2(c - b);
+            let pct = (b.abs() > 1e-6).then(|| round1((c - b) / b * 100.0));
+            (Some(d), pct)
+        }
+        _ => (None, None),
+    }
+}
+
 /// Computes FPS and VRAM deltas between `current` and a previous `baseline`
 /// bench JSON.
 pub(crate) fn compute_delta(current: &Value, baseline: &Value) -> Value {
-    let diff = |cur: Option<f64>, base: Option<f64>| -> (Option<f64>, Option<f64>) {
-        match (cur, base) {
-            (Some(c), Some(b)) => {
-                let d = round2(c - b);
-                let pct = (b.abs() > 1e-6).then(|| round1((c - b) / b * 100.0));
-                (Some(d), pct)
-            }
-            _ => (None, None),
-        }
-    };
-    let (fps_delta, fps_pct) = diff(current["fps_avg"].as_f64(), baseline["fps_avg"].as_f64());
-    let (low_delta, low_pct) = diff(
+    let (fps_delta, fps_pct) =
+        metric_delta(current["fps_avg"].as_f64(), baseline["fps_avg"].as_f64());
+    let (low_delta, low_pct) = metric_delta(
         current["fps_1pct_low"].as_f64(),
         baseline["fps_1pct_low"].as_f64(),
     );
-    let (vram_delta, vram_pct) = diff(
+    let (vram_delta, vram_pct) = metric_delta(
         current["vram_mb"]["dedicated_peak"].as_f64(),
         baseline["vram_mb"]["dedicated_peak"].as_f64(),
     );
