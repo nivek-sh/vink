@@ -70,8 +70,10 @@ Se hace en dos mitades:
   - ✅ 11-dic-2026. La app cree tener el foco desde que abre su ventana y no se entera cuando lo pierde.
   - **Decidido: se filtran.** Si la app tiene además el foco real, el teclado y el ratón de la sesión no le llegan. Lo que se envía a vink sin decir a qué ventana va a la app de delante, por su propio input si lo tiene.
   - Probado en vivo con dos dx11-spin (`the_session_mouse_stays_away_from_an_app_with_its_own`, 3 de 3). El filtro del **teclado** de la sesión está escrito pero sin probar: vink no puede enviar una tecla de la sesión a una app con input propio.
-- [ ] Perfil `input = "shim"`; carril de input **por PID objetivo**, con `SendInput` como respaldo en el carril compartido. `vink doctor` dice si la app lee input por una API cubierta.
-  - Hecho: `input = "shim"` (y `--input shim`) y un carril por proceso, que se elige solo según la ventana de destino. Un lote que mezcla varias apps sigue en el carril compartido. Falta lo de `vink doctor`.
+- [x] Perfil `input = "shim"`; carril de input **por PID objetivo**, con `SendInput` como respaldo en el carril compartido. `vink doctor` dice si la app lee input por una API cubierta.
+  - Hecho: `input = "shim"` (y `--input shim`) y un carril por proceso, que se elige solo según la ventana de destino. Un lote que mezcla varias apps sigue en el carril compartido.
+  - ✅ **`vink doctor` (11-dic-2026).** El shim apunta por qué vías ha leído la app el input de vink (mensajes, estado de teclas, cursor, raw input). Sale en `own_input` de `vink runs`, `vink health`, `vink verify` (como nota si hay aviso) y `vink doctor`. Avisa si la app no ha leído nada de lo enviado, o si carga GameInput y solo ha leído mensajes. Solo juzga apps abiertas a las que ya se envió algo: mirando el `.exe` no se sabe, porque casi todas cargan varias API.
+  - Probado con los tests de ventana oculta y tests unitarios. Falta en vivo y con un juego que use GameInput de verdad.
 - [ ] Escritorio oculto por run (`CreateDesktop`), con un hilo del agente por escritorio para UIA y captura. Verificar WGC sobre esas ventanas, que hoy solo está probado con `PrintWindow`.
 - [ ] Modo **sin Child Session** para Windows Home: escritorio oculto en la sesión del usuario.
 - [ ] Fuera de alcance: anti-cheat de kernel, procesos protegidos, GameInput y Windows.Gaming.Input (posponer).

@@ -151,6 +151,9 @@ pub struct RunInfo {
     /// Windows of processes outside every run that are on top of the app.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub covered_by: Vec<crate::cover::CoveringWindow>,
+    /// Processes with their own keyboard and mouse, and how they read them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub own_input: Vec<crate::app_input::OwnInput>,
 }
 
 /// What a run wrote, newest last: its captured output and the lines its log
@@ -367,6 +370,7 @@ impl Run {
             hung: false,
             hung_windows: Vec::new(),
             covered_by: Vec::new(),
+            own_input: Vec::new(),
         }
     }
 
@@ -817,6 +821,10 @@ fn populate_windows(info: &mut RunInfo) {
     info.hung = !hung.is_empty();
     info.hung_windows = hung;
     info.covered_by = crate::cover::covering_windows(&live);
+    info.own_input = live
+        .iter()
+        .filter_map(|&pid| crate::app_input::report(pid))
+        .collect();
 }
 
 pub fn info(run_id: &str) -> Result<RunInfo> {

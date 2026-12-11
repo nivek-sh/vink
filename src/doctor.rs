@@ -12,6 +12,7 @@ use crate::autostart::{
 };
 use crate::profile::{Profile, profile_search_dirs};
 use crate::protocol::{AgentRequest, AgentResponse, PROTOCOL_VERSION};
+use crate::runs::RunInfo;
 use crate::setup::{
     dwm_frame_interval_ms, enumerate_gpu_adapters, is_child_sessions_enabled, rdp_gpu_policies,
     reboot_pending, windows_version,
@@ -651,6 +652,52 @@ fn running_agent_check(version: &str, isolated: bool, mine: &str) -> Check {
     )
 }
 
+/// How the running apps with their own keyboard and mouse read them.
+fn check_own_input(port: u16) -> Option<Check> {
+    let request = AgentRequest::Runs {
+        run_id: None,
+        label: None,
+    };
+    let Ok(AgentResponse::Ok { data }) =
+        send_request_with_timeout(port, &request, Duration::from_millis(1500))
+    else {
+        return None;
+    };
+    own_input_check(&serde_json::from_value::<Vec<RunInfo>>(data["runs"].clone()).ok()?)
+}
+
+fn own_input_check(runs: &[RunInfo]) -> Option<Check> {
+    let mut read = Vec::new();
+    let mut warnings = Vec::new();
+    for run in runs.iter().filter(|r| r.running) {
+        let app = run.label.as_deref().unwrap_or(&run.run_id);
+        for input in &run.own_input {
+            match &input.warning {
+                Some(warning) => warnings.push(format!("{app} (pid {}): {warning}", input.pid)),
+                None if input.read_through.is_empty() => read.push(format!("{app}: none sent yet")),
+                None => read.push(format!("{app}: {}", input.read_through.join(", "))),
+            }
+        }
+    }
+    if !warnings.is_empty() {
+        return Some(Check::new(
+            "own_input",
+            CheckStatus::Warn,
+            warnings.join("; "),
+        ));
+    }
+    (!read.is_empty()).then(|| {
+        Check::new(
+            "own_input",
+            CheckStatus::Pass,
+            format!(
+                "Apps with their own keyboard and mouse read vink's input ({})",
+                read.join("; ")
+            ),
+        )
+    })
+}
+
 pub fn run_doctor(port: u16) -> Report {
     let mut checks = vec![
         check_windows(),
@@ -666,6 +713,7 @@ pub fn run_doctor(port: u16) -> Report {
     checks.push(check_profiles());
     checks.extend(check_elevated_profiles());
     checks.push(check_agent(port));
+    checks.extend(check_own_input(port));
     Report {
         vink_version: env!("CARGO_PKG_VERSION"),
         ok: !checks.iter().any(|c| c.status == CheckStatus::Fail),
@@ -903,6 +951,31 @@ mod tests {
         let check = running_agent_check("0.1.0", false, "0.1.0");
         assert_eq!(check.status, CheckStatus::Warn);
         assert!(check.summary.contains("desktop session"));
+    }
+
+    #[test]
+    fn reports_how_apps_read_their_own_input() {
+        let run = |id: &str, running: bool, own_input: serde_json::Value| -> RunInfo {
+            serde_json::from_value(serde_json::json!({
+                "run_id": id, "exe": "game.exe", "started_ms": 0, "running": running,
+                "processes": [], "output_captured": false, "own_input": own_input,
+            }))
+            .unwrap()
+        };
+        let input = |read: &[&str], warning: Option<&str>| serde_json::json!([{ "pid": 7, "read_through": read, "warning": warning }]);
+        assert!(own_input_check(&[run("r1", true, serde_json::json!([]))]).is_none());
+        // One that closed does not count.
+        let old = run("r2", false, input(&[], Some("lost")));
+        assert!(own_input_check(std::slice::from_ref(&old)).is_none());
+
+        let fine = run("r3", true, input(&["messages", "raw_input"], None));
+        let check = own_input_check(&[old, fine.clone()]).unwrap();
+        assert_eq!(check.status, CheckStatus::Pass);
+        assert!(check.summary.contains("r3: messages, raw_input"));
+
+        let check = own_input_check(&[fine, run("r4", true, input(&[], Some("lost")))]).unwrap();
+        assert_eq!(check.status, CheckStatus::Warn);
+        assert_eq!(check.summary, "r4 (pid 7): lost");
     }
 
     #[test]

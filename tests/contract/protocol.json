@@ -751,6 +751,11 @@
     "MouseButton": {
       "(value)": "\"left\"|\"middle\"|\"right\""
     },
+    "OwnInput": {
+      "pid": "integer!",
+      "read_through": "[string]",
+      "warning": "null|string"
+    },
     "Ownership": {
       "(value)": "\"inferred\"|\"job\""
     },
@@ -826,6 +831,7 @@
       "hung_windows": "[HungWindow]",
       "label": "null|string",
       "last_lines": "RunOutput!",
+      "own_input": "[OwnInput]",
       "performance": "PerfSnapshot!",
       "processes": "[RunProcess]!",
       "run_id": "string!",
@@ -847,6 +853,7 @@
       "label": "null|string",
       "log_files": "[string]",
       "output_captured": "boolean!",
+      "own_input": "[OwnInput]",
       "processes": "[RunProcess]!",
       "run_id": "string!",
       "running": "boolean!",

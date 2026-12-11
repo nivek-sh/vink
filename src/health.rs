@@ -54,6 +54,9 @@ pub struct RunHealthReport {
     /// Windows of processes outside every run that are on top of the app.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub covered_by: Vec<crate::cover::CoveringWindow>,
+    /// Processes with their own keyboard and mouse, and how they read them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub own_input: Vec<crate::app_input::OwnInput>,
     pub performance: crate::perf::PerfSnapshot,
     pub processes: Vec<crate::runs::RunProcess>,
     /// Processes of the run the crash monitor is debugging (empty when it is
@@ -139,6 +142,7 @@ pub fn build(
         crash: info.crash,
         hung_windows: info.hung_windows,
         covered_by: info.covered_by,
+        own_input: info.own_input,
         performance,
         processes: info.processes,
         crash_monitor_pids: crate::crash::watched_of(&pids),

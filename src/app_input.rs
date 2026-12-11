@@ -12,6 +12,7 @@ use std::thread;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
+use serde::{Deserialize, Serialize};
 use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::ScreenToClient;
 use windows::Win32::System::Memory::{
@@ -36,7 +37,8 @@ use windows::core::PCWSTR;
 
 use crate::input::{ScancodeKey, parse_key_combo, split_relative_deltas, to_absolute_coords};
 use crate::input_shm::{
-    MAGIC, RAW_KEYBOARD, RAW_MOUSE, RAW_REGISTERED, RawDevice, Shm, VERSION, mapping_name,
+    MAGIC, RAW_KEYBOARD, RAW_MOUSE, RAW_REGISTERED, RawDevice, Shm, TAKEN_CURSOR, TAKEN_KEY_STATE,
+    TAKEN_MESSAGES, TAKEN_RAW, VERSION, mapping_name,
 };
 use crate::protocol::MouseButton;
 
@@ -146,6 +148,73 @@ pub fn has_own_input(pid: u32) -> bool {
         thread: 0,
     });
     true
+}
+
+/// How a running app with its own keyboard and mouse reads them.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+pub struct OwnInput {
+    pub pid: u32,
+    /// How it got the input vink sent so far: `messages`, `key_state`,
+    /// `cursor` or `raw_input` (DirectInput reads through that one).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub read_through: Vec<String>,
+    /// Why vink's input may not reach it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warning: Option<String>,
+}
+
+const WAYS: [(u32, &str); 4] = [
+    (TAKEN_MESSAGES, "messages"),
+    (TAKEN_KEY_STATE, "key_state"),
+    (TAKEN_CURSOR, "cursor"),
+    (TAKEN_RAW, "raw_input"),
+];
+
+/// GameInput does not read through the functions of user32 the shim hooks.
+const GAME_INPUT: [&str; 2] = ["gameinput.dll", "gameinputredist.dll"];
+
+fn warning(sent: bool, taken: u32, modules: &[String]) -> Option<&'static str> {
+    if !sent {
+        return None;
+    }
+    if taken == 0 {
+        return Some("The app has not read any of the input vink sent it");
+    }
+    // Every app takes its messages, also when it plays with something else.
+    let plays = taken & (TAKEN_RAW | TAKEN_KEY_STATE) != 0;
+    let game_input = modules
+        .iter()
+        .any(|m| GAME_INPUT.iter().any(|g| m.eq_ignore_ascii_case(g)));
+    (game_input && !plays).then_some(
+        "The app loads GameInput, which vink's own input does not reach, and reads the keyboard and the mouse in no other way than window messages: it may ignore them",
+    )
+}
+
+/// What a process with its own input did with it; `None` without one.
+pub fn report(pid: u32) -> Option<OwnInput> {
+    let input = AppInput {
+        shm: open(pid)?,
+        window: HWND::default(),
+        thread: 0,
+    };
+    // SAFETY: `input` keeps the view mapped.
+    let shm = unsafe { &*input.shm };
+    let taken = shm.taken.load(Ordering::Acquire);
+    Some(OwnInput {
+        pid,
+        read_through: WAYS
+            .iter()
+            .filter(|(bit, _)| taken & bit != 0)
+            .map(|(_, name)| (*name).into())
+            .collect(),
+        warning: warning(
+            shm.was_sent_input(),
+            taken,
+            &crate::shim::modules_of(pid),
+        )
+        .map(|text| format!("{text}. Launch it with the session's input instead (`input = \"session\"` in its profile, or `--input session`).")),
+    })
 }
 
 fn pid_of(hwnd: HWND) -> u32 {

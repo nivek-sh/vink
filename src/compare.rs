@@ -1331,6 +1331,7 @@ mod tests {
             hung: false,
             hung_windows: Vec::new(),
             covered_by: Vec::new(),
+            own_input: Vec::new(),
         }
     }
 
@@ -1382,6 +1383,7 @@ mod tests {
             }),
             hung_windows: Vec::new(),
             covered_by: Vec::new(),
+            own_input: Vec::new(),
             performance: PerfSnapshot {
                 timing_source: if f.fps.is_some() {
                     "wgc_frame_timing".into()

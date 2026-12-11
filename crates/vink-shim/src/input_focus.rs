@@ -17,6 +17,8 @@ use std::ptr::null_mut;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 
+use crate::input_shm::{TAKEN_MESSAGES, TAKEN_RAW};
+
 use super::{
     Bool, Handle, Msg, RawInputHeader, create_window_ex_a, create_window_ex_w, get_message_a,
     get_message_w, msg_wait_for_multiple_objects, msg_wait_for_multiple_objects_ex, peek_message_a,
@@ -262,6 +264,8 @@ unsafe fn keep_own(msg: *mut Msg) {
         m.message = WM_NULL;
         m.wparam = 0;
         m.lparam = 0;
+    } else if let Some(shm) = shm() {
+        shm.take(TAKEN_MESSAGES);
     }
 }
 
@@ -440,6 +444,9 @@ pub unsafe fn raw_buffer(data: *mut c_void, size: *mut u32) -> Option<u32> {
         }
         at += record.len();
         count += 1;
+    }
+    if count != 0 {
+        shm.take(TAKEN_RAW);
     }
     Some(count)
 }
