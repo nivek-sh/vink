@@ -10,10 +10,10 @@
 //!   titles changing in place, windows hidden without destroying) and still
 //!   works against an older agent that lacks the `events` feature.
 //! - When the agent restarts, the stream closes and the watcher reconnects
-//!   with backoff; at host shutdown, `stop()` wakes any wait without blocking
-//!   the UI thread on a join.
+//!   with backoff. The host never joins the watcher during shutdown, so a
+//!   stalled pipe cannot keep the host alive.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -39,8 +39,9 @@ const MIN_WINDOW_HEIGHT: i32 = 60;
 /// Maximum displayed characters for a tray menu entry before adding an ellipsis.
 const MAX_LABEL_CHARS: usize = 60;
 
-/// Cap on app entries in the popup menu so Win32 command IDs stay bounded.
-const MAX_MENU_APPS: usize = 64;
+/// A stalled window query should stop showing stale handles before the pipe
+/// client's general request timeout elapses.
+const REFRESH_GRACE: Duration = Duration::from_secs(2);
 
 /// Windows shell processes that never represent a user app.
 const SHELL_PROCESSES: &[&str] = &[
@@ -93,6 +94,12 @@ pub(crate) enum AppCache {
     Connected(Vec<AppEntry>),
 }
 
+#[derive(Default)]
+struct CacheState {
+    apps: AppCache,
+    refresh_started: Option<Instant>,
+}
+
 /// Action triggered when the user clicks an app-section entry in the tray menu.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum MenuAction {
@@ -110,12 +117,20 @@ pub(crate) enum MenuRow {
 /// Read-only handle used by the UI thread to snapshot the cache without I/O.
 #[derive(Clone)]
 pub(crate) struct AppCacheHandle {
-    cache: Arc<Mutex<AppCache>>,
+    cache: Arc<Mutex<CacheState>>,
 }
 
 impl AppCacheHandle {
     pub(crate) fn snapshot(&self) -> AppCache {
-        self.cache.lock().unwrap_or_else(|e| e.into_inner()).clone()
+        let cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        if cache
+            .refresh_started
+            .is_some_and(|started| started.elapsed() >= REFRESH_GRACE)
+        {
+            AppCache::Disconnected
+        } else {
+            cache.apps.clone()
+        }
     }
 }
 
@@ -189,6 +204,16 @@ pub(crate) fn escape_win32_menu_text(text: &str) -> String {
     text.replace('&', "&&")
 }
 
+fn name_with_title(name: &str, title: &str) -> String {
+    const SEPARATOR: &str = " — ";
+    let available = MAX_LABEL_CHARS - SEPARATOR.chars().count();
+    // Leave room for the title even when the run label fills the menu width.
+    let title_room = title.chars().count().min(available / 2);
+    let name = shorten_text(name, available - title_room);
+    let title = shorten_text(title, available - name.chars().count());
+    format!("{name}{SEPARATOR}{title}")
+}
+
 /// Filters, sorts, labels, shortens, and escapes `windows` into tray menu
 /// entries.
 pub(crate) fn build_app_entries(windows: &[WindowInfo]) -> Vec<AppEntry> {
@@ -216,25 +241,20 @@ pub(crate) fn build_app_entries(windows: &[WindowInfo]) -> Vec<AppEntry> {
 
     // Sort deterministically so focus changes (Z-order) do not reshuffle the
     // menu: labeled vink runs first, then unlabeled runs, then other windows.
-    candidates.sort_by(|a, b| {
-        let key = |c: &Candidate<'_>| {
-            let primary = c
-                .run_label
-                .as_deref()
-                .unwrap_or(&c.proc_name)
-                .to_lowercase();
-            (
-                c.win.run_id.is_none(),
-                c.run_label.is_none(),
-                primary,
-                c.title.to_lowercase(),
-                c.win.hwnd,
-            )
-        };
-        key(a).cmp(&key(b))
+    candidates.sort_by_cached_key(|c| {
+        let primary = c
+            .run_label
+            .as_deref()
+            .unwrap_or(&c.proc_name)
+            .to_lowercase();
+        (
+            c.win.run_id.is_none(),
+            c.run_label.is_none(),
+            primary,
+            c.title.to_lowercase(),
+            c.win.hwnd,
+        )
     });
-
-    candidates.truncate(MAX_MENU_APPS);
 
     let mut label_counts: HashMap<String, usize> = HashMap::new();
     for c in &candidates {
@@ -252,14 +272,14 @@ pub(crate) fn build_app_entries(windows: &[WindowInfo]) -> Vec<AppEntry> {
                     .copied()
                     .unwrap_or(1);
                 if count > 1 {
-                    format!("{label} — {}", c.title)
+                    name_with_title(label, &c.title)
                 } else {
                     label.clone()
                 }
             } else if c.proc_name.is_empty() || c.proc_name.eq_ignore_ascii_case(&c.title) {
                 c.title
             } else {
-                format!("{} — {}", c.proc_name, c.title)
+                name_with_title(&c.proc_name, &c.title)
             };
             // Shorten before escaping `&` so truncation can never split a `&&` pair.
             let menu_label = escape_win32_menu_text(&shorten_text(&raw, MAX_LABEL_CHARS));
@@ -296,14 +316,13 @@ pub(crate) fn build_menu_rows(cache: &AppCache) -> Vec<MenuRow> {
         })
         .collect();
 
-    let mut run_ids: Vec<String> = Vec::new();
-    for entry in entries {
-        if let Some(id) = entry.run_id.as_deref().filter(|s| !s.is_empty())
-            && !run_ids.iter().any(|existing| existing == id)
-        {
-            run_ids.push(id.to_string());
-        }
-    }
+    let mut seen = HashSet::new();
+    let run_ids: Vec<String> = entries
+        .iter()
+        .filter_map(|entry| entry.run_id.as_deref())
+        .filter(|&id| seen.insert(id))
+        .map(str::to_string)
+        .collect();
     if run_ids.len() >= 2 {
         rows.push(MenuRow::Action {
             label: LABEL_SIDE_BY_SIDE.to_string(),
@@ -471,40 +490,49 @@ impl AgentSource for LiveAgentSource {
     }
 }
 
-fn set_cache(cache: &Mutex<AppCache>, value: AppCache) {
-    *cache.lock().unwrap_or_else(|e| e.into_inner()) = value;
+fn set_cache(cache: &Mutex<CacheState>, apps: AppCache) {
+    *cache.lock().unwrap_or_else(|e| e.into_inner()) = CacheState {
+        apps,
+        refresh_started: None,
+    };
 }
 
-fn snapshot_cache(cache: &Mutex<AppCache>) -> AppCache {
-    cache.lock().unwrap_or_else(|e| e.into_inner()).clone()
+fn refresh_cache(source: &mut impl AgentSource, cache: &Mutex<CacheState>) -> bool {
+    cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .refresh_started = Some(Instant::now());
+    match source.fetch_windows() {
+        Ok(windows) => {
+            set_cache(cache, AppCache::Connected(build_app_entries(&windows)));
+            true
+        }
+        Err(_) => {
+            set_cache(cache, AppCache::Disconnected);
+            false
+        }
+    }
 }
 
 fn run_watcher_loop<S: AgentSource>(
     mut source: S,
-    cache: Arc<Mutex<AppCache>>,
+    cache: Arc<Mutex<CacheState>>,
     stop: Arc<StopSignal>,
     cfg: WatcherConfig,
 ) {
     let mut backoff = cfg.reconnect_min;
 
     while !stop.is_stopped() {
-        // Fetch once first so the menu is populated immediately and so an
-        // absent agent fails fast (500 ms) instead of blocking inside
-        // `client::subscribe`'s 3 s connect wait.
-        match source.fetch_windows() {
-            Ok(windows) => {
-                set_cache(&cache, AppCache::Connected(build_app_entries(&windows)));
-                backoff = cfg.reconnect_min;
+        // The initial fetch populates the tray and uses a shorter connect
+        // timeout than the event subscription when the agent is absent.
+        if !refresh_cache(&mut source, &cache) {
+            if stop.wait(backoff) {
+                return;
             }
-            Err(_) => {
-                set_cache(&cache, AppCache::Disconnected);
-                if stop.wait(backoff) {
-                    return;
-                }
-                backoff = (backoff * 2).min(cfg.reconnect_max);
-                continue;
-            }
+            backoff = (backoff * 2).min(cfg.reconnect_max);
+            continue;
         }
+        backoff = cfg.reconnect_min;
 
         if stop.is_stopped() {
             return;
@@ -546,16 +574,10 @@ fn run_watcher_loop<S: AgentSource>(
 
                     if due_debounce || due_poll {
                         pending_since = None;
-                        match source.fetch_windows() {
-                            Ok(windows) => {
-                                set_cache(&cache, AppCache::Connected(build_app_entries(&windows)));
-                                last_refresh = Instant::now();
-                            }
-                            Err(_) => {
-                                set_cache(&cache, AppCache::Disconnected);
-                                break;
-                            }
+                        if !refresh_cache(&mut source, &cache) {
+                            break;
                         }
+                        last_refresh = Instant::now();
                     }
                 }
             }
@@ -565,21 +587,20 @@ fn run_watcher_loop<S: AgentSource>(
                 if stop.wait(cfg.fallback_poll) {
                     return;
                 }
+                continue;
             }
         }
 
-        if !stop.is_stopped() && matches!(snapshot_cache(&cache), AppCache::Disconnected) {
-            if stop.wait(backoff) {
-                return;
-            }
-            backoff = (backoff * 2).min(cfg.reconnect_max);
+        if stop.wait(backoff) {
+            return;
         }
+        backoff = (backoff * 2).min(cfg.reconnect_max);
     }
 }
 
 /// Background watcher that refreshes the tray menu's cached window list.
 pub(crate) struct AppWatcher {
-    cache: Arc<Mutex<AppCache>>,
+    cache: Arc<Mutex<CacheState>>,
     stop: Arc<StopSignal>,
     #[cfg(test)]
     handle: Option<std::thread::JoinHandle<()>>,
@@ -594,7 +615,7 @@ impl AppWatcher {
     }
 
     fn start_with<S: AgentSource>(source: S, cfg: WatcherConfig) -> Self {
-        let cache = Arc::new(Mutex::new(AppCache::Disconnected));
+        let cache = Arc::new(Mutex::new(CacheState::default()));
         let stop = Arc::new(StopSignal::new());
         let cache_bg = Arc::clone(&cache);
         let stop_bg = Arc::clone(&stop);
@@ -772,6 +793,22 @@ mod tests {
     }
 
     #[test]
+    fn a_long_duplicate_run_label_leaves_room_for_each_title() {
+        let label = "界".repeat(80);
+        let windows = [
+            run_win(1, "app.exe", "Main & tools", "r1", &label),
+            run_win(2, "app.exe", "Settings", "r1", &label),
+        ];
+        let entries = build_app_entries(&windows);
+        assert!(entries[0].menu_label.ends_with("… — Main && tools"));
+        assert!(entries[1].menu_label.ends_with("… — Settings"));
+        assert_eq!(
+            entries[0].menu_label.replace("&&", "&").chars().count(),
+            MAX_LABEL_CHARS
+        );
+    }
+
+    #[test]
     fn shortens_long_labels_and_escapes_ampersands_after_truncation() {
         let long_title = format!("{} & more", "A".repeat(80));
         let shortened = shorten_text(&long_title, 20);
@@ -817,12 +854,19 @@ mod tests {
     }
 
     #[test]
-    fn caps_app_entries_to_keep_command_ids_bounded() {
-        let windows: Vec<WindowInfo> = (1..=(MAX_MENU_APPS as isize + 10))
+    fn lists_every_app_in_a_large_session() {
+        let windows: Vec<WindowInfo> = (1..=100)
             .map(|i| win(i, "app.exe", &format!("Window {i:03}")))
             .collect();
-        let entries = build_app_entries(&windows);
-        assert_eq!(entries.len(), MAX_MENU_APPS);
+        let rows = build_menu_rows(&AppCache::Connected(build_app_entries(&windows)));
+        assert_eq!(rows.len(), windows.len());
+        assert!(matches!(
+            rows.last(),
+            Some(MenuRow::Action {
+                action: MenuAction::ViewHwnd(100),
+                ..
+            })
+        ));
     }
 
     #[test]
@@ -932,6 +976,28 @@ mod tests {
         assert_eq!(resolve_viewer_exe(&vink), vinkw);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_stalled_window_query_hides_stale_apps_until_the_agent_answers() {
+        let before = AppCache::Connected(build_app_entries(&[win(1, "app.exe", "Before")]));
+        let cache = AppCacheHandle {
+            cache: Arc::new(Mutex::new(CacheState {
+                apps: before.clone(),
+                refresh_started: Some(Instant::now()),
+            })),
+        };
+        assert_eq!(cache.snapshot(), before);
+
+        cache.cache.lock().unwrap().refresh_started = Some(Instant::now() - REFRESH_GRACE);
+        assert_eq!(
+            build_menu_rows(&cache.snapshot()),
+            vec![MenuRow::Disabled(LABEL_AGENT_DISCONNECTED)]
+        );
+
+        let after = AppCache::Connected(build_app_entries(&[win(2, "app.exe", "After")]));
+        set_cache(&cache.cache, after.clone());
+        assert_eq!(cache.snapshot(), after);
     }
 
     // --- Watcher state-machine tests (no GUI, no pipes) ---------------------
