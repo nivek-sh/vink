@@ -1,65 +1,51 @@
-# The agent protocol and its contract
+# The agent protocol and MCP tool contract
 
-How protocol 3 works on the wire is in [ARCHITECTURE.md](ARCHITECTURE.md#protocol). This page is about changing it without breaking anyone: an older client with a newer agent, or the reverse. Both happen, because the elevated agent is installed apart from the CLI and a running session keeps its agent after an update.
+vink can update its CLI and elevated agent separately. A running Child Session also keeps its agent after an update. Changes need to work with an older agent or an older client. See [the wire format](ARCHITECTURE.md#protocol).
 
-## What is checked
+## What the contract covers
 
-Two snapshots hold the contract, as `path: type` lines:
-
-| File | What it holds |
+| Snapshot | Contents |
 |---|---|
-| [`tests/contract/protocol.json`](../tests/contract/protocol.json) | The protocol version, the features, the fields around each request and answer, every request with its fields, and the types of the answers. |
-| [`tests/contract/mcp-tools.json`](../tests/contract/mcp-tools.json) | Every MCP tool with its arguments. |
+| [Agent protocol](../tests/contract/protocol.json) | Protocol number, wire magic, feature names, hello and frame envelopes, request ops and arguments, success payloads, error codes, and streamed event types and fields. |
+| [MCP tools](../tests/contract/mcp-tools.json) | Tool names and advertised input schemas, including nested properties, types, required fields, and enum values. |
 
-They come from the code (`src/contract.rs`), so they cannot fall behind it. A `!` after a type marks a field that a request must have, or that an answer always has.
+The protocol snapshot comes from the Serde types used by the agent and client. Schemars is a dev dependency that reads the Serde attributes for both serialization and deserialization. The MCP snapshot comes from the registry that serves `tools/list`.
 
-`cargo test` fails when the code no longer matches them:
+A trailing `!` means the key must be sent or is always written by the type. A type that includes `null` can represent a null value separately from an omitted key. Names such as `WindowInfo` refer to definitions in the same snapshot. Batch success data and a receipt's saved response carry the shapes of the underlying operation.
 
-- **A breaking change** lists what broke. Keep the old form.
-- **An addition** asks you to record it. Run the command below and commit the result; its diff is what reviewers read.
+The snapshots check shapes. Review defaults, validation rules, behavior, attachment contents, and any values with meanings beyond their JSON types when changing the code. Error messages, tool descriptions, MCP result payloads, CLI output, and the profile format have their own compatibility needs outside this check.
+
+The contract remains open until the stable 0.1.0 release. At the freeze, the checked shapes and names become the baseline for changes within protocol 3.
+
+## Version and feature negotiation
+
+The client sends `VNK3\n`, followed by a framed `hello` with its protocol number, vink version, and the features it offers. The agent checks the protocol number against its own and returns an error if they differ. A recognizable protocol 2 JSON-line peer receives a line-format mismatch diagnostic. The client also detects an older agent's JSON-line reply.
+
+On success the agent's hello lists the features both sides offered. The client intersects that list with its own features again. A missing feature list means an empty list. The vink version is diagnostic information. Each feature check is made by the code that needs it. In particular, the agent dispatches recognized ops even if the client omitted their feature names.
+
+MCP has its own revision mechanism. The stdio server expects an MCP protocol revision and client capabilities in `params._meta` on calls. Tool discovery uses `tools/list`. The agent's hello and version do not control that interface.
+
+## Making a compatible change
+
+- Keep existing request ops, tool names, fields, enum values, and features. Add an optional request field with a Serde default or an `Option` so older clients can still omit it. Keep the old behavior when the field is absent.
+- Guard a new request or a field that affects the result with a negotiated feature. Add the name to `FEATURES` and use `client::require` or a feature check with a compatible fallback. An older agent rejects unknown ops and can silently ignore an extra field. For example, `launch_env` lets the client check support before sending environment overrides.
+- Clients should tolerate extra response fields and handle unfamiliar enum values and streamed event types. Preserve every existing response field and the guarantees about when it is present. Keep new required MCP arguments on new tools. An added required argument on an existing tool breaks old calls.
+
+A framing change, removal or redefinition of an existing op, field, or feature, an incompatible type change, or a new required field on an existing request needs protocol 4 if the old behavior cannot be preserved. An agent version bump does not authorize breaking changes to MCP tools.
+
+## Updating the snapshots
+
+An additive change asks you to record it. This makes the new field, feature, or tool part of the baseline so it cannot be dropped unnoticed in a later change. A breaking change reports the path and the incompatibility.
+
+Run this from the workspace root in PowerShell to regenerate both files.
 
 ```powershell
-$env:VINK_UPDATE_CONTRACT = "1"; cargo test contract; Remove-Item Env:VINK_UPDATE_CONTRACT
+$env:VINK_UPDATE_CONTRACT = "1"
+try {
+    cargo test --locked --bin vink contract::
+} finally {
+    Remove-Item Env:VINK_UPDATE_CONTRACT
+}
 ```
 
-Updating also accepts breaking changes, so read the diff: a removed or changed line needs a reason.
-
-What counts as breaking:
-
-| Change | Request or MCP argument | Answer |
-|---|---|---|
-| Remove or rename a request, tool, feature or field | breaks | breaks |
-| Change a type, or remove a value of an enum | breaks | breaks |
-| Add a value to an enum | fine | fine; clients must accept values they do not know |
-| Add an optional field | fine | fine |
-| Add a required field | breaks | fine |
-| Required or always present → optional | fine | breaks |
-| Optional → required or always present | breaks | fine |
-
-## What is not checked
-
-- Values written by hand with `json!` instead of a type: events, error codes, the answers of input requests, and what MCP tools return. Changing them needs the same care.
-- Defaults and behavior. A test that only compares shapes cannot see a new default for `hold_ms`.
-- CLI output and the profile format.
-
-Until the stable 0.1.0 release the contract may still change on purpose, with its snapshot. After it, a breaking change waits for protocol 4.
-
-## Version and features
-
-Each end sends a hello with its protocol version, its vink version and its features.
-
-- **The version** must be equal. If it is not, the agent answers `Protocol mismatch` and the connection ends.
-- **The features** are optional parts. A connection uses those both ends list, so a newer client still works with an older agent for what they share.
-
-An agent ignores request fields it does not know. That is why a new field may need a feature: without one, an older agent would accept the request and silently do something else.
-
-## Adding to the protocol
-
-1. Add the request, or the field with `#[serde(default)]`, in `src/protocol.rs`.
-2. Ask whether an older agent would do the wrong thing without knowing it. If so, add a name to `FEATURES` in `src/wire.rs`, and make the client call `client::require` before it sends the request. `launch_env` is an example: without it, an app would start without the variables its profile sets.
-3. If it can be ignored safely, such as an extra field in an answer, no feature is needed.
-4. Record the addition in the snapshot.
-
-## When protocol 4 is needed
-
-When an older client or agent cannot be served correctly: the framing changes, a request means something else, or a field it relies on goes away. Try first to add a new request or field next to the old one.
+Review the generated diff before committing it. The update command accepts a new baseline, including any intentional pre-freeze breaks or a protocol version bump. Rerun the same Cargo test without the variable to check the result.
