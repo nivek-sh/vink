@@ -100,6 +100,7 @@ pub fn run(port: u16, command: Commands) -> Result<()> {
             run_as_invoker,
             hide_rdp,
             gamepad,
+            input,
             steam,
             instance,
             instance_objects,
@@ -108,31 +109,38 @@ pub fn run(port: u16, command: Commands) -> Result<()> {
             label,
             log_files,
             crash_monitor,
-        } => send(
-            port,
-            AgentRequest::Launch {
-                exe,
-                args,
-                env: Default::default(),
-                working_dir: cwd,
-                wait_process,
-                timeout_ms,
-                run_as_invoker,
-                hide_rdp,
-                gamepad,
-                steam,
-                instance: instance.map(|name| crate::protocol::Instance {
-                    name,
-                    objects: instance_objects,
-                    folders: instance_folders,
-                }),
-                capture_output,
-                label,
-                log_files,
-                crash_monitor,
-                handover_ms: None,
-            },
-        ),
+        } => {
+            // An older agent would ignore it and use the session's input.
+            if !input.is_session() {
+                crate::client::require(port, "app_input")?;
+            }
+            send(
+                port,
+                AgentRequest::Launch {
+                    exe,
+                    args,
+                    env: Default::default(),
+                    working_dir: cwd,
+                    wait_process,
+                    timeout_ms,
+                    run_as_invoker,
+                    hide_rdp,
+                    gamepad,
+                    input,
+                    steam,
+                    instance: instance.map(|name| crate::protocol::Instance {
+                        name,
+                        objects: instance_objects,
+                        folders: instance_folders,
+                    }),
+                    capture_output,
+                    label,
+                    log_files,
+                    crash_monitor,
+                    handover_ms: None,
+                },
+            )
+        }
         C::Runs { run, label } => send(port, AgentRequest::Runs { run_id: run, label }),
         C::Exec {
             command,
@@ -683,7 +691,14 @@ pub fn run(port: u16, command: Commands) -> Result<()> {
             run,
         } => {
             let t = target(profile, instance, run, None, None, None, false).resolve(port)?;
-            send(t.port, AgentRequest::KeyUp { keys })
+            send(
+                t.port,
+                AgentRequest::KeyUp {
+                    keys,
+                    focus_process: t.process,
+                    run_id: t.run_id,
+                },
+            )
         }
         C::MouseMoveRelative {
             dx,

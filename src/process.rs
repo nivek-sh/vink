@@ -40,7 +40,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{BOOL, PCWSTR, PWSTR};
 
-use crate::protocol::{ExecResult, ExecShell, LaunchResult, ProcessStatusResult, WindowInfo};
+use crate::protocol::{
+    ExecResult, ExecShell, InputSource, LaunchResult, ProcessStatusResult, WindowInfo,
+};
 
 const CREATE_NO_WINDOW_FLAG: u32 = 0x0800_0000;
 
@@ -593,6 +595,7 @@ fn spawn_run(
     cwd: Option<&Path>,
     hide_rdp: bool,
     gamepad: bool,
+    input: InputSource,
     capture_output: bool,
     label: Option<String>,
     crash_monitor: bool,
@@ -663,7 +666,8 @@ fn spawn_run(
     let exe_display = exe_path.display().to_string();
     // The shim is injected while the process is suspended, which a debugger
     // created with it would block: attach the debugger after resuming instead.
-    let use_debug_create = crash_monitor && !hide_rdp && !gamepad && instance.is_none();
+    let use_debug_create =
+        crash_monitor && !hide_rdp && !gamepad && input.is_session() && instance.is_none();
 
     let spawn_suspended = move |extra_flags: u32| -> Result<(usize, usize, u32)> {
         let mut cmd_wide = cmd_wide;
@@ -818,6 +822,9 @@ fn spawn_run(
     }
     if gamepad {
         shim_flags |= crate::shim::FLAG_XINPUT;
+    }
+    if !input.is_session() {
+        shim_flags |= crate::shim::FLAG_INPUT;
     }
     // Without an instance, it keeps this copy from finding those that have one.
     if instance.is_some() || shim_flags != 0 {
@@ -991,6 +998,7 @@ pub struct LaunchSpec<'a> {
     pub run_as_invoker: bool,
     pub hide_rdp: bool,
     pub gamepad: bool,
+    pub input: InputSource,
     pub steam: bool,
     pub instance: Option<&'a crate::protocol::Instance>,
     pub capture_output: bool,
@@ -1010,6 +1018,7 @@ pub fn launch_app(spec: LaunchSpec) -> Result<LaunchResult> {
         run_as_invoker,
         hide_rdp,
         gamepad,
+        input,
         steam,
         instance,
         capture_output,
@@ -1092,6 +1101,7 @@ pub fn launch_app(spec: LaunchSpec) -> Result<LaunchResult> {
         cwd_owned.as_deref(),
         hide_rdp,
         gamepad,
+        input,
         capture_output,
         label,
         crash_monitor,
@@ -1100,6 +1110,15 @@ pub fn launch_app(spec: LaunchSpec) -> Result<LaunchResult> {
         &env,
         user_env,
     )?;
+    if !input.is_session() && !crate::app_input::has_own_input(spawned.pid) {
+        warnings.push(format!(
+            "The app has no keyboard and mouse of its own, so it shares the session's: {}",
+            spawned
+                .shim_note
+                .as_deref()
+                .unwrap_or("vink_shim.dll could not set them up")
+        ));
+    }
     if instance.is_some() && !spawned.shim_injected {
         warnings.push(format!(
             "The instance is not separated from other copies of the app: {}",
@@ -1649,6 +1668,7 @@ mod tests {
             run_as_invoker: false,
             hide_rdp: false,
             gamepad: false,
+            input: InputSource::Session,
             steam: false,
             instance: None,
             capture_output: true,

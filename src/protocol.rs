@@ -123,6 +123,9 @@ pub enum AgentRequest {
         /// Inject `vink_shim.dll` with XInput virtual gamepad hooks enabled at launch.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         gamepad: bool,
+        /// Where the app's keyboard and mouse come from.
+        #[serde(default, skip_serializing_if = "InputSource::is_session")]
+        input: InputSource,
         /// Connect the game to the Steam client on the user's desktop.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         steam: bool,
@@ -498,6 +501,12 @@ pub enum AgentRequest {
     KeyUp {
         #[serde(default)]
         keys: Vec<String>,
+        /// The app they are held in, when it has a keyboard of its own.
+        /// Without one, they are released everywhere.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        focus_process: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        run_id: Option<String>,
     },
     /// Send relative mouse motion (`MOUSEEVENTF_MOVE` without `ABSOLUTE`),
     /// for 3D game cameras and raw mouse input.
@@ -807,6 +816,24 @@ impl ImageFormat {
     }
 }
 
+/// Where a launched app's keyboard and mouse come from.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum InputSource {
+    /// The session's, which every app shares and only the foreground window gets.
+    #[default]
+    Session,
+    /// Its own, through `vink_shim.dll`: several apps can be driven at once.
+    Shim,
+}
+
+impl InputSource {
+    pub fn is_session(&self) -> bool {
+        *self == Self::Session
+    }
+}
+
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, clap::ValueEnum)]
 #[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
@@ -1043,6 +1070,7 @@ mod tests {
                 run_as_invoker: true,
                 hide_rdp: false,
                 gamepad: true,
+                input: InputSource::Shim,
                 steam: true,
                 instance: Some(Instance {
                     name: "b".into(),
@@ -1248,6 +1276,8 @@ mod tests {
             },
             AgentRequest::KeyUp {
                 keys: vec!["W".into()],
+                focus_process: Some("a.exe".into()),
+                run_id: Some("r1-2".into()),
             },
             AgentRequest::MouseMoveRelative {
                 dx: -120,

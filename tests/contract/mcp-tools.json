@@ -259,6 +259,7 @@
       "exe": "string!",
       "gamepad": "boolean",
       "hide_rdp": "boolean",
+      "input": "\"session\"|\"shim\"",
       "instance": "string",
       "instance_folders": "[string]",
       "instance_objects": "[string]",

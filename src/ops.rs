@@ -394,6 +394,9 @@ pub fn run_profile(default_port: u16, spec: &str, opts: &RunOptions) -> Result<s
     if !resolved.env.is_empty() {
         crate::client::require(port, "launch_env")?;
     }
+    if !prof.app.input.is_session() {
+        crate::client::require(port, "app_input")?;
+    }
 
     let instance = opts.instance.as_deref().map(|name| prof.instance(name));
     let deploy_instance = match &opts.instance {
@@ -474,6 +477,7 @@ pub fn run_profile(default_port: u16, spec: &str, opts: &RunOptions) -> Result<s
             run_as_invoker: prof.app.run_as_invoker,
             hide_rdp: !opts.no_hide_rdp && prof.app.hide_rdp,
             gamepad: prof.app.gamepad,
+            input: prof.app.input,
             steam: prof.app.steam,
             instance,
             capture_output: false,

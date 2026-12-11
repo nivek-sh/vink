@@ -10,7 +10,8 @@
     "oracles",
     "run_target",
     "launch_env",
-    "gpu_memory"
+    "gpu_memory",
+    "app_input"
   ],
   "requests": {
     "batch": {
@@ -94,7 +95,9 @@
       "run_id": "null|string"
     },
     "key_up": {
-      "keys": "[string]"
+      "focus_process": "null|string",
+      "keys": "[string]",
+      "run_id": "null|string"
     },
     "kill": {
       "pid": "integer|null",
@@ -110,6 +113,7 @@
       "gamepad": "boolean",
       "handover_ms": "integer|null",
       "hide_rdp": "boolean",
+      "input": "InputSource",
       "instance": "Instance|null",
       "label": "null|string",
       "log_files": "[string]",
@@ -302,6 +306,9 @@
     },
     "ImageFormat": {
       "(value)": "\"jpeg\"|\"png\""
+    },
+    "InputSource": {
+      "(value)": "\"session\"|\"shim\""
     },
     "Instance": {
       "folders": "[string]",
@@ -699,6 +706,9 @@
     },
     "ImageFormat": {
       "(value)": "\"jpeg\"|\"png\""
+    },
+    "InputSource": {
+      "(value)": "\"session\"|\"shim\""
     },
     "Instance": {
       "folders": "[string]",

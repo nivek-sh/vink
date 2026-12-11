@@ -892,6 +892,7 @@ mod tests {
             run_as_invoker: false,
             hide_rdp: false,
             gamepad: false,
+            input: Default::default(),
             steam: false,
             instance: None,
             capture_output: true,

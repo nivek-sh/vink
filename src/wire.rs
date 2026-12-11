@@ -39,6 +39,7 @@ pub const FEATURES: &[&str] = &[
     "run_target",
     "launch_env",
     "gpu_memory",
+    "app_input",
 ];
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -275,7 +275,7 @@ pub fn lookup(id: &str) -> Option<Record> {
     registry().get(id).cloned()
 }
 
-fn find(id: &str) -> Result<Record> {
+pub fn find(id: &str) -> Result<Record> {
     lookup(id).ok_or_else(|| {
         stale(format!(
             "frame {id} is unknown to this agent (it was restarted, or the frame is older than its last {KEEP} captures)"
@@ -315,7 +315,8 @@ fn describe(hwnd: HWND) -> String {
 }
 
 /// Checks that the frame's window is the one captured and has not moved;
-/// with `focus`, brings it to the front and checks that it is there.
+/// with `focus`, brings it to the front and checks that it is there, unless
+/// its app has its own input and needs no focus.
 fn check_window(rec: &Record, focus: bool) -> Result<()> {
     let id = &rec.info.id;
     let Some(h) = rec.info.hwnd else {
@@ -353,7 +354,7 @@ fn check_window(rec: &Record, focus: bool) -> Result<()> {
             rec.info.session_id
         )));
     }
-    if focus {
+    if focus && !crate::app_input::ready(h) {
         crate::process::focus_window(h).map_err(|e| stale(format!("{e:#}")))?;
         std::thread::sleep(Duration::from_millis(50));
         let fg = unsafe { GetForegroundWindow() };
@@ -392,11 +393,15 @@ pub fn to_screen(rec: &Record, x: i32, y: i32) -> Result<(i32, i32)> {
     ))
 }
 
-/// Checks that nothing covers the frame's window at a screen point.
+/// Checks that nothing covers the frame's window at a screen point. With its
+/// own input, the app gets the click whatever covers it.
 fn check_point(rec: &Record, (x, y): (i32, i32)) -> Result<()> {
     let Some(h) = rec.info.hwnd else {
         return Ok(());
     };
+    if crate::app_input::ready(h) {
+        return Ok(());
+    }
     let under = unsafe { WindowFromPoint(POINT { x, y }) };
     if under.0.is_null() || root(under) != root(HWND(h as *mut _)) {
         bail!(stale(format!(
