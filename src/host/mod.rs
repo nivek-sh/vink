@@ -1,9 +1,11 @@
 //! `vink host`: hosts the Remote Desktop ActiveX control that keeps the Child
 //! Session connected, with a hidden preview window and a tray icon.
 //!
+//! - [`apps`]: cached app list for the tray menu and viewer launch helpers.
 //! - [`window`]: the preview window, tray icon and `vink preview` messages.
 //! - [`rdp`]: the MsTscAx client and its COM plumbing.
 
+mod apps;
 mod rdp;
 mod window;
 
@@ -104,9 +106,13 @@ fn run_host_inner(opts: &HostOptions) -> Result<()> {
 
     let stop_monitor = Arc::new(AtomicBool::new(false));
     let monitor = spawn_session_monitor(opts.port, stop_monitor.clone());
+    let app_watcher = apps::AppWatcher::start(opts.port);
+    window::set_app_cache(Some(app_watcher.cache()));
 
     let full_shutdown = window::run_message_loop();
 
+    window::set_app_cache(None);
+    app_watcher.stop();
     stop_monitor.store(true, Ordering::SeqCst);
     let _ = monitor.join();
     let active_sid = child_session_id();
