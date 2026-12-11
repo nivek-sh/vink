@@ -17,7 +17,7 @@
 //! process exit, job empty). With `capture_output`, stdout and stderr go to
 //! ring buffers.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -816,14 +816,78 @@ pub fn pids_of(run_id: &str) -> Vec<u32> {
     run.procs.iter().map(|p| p.pid).collect()
 }
 
+/// Live PIDs belonging to `run_id` (its job's processes plus inferred ones).
+/// Fails when `run_id` is unknown to this agent.
+pub fn run_pids(run_id: &str) -> Result<Vec<u32>> {
+    let mut reg = registry();
+    let run = reg.get(run_id)?;
+    let job_pids = run.job_pids();
+    for &pid in &job_pids {
+        run.track(pid, Ownership::Job);
+    }
+    run.refresh();
+    let mut pids: Vec<u32> = run
+        .procs
+        .iter()
+        .filter(|p| p.running() || job_pids.contains(&p.pid))
+        .map(|p| p.pid)
+        .collect();
+    pids.sort_unstable();
+    pids.dedup();
+    Ok(pids)
+}
+
 /// Run id owning `pid` (newest matching run).
 pub fn run_id_for_pid(pid: u32) -> Option<String> {
-    let reg = registry();
+    run_for_pid(pid).map(|(id, _)| id)
+}
+
+/// `(run_id, label)` of the newest live run owning `pid` (falling back to any
+/// tracked run that recorded `pid` if none is still live).
+pub fn run_for_pid(pid: u32) -> Option<(String, Option<String>)> {
+    let mut reg = registry();
+    // Refresh running runs' jobs so a brand-new child window is attributed
+    // before its MSG_NEW_PROCESS event arrives.
+    for r in reg.runs.iter_mut().rev() {
+        if r.running() {
+            let job_pids = r.job_pids();
+            if job_pids.contains(&pid) {
+                r.track(pid, Ownership::Job);
+                return Some((r.id.clone(), r.label.clone()));
+            }
+            if r.procs.iter().any(|p| p.pid == pid && p.running()) {
+                return Some((r.id.clone(), r.label.clone()));
+            }
+        }
+    }
     reg.runs
         .iter()
         .rev()
         .find(|r| r.procs.iter().any(|p| p.pid == pid))
-        .map(|r| r.id.clone())
+        .map(|r| (r.id.clone(), r.label.clone()))
+}
+
+/// Map from live PID to `(run_id, label)` across all running runs. Newest run
+/// wins when Windows reuses a PID.
+pub fn pid_run_map() -> HashMap<u32, (String, Option<String>)> {
+    let mut reg = registry();
+    let mut map = HashMap::new();
+    for r in &mut reg.runs {
+        let job_pids = r.job_pids();
+        for &pid in &job_pids {
+            r.track(pid, Ownership::Job);
+        }
+        r.refresh();
+        if !r.running() && job_pids.is_empty() {
+            continue;
+        }
+        for p in &r.procs {
+            if p.running() || job_pids.contains(&p.pid) {
+                map.insert(p.pid, (r.id.clone(), r.label.clone()));
+            }
+        }
+    }
+    map
 }
 
 /// Stores a crash report on `run_id` (keeping a debugger report over a fallback

@@ -340,19 +340,56 @@ fn ensure_xinput_shim(pid: u32) -> Result<bool> {
     Ok(true)
 }
 
+/// Picks a live PID from a run's processes when no window matched (e.g. before
+/// the window opens or for a windowless process). Combines with `process_name`
+/// when given, preferring newer processes (e.g. a game spawned by a launcher).
+pub(crate) fn select_run_process_pid(
+    processes: &[crate::runs::RunProcess],
+    live_pids: &[u32],
+    process_name: Option<&str>,
+) -> Option<u32> {
+    if let Some(name) = process_name {
+        return processes
+            .iter()
+            .rev()
+            .find(|p| {
+                live_pids.contains(&p.pid) && crate::process::process_name_matches(&p.name, name)
+            })
+            .map(|p| p.pid);
+    }
+    processes
+        .iter()
+        .rev()
+        .find(|p| live_pids.contains(&p.pid))
+        .map(|p| p.pid)
+        .or_else(|| live_pids.last().copied())
+}
+
 /// Resolve the target PID inside the agent's own Child Session.
 fn resolve_target_pid(
     pid: Option<u32>,
     hwnd: Option<isize>,
     process_name: Option<&str>,
     title_contains: Option<&str>,
+    run_id: Option<&str>,
 ) -> Result<u32> {
     if let Some(p) = pid {
         crate::process::ensure_in_current_session(p)?;
         return Ok(p);
     }
-    if let Some(win) = crate::process::find_window(hwnd, process_name, title_contains) {
+    if let Some(win) = crate::process::find_window(hwnd, process_name, title_contains, run_id)? {
         return Ok(win.pid);
+    }
+    if let Some(rid) = run_id {
+        let info = crate::runs::info(rid)?;
+        let live = crate::runs::run_pids(rid)?;
+        if let Some(p) = select_run_process_pid(&info.processes, &live, process_name) {
+            return Ok(p);
+        }
+        match process_name {
+            Some(name) => bail!("No running process '{name}' found in run {rid} for gamepad input"),
+            None => bail!("No running process found in run {rid} for gamepad input"),
+        }
     }
     if let Some(name) = process_name
         && let Some(&p) = crate::process::find_pids_in_current_session(name).first()
@@ -360,7 +397,7 @@ fn resolve_target_pid(
         return Ok(p);
     }
     bail!(
-        "No target process found for gamepad input (pass --pid, --process, --title, or --profile)"
+        "No target process found for gamepad input (pass --pid, --process, --title, --run, or --profile)"
     )
 }
 
@@ -369,6 +406,7 @@ pub struct GamepadParams<'a> {
     pub hwnd: Option<isize>,
     pub process_name: Option<&'a str>,
     pub title_contains: Option<&'a str>,
+    pub run_id: Option<&'a str>,
     pub slot: u8,
     pub steps: &'a [GamepadStep],
     pub hold: bool,
@@ -400,6 +438,7 @@ pub fn execute(params: GamepadParams<'_>) -> Result<serde_json::Value> {
         params.hwnd,
         params.process_name,
         params.title_contains,
+        params.run_id,
     )?;
 
     // Ensure shared memory exists and prune any exited PIDs.
@@ -626,5 +665,41 @@ mod tests {
         assert_eq!(shm.slots[0].connected.load(Ordering::Acquire), 1);
         assert_eq!(shm.slots[0].seq.load(Ordering::Acquire), 2);
         assert_eq!(shm.slots[0].gamepad, wire);
+    }
+
+    #[test]
+    fn select_run_process_pid_picks_matching_live_process_in_run() {
+        let procs = vec![
+            crate::runs::RunProcess {
+                pid: 100,
+                name: "launcher.exe".into(),
+                running: false,
+                exit_code: Some(0),
+                ownership: crate::runs::Ownership::Job,
+                memory_mb: None,
+                cpu_ms: None,
+            },
+            crate::runs::RunProcess {
+                pid: 200,
+                name: "game.exe".into(),
+                running: true,
+                exit_code: None,
+                ownership: crate::runs::Ownership::Inferred,
+                memory_mb: None,
+                cpu_ms: None,
+            },
+        ];
+        assert_eq!(
+            select_run_process_pid(&procs, &[200], Some("game.exe")),
+            Some(200)
+        );
+        assert_eq!(select_run_process_pid(&procs, &[200], None), Some(200));
+        // Exited launcher is never picked even if asked for by name.
+        assert_eq!(
+            select_run_process_pid(&procs, &[200], Some("launcher.exe")),
+            None
+        );
+        // Process outside live_pids is not picked.
+        assert_eq!(select_run_process_pid(&procs, &[], Some("game.exe")), None);
     }
 }

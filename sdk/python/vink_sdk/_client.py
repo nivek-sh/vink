@@ -138,8 +138,8 @@ class Vink:
         return ToolResult(text=text, data=data, images=images)
 
     # Convenience wrappers. Keyword arguments are passed to the tool as-is,
-    # so window targeting (profile, process, title, hwnd, client_area) and
-    # observe/observe_ms work everywhere the tool accepts them.
+    # so window targeting (profile, instance, run_id, process, title, hwnd,
+    # client_area) and observe/observe_ms work everywhere the tool accepts them.
 
     def status(self) -> ToolResult:
         return self.call("vink_status")

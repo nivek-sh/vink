@@ -28,3 +28,21 @@ test("tool errors become VinkError", async () => {
     await vink.close();
   }
 });
+
+test("window-targeting tools expose run_id and instance", async () => {
+  const vink = await Vink.start({ exe });
+  try {
+    const tools = await vink.tools();
+    const byName = new Map(tools.map((t) => [t.name, (t.inputSchema as any).properties ?? {}]));
+    for (const name of ["vink_screenshot", "vink_key", "vink_click", "vink_gamepad", "vink_act"]) {
+      const props = byName.get(name);
+      assert.ok(props?.run_id, `${name} should declare run_id`);
+      assert.ok(props?.instance, `${name} should declare instance`);
+    }
+    assert.ok(byName.get("vink_verify_change")?.instance, "vink_verify_change should declare instance");
+    // instance without profile fails validation before contacting any agent.
+    await assert.rejects(vink.screenshot({ instance: "b" }), /--profile/);
+  } finally {
+    await vink.close();
+  }
+});

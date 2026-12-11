@@ -381,7 +381,8 @@ pub fn observe(
     // coordinates and click points.
     let mut shot = Shot::new(t, None, crate::protocol::CaptureMethod::Auto);
     shot.max_width = None;
-    shot.client_area = t.hwnd.is_some() || t.process.is_some() || t.title.is_some();
+    shot.client_area =
+        t.hwnd.is_some() || t.process.is_some() || t.title.is_some() || t.run_id.is_some();
     let previous = last(&shot);
     let (image, change, frame_id) = match capture_unless_unchanged(&shot, previous.as_ref())? {
         Some(frame) => {
@@ -411,6 +412,7 @@ pub fn observe(
             hwnd: t.hwnd,
             process_name: t.process.clone(),
             title_contains: t.title.clone(),
+            run_id: t.run_id.clone(),
             name: None,
             control_type: None,
             max_depth: 12,
@@ -588,6 +590,7 @@ mod tests {
         let shot = Shot {
             port: 1,
             hwnd: None,
+            run_id: Some("r1-1".into()),
             process: Some("observe-test.exe".into()),
             title: None,
             client_area: false,
@@ -603,7 +606,16 @@ mod tests {
             ..shot.clone()
         };
         assert!(remember(&other, &img(2, 2, 3), None).is_none());
+        // Same process in a different run has its own remembered frame.
+        let other_run = Shot {
+            run_id: Some("r1-2".into()),
+            ..shot.clone()
+        };
+        assert!(remember(&other_run, &img(2, 2, 4), Some("1-2".into())).is_none());
+        assert_eq!(last(&shot).unwrap().frame_id.as_deref(), Some("1-1"));
+        assert_eq!(last(&other_run).unwrap().frame_id.as_deref(), Some("1-2"));
         forget(&shot);
+        forget(&other_run);
         assert!(last(&shot).is_none());
     }
 }
