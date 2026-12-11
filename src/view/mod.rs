@@ -69,7 +69,8 @@ pub struct ViewOptions {
     pub hwnds: Vec<isize>,
     pub fps: u32,
     pub max_width: Option<u32>,
-    pub client_area: bool,
+    /// Also show each app's own title bar and borders.
+    pub window_frame: bool,
     pub format: ImageFormat,
     pub quality: Option<u8>,
     pub method: ViewCaptureMethod,
@@ -84,7 +85,7 @@ impl Default for ViewOptions {
             hwnds: Vec::new(),
             fps: layout::DEFAULT_FPS,
             max_width: None,
-            client_area: false,
+            window_frame: false,
             format: ImageFormat::Jpeg,
             quality: None,
             method: ViewCaptureMethod::Auto,
@@ -326,7 +327,7 @@ fn resolve_view_targets(default_port: u16, opts: &ViewOptions) -> Result<Vec<Res
             TargetSpec::Profile { profile } => (
                 WindowTarget {
                     profile: Some(profile.clone()),
-                    client_area: opts.client_area.then_some(true),
+                    client_area: Some(!opts.window_frame),
                     ..Default::default()
                 },
                 profile,
@@ -337,7 +338,7 @@ fn resolve_view_targets(default_port: u16, opts: &ViewOptions) -> Result<Vec<Res
                 WindowTarget {
                     profile: Some(profile.clone()),
                     instance: Some(instance.clone()),
-                    client_area: opts.client_area.then_some(true),
+                    client_area: Some(!opts.window_frame),
                     ..Default::default()
                 },
                 format!("{profile}@{instance}"),
@@ -347,7 +348,7 @@ fn resolve_view_targets(default_port: u16, opts: &ViewOptions) -> Result<Vec<Res
             TargetSpec::Run { run_id } => (
                 WindowTarget {
                     run_id: Some(run_id.clone()),
-                    client_area: opts.client_area.then_some(true),
+                    client_area: Some(!opts.window_frame),
                     ..Default::default()
                 },
                 run_id,
@@ -357,7 +358,7 @@ fn resolve_view_targets(default_port: u16, opts: &ViewOptions) -> Result<Vec<Res
             TargetSpec::Hwnd { hwnd } => (
                 WindowTarget {
                     hwnd: Some(hwnd),
-                    client_area: opts.client_area.then_some(true),
+                    client_area: Some(!opts.window_frame),
                     ..Default::default()
                 },
                 format!("hwnd {hwnd}"),

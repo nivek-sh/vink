@@ -1339,9 +1339,9 @@ pub enum Commands {
         /// Downscale each app's image to at most this width in pixels, to send less
         #[arg(long)]
         max_width: Option<u32>,
-        /// Show only each window's client area (no title bar or borders)
+        /// Also show each app's own title bar and borders
         #[arg(long)]
-        client_area: bool,
+        window_frame: bool,
         /// How images travel from the session: JPEG is lighter, PNG is exact
         #[arg(long, value_enum, default_value_t = ImageFormat::Jpeg)]
         format: ImageFormat,
@@ -1543,6 +1543,7 @@ mod tests {
         assert!(!parse(&["vink", "view", "--hwnd", "1", "--fps", "0"]));
         assert!(!parse(&["vink", "view", "--hwnd", "1", "--fps", "61"]));
         assert!(!parse(&["vink", "view", "--hwnd", "1", "--quality", "0"]));
+        assert!(parse(&["vink", "view", "--hwnd", "1", "--window-frame"]));
         assert!(parse(&[
             "vink",
             "view",
