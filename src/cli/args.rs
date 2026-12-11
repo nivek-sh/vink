@@ -1348,8 +1348,9 @@ pub enum Commands {
         /// JPEG quality, 1-100
         #[arg(long, value_parser = clap::value_parser!(u8).range(1..=100))]
         quality: Option<u8>,
-        #[arg(long, value_enum, default_value_t = CaptureMethod::Auto)]
-        method: CaptureMethod,
+        /// Capture the window with WGC or PrintWindow. Auto tries WGC first
+        #[arg(long, value_enum, default_value_t = crate::view::ViewCaptureMethod::Auto)]
+        method: crate::view::ViewCaptureMethod,
     },
 }
 
@@ -1542,6 +1543,16 @@ mod tests {
         assert!(!parse(&["vink", "view", "--hwnd", "1", "--fps", "0"]));
         assert!(!parse(&["vink", "view", "--hwnd", "1", "--fps", "61"]));
         assert!(!parse(&["vink", "view", "--hwnd", "1", "--quality", "0"]));
+        assert!(parse(&[
+            "vink",
+            "view",
+            "--hwnd",
+            "1",
+            "--method",
+            "print-window"
+        ]));
+        assert!(!parse(&["vink", "view", "--hwnd", "1", "--method", "gdi"]));
+        assert!(!parse(&["vink", "view", "--hwnd", "1", "--method", "dxgi"]));
     }
 
     #[test]

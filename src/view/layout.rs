@@ -4,7 +4,7 @@
 //! without opening a window or touching a Child Session.
 
 use std::collections::HashSet;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Result, bail};
 use serde::Serialize;
@@ -451,9 +451,17 @@ impl FramePacer {
         self.fps
     }
 
-    /// How long to sleep after a pull iteration that took `elapsed`.
-    pub fn sleep_after(self, elapsed: Duration) -> Duration {
-        self.interval.saturating_sub(elapsed)
+    /// When to ask for the next frame, given when this one was `due` and the
+    /// time `now`. Counting from `due` makes up for waits that Windows
+    /// stretches to its timer tick; one that is a whole frame late starts
+    /// over from `now` instead of asking for a burst.
+    pub fn next_due(self, due: Instant, now: Instant) -> Instant {
+        let next = due + self.interval;
+        if next + self.interval < now {
+            now
+        } else {
+            next
+        }
     }
 
     /// Backoff delay while waiting for a window to appear, restore, or
@@ -549,6 +557,9 @@ pub fn select_matching_window<'a>(
 ) -> Option<&'a WindowInfo> {
     if let Some(target_hwnd) = hwnd {
         return windows.iter().find(|w| w.hwnd == target_hwnd);
+    }
+    if run_id.is_none() && process.is_none() {
+        return None;
     }
 
     let mut candidates: Vec<&WindowInfo> = windows
@@ -821,11 +832,20 @@ mod tests {
 
         let p30 = FramePacer::new(30);
         assert_eq!(p30.interval, Duration::from_micros(33_333));
+        let due = Instant::now();
+        let after = |ms| due + Duration::from_millis(ms);
+        let next = due + p30.interval;
+        assert_eq!(p30.next_due(due, after(10)), next);
         assert_eq!(
-            p30.sleep_after(Duration::from_millis(10)),
-            Duration::from_micros(23_333)
+            p30.next_due(due, after(40)),
+            next,
+            "a short delay is made up"
         );
-        assert_eq!(p30.sleep_after(Duration::from_millis(50)), Duration::ZERO);
+        assert_eq!(
+            p30.next_due(due, after(500)),
+            after(500),
+            "a long one is not"
+        );
 
         assert_eq!(FramePacer::idle_backoff(0), Duration::from_millis(50));
         assert_eq!(FramePacer::idle_backoff(10), Duration::from_millis(250));
@@ -875,6 +895,7 @@ mod tests {
             sample_window(30, "notepad.exe", "Notes", 600, 400, None, None),
         ];
 
+        assert!(select_matching_window(&windows, None, None, None).is_none());
         assert_eq!(
             select_matching_window(&windows, Some(30), None, None).map(|w| w.hwnd),
             Some(30)

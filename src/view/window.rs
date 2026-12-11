@@ -266,10 +266,7 @@ impl WindowContext {
         if self.single_sized || self.user_resized || self.state.cells.len() != 1 {
             return;
         }
-        let frame_size = {
-            let guard = self.state.cells[0].lock();
-            guard.frame.as_ref().map(|f| (f.width, f.height))
-        };
+        let frame_size = self.state.cells[0].lock().known_size;
         let Some((fw, fh)) = frame_size else {
             return;
         };

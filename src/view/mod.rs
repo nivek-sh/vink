@@ -10,6 +10,7 @@ mod window;
 
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -42,6 +43,23 @@ const MINIMIZED_POLL: Duration = Duration::from_millis(250);
 /// the session as closed (~1.5 s, enough for a quick supervised restart).
 const MAX_DISCONNECT_RETRIES: u32 = 6;
 
+#[derive(Debug, Clone, Copy, Default, clap::ValueEnum)]
+pub enum ViewCaptureMethod {
+    #[default]
+    Auto,
+    Wgc,
+    PrintWindow,
+}
+
+impl ViewCaptureMethod {
+    fn preferred(self) -> CaptureMethod {
+        match self {
+            Self::Auto | Self::Wgc => CaptureMethod::Wgc,
+            Self::PrintWindow => CaptureMethod::PrintWindow,
+        }
+    }
+}
+
 /// CLI options for `vink view`.
 #[derive(Debug, Clone)]
 pub struct ViewOptions {
@@ -54,7 +72,7 @@ pub struct ViewOptions {
     pub client_area: bool,
     pub format: ImageFormat,
     pub quality: Option<u8>,
-    pub method: CaptureMethod,
+    pub method: ViewCaptureMethod,
 }
 
 impl Default for ViewOptions {
@@ -69,7 +87,7 @@ impl Default for ViewOptions {
             client_area: false,
             format: ImageFormat::Jpeg,
             quality: None,
-            method: CaptureMethod::Auto,
+            method: ViewCaptureMethod::Auto,
         }
     }
 }
@@ -227,7 +245,7 @@ struct ResolvedViewTarget {
     initial_status: CellStatus,
     initial_size: Option<(u32, u32)>,
     initially_found: bool,
-    initially_ready: bool,
+    initial_capture_hwnd: Option<isize>,
 }
 
 fn fetch_windows(port: u16) -> Result<Vec<WindowInfo>> {
@@ -347,7 +365,20 @@ fn resolve_view_targets(default_port: u16, opts: &ViewOptions) -> Result<Vec<Res
                 true,
             ),
         };
-        let resolved = target.resolve(default_port)?;
+        let mut resolved = target.resolve(default_port)?;
+        if resolved.hwnd.is_none() && resolved.run_id.is_none() && resolved.process.is_none() {
+            resolved.process = resolved
+                .profile
+                .as_ref()
+                .and_then(|profile| Path::new(&profile.app.launch_exe).file_name())
+                .and_then(|name| name.to_str())
+                .map(str::to_owned);
+            if resolved.process.is_none() {
+                bail!(
+                    "Profile '{fallback_label}' has no process to watch. Set app.target_process or use --run."
+                );
+            }
+        }
         resolved_raw.push((resolved, fallback_label, explicit_run, explicit_hwnd));
     }
 
@@ -417,10 +448,10 @@ fn resolve_view_targets(default_port: u16, opts: &ViewOptions) -> Result<Vec<Res
             &fallback_label,
         );
         let initial_size = matched.and_then(|w| target_window_size(w, t.client_area));
-        let (initial_status, initially_ready) = match matched {
-            Some(w) if is_minimized_window(w) => (CellStatus::Minimized, false),
-            Some(_) => (CellStatus::Waiting, true),
-            None => (CellStatus::Waiting, false),
+        let (initial_status, initial_capture_hwnd) = match matched {
+            Some(w) if is_minimized_window(w) => (CellStatus::Minimized, None),
+            Some(w) if w.visible => (CellStatus::Waiting, Some(w.hwnd)),
+            _ => (CellStatus::Waiting, None),
         };
 
         out.push(ResolvedViewTarget {
@@ -435,7 +466,7 @@ fn resolve_view_targets(default_port: u16, opts: &ViewOptions) -> Result<Vec<Res
             initial_status,
             initial_size,
             initially_found: matched.is_some(),
-            initially_ready,
+            initial_capture_hwnd,
         });
     }
 
@@ -443,7 +474,7 @@ fn resolve_view_targets(default_port: u16, opts: &ViewOptions) -> Result<Vec<Res
 }
 
 enum ProbeResult {
-    Ready { label: String },
+    Ready { label: String, hwnd: isize },
     Minimized { label: String },
     Waiting,
     Closed,
@@ -470,7 +501,14 @@ fn probe_target(target: &ResolvedViewTarget, has_seen_window: bool) -> ProbeResu
         if is_minimized_window(w) {
             return ProbeResult::Minimized { label };
         }
-        return ProbeResult::Ready { label };
+        return if w.visible {
+            ProbeResult::Ready {
+                label,
+                hwnd: w.hwnd,
+            }
+        } else {
+            ProbeResult::Waiting
+        };
     }
 
     // Window is not currently present: decide between Waiting and Closed.
@@ -505,7 +543,7 @@ struct CaptureOptions {
     max_width: Option<u32>,
     format: ImageFormat,
     quality: Option<u8>,
-    method: CaptureMethod,
+    method: ViewCaptureMethod,
 }
 
 fn pull_target_loop(
@@ -536,16 +574,19 @@ fn pull_target_loop(
         }
     };
 
+    let preferred_method = method.preferred();
+    let mut active_method = preferred_method;
     let mut since_frame: Option<String> = None;
     let mut has_seen_window = target.initially_found;
-    let mut needs_probe = !target.initially_ready;
+    let mut capture_hwnd = target.initial_capture_hwnd;
+    let mut needs_probe = capture_hwnd.is_none();
     let mut last_meta_check = Instant::now();
     let mut consecutive_misses = 0u32;
     let mut consecutive_disconnects = 0u32;
 
-    while !state.is_stopped() {
-        let iter_start = Instant::now();
+    let mut due = Instant::now();
 
+    while !state.is_stopped() {
         // Nobody sees a minimized view, so the session need not work for it.
         if window::is_minimized(&state) {
             if state.wait_or_stop(MINIMIZED_POLL) {
@@ -557,7 +598,11 @@ fn pull_target_loop(
         if needs_probe || last_meta_check.elapsed() >= META_REFRESH_INTERVAL {
             last_meta_check = Instant::now();
             match probe_target(&target, has_seen_window) {
-                ProbeResult::Ready { label } => {
+                ProbeResult::Ready { label, hwnd } => {
+                    if capture_hwnd != Some(hwnd) {
+                        active_method = preferred_method;
+                        capture_hwnd = Some(hwnd);
+                    }
                     has_seen_window = true;
                     needs_probe = false;
                     consecutive_misses = 0;
@@ -572,7 +617,6 @@ fn pull_target_loop(
                 ProbeResult::Minimized { label } => {
                     has_seen_window = true;
                     needs_probe = true;
-                    since_frame = None;
                     consecutive_disconnects = 0;
                     let changed = {
                         let mut guard = cell.lock();
@@ -593,7 +637,6 @@ fn pull_target_loop(
                 }
                 ProbeResult::Waiting => {
                     needs_probe = true;
-                    since_frame = None;
                     consecutive_disconnects = 0;
                     let changed = {
                         let mut guard = cell.lock();
@@ -624,7 +667,6 @@ fn pull_target_loop(
                 }
                 ProbeResult::Disconnected => {
                     needs_probe = true;
-                    since_frame = None;
                     consecutive_disconnects = consecutive_disconnects.saturating_add(1);
                     if consecutive_disconnects >= MAX_DISCONNECT_RETRIES {
                         {
@@ -656,14 +698,17 @@ fn pull_target_loop(
             }
         }
 
+        let Some(hwnd) = capture_hwnd else {
+            continue;
+        };
         let req = AgentRequest::Screenshot {
-            hwnd: target.hwnd,
-            process_name: target.process.clone(),
+            hwnd: Some(hwnd),
+            process_name: None,
             title_contains: None,
             run_id: target.run_id.clone(),
             client_area: target.client_area,
             max_width,
-            method,
+            method: active_method,
             format,
             quality,
             since_frame: since_frame.clone(),
@@ -677,6 +722,9 @@ fn pull_target_loop(
                     consecutive_misses = 0;
                     let Ok(cap) = serde_json::from_value::<CaptureResult>(data) else {
                         needs_probe = true;
+                        if state.wait_or_stop(FramePacer::idle_backoff(0)) {
+                            break;
+                        }
                         continue;
                     };
                     if cap
@@ -684,7 +732,6 @@ fn pull_target_loop(
                         .as_ref()
                         .is_some_and(|f| is_minimized_origin(f.origin))
                     {
-                        since_frame = None;
                         needs_probe = true;
                         let changed = {
                             let mut guard = cell.lock();
@@ -734,7 +781,15 @@ fn pull_target_loop(
                     }
                 }
                 AgentResponse::Error { .. } => {
-                    since_frame = None;
+                    if matches!(method, ViewCaptureMethod::Auto)
+                        && active_method == CaptureMethod::Wgc
+                    {
+                        // Screen capture can include other apps that overlap this window.
+                        active_method = CaptureMethod::PrintWindow;
+                        needs_probe = true;
+                        continue;
+                    }
+                    active_method = preferred_method;
                     needs_probe = true;
                     consecutive_disconnects = 0;
                     // Probe next, to tell minimized, waiting and closed apart.
@@ -747,7 +802,6 @@ fn pull_target_loop(
                 }
             },
             Err(_) => {
-                since_frame = None;
                 needs_probe = true;
                 consecutive_disconnects = consecutive_disconnects.saturating_add(1);
                 if consecutive_disconnects >= MAX_DISCONNECT_RETRIES {
@@ -778,8 +832,9 @@ fn pull_target_loop(
             }
         }
 
-        let sleep_for = pacer.sleep_after(iter_start.elapsed());
-        if state.wait_or_stop(sleep_for) {
+        let now = Instant::now();
+        due = pacer.next_due(due, now);
+        if state.wait_or_stop(due.saturating_duration_since(now)) {
             break;
         }
     }
@@ -824,22 +879,22 @@ pub fn run(default_port: u16, opts: &ViewOptions) -> Result<ViewReport> {
     };
     // Spawn one independent pull thread per target so one slow window cannot
     // stall the others.
-    let mut handles = Vec::with_capacity(targets.len());
     for (idx, target) in targets.into_iter().enumerate() {
         let cell = Arc::clone(&cells[idx]);
         let st = Arc::clone(&state);
-        let handle = std::thread::Builder::new()
+        if let Err(err) = std::thread::Builder::new()
             .name(format!("vink-view-{idx}"))
             .spawn(move || pull_target_loop(target, cell, st, capture))
-            .context("Could not start viewer worker thread")?;
-        handles.push(handle);
+        {
+            state.request_stop();
+            return Err(err).context("Could not start viewer worker thread");
+        }
     }
 
     let window_result = window::run_window(Arc::clone(&state));
     state.request_stop();
-    for handle in handles {
-        let _ = handle.join();
-    }
+    // A worker may still be waiting for a capture in the session. The view
+    // process can exit as soon as its window closes.
     let exit_reason = window_result?;
 
     let target_reports = cells
