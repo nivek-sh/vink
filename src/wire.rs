@@ -36,6 +36,7 @@ pub const FEATURES: &[&str] = &[
     "events",
     "game_input",
     "oracles",
+    "launch_env",
 ];
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

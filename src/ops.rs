@@ -235,6 +235,10 @@ pub fn run_profile(default_port: u16, spec: &str, opts: &RunOptions) -> Result<s
         None
     };
     check_elevation(port, &prof, &resolved.args, &resolved.env)?;
+    // An older agent would drop the variables and start the app without them.
+    if !resolved.env.is_empty() {
+        crate::client::require(port, "launch_env")?;
+    }
 
     let instance = opts.instance.as_deref().map(|name| prof.instance(name));
     let deploy_instance = match &opts.instance {
