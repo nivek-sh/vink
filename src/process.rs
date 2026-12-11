@@ -145,7 +145,23 @@ pub fn window_info(hwnd: isize) -> Option<WindowInfo> {
             client_top: client_rect.top,
             client_width: (client_rect.right - client_rect.left).max(0),
             client_height: (client_rect.bottom - client_rect.top).max(0),
+            run_id: None,
+            run_label: None,
         })
+    }
+}
+
+/// Annotates each window with the run (`run_id`, `run_label`) that owns its
+/// process, when present in `pid_runs`.
+pub(crate) fn attach_run_info(
+    windows: &mut [WindowInfo],
+    pid_runs: &std::collections::HashMap<u32, (String, Option<String>)>,
+) {
+    for w in windows {
+        if let Some((run_id, run_label)) = pid_runs.get(&w.pid) {
+            w.run_id = Some(run_id.clone());
+            w.run_label = run_label.clone();
+        }
     }
 }
 
@@ -173,6 +189,10 @@ pub fn list_windows(only_visible: bool) -> Vec<WindowInfo> {
     unsafe {
         let _ = EnumWindows(Some(enum_proc), LPARAM((&mut ctx as *mut Ctx) as isize));
     }
+    let pid_runs = crate::runs::pid_run_map();
+    if !pid_runs.is_empty() {
+        attach_run_info(&mut ctx.windows, &pid_runs);
+    }
     ctx.windows
 }
 
@@ -192,37 +212,66 @@ fn matching_windows(process_name: &str) -> Vec<WindowInfo> {
     windows
 }
 
+/// Picks the best matching window from `windows`.
+///
+/// When `run_pids` is `Some`, only windows whose `pid` belongs to that run are
+/// considered. Then `hwnd` matches directly; otherwise `process_name` and
+/// `title_contains` filter non-empty windows, preferring visible and largest.
+pub(crate) fn select_window(
+    windows: Vec<WindowInfo>,
+    hwnd: Option<isize>,
+    process_name: Option<&str>,
+    title_contains: Option<&str>,
+    run_pids: Option<&[u32]>,
+) -> Option<WindowInfo> {
+    let mut candidates: Vec<WindowInfo> = match run_pids {
+        Some(pids) => windows
+            .into_iter()
+            .filter(|w| pids.contains(&w.pid))
+            .collect(),
+        None => windows,
+    };
+    if let Some(target_hwnd) = hwnd {
+        return candidates.into_iter().find(|w| w.hwnd == target_hwnd);
+    }
+
+    let proc_lower = process_name.map(str::to_lowercase);
+    let title_lower = title_contains.map(str::to_lowercase);
+
+    // Prefer visible windows with non-zero area.
+    candidates.retain(|w| {
+        let proc_ok = match &proc_lower {
+            Some(p) => process_name_matches(&w.process_name, p),
+            None => true,
+        };
+        let title_ok = match &title_lower {
+            Some(t) => w.title.to_lowercase().contains(t),
+            None => true,
+        };
+        proc_ok && title_ok && w.width > 0 && w.height > 0
+    });
+
+    candidates.sort_by_key(|w| (!w.visible, -(w.width * w.height)));
+    candidates.into_iter().next()
+}
+
 pub fn find_window(
     hwnd: Option<isize>,
     process_name: Option<&str>,
     title_contains: Option<&str>,
-) -> Option<WindowInfo> {
-    let windows = list_windows(false);
-    if let Some(target_hwnd) = hwnd {
-        return windows.into_iter().find(|w| w.hwnd == target_hwnd);
-    }
-
-    let proc_lower = process_name.map(|s| s.to_lowercase());
-    let title_lower = title_contains.map(|s| s.to_lowercase());
-
-    // Prefer visible windows with non-zero area.
-    let mut matches: Vec<WindowInfo> = windows
-        .into_iter()
-        .filter(|w| {
-            let proc_ok = match &proc_lower {
-                Some(p) => process_name_matches(&w.process_name, p),
-                None => true,
-            };
-            let title_ok = match &title_lower {
-                Some(t) => w.title.to_lowercase().contains(t),
-                None => true,
-            };
-            proc_ok && title_ok && w.width > 0 && w.height > 0
-        })
-        .collect();
-
-    matches.sort_by_key(|w| (!w.visible, -(w.width * w.height)));
-    matches.into_iter().next()
+    run_id: Option<&str>,
+) -> Result<Option<WindowInfo>> {
+    let run_pids = match run_id {
+        Some(id) => Some(crate::runs::run_pids(id)?),
+        None => None,
+    };
+    Ok(select_window(
+        list_windows(false),
+        hwnd,
+        process_name,
+        title_contains,
+        run_pids.as_deref(),
+    ))
 }
 
 /// Whether a window's process name is the one asked for: the exact name,
@@ -1050,15 +1099,16 @@ pub fn kill_process(pid: Option<u32>, process_name: Option<&str>) -> Result<Vec<
 pub fn wait_for_window(
     process_name: Option<&str>,
     title_contains: Option<&str>,
+    run_id: Option<&str>,
     gone: bool,
     timeout_ms: u64,
 ) -> Result<Option<WindowInfo>> {
-    if process_name.is_none() && title_contains.is_none() {
-        bail!("wait-window requires --process and/or --title");
+    if process_name.is_none() && title_contains.is_none() && run_id.is_none() {
+        bail!("wait-window requires --process, --title, or --run");
     }
     let deadline = Instant::now() + Duration::from_millis(timeout_ms.max(250));
     loop {
-        let found = find_window(None, process_name, title_contains)
+        let found = find_window(None, process_name, title_contains, run_id)?
             .filter(|w| w.visible && w.width > 0 && w.height > 0);
         if gone {
             if found.is_none() {
@@ -1384,5 +1434,139 @@ mod tests {
         assert_eq!(res.exit_code, Some(0));
         assert!(!res.timed_out);
         assert!(res.stdout.contains("ps_ok"));
+    }
+
+    fn fake_window(
+        hwnd: isize,
+        pid: u32,
+        process_name: &str,
+        title: &str,
+        visible: bool,
+        w: i32,
+        h: i32,
+    ) -> WindowInfo {
+        WindowInfo {
+            hwnd,
+            pid,
+            process_name: process_name.into(),
+            title: title.into(),
+            visible,
+            left: 0,
+            top: 0,
+            width: w,
+            height: h,
+            client_left: 0,
+            client_top: 0,
+            client_width: w,
+            client_height: h,
+            run_id: None,
+            run_label: None,
+        }
+    }
+
+    #[test]
+    fn select_window_separates_two_runs_with_same_process_name() {
+        let windows = vec![
+            fake_window(10, 100, "game.exe", "MyGame", true, 1280, 720),
+            fake_window(20, 200, "game.exe", "MyGame", true, 800, 600),
+            fake_window(30, 300, "game.exe", "MyGame", true, 1920, 1080),
+        ];
+
+        // Without run_pids: picks the largest visible window (existing behavior).
+        let any = select_window(windows.clone(), None, Some("game.exe"), None, None).unwrap();
+        assert_eq!(any.hwnd, 30);
+
+        // With run 1's pids: picks hwnd 10.
+        let r1 =
+            select_window(windows.clone(), None, Some("game.exe"), None, Some(&[100])).unwrap();
+        assert_eq!(r1.hwnd, 10);
+
+        // With run 2's pids: picks hwnd 20 even though it is smaller.
+        let r2 =
+            select_window(windows.clone(), None, Some("game.exe"), None, Some(&[200])).unwrap();
+        assert_eq!(r2.hwnd, 20);
+
+        // Run alone without process_name still picks the run's window.
+        let by_run = select_window(windows.clone(), None, None, None, Some(&[200])).unwrap();
+        assert_eq!(by_run.hwnd, 20);
+
+        // A window whose process is not in the run is never chosen.
+        assert!(select_window(windows, None, Some("game.exe"), None, Some(&[999])).is_none());
+    }
+
+    #[test]
+    fn select_window_combines_run_pids_with_process_title_and_hwnd() {
+        let windows = vec![
+            fake_window(11, 101, "launcher.exe", "Launcher", true, 640, 480),
+            fake_window(12, 102, "game.exe", "Title Screen", true, 1280, 720),
+            fake_window(13, 102, "game.exe", "Settings", true, 400, 300),
+            fake_window(22, 202, "game.exe", "Settings", true, 800, 600),
+        ];
+        // Run 1 owns launcher (101) and inferred game (102).
+        let r1_pids = [101, 102];
+        assert_eq!(
+            select_window(
+                windows.clone(),
+                None,
+                Some("launcher.exe"),
+                None,
+                Some(&r1_pids)
+            )
+            .unwrap()
+            .hwnd,
+            11
+        );
+        assert_eq!(
+            select_window(
+                windows.clone(),
+                None,
+                Some("game.exe"),
+                None,
+                Some(&r1_pids)
+            )
+            .unwrap()
+            .hwnd,
+            12
+        );
+        assert_eq!(
+            select_window(
+                windows.clone(),
+                None,
+                Some("game.exe"),
+                Some("settings"),
+                Some(&r1_pids),
+            )
+            .unwrap()
+            .hwnd,
+            13
+        );
+        // An hwnd belonging to another run is rejected when run_pids is set.
+        assert!(select_window(windows.clone(), Some(22), None, None, Some(&r1_pids)).is_none());
+        assert_eq!(
+            select_window(windows, Some(13), None, None, Some(&r1_pids))
+                .unwrap()
+                .hwnd,
+            13
+        );
+    }
+
+    #[test]
+    fn attach_run_info_tags_known_runs_and_leaves_unmanaged_windows_empty() {
+        let mut windows = vec![
+            fake_window(10, 100, "game.exe", "Copy A", true, 800, 600),
+            fake_window(20, 200, "game.exe", "Copy B", true, 800, 600),
+            fake_window(30, 300, "game.exe", "Outside", true, 800, 600),
+        ];
+        let map = std::collections::HashMap::from([
+            (100, ("r1-1".to_string(), Some("mygame".to_string()))),
+            (200, ("r1-2".to_string(), Some("mygame@b".to_string()))),
+        ]);
+        attach_run_info(&mut windows, &map);
+        assert_eq!(windows[0].run_id.as_deref(), Some("r1-1"));
+        assert_eq!(windows[0].run_label.as_deref(), Some("mygame"));
+        assert_eq!(windows[1].run_id.as_deref(), Some("r1-2"));
+        assert_eq!(windows[1].run_label.as_deref(), Some("mygame@b"));
+        assert_eq!(windows[2].run_id, None);
+        assert_eq!(windows[2].run_label, None);
     }
 }

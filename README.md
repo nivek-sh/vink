@@ -327,7 +327,18 @@ vink launch "C:\Games\MyGame\game.exe"
 vink launch "C:\Games\MyGame\game.exe" --instance b --instance-object "MyGame Boot"
 ```
 
-An app finds its other copies by a window or by a named object, usually a mutex. vink hides the windows of other copies by itself. A copy launched without `--instance` only gets this when `hide_rdp` is on; otherwise start it before the others, or give every copy a name. The objects depend on the app, so name them with `--instance-object` (repeatable, `*` matches any text), or in the profile's `[instances]` section and then use `vink run --profile mygame --instance b`. Each copy is its own run: act on it with its `run_id`. `vink run --instance b --restart` restarts only that copy, and `vink stop --profile mygame` stops them all.
+An app finds its other copies by a window or by a named object, usually a mutex. vink hides the windows of other copies by itself. A copy launched without `--instance` only gets this when `hide_rdp` is on; otherwise start it before the others, or give every copy a name. The objects depend on the app, so name them with `--instance-object` (repeatable, `*` matches any text), or in the profile's `[instances]` section and then use `vink run --profile mygame --instance b`.
+
+Each copy is its own run (`vink windows` reports each window's `run_id` and `run_label`). Every command that targets a window (`screenshot`, `key`, `type`, `click`, `drag`, `scroll`, `mouse-move`, `mouse-move-relative`, `key-down`, `key-up`, `focus`, `wait-window`, `wait-visual`, `ocr`, `ui-tree`, `ui-act`, `act`, `clipboard set --paste`, `gamepad`, `events`, and their MCP tools) accepts `--run <id>` (`run_id`) or `--profile <name> --instance <name>` (`profile` + `instance`) without needing an HWND:
+
+```powershell
+vink key --profile mygame --instance b Return
+vink screenshot --profile mygame --instance b --out copy-b.png
+vink screenshot --run r1234-2 --out copy-b.png
+vink verify --profile mygame --instance b --out copy-b.png
+```
+
+When you pass `--profile` alone and the agent knows running copies of that profile: one running copy → vink uses it; several → vink uses the copy without an instance name; if only named instances are running, vink fails and lists them so you can pass `--instance` (it never picks one silently). When no run of that profile is known (the app was started outside vink), vink falls back to matching by process name. `vink run --instance b --restart` restarts only that copy, and `vink stop --profile mygame` stops them all.
 
 **By default the copies share their files:** install folder, settings and saved games, so do not save in two of them at once. To keep them apart, list the folders each instance gets its own version of. This runs two builds of a mod side by side, from one installation:
 

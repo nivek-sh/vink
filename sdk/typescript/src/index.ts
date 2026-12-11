@@ -24,6 +24,8 @@ export interface StartOptions {
 /** Window targeting shared by most tools. */
 export interface Target {
   profile?: string;
+  instance?: string;
+  run_id?: string;
   process?: string;
   title?: string;
   hwnd?: number;

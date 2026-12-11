@@ -154,12 +154,15 @@ pub fn run(default_port: u16, opts: &BenchOptions) -> Result<Value> {
             .to_string();
         // Wait briefly for the window to show real content before starting warmup.
         if let Some(target_proc) = &prof.app.target_process {
+            let wait_run_id =
+                crate::client::has_feature(port, "run_target").then(|| run_id.clone());
             let _ = send_request(
                 port,
                 &AgentRequest::WaitVisual {
                     hwnd: None,
                     process_name: Some(target_proc.clone()),
                     title_contains: None,
+                    run_id: wait_run_id,
                     condition: VisualCondition::NonBlack,
                     quiet_ms: 500,
                     threshold: None,

@@ -78,6 +78,8 @@ pub fn status_snapshot(port: u16) -> serde_json::Value {
 #[derive(Debug, Default, Clone, serde::Deserialize)]
 pub struct WindowTarget {
     pub profile: Option<String>,
+    pub instance: Option<String>,
+    pub run_id: Option<String>,
     pub process: Option<String>,
     pub title: Option<String>,
     pub hwnd: Option<isize>,
@@ -86,6 +88,7 @@ pub struct WindowTarget {
 
 pub struct ResolvedTarget {
     pub port: u16,
+    pub run_id: Option<String>,
     pub process: Option<String>,
     pub title: Option<String>,
     pub hwnd: Option<isize>,
@@ -93,8 +96,117 @@ pub struct ResolvedTarget {
     pub profile: Option<Profile>,
 }
 
+/// Outcome of choosing a running run for a profile (and optional instance).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ProfileRunChoice {
+    /// Target this specific run.
+    Run(String),
+    /// No running run of this profile is known to the agent; fall back to
+    /// matching by process name (e.g. an app started outside vink).
+    NoRuns,
+}
+
+fn format_running_copies(runs: &[&crate::runs::RunInfo]) -> String {
+    runs.iter()
+        .map(|r| match &r.label {
+            Some(l) => format!("{l} ({})", r.run_id),
+            None => r.run_id.clone(),
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// Chooses which running run of `profile_name` to act on.
+///
+/// - With `instance`: selects the newest running run labelled
+///   `<profile>@<instance>`, or fails listing any other running copies.
+/// - Without `instance`:
+///   - 0 running runs -> `NoRuns` (keep matching by process name).
+///   - 1 running run -> use it.
+///   - Several -> use the single unnamed copy (`label == profile_name`); if
+///     there is none (or more than one), fail listing the running copies and
+///     telling the user to pass `--instance` (or `--run`). Never pick silently.
+pub(crate) fn select_profile_run(
+    runs: &[crate::runs::RunInfo],
+    profile_name: &str,
+    instance: Option<&str>,
+) -> Result<ProfileRunChoice> {
+    let active: Vec<&crate::runs::RunInfo> = runs
+        .iter()
+        .filter(|r| {
+            r.running
+                && r.label
+                    .as_deref()
+                    .is_some_and(|l| is_label_of(profile_name, l))
+        })
+        .collect();
+
+    if let Some(inst) = instance {
+        let wanted = format!("{profile_name}@{inst}");
+        if let Some(found) = active
+            .iter()
+            .rev()
+            .find(|r| r.label.as_deref() == Some(wanted.as_str()))
+        {
+            return Ok(ProfileRunChoice::Run(found.run_id.clone()));
+        }
+        if active.is_empty() {
+            bail!(
+                "No running copy of profile '{profile_name}' with instance '{inst}'. Start it with `vink run --profile {profile_name} --instance {inst}`."
+            );
+        }
+        bail!(
+            "No running copy of profile '{profile_name}' with instance '{inst}'. Running copies: {}. Start it with `vink run --profile {profile_name} --instance {inst}`.",
+            format_running_copies(&active)
+        );
+    }
+
+    match active.as_slice() {
+        [] => Ok(ProfileRunChoice::NoRuns),
+        [only] => Ok(ProfileRunChoice::Run(only.run_id.clone())),
+        many => {
+            let unnamed: Vec<&crate::runs::RunInfo> = many
+                .iter()
+                .copied()
+                .filter(|r| r.label.as_deref() == Some(profile_name))
+                .collect();
+            match unnamed.as_slice() {
+                [only] => Ok(ProfileRunChoice::Run(only.run_id.clone())),
+                [] => bail!(
+                    "Multiple copies of profile '{profile_name}' are running and none is the unnamed copy: {}. Pass --instance <name> (or --run <id>) to choose one.",
+                    format_running_copies(many)
+                ),
+                _ => bail!(
+                    "Multiple unnamed copies of profile '{profile_name}' are running: {}. Pass --run <id> (or --instance <name>) to choose one.",
+                    format_running_copies(many)
+                ),
+            }
+        }
+    }
+}
+
+fn fetch_runs(port: u16) -> Result<Vec<crate::runs::RunInfo>> {
+    let data = match send_request(
+        port,
+        &AgentRequest::Runs {
+            run_id: None,
+            label: None,
+        },
+    )? {
+        AgentResponse::Ok { data } => data,
+        AgentResponse::Error { message, .. } => bail!("Agent error: {message}"),
+    };
+    serde_json::from_value(data["runs"].clone()).context("Invalid runs response from agent")
+}
+
 impl WindowTarget {
     pub fn resolve(self, default_port: u16) -> Result<ResolvedTarget> {
+        if self.instance.is_some() && self.profile.is_none() {
+            bail!("--instance requires --profile");
+        }
+        if self.instance.is_some() && self.run_id.is_some() {
+            bail!("Pass either --run (run_id) or --instance, not both");
+        }
         let profile = load_optional_profile(self.profile.as_deref())?;
         let port = profile
             .as_ref()
@@ -109,8 +221,41 @@ impl WindowTarget {
                 .map(|p| p.capture.client_area)
                 .unwrap_or(false)
         });
+
+        let run_id = if let Some(id) = self.run_id {
+            crate::client::require(port, "run_target")?;
+            Some(id)
+        } else if let Some(inst) = self.instance.as_deref() {
+            let prof = profile
+                .as_ref()
+                .expect("instance checked to require profile");
+            prof.instance(inst).check()?;
+            crate::client::require(port, "run_target")?;
+            let runs = fetch_runs(port)?;
+            match select_profile_run(&runs, &prof.app.name, Some(inst))? {
+                ProfileRunChoice::Run(id) => Some(id),
+                ProfileRunChoice::NoRuns => unreachable!("instance returns Run or Err"),
+            }
+        } else if let Some(prof) = &profile {
+            // An explicit HWND already identifies a single window.
+            if self.hwnd.is_some() || !crate::client::has_feature(port, "run_target") {
+                None
+            } else {
+                match fetch_runs(port) {
+                    Ok(runs) => match select_profile_run(&runs, &prof.app.name, None)? {
+                        ProfileRunChoice::Run(id) => Some(id),
+                        ProfileRunChoice::NoRuns => None,
+                    },
+                    Err(_) => None,
+                }
+            }
+        } else {
+            None
+        };
+
         Ok(ResolvedTarget {
             port,
+            run_id,
             process,
             title: self.title,
             hwnd: self.hwnd,
@@ -442,6 +587,8 @@ pub struct VerifyOptions {
     pub timeout_ms: u64,
     /// New lines kept per log file and stream.
     pub tail: usize,
+    /// Verify this instance of the profile (e.g. `b`).
+    pub instance: Option<String>,
 }
 
 #[cfg(test)]
@@ -537,20 +684,30 @@ pub fn verify_change(
             force_deploy: opts.force_deploy,
             restart: true,
             no_hide_rdp: false,
-            instance: None,
+            instance: opts.instance.clone(),
             fresh: false,
         },
     )?;
     let run_ms = started.elapsed().as_millis() as u64;
-    let t = WindowTarget {
-        profile: Some(spec.to_string()),
-        process: None,
+    let port = prof.effective_port(default_port);
+    let run_id = run["launch"]["run_id"].as_str().map(str::to_string);
+    if opts.instance.is_some() {
+        crate::client::require(port, "run_target")?;
+    }
+    let target_run_id = if crate::client::has_feature(port, "run_target") {
+        run_id.clone()
+    } else {
+        None
+    };
+    let t = ResolvedTarget {
+        port,
+        run_id: target_run_id,
+        process: prof.app.target_process.clone(),
         title: None,
         hwnd: None,
-        client_area: None,
-    }
-    .resolve(default_port)?;
-    let run_id = run["launch"]["run_id"].as_str().map(str::to_string);
+        client_area: prof.capture.client_area,
+        profile: Some(prof.clone()),
+    };
     let mut problems = Vec::new();
     let mut notes = Vec::new();
 
@@ -571,6 +728,7 @@ pub fn verify_change(
                 hwnd: t.hwnd,
                 process_name: t.process.clone(),
                 title_contains: t.title.clone(),
+                run_id: t.run_id.clone(),
                 condition,
                 quiet_ms: opts.quiet_ms,
                 threshold: None,
@@ -660,6 +818,7 @@ pub fn verify_change(
     }
     let mut report = json!({
         "profile": prof.app.name,
+        "instance": opts.instance,
         "ok": problems.is_empty(),
         "problems": problems,
         "notes": (!notes.is_empty()).then_some(notes),
@@ -720,6 +879,7 @@ pub fn clipboard_set(
             hold_ms: 60,
             delay_ms: 60,
             focus_process: t.process.clone(),
+            run_id: t.run_id.clone(),
             frame_id: None,
         };
         data["pasted"] = match send_request(t.port, &key)? {
@@ -1012,6 +1172,26 @@ pub fn shutdown_session(port: u16, keep_session: bool) -> serde_json::Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::runs::RunInfo;
+
+    fn run_info(id: &str, label: Option<&str>, running: bool) -> RunInfo {
+        RunInfo {
+            run_id: id.into(),
+            label: label.map(str::to_string),
+            exe: "game.exe".into(),
+            args: Vec::new(),
+            started_ms: 0,
+            running,
+            exit_code: (!running).then_some(0),
+            processes: Vec::new(),
+            output_captured: false,
+            log_files: Vec::new(),
+            warnings: Vec::new(),
+            crash: None,
+            hung: false,
+            hung_windows: Vec::new(),
+        }
+    }
 
     #[test]
     fn running_session_with_another_size_is_reported() {
@@ -1025,5 +1205,115 @@ mod tests {
         assert!(warning.contains("1280x720") && warning.contains("vink shutdown"));
         assert_eq!(size_mismatch_warning(&up(true), 1280, 720), None);
         assert_eq!(size_mismatch_warning(&up(false), 1920, 1080), None);
+    }
+
+    #[test]
+    fn profile_alone_uses_single_run_or_unnamed_copy_and_falls_back_when_none() {
+        // No runs of the profile (or only exited / other profile runs) -> NoRuns.
+        let runs = vec![
+            run_info("r1-1", Some("mygame"), false),
+            run_info("r1-2", Some("mygame-beta"), true),
+            run_info("r1-3", None, true),
+        ];
+        assert_eq!(
+            select_profile_run(&runs, "mygame", None).unwrap(),
+            ProfileRunChoice::NoRuns
+        );
+
+        // One running run (unnamed) -> use it.
+        let runs = vec![run_info("r1-1", Some("mygame"), true)];
+        assert_eq!(
+            select_profile_run(&runs, "mygame", None).unwrap(),
+            ProfileRunChoice::Run("r1-1".into())
+        );
+
+        // One running run (named instance only) -> use it.
+        let runs = vec![
+            run_info("r1-1", Some("mygame"), false),
+            run_info("r1-2", Some("mygame@b"), true),
+        ];
+        assert_eq!(
+            select_profile_run(&runs, "mygame", None).unwrap(),
+            ProfileRunChoice::Run("r1-2".into())
+        );
+
+        // Named and unnamed copies both running -> use the unnamed copy.
+        let runs = vec![
+            run_info("r1-1", Some("mygame"), true),
+            run_info("r1-2", Some("mygame@b"), true),
+        ];
+        assert_eq!(
+            select_profile_run(&runs, "mygame", None).unwrap(),
+            ProfileRunChoice::Run("r1-1".into())
+        );
+    }
+
+    #[test]
+    fn profile_alone_fails_loudly_when_multiple_named_instances_are_running() {
+        let runs = vec![
+            run_info("r1-1", Some("mygame@a"), true),
+            run_info("r1-2", Some("mygame@b"), true),
+        ];
+        let err = select_profile_run(&runs, "mygame", None)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("mygame@a (r1-1)"), "{err}");
+        assert!(err.contains("mygame@b (r1-2)"), "{err}");
+        assert!(err.contains("--instance"), "{err}");
+
+        // Multiple unnamed copies also fail rather than picking silently.
+        let dup_unnamed = vec![
+            run_info("r1-1", Some("mygame"), true),
+            run_info("r1-2", Some("mygame"), true),
+        ];
+        let err = select_profile_run(&dup_unnamed, "mygame", None)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("r1-1") && err.contains("r1-2"), "{err}");
+        assert!(err.contains("--run"), "{err}");
+    }
+
+    #[test]
+    fn instance_selects_its_exact_running_copy_or_fails_listing_others() {
+        let runs = vec![
+            run_info("r1-1", Some("mygame"), true),
+            run_info("r1-2", Some("mygame@b"), true),
+            run_info("r1-3", Some("mygame@c"), false),
+        ];
+        assert_eq!(
+            select_profile_run(&runs, "mygame", Some("b")).unwrap(),
+            ProfileRunChoice::Run("r1-2".into())
+        );
+        let err = select_profile_run(&runs, "mygame", Some("c"))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("instance 'c'"), "{err}");
+        assert!(err.contains("mygame (r1-1)"), "{err}");
+        assert!(err.contains("mygame@b (r1-2)"), "{err}");
+    }
+
+    #[test]
+    fn window_target_rejects_instance_without_profile_or_with_run_id() {
+        let err = WindowTarget {
+            instance: Some("b".into()),
+            ..Default::default()
+        }
+        .resolve(47291)
+        .err()
+        .unwrap()
+        .to_string();
+        assert!(err.contains("--profile"), "{err}");
+
+        let err = WindowTarget {
+            profile: Some("notepad".into()),
+            instance: Some("b".into()),
+            run_id: Some("r1-1".into()),
+            ..Default::default()
+        }
+        .resolve(47291)
+        .err()
+        .unwrap()
+        .to_string();
+        assert!(err.contains("not both"), "{err}");
     }
 }

@@ -133,16 +133,25 @@ pub struct Target<'a> {
     pub hwnd: Option<isize>,
     pub process_name: Option<&'a str>,
     pub title_contains: Option<&'a str>,
+    pub run_id: Option<&'a str>,
 }
 
 impl Target<'_> {
     fn is_window(&self) -> bool {
-        self.hwnd.is_some() || self.process_name.is_some() || self.title_contains.is_some()
+        self.hwnd.is_some()
+            || self.process_name.is_some()
+            || self.title_contains.is_some()
+            || self.run_id.is_some()
     }
 
-    fn find(&self) -> Option<isize> {
-        crate::process::find_window(self.hwnd, self.process_name, self.title_contains)
-            .map(|w| w.hwnd)
+    fn find(&self) -> Result<Option<isize>> {
+        Ok(crate::process::find_window(
+            self.hwnd,
+            self.process_name,
+            self.title_contains,
+            self.run_id,
+        )?
+        .map(|w| w.hwnd))
     }
 }
 
@@ -181,7 +190,7 @@ pub fn wait(
     let mut hwnd = None;
     loop {
         if target.is_window() && hwnd.is_none() {
-            hwnd = target.find();
+            hwnd = target.find()?;
             res.hwnd = hwnd.or(res.hwnd);
         }
         if hwnd.is_some() || !target.is_window() {

@@ -146,7 +146,7 @@ fn wants(filter: &EventFilter, ev: &Value) -> bool {
         return false;
     }
     if let Some(run) = &filter.run_id
-        && (kind != EventKind::Process || ev["run_id"].as_str() != Some(run.as_str()))
+        && ev["run_id"].as_str() != Some(run.as_str())
     {
         return false;
     }
@@ -189,7 +189,11 @@ pub fn subscribe(filter: EventFilter) -> Subscription {
     if kinds.contains(&EventKind::Screen) {
         let (tx, stop) = (tx.clone(), Arc::clone(&stop));
         let quiet = Duration::from_millis(filter.quiet_ms.unwrap_or(1000));
-        let target = (filter.process_name.clone(), filter.title_contains.clone());
+        let target = (
+            filter.process_name.clone(),
+            filter.title_contains.clone(),
+            filter.run_id.clone(),
+        );
         std::thread::spawn(move || watch_screen(target, quiet, tx, stop));
     }
     let mut hub = hub();
@@ -283,22 +287,27 @@ fn open_shared(path: &std::path::Path) -> std::io::Result<std::fs::File> {
 
 /// Sends `screen_stable` once what the target shows has not changed for
 /// `quiet`, and `screen_changed` when it changes after that. The target is
-/// the window that `process_name`/`title_contains` pick, or the screen.
+/// the window that `process_name`/`title_contains`/`run_id` pick, or the screen.
 fn watch_screen(
-    target: (Option<String>, Option<String>),
+    target: (Option<String>, Option<String>, Option<String>),
     quiet: Duration,
     tx: Sender<Value>,
     stop: Arc<AtomicBool>,
 ) {
-    let (process, title) = target;
+    let (process, title, run_id) = target;
     let mut last = None;
     let mut since = Instant::now();
     let mut stable = false;
     while !stop.load(Ordering::SeqCst) {
-        let hwnd = if process.is_some() || title.is_some() {
-            match crate::process::find_window(None, process.as_deref(), title.as_deref()) {
-                Some(w) => Some(w.hwnd),
-                None => {
+        let hwnd = if process.is_some() || title.is_some() || run_id.is_some() {
+            match crate::process::find_window(
+                None,
+                process.as_deref(),
+                title.as_deref(),
+                run_id.as_deref(),
+            ) {
+                Ok(Some(w)) => Some(w.hwnd),
+                _ => {
                     std::thread::sleep(POLL);
                     continue;
                 }
@@ -345,12 +354,19 @@ thread_local! {
 
 fn window_fields(hwnd: isize) -> Option<Value> {
     let win = crate::process::window_info(hwnd)?;
-    Some(json!({
+    let mut fields = json!({
         "hwnd": win.hwnd,
         "pid": win.pid,
         "process_name": win.process_name,
         "title": win.title,
-    }))
+    });
+    if let Some((run_id, label)) = crate::runs::run_for_pid(win.pid) {
+        fields["run_id"] = json!(run_id);
+        if let Some(label) = label {
+            fields["run_label"] = json!(label);
+        }
+    }
+    Some(fields)
 }
 
 unsafe extern "system" fn on_window_event(
@@ -476,8 +492,11 @@ mod tests {
             &shown
         ));
         assert!(!wants(&filter(json!({ "kinds": ["process"] })), &shown));
-        // A run filter keeps only that run's process events.
+        // A run filter keeps only that run's events (window, foreground, process).
         assert!(!wants(&filter(json!({ "run_id": "r1" })), &shown));
+        let shown_r1 = json!({ "type": "window_shown", "process_name": "notepad.exe", "title": "A", "run_id": "r1" });
+        assert!(wants(&filter(json!({ "run_id": "r1" })), &shown_r1));
+        assert!(!wants(&filter(json!({ "run_id": "r2" })), &shown_r1));
         let ended = json!({ "type": "run_ended", "run_id": "r1", "process_name": "a.exe" });
         assert!(wants(&filter(json!({ "run_id": "r1" })), &ended));
         assert!(!wants(&filter(json!({ "run_id": "r2" })), &ended));

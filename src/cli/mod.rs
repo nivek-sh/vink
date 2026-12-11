@@ -176,6 +176,8 @@ fn dispatch(cli: Cli) -> Result<()> {
         C::Ocr {
             image,
             profile,
+            instance,
+            run,
             process,
             title,
             hwnd,
@@ -188,6 +190,8 @@ fn dispatch(cli: Cli) -> Result<()> {
                 None => {
                     let t = crate::ops::WindowTarget {
                         profile,
+                        instance,
+                        run_id: run,
                         process,
                         title,
                         hwnd,

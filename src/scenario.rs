@@ -448,6 +448,7 @@ impl Runner<'_> {
                     AgentRequest::WaitWindow {
                         process_name: t.process,
                         title_contains: t.title,
+                        run_id: t.run_id,
                         gone: *gone,
                         timeout_ms: *timeout_ms,
                     },
@@ -461,6 +462,7 @@ impl Runner<'_> {
                         hold_ms: 80,
                         delay_ms: 80,
                         focus_process: t.process,
+                        run_id: t.run_id,
                         frame_id: None,
                     },
                 )?;
@@ -473,6 +475,7 @@ impl Runner<'_> {
                         hold_ms: 20,
                         delay_ms: 25,
                         focus_process: t.process,
+                        run_id: t.run_id,
                         frame_id: None,
                     },
                 )?;
@@ -492,6 +495,7 @@ impl Runner<'_> {
                         double: *double,
                         relative_to_process: t.process,
                         relative_to_hwnd: t.hwnd,
+                        run_id: t.run_id,
                         client_area: t.client_area,
                         hold_ms: 60,
                         frame_id: None,
@@ -510,6 +514,7 @@ impl Runner<'_> {
                         hwnd: t.hwnd,
                         process_name: t.process,
                         title_contains: t.title,
+                        run_id: t.run_id,
                         name: name.clone(),
                         control_type: control_type.clone(),
                         exact: false,
@@ -672,7 +677,9 @@ pub fn run_file(path: &Path, opts: &TestOptions) -> Result<ScenarioReport> {
     });
     let started = Instant::now();
     let target = scenario.target.clone();
-    let port = target.clone().resolve(opts.port)?.port;
+    let port = crate::ops::load_optional_profile(target.profile.as_deref())?
+        .map(|p| p.effective_port(opts.port))
+        .unwrap_or(opts.port);
     let runner = Runner {
         opts,
         base_dir: path.parent().map(Path::to_path_buf).unwrap_or_default(),

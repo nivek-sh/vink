@@ -24,3 +24,14 @@ def test_tool_errors_raise():
     with Vink(exe=EXE) as vink:
         with pytest.raises(VinkError):
             vink.call("vink_click", x="left", y=1)
+
+
+def test_window_tools_expose_run_id_and_instance():
+    with Vink(exe=EXE) as vink:
+        by_name = {t["name"]: t["inputSchema"].get("properties", {}) for t in vink.tools()}
+        for name in ("vink_screenshot", "vink_key", "vink_click", "vink_gamepad", "vink_act"):
+            assert "run_id" in by_name[name], name
+            assert "instance" in by_name[name], name
+        assert "instance" in by_name["vink_verify_change"]
+        with pytest.raises(VinkError, match="--profile"):
+            vink.screenshot(instance="b")

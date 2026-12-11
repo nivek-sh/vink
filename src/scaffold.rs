@@ -283,6 +283,8 @@ mod tests {
             client_top: 0,
             client_width: w,
             client_height: h,
+            run_id: None,
+            run_label: None,
         }
     }
 

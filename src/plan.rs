@@ -162,6 +162,7 @@ pub fn requests(
                 double: double.unwrap_or(false),
                 relative_to_process: t.process.clone(),
                 relative_to_hwnd: t.hwnd,
+                run_id: t.run_id.clone(),
                 client_area: t.client_area,
                 hold_ms: 60,
                 frame_id: frame(&coords)?,
@@ -171,6 +172,7 @@ pub fn requests(
                 y,
                 relative_to_process: t.process.clone(),
                 relative_to_hwnd: t.hwnd,
+                run_id: t.run_id.clone(),
                 client_area: t.client_area,
                 frame_id: frame(&coords)?,
             }),
@@ -190,6 +192,7 @@ pub fn requests(
                 duration_ms: 250,
                 relative_to_process: t.process.clone(),
                 relative_to_hwnd: t.hwnd,
+                run_id: t.run_id.clone(),
                 client_area: t.client_area,
                 frame_id: frame(&coords)?,
             }),
@@ -206,6 +209,7 @@ pub fn requests(
                 y,
                 relative_to_process: t.process.clone(),
                 relative_to_hwnd: t.hwnd,
+                run_id: t.run_id.clone(),
                 client_area: t.client_area,
                 frame_id: frame(&coords)?,
             }),
@@ -218,6 +222,7 @@ pub fn requests(
                     hold_ms: 80,
                     delay_ms: 80,
                     focus_process: t.process.clone(),
+                    run_id: t.run_id.clone(),
                     frame_id: None,
                 })
             }
@@ -226,6 +231,7 @@ pub fn requests(
                 hold_ms: 20,
                 delay_ms: 25,
                 focus_process: t.process.clone(),
+                run_id: t.run_id.clone(),
                 frame_id: None,
             }),
             Step::Paste { text } => {
@@ -238,6 +244,7 @@ pub fn requests(
                     hold_ms: 60,
                     delay_ms: 60,
                     focus_process: t.process.clone(),
+                    run_id: t.run_id.clone(),
                     frame_id: None,
                 })
             }
@@ -245,6 +252,7 @@ pub fn requests(
                 hwnd: t.hwnd,
                 process_name: t.process.clone(),
                 title_contains: t.title.clone(),
+                run_id: t.run_id.clone(),
             }),
             Step::Ui {
                 name,
@@ -256,6 +264,7 @@ pub fn requests(
                 hwnd: t.hwnd,
                 process_name: t.process.clone(),
                 title_contains: t.title.clone(),
+                run_id: t.run_id.clone(),
                 name,
                 control_type,
                 exact: exact.unwrap_or(false),
@@ -271,18 +280,20 @@ pub fn requests(
                 hwnd: t.hwnd,
                 process_name: t.process.clone(),
                 title_contains: t.title.clone(),
+                run_id: t.run_id.clone(),
                 condition: until,
                 quiet_ms: quiet_ms.unwrap_or(500),
                 threshold,
                 timeout_ms: timeout_ms.unwrap_or(10_000),
             }),
             Step::WaitWindow { gone, timeout_ms } => {
-                if t.process.is_none() && t.title.is_none() {
-                    bail!("Step {i}: wait_window needs a target process or title");
+                if t.process.is_none() && t.title.is_none() && t.run_id.is_none() {
+                    bail!("Step {i}: wait_window needs a target process, title, or run");
                 }
                 push(AgentRequest::WaitWindow {
                     process_name: t.process.clone(),
                     title_contains: t.title.clone(),
+                    run_id: t.run_id.clone(),
                     gone: gone.unwrap_or(false),
                     timeout_ms: timeout_ms.unwrap_or(15_000),
                 })
@@ -295,6 +306,7 @@ pub fn requests(
                     keys,
                     lease_ms: lease_ms.unwrap_or(crate::keys::DEFAULT_LEASE_MS),
                     focus_process: t.process.clone(),
+                    run_id: t.run_id.clone(),
                     frame_id: None,
                     release_on_disconnect: false,
                 })
@@ -311,6 +323,7 @@ pub fn requests(
                 steps: steps.unwrap_or(1),
                 duration_ms: duration_ms.unwrap_or(0),
                 focus_process: t.process.clone(),
+                run_id: t.run_id.clone(),
                 frame_id: None,
             }),
             Step::Gamepad {
@@ -351,6 +364,7 @@ pub fn requests(
                     process_name: t.process.clone(),
                     title_contains: t.title.clone(),
                     hwnd: t.hwnd,
+                    run_id: t.run_id.clone(),
                     slot: slot.unwrap_or(0),
                     steps,
                     hold: hold.unwrap_or(false),
@@ -422,6 +436,7 @@ mod tests {
     fn target() -> ResolvedTarget {
         ResolvedTarget {
             port: 1,
+            run_id: Some("r1-2".into()),
             process: Some("notepad.exe".into()),
             title: None,
             hwnd: None,
@@ -469,14 +484,24 @@ mod tests {
         match &reqs[1] {
             AgentRequest::Click {
                 relative_to_process,
+                run_id,
                 client_area,
                 frame_id,
                 ..
             } => {
                 assert_eq!(relative_to_process.as_deref(), Some("notepad.exe"));
+                assert_eq!(run_id.as_deref(), Some("r1-2"));
                 assert!(*client_area);
                 assert_eq!(frame_id.as_deref(), Some("1-2"));
             }
+            other => panic!("{other:?}"),
+        }
+        match &reqs[5] {
+            AgentRequest::Key { run_id, .. } => assert_eq!(run_id.as_deref(), Some("r1-2")),
+            other => panic!("{other:?}"),
+        }
+        match &reqs[9] {
+            AgentRequest::Gamepad { run_id, .. } => assert_eq!(run_id.as_deref(), Some("r1-2")),
             other => panic!("{other:?}"),
         }
     }
