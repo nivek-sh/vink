@@ -160,6 +160,9 @@ pub struct RunningState {
     pub labels: HashSet<String>,
     /// Whether the agent answered the query.
     pub agent_running: bool,
+    /// Why nobody knows what is running: an agent is there, but it did not
+    /// answer. Nothing is deleted in that case.
+    pub unknown: Option<String>,
 }
 
 impl RunningState {
@@ -176,25 +179,34 @@ impl RunningState {
                 .map(|s| s.as_ref().to_lowercase())
                 .collect(),
             agent_running,
+            unknown: None,
         }
     }
 
-    /// Queries the live agent on `port` for running instances. If the agent
-    /// cannot be reached, returns an empty set with `agent_running = false`.
+    /// Queries the live agent on `port` for running instances.
+    ///
+    /// Without an agent, nothing runs in the session (`agent_running` is
+    /// false). An agent that is there but busy, older or failing is another
+    /// matter: its apps may be running, so the answer is `unknown`.
     pub fn query_agent(port: u16) -> Self {
         let req = crate::protocol::AgentRequest::Runs {
             run_id: None,
             label: None,
         };
-        let Ok(crate::protocol::AgentResponse::Ok { data }) =
-            crate::agent::send_request_with_timeout(port, &req, Duration::from_millis(500))
-        else {
-            return Self {
-                labels: HashSet::new(),
-                agent_running: false,
+        let unknown =
+            match crate::agent::send_request_with_timeout(port, &req, Duration::from_secs(3)) {
+                Ok(crate::protocol::AgentResponse::Ok { data }) => {
+                    return Self::from_runs_json(&data["runs"]);
+                }
+                Ok(crate::protocol::AgentResponse::Error { message, .. }) => Some(message),
+                Err(e) if no_agent(&e) => None,
+                Err(e) => Some(format!("{e:#}")),
             };
-        };
-        Self::from_runs_json(&data["runs"])
+        Self {
+            labels: HashSet::new(),
+            agent_running: false,
+            unknown,
+        }
     }
 
     /// Extracts running instance identifiers from the agent's `runs` JSON array.
@@ -224,6 +236,17 @@ impl RunningState {
         Self {
             labels,
             agent_running: true,
+            unknown: None,
+        }
+    }
+
+    /// What to tell the user when the agent gave no list of runs.
+    fn note(&self) -> Option<String> {
+        match &self.unknown {
+            Some(reason) => Some(format!(
+                "the agent did not answer ({reason}): running instances are not marked"
+            )),
+            None => (!self.agent_running).then(|| "agent not running".to_string()),
         }
     }
 
@@ -239,6 +262,17 @@ impl RunningState {
         self.labels
             .contains(&format!("{}@{inst}", app_key.to_lowercase()))
     }
+}
+
+/// Whether `error` says that no agent serves the pipe, rather than that one
+/// is there and did not answer.
+fn no_agent(error: &anyhow::Error) -> bool {
+    use windows::Win32::Foundation::ERROR_FILE_NOT_FOUND;
+    error.chain().any(|cause| {
+        cause
+            .downcast_ref::<windows::core::Error>()
+            .is_some_and(|e| e.code() == ERROR_FILE_NOT_FOUND.to_hresult())
+    })
 }
 
 /// Root directory of all instance stores (`%LOCALAPPDATA%\vink\instances`).
@@ -549,6 +583,14 @@ pub fn write_store_metadata(
 ) -> Result<()> {
     std::fs::create_dir_all(store)
         .with_context(|| format!("Could not create {}", store.display()))?;
+    // The elevated agent writes here too, and a standard user can change this
+    // folder: a link in the way would make it write somewhere else.
+    let path = store.join(METADATA_FILE);
+    for place in [store, path.as_path()] {
+        if std::fs::symlink_metadata(place).is_ok_and(|m| is_reparse_point(&m)) {
+            bail!("{} is a link: not writing through it", place.display());
+        }
+    }
     let existing = read_store_metadata(store);
     let exe_norm = plain(exe)
         .unwrap_or_else(|_| exe.to_path_buf())
@@ -563,7 +605,6 @@ pub fn write_store_metadata(
         created_ms: existing.map_or(timestamp_ms, |m| m.created_ms),
         last_used_ms: timestamp_ms,
     };
-    let path = store.join(METADATA_FILE);
     let json = serde_json::to_string_pretty(&meta)?;
     std::fs::write(&path, json).with_context(|| format!("Could not write {}", path.display()))
 }
@@ -816,7 +857,7 @@ pub fn list_stores_in(
     let total_size_bytes: u64 = instances.iter().map(|i| i.size_bytes).sum();
     let total_files: u64 = instances.iter().map(|i| i.files).sum();
     let warning = size_warning(total_size_bytes, warn_limit_mb);
-    let note = (!running.agent_running).then(|| "agent not running".to_string());
+    let note = running.note();
     Ok(InstancesListReport {
         stores_dir: root.display().to_string(),
         agent_running: running.agent_running,
@@ -909,6 +950,11 @@ pub fn remove_stores_in(
     running: &RunningState,
     now_ms: u64,
 ) -> Result<InstancesRemoveReport> {
+    if let (Some(reason), false) = (&running.unknown, dry_run) {
+        bail!(
+            "The agent did not say which instances are running ({reason}), so nothing was deleted. Try again, or close the session first with `vink shutdown`."
+        );
+    }
     let list = list_stores_in(root, running, 0)?;
     let mut to_remove = Vec::new();
     let mut skipped = Vec::new();
@@ -1011,7 +1057,7 @@ pub fn remove_stores_in(
         removed_files = removed_files.saturating_add(store.files);
     }
 
-    let note = (!running.agent_running).then(|| "agent not running".to_string());
+    let note = running.note();
     Ok(InstancesRemoveReport {
         dry_run,
         agent_running: running.agent_running,
@@ -1489,10 +1535,7 @@ mod tests {
             None,
         );
 
-        let offline = RunningState {
-            labels: HashSet::new(),
-            agent_running: false,
-        };
+        let offline = RunningState::default();
         let report = list_stores_in(&tmp.0, &offline, DEFAULT_WARN_LIMIT_MB).unwrap();
         assert!(!report.agent_running);
         assert_eq!(report.note.as_deref(), Some("agent not running"));
@@ -1500,6 +1543,60 @@ mod tests {
 
         let text = render_list_text(&report);
         assert_eq!(text.matches("agent not running").count(), 1, "{text}");
+    }
+
+    #[test]
+    fn nothing_is_deleted_when_the_agent_did_not_answer() {
+        let tmp = TempRoot::new("unknown");
+        let store = make_store(
+            &tmp.0,
+            "game-00000001",
+            "b",
+            &[(r"C\App\a.txt", b"x")],
+            None,
+        );
+        let silent = RunningState {
+            unknown: Some("vink-agent is busy".into()),
+            ..RunningState::default()
+        };
+
+        let error = remove_stores_in(&tmp.0, &RemoveSelector::All, false, &silent, 0)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("vink-agent is busy"), "{error}");
+        assert!(error.contains("nothing was deleted"), "{error}");
+        assert!(store.join(r"C\App\a.txt").is_file());
+
+        // A dry run deletes nothing, so it may answer, and it says why the
+        // running column cannot be trusted.
+        let report = remove_stores_in(&tmp.0, &RemoveSelector::All, true, &silent, 0).unwrap();
+        assert_eq!(report.removed.len(), 1);
+        assert!(report.note.unwrap().contains("did not answer"));
+
+        let listed = list_stores_in(&tmp.0, &silent, 0).unwrap();
+        assert!(listed.note.unwrap().contains("did not answer"));
+    }
+
+    #[test]
+    fn the_metadata_is_not_written_through_a_link() {
+        let tmp = TempRoot::new("meta-link");
+        let outside = tmp.0.join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        let store = tmp.0.join("game-00000001").join("b");
+        std::fs::create_dir_all(store.parent().unwrap()).unwrap();
+        let linked = std::process::Command::new("cmd")
+            .args(["/c", "mklink", "/J"])
+            .arg(&store)
+            .arg(&outside)
+            .output()
+            .unwrap();
+        assert!(linked.status.success(), "{linked:?}");
+
+        let error = write_store_metadata(&store, Path::new(r"C:\Game\game.exe"), None, &[], 1)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("is a link"), "{error}");
+        assert!(!outside.join(METADATA_FILE).exists());
     }
 
     #[test]

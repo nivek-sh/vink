@@ -915,7 +915,8 @@ pub fn launch_app(spec: LaunchSpec) -> Result<LaunchResult> {
     }
     if let Some(files) = &files {
         env.extend(files.prepare()?);
-        files.record_metadata(exe_path, None)?;
+        // Only `vink instances` reads it: not a reason to refuse the launch.
+        let _ = files.record_metadata(exe_path, None);
     }
 
     // What already ran before the launch, so the wait prefers what it started.
