@@ -56,6 +56,10 @@ const MAX_CAPTURES: usize = 8;
 const RETRY_AFTER_FAILURE: Duration = Duration::from_secs(10);
 const PIXEL_FORMAT: DirectXPixelFormat = DirectXPixelFormat::B8G8R8A8UIntNormalized;
 const BUFFERS: i32 = 2;
+/// Least time between two frames Windows delivers. Its own default is about
+/// one 60 Hz frame. The session composes every 15 ms, so that default drops
+/// every other frame.
+const MIN_UPDATE_INTERVAL: Duration = Duration::from_millis(1);
 /// Frames whose redrawn region is remembered, for `changed since`.
 const HISTORY: usize = 512;
 /// Frame arrival timestamps kept per capture for FPS/frametime stats.
@@ -424,6 +428,7 @@ impl Capture {
         // Optional features of newer Windows builds.
         let _ = session.SetIsCursorCaptureEnabled(false);
         let _ = session.SetIsBorderRequired(false);
+        let _ = session.SetMinUpdateInterval(MIN_UPDATE_INTERVAL.into());
         session.StartCapture().context("StartCapture failed")?;
         let now = Instant::now();
         Ok(Self {
