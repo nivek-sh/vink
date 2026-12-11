@@ -350,7 +350,7 @@ Cada punto empieza con un **spike de investigación** (¿existe ya? ¿se puede r
   - **Nombres a decidir antes**, porque después ya no se podrán cambiar:
     - `image` significa cuatro cosas: ruta de archivo (`vink_ocr`), sí o no (`vink_clipboard`, `vink_compare`) y cuándo enviar la imagen (`vink_observe`).
     - `vink_health`, `vink_logs`, `vink_bench` y `vink_kill` no aceptan `instance`, y las demás sí.
-    - El evento `process_crashed` llama `label` a lo que los eventos de ventana llaman `run_label`. Además, la ayuda de `vink_wait_event` no nombra ese evento.
+    - Los eventos de proceso llaman `label` a lo que los de ventana llaman `run_label`. Además, la ayuda de `vink_wait_event` no nombra `process_crashed`.
     - `vink_up` usa `wait_ms` donde las demás usan `timeout_ms`.
     - MCP dice `process` y `title`; el agente dice `process_name`, `title_contains`, `focus_process` y `relative_to_process`.
 
