@@ -413,6 +413,8 @@ impl Runner<'_> {
                         no_hide_rdp: false,
                         instance: None,
                         fresh: false,
+                        state: None,
+                        clean_state: false,
                         vram: None,
                         handover_ms: None,
                     },

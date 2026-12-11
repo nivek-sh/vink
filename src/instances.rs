@@ -250,7 +250,7 @@ impl RunningState {
         }
     }
 
-    fn is_running(&self, profile: Option<&str>, app_key: &str, instance: &str) -> bool {
+    pub(crate) fn is_running(&self, profile: Option<&str>, app_key: &str, instance: &str) -> bool {
         let inst = instance.to_lowercase();
         if let Some(p) = profile
             && self
@@ -289,7 +289,7 @@ pub fn configured_warn_limit_mb() -> u64 {
         .unwrap_or(DEFAULT_WARN_LIMIT_MB)
 }
 
-fn now_ms() -> u64 {
+pub(crate) fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
@@ -302,7 +302,7 @@ fn time_to_ms(t: SystemTime) -> u64 {
         .unwrap_or(0)
 }
 
-fn is_reparse_point(meta: &std::fs::Metadata) -> bool {
+pub(crate) fn is_reparse_point(meta: &std::fs::Metadata) -> bool {
     use std::os::windows::fs::MetadataExt;
     meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
 }
@@ -323,7 +323,7 @@ pub struct Files {
 }
 
 /// `path` as `C:\...`, without `\\?\`, `..` or a final `\`.
-fn plain(path: &Path) -> Result<PathBuf> {
+pub(crate) fn plain(path: &Path) -> Result<PathBuf> {
     let full = std::path::absolute(path)
         .with_context(|| format!("{} is not a valid path", path.display()))?;
     let text = full.to_string_lossy();
@@ -333,7 +333,7 @@ fn plain(path: &Path) -> Result<PathBuf> {
 
 /// What an app's instances are kept under: its name, to recognize it, and
 /// its path, because two apps can share a name.
-fn app_key(exe: &Path) -> Result<String> {
+pub(crate) fn app_key(exe: &Path) -> Result<String> {
     let exe = plain(exe)?;
     let hash = Sha256::digest(exe.to_string_lossy().to_lowercase().as_bytes());
     let name: String = exe

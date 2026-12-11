@@ -438,6 +438,29 @@ vink instances rm --all                       # remove every stopped store (runn
 
 `vink instances rm` refuses to remove a running instance; stop it first with `vink stop`. When all stores together pass 5 GiB (`VINK_INSTANCES_WARN_MB`, in MiB; set to `0` to disable, or override per call with `--warn-mb`), `vink instances` and `vink run --instance` print a warning naming the cleanup command. MCP clients have `vink_instances` (`action: "list"` or `"remove"`).
 
+#### Saved states
+
+An instance's own files hold its saves, settings and caches next to what you deployed. Name the part that is its state, and vink can save it, put it back, or clear it without touching the deployed build:
+
+```toml
+[state]
+paths = ["{documents}/My Game/Saves", "{app_dir}/settings.ini"]   # inside [instances] folders or {instance_dir}
+# keep_failures = 5   # states kept after crashes, per app (0 keeps none)
+```
+
+```powershell
+vink state save level3 --profile mygame --instance b        # copy what b has in its [state] paths
+vink run --profile mygame --instance b --state level3       # stop b, put level3 back, launch
+vink run --profile mygame --instance b --clean-state        # stop b, clear its state, keep the deployed build
+vink state restore level3 --profile mygame --instance a     # a state from b goes into a stopped a too
+vink state list --profile mygame                            # newest first
+vink state rm level3 --profile mygame
+```
+
+Without `[state] paths`, the state is all of the instance's own files, so `--clean-state` does what `--fresh` does. A saved state holds only what the instance changed, created or deleted, never the game, and lives in `%LOCALAPPDATA%\vink\states`. `--state` runs after `--fresh` and before `--deploy`. Saving a running instance works, but files it is writing may be cut short, and locked ones are listed as skipped.
+
+When a run of an instance crashes, what it left stays in the instance until something touches it again. So before `vink run` or `vink state restore` change the instance, vink keeps that state as `failed-<run>`, and `vink state list` shows the crash next to it. It only knows about crashes the running agent saw, so not after the agent restarted. MCP clients have `vink_state` (`action: "save"`, `"restore"`, `"list"` or `"remove"`), and `vink_run` takes `state` and `clean_state`. Registry keys are not part of the state yet.
+
 Some limits:
 
 - Instances share the registry, and the programs (`.exe`) of the original folder.

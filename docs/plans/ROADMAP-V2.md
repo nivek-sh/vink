@@ -31,7 +31,8 @@ Esta sección manda: dice qué está hecho, qué toca ahora y en qué orden. Se 
 | Backends, fase 2b | Menú por app, espejo y mosaico, y desde el 11-dic-2026 el input desde la vista (`vink view --control`), probado con un script y sin probar aún con un juego real en el escritorio. Quedan las vistas por escritorio, que esperan a la segunda mitad de la fase 2. |
 | Backends, fase 2 | En curso. Teclado y ratón por proceso, hechos: dos FL27 y dos juegos Unity se manejan a la vez. `vink doctor` dice cómo lee cada app el input. El input desde el espejo (2b) también está hecho. |
 | Backends, fases 1, 3 y 4 | Sin empezar. |
-| E6, E7 y E8 | Sin empezar. |
+| E6 | En curso. 6.1 hecho el 11-dic-2026 (estados guardados, `--state`, `--clean-state`, snapshot tras un crash), salvo las claves `HKCU`, que esperan a 2c.8. Faltan 6.2 y 6.3. |
+| E7 y E8 | Sin empezar. |
 | Control del tiempo y NDP | Sin empezar, tampoco su investigación. |
 
 ### Qué se hizo fuera de orden
@@ -319,10 +320,36 @@ Lo que convierte a vink en herramienta de diagnóstico y habilita la demo viral.
 
 **Replanteada el 11-dic-2026.** Las carpetas por instancia (backends, fase 2c) ya hacen parte de esto: una instancia lee los originales, guarda aparte lo que crea, cambia o borra, y `--fresh` la devuelve al original. El diseño de cada punto se confirma al empezar la etapa.
 
-- [ ] **6.1 Estado hermético**: sección `[state]` en el perfil (saves, `.ini`, cachés, claves `HKCU`) con `vink state save/restore` y `vink run --clean-state`. Snapshot forense automático si el run falla.
+- [x] **6.1 Estado hermético** (salvo `HKCU`): sección `[state]` en el perfil (saves, `.ini`, cachés, claves `HKCU`) con `vink state save/restore` y `vink run --clean-state`. Snapshot forense automático si el run falla.
   - *Ya hecho:* el estado limpio por ejecución (`--instance x --fresh` con `[instances] folders`).
   - *Falta:* guardar y restaurar el estado con nombre (una copia de los archivos de la instancia, que solo tiene lo cambiado), el snapshot automático cuando el run falla, y las claves `HKCU` (depende del registro por instancia, 2c.8).
   - *Sobra:* redirigir `APPDATA/LOCALAPPDATA` por entorno y el clonado de bloques en Dev Drive. Las carpetas por instancia lo cubren sin copiar nada.
+  - *Diseño (11-dic-2026):*
+    - **Solo sobre instancias con carpetas propias.** vink nunca escribe en los archivos originales del usuario. Sin `--instance` y sin `[instances] folders` (o `{instance_dir}`), los comandos de estado se niegan y dicen por qué.
+    - **`[state] paths`** dice qué parte de la instancia es estado: saves, `.ini`, cachés. Acepta las mismas variables que `folders`, más `{instance_dir}`. Cada ruta tiene que caer dentro de una carpeta separada o de `{instance_dir}`. Sin `paths`, el estado es toda la instancia: entonces `--clean-state` hace lo mismo que `--fresh`, y restaurar también quita lo desplegado.
+    - **`vink state save|restore|list|rm`** (MCP `vink_state`). Un estado guardado es la copia de lo que la instancia tiene en esas rutas: los archivos cambiados y las marcas de borrado, no el juego. Vive en `%LOCALAPPDATA%\vink\states\<app>\<nombre>`, con un `state.json` (de qué instancia salió, cuándo, rutas, archivos y bytes). Un estado de una instancia se puede restaurar en otra de la misma app.
+    - **`vink run --state <nombre>`** restaura antes de lanzar; **`vink run --clean-state`** borra solo las rutas de estado y deja lo desplegado. `vink_run` gana `state` y `clean_state`.
+    - Restaurar y limpiar piden la instancia parada. Guardar con la instancia en marcha se permite, con aviso, y lista los archivos bloqueados que no pudo copiar.
+    - **Snapshot tras un fallo:** lo que un crash deja en la instancia no cambia hasta que algo la vuelve a tocar. Antes de eso (`vink run` de esa instancia y `vink state restore`), vink pregunta al agente si el último run de la instancia acabó en crash y, si es así, guarda su estado como `failed-<run>`. `[state] keep_failures` (por defecto 5, `0` lo apaga) limita cuántos quedan por app. Así copia siempre el cliente, con los permisos del usuario. El agente elevado no copia nada dentro de carpetas que el usuario controla, donde un enlace le haría leer o escribir como administrador. La copia nunca sigue enlaces ni uniones.
+    - *Límites:* si el agente se reinició después del crash, ya no lo sabe y no hay snapshot. Los comandos de estado van por perfil: sin perfil no hay `[state]`.
+    - *Fuera por ahora:* las claves `HKCU` (esperan a 2c.8) y el snapshot cuando la app se cuelga sin cerrarse.
+  - *Probado (11-dic-2026, agente elevado, Windows 11 Pro 26300):*
+    - Con dx11-spin como instancia `b`, `[instances] folders = ["{app_dir}"]`, `[state] paths = ["{app_dir}/saves"]` y un `[[deploy]]`:
+      - `vink state save` con la instancia en marcha copió 1 archivo y avisó.
+      - Con la partida cambiada y otra nueva, `vink run --state` paró `b`, devolvió `slot1.sav` a su contenido, quitó la partida nueva y dejó lo desplegado.
+      - `--clean-state` borró solo `saves`, y lo desplegado siguió ahí.
+      - `state list` y `state rm` funcionaron.
+      - Se negaron, diciendo por qué: `restore` con la instancia en marcha, `--state` con un nombre que no existe, y una instancia sin archivos propios.
+    - Pruebas unitarias:
+      - ida y vuelta con marcas de borrado;
+      - un estado vacío devuelve los originales;
+      - qué rutas forman el estado;
+      - una unión dentro de la instancia no se sigue;
+      - nombres y partes que se salen;
+      - cuántos `failed-<run>` quedan;
+      - qué run cuenta como crash.
+    - Crash real: con la copia `b` permitida con `--crash-after-ms 3000`, la app murió con `0xC0000005`. Al relanzar `b` con `--clean-state`, vink guardó antes `failed-<run>` con la partida que dejó el crash y el resumen de la excepción, y `state list` lo mostró. Un segundo relanzamiento no repitió el snapshot.
+  - *Sin probar:* un juego real y `{instance_dir}` como ruta de estado.
 - [ ] **6.2 Deploy por generaciones**: manifiesto SHA-256 de binarios, assets y config; `vink rollback <gen>`. Cada run registra qué generación probó.
   - *Propuesta:* cada generación es una instancia. El deploy va a sus archivos y el original no cambia, así que volver atrás es lanzar la generación anterior.
   - `ReplaceFileW` y el diario recuperable quedan solo para las apps que no admiten el shim (anti-cheat, 32 bits).

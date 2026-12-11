@@ -20,6 +20,8 @@ pub struct Profile {
     pub logs: LogsSection,
     #[serde(default, skip_serializing_if = "InstancesSection::is_empty")]
     pub instances: InstancesSection,
+    #[serde(default, skip_serializing_if = "StateSection::is_empty")]
+    pub state: StateSection,
     #[serde(default)]
     pub deploy: Vec<DeployEntry>,
 }
@@ -188,6 +190,25 @@ pub struct InstancesSection {
     /// and exited with code 0 without a window (default 5000; 0 disables).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub handover_ms: Option<u64>,
+}
+
+/// What part of an instance is its state (`vink state`, `vink run --state`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct StateSection {
+    /// Folders or files of the instance that hold its state: saves,
+    /// settings, caches. Each must be inside `[instances] folders` or
+    /// `{instance_dir}`. Empty: all of the instance's own files.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub paths: Vec<String>,
+    /// How many states left by crashes to keep per app (default 5; 0 keeps none).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keep_failures: Option<usize>,
+}
+
+impl StateSection {
+    pub fn is_empty(&self) -> bool {
+        self.paths.is_empty() && self.keep_failures.is_none()
+    }
 }
 
 impl InstancesSection {
@@ -1140,6 +1161,7 @@ files = ["C:\\Games\\sider.log"]
             capture: CaptureSection::default(),
             logs: LogsSection::default(),
             instances: Default::default(),
+            state: Default::default(),
             deploy: vec![DeployEntry {
                 from: Some(src_dir.display().to_string()),
                 to: Some(dst_dir.display().to_string()),
@@ -1426,6 +1448,7 @@ files = ["C:\\Games\\sider.log"]
             session: SessionSection::default(),
             capture: CaptureSection::default(),
             instances: Default::default(),
+            state: Default::default(),
             logs: LogsSection {
                 files: vec![tmp.display().to_string(), r"C:\does\not\exist.log".into()],
             },
