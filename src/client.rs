@@ -310,6 +310,12 @@ pub fn require(port: u16, feature: &str) -> Result<()> {
     Ok(())
 }
 
+/// Whether the running agent on `port` announced `feature` in its hello.
+pub fn supports(port: u16, feature: &str) -> Result<bool> {
+    let (conn, _) = connection(port, Duration::from_secs(3))?;
+    Ok(conn.has(feature))
+}
+
 /// How long an input or exec request may wait for its lane before the agent
 /// drops it unrun.
 const QUEUE_DEADLINE: Duration = Duration::from_secs(15);

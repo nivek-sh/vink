@@ -413,6 +413,8 @@ impl Runner<'_> {
                         no_hide_rdp: false,
                         instance: None,
                         fresh: false,
+                        vram: None,
+                        handover_ms: None,
                     },
                 )?;
             }
@@ -439,6 +441,7 @@ impl Runner<'_> {
                         label: None,
                         log_files: Vec::new(),
                         crash_monitor: false,
+                        handover_ms: None,
                     },
                 )?;
             }

@@ -259,6 +259,12 @@ pub enum Commands {
         /// With --instance: stop it and delete its own version of the profile's [instances] folders, so it starts from the originals
         #[arg(long, requires = "instance")]
         fresh: bool,
+        /// Override [instances] vram for this launch: warn, refuse, or off
+        #[arg(long, value_enum)]
+        vram: Option<crate::profile::VramPolicy>,
+        /// Override [instances] handover_ms: warn if another copy exits with code 0 within this many ms without showing a window (0 disables)
+        #[arg(long, value_name = "MS")]
+        handover_ms: Option<u64>,
     },
 
     /// Stop a run, or the runs a profile launched, without closing the session

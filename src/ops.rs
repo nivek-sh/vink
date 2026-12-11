@@ -196,7 +196,7 @@ fn size_mismatch_warning(up: &serde_json::Value, width: i32, height: i32) -> Opt
 }
 
 /// `vink run` / `vink_run` options.
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct RunOptions {
     pub up: bool,
     pub deploy: bool,
@@ -207,6 +207,10 @@ pub struct RunOptions {
     pub instance: Option<String>,
     /// Delete the instance's own files first, after stopping it.
     pub fresh: bool,
+    /// Override `[instances] vram` (`warn`, `refuse`, `off`) for this launch.
+    pub vram: Option<crate::profile::VramPolicy>,
+    /// Override `[instances] handover_ms` for this launch (`0` disables).
+    pub handover_ms: Option<u64>,
 }
 
 /// Launch a profile's app: optionally bring the session up, stop running
@@ -253,6 +257,20 @@ pub fn run_profile(default_port: u16, spec: &str, opts: &RunOptions) -> Result<s
         }
         None => prof.app.name.clone(),
     };
+    let mut warnings: Vec<String> = Vec::new();
+    let replacing = (opts.restart || opts.fresh).then_some(label.as_str());
+    if prof.instances.max.is_some()
+        && let Ok(AgentResponse::Ok { data }) = send_request(
+            port,
+            &AgentRequest::Runs {
+                run_id: None,
+                label: None,
+            },
+        )
+    {
+        check_instance_limit(&prof.app.name, prof.instances.max, &data["runs"], replacing)?;
+    }
+
     let stopped = if opts.restart || opts.fresh {
         let s = stop_profile_runs(port, &prof, Some(&label), Duration::ZERO);
         std::thread::sleep(Duration::from_millis(500));
@@ -260,6 +278,8 @@ pub fn run_profile(default_port: u16, spec: &str, opts: &RunOptions) -> Result<s
     } else {
         None
     };
+
+    check_vram_before_launch(port, &prof, opts.vram, &mut warnings)?;
 
     if opts.fresh
         && let Some(files) = own_files
@@ -295,20 +315,271 @@ pub fn run_profile(default_port: u16, spec: &str, opts: &RunOptions) -> Result<s
             label: Some(label),
             log_files: prof.logs.files.clone(),
             crash_monitor: prof.app.crash_monitor,
+            handover_ms: opts.handover_ms.or(prof.instances.handover_ms),
         },
     )? {
         AgentResponse::Ok { data } => data,
         AgentResponse::Error { message, .. } => bail!("Agent error: {message}"),
     };
 
-    Ok(serde_json::json!({
+    let mut out = serde_json::json!({
         "profile": prof.app.name,
         "profile_path": prof_path.display().to_string(),
         "up": up_result,
         "stopped": stopped,
         "deploy": deploy_report,
         "launch": launch,
-    }))
+    });
+    if !warnings.is_empty() {
+        out["warnings"] = json!(warnings);
+    }
+    Ok(out)
+}
+
+/// Refuses to launch when `max` live copies of `profile` are already running.
+/// Runs with `replacing_label` are ignored because `--restart` / `--fresh` is
+/// about to stop them.
+fn check_instance_limit(
+    profile: &str,
+    max: Option<usize>,
+    runs: &serde_json::Value,
+    replacing_label: Option<&str>,
+) -> Result<()> {
+    let Some(limit) = max else {
+        return Ok(());
+    };
+    let live: Vec<(&str, &str)> = runs
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|r| r["running"] == true)
+        .filter_map(|r| {
+            let label = r["label"].as_str()?;
+            let id = r["run_id"].as_str().unwrap_or("?");
+            (is_label_of(profile, label) && replacing_label != Some(label)).then_some((label, id))
+        })
+        .collect();
+    if live.len() < limit {
+        return Ok(());
+    }
+    if live.is_empty() {
+        bail!(
+            "Profile '{profile}' does not allow any running copies ([instances] max = 0). Raise or remove [instances] max in the profile."
+        );
+    }
+    let list = live
+        .iter()
+        .map(|(label, id)| format!("{label} ({id})"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let noun = if live.len() == 1 { "copy" } else { "copies" };
+    bail!(
+        "Profile '{profile}' already has {} running {noun} (max = {limit}): {list}. Stop one with `vink stop --run <run_id>` or raise [instances] max in the profile.",
+        live.len()
+    );
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum VramOutcome {
+    Ok,
+    Warn(String),
+    Refuse(String),
+}
+
+fn fmt_mb(mb: f64) -> String {
+    if (mb - mb.round()).abs() < 0.05 {
+        format!("{} MB", mb.round().max(0.0) as u64)
+    } else {
+        format!("{mb:.1} MB")
+    }
+}
+
+/// Decides whether another copy of `profile` fits in free dedicated VRAM.
+/// Never blocks (`Refuse`) when memory numbers are unknown.
+fn evaluate_vram_check(
+    profile: &str,
+    policy: crate::profile::VramPolicy,
+    configured_vram_mb: Option<u64>,
+    margin_mb: u64,
+    report: &crate::perf::GpuMemoryReport,
+    replacing_label: Option<&str>,
+) -> VramOutcome {
+    use crate::profile::VramPolicy;
+    if policy == VramPolicy::Off {
+        return VramOutcome::Ok;
+    }
+    let profile_runs: Vec<&crate::perf::RunGpuMemory> = report
+        .runs
+        .iter()
+        .filter(|r| {
+            r.label
+                .as_deref()
+                .is_some_and(|l| is_label_of(profile, l) && replacing_label != Some(l))
+        })
+        .collect();
+    if profile_runs.is_empty() {
+        return VramOutcome::Ok;
+    }
+
+    let Some(free_mb) = report.free_mb.filter(|_| report.source != "unknown") else {
+        let reason = report
+            .note
+            .as_deref()
+            .unwrap_or("GPU adapter memory counters are unavailable");
+        return VramOutcome::Warn(format!(
+            "Skipped GPU memory check: free VRAM is unknown ({reason})."
+        ));
+    };
+
+    let (needed_mb, need_source) = match configured_vram_mb {
+        Some(mb) => (mb as f64, "from [instances] vram_mb"),
+        None => {
+            let measured: Vec<f64> = profile_runs.iter().filter_map(|r| r.dedicated_mb).collect();
+            if measured.is_empty() {
+                return VramOutcome::Warn(
+                    "Skipped GPU memory check: could not read VRAM usage of running copies. Set [instances] vram_mb in the profile to check against a known size."
+                        .into(),
+                );
+            }
+            let largest = measured.into_iter().fold(0.0f64, f64::max);
+            (largest, "measured from running copy")
+        }
+    };
+
+    if needed_mb <= 0.0 {
+        return VramOutcome::Ok;
+    }
+
+    let required_mb = needed_mb + margin_mb as f64;
+    if free_mb >= required_mb {
+        return VramOutcome::Ok;
+    }
+
+    let mut holders: Vec<&crate::perf::RunGpuMemory> = report
+        .runs
+        .iter()
+        .filter(|r| r.dedicated_mb.is_some_and(|mb| mb > 0.0))
+        .collect();
+    holders.sort_by(|a, b| {
+        b.dedicated_mb
+            .unwrap_or(0.0)
+            .total_cmp(&a.dedicated_mb.unwrap_or(0.0))
+    });
+    let holders_text = if holders.is_empty() {
+        "no live vink runs report VRAM usage; other apps may hold it".to_string()
+    } else {
+        holders
+            .iter()
+            .map(|r| {
+                let name = r.label.as_deref().unwrap_or("unlabelled");
+                format!(
+                    "{name} ({}): {}",
+                    r.run_id,
+                    fmt_mb(r.dedicated_mb.unwrap_or(0.0))
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+
+    let free_text = match report.total_mb {
+        Some(total) => format!("{} free of {}", fmt_mb(free_mb), fmt_mb(total)),
+        None => format!("{} free", fmt_mb(free_mb)),
+    };
+    let need_text = if margin_mb > 0 {
+        format!(
+            "{} + {} margin = {} ({need_source})",
+            fmt_mb(needed_mb),
+            fmt_mb(margin_mb as f64),
+            fmt_mb(required_mb)
+        )
+    } else {
+        format!("{} ({need_source})", fmt_mb(needed_mb))
+    };
+
+    match policy {
+        VramPolicy::Warn => VramOutcome::Warn(format!(
+            "Low GPU memory for another copy of '{profile}': {free_text}, needs {need_text}. Held by: {holders_text}. Launching anyway (set [instances] vram = \"refuse\" or pass --vram refuse to block)."
+        )),
+        VramPolicy::Refuse => VramOutcome::Refuse(format!(
+            "Not enough GPU memory for another copy of '{profile}': {free_text}, needs {need_text}. Held by: {holders_text}. Stop a running copy, adjust [instances] vram_mb / vram_margin_mb, or override with --vram warn or --vram off."
+        )),
+        VramPolicy::Off => VramOutcome::Ok,
+    }
+}
+
+/// Checks free VRAM against what another copy of `prof` needs, when another
+/// copy of the same profile is already running.
+fn check_vram_before_launch(
+    port: u16,
+    prof: &Profile,
+    override_policy: Option<crate::profile::VramPolicy>,
+    warnings: &mut Vec<String>,
+) -> Result<()> {
+    let policy = override_policy.unwrap_or(prof.instances.vram);
+    if policy == crate::profile::VramPolicy::Off {
+        return Ok(());
+    }
+    let Ok(AgentResponse::Ok { data }) = send_request(
+        port,
+        &AgentRequest::Runs {
+            run_id: None,
+            label: None,
+        },
+    ) else {
+        return Ok(());
+    };
+    let another_copy_running = data["runs"].as_array().into_iter().flatten().any(|r| {
+        r["running"] == true
+            && r["label"]
+                .as_str()
+                .is_some_and(|l| is_label_of(&prof.app.name, l))
+    });
+    if !another_copy_running {
+        return Ok(());
+    }
+    match crate::client::supports(port, "gpu_memory") {
+        Ok(false) => {
+            warnings.push(
+                "Skipped GPU memory check: the running vink-agent does not support gpu_memory. Restart the session with `vink shutdown` and `vink up` to enable it."
+                    .into(),
+            );
+            return Ok(());
+        }
+        Err(_) => return Ok(()),
+        Ok(true) => {}
+    }
+    let report: crate::perf::GpuMemoryReport = match send_request(port, &AgentRequest::GpuMemory) {
+        Ok(AgentResponse::Ok { data }) => match serde_json::from_value(data) {
+            Ok(r) => r,
+            Err(e) => {
+                warnings.push(format!(
+                    "Skipped GPU memory check: agent returned an unreadable gpu_memory reply ({e})."
+                ));
+                return Ok(());
+            }
+        },
+        Ok(AgentResponse::Error { message, .. }) => {
+            warnings.push(format!("Skipped GPU memory check: {message}."));
+            return Ok(());
+        }
+        Err(_) => return Ok(()),
+    };
+    match evaluate_vram_check(
+        &prof.app.name,
+        policy,
+        prof.instances.vram_mb,
+        prof.instances.effective_vram_margin_mb(),
+        &report,
+        None,
+    ) {
+        VramOutcome::Ok => Ok(()),
+        VramOutcome::Warn(msg) => {
+            warnings.push(msg);
+            Ok(())
+        }
+        VramOutcome::Refuse(msg) => bail!("{msg}"),
+    }
 }
 
 /// Fails before anything changes, with the fix, when the agent cannot launch
@@ -539,6 +810,8 @@ pub fn verify_change(
             no_hide_rdp: false,
             instance: None,
             fresh: false,
+            vram: None,
+            handover_ms: None,
         },
     )?;
     let run_ms = started.elapsed().as_millis() as u64;
@@ -1025,5 +1298,220 @@ mod tests {
         assert!(warning.contains("1280x720") && warning.contains("vink shutdown"));
         assert_eq!(size_mismatch_warning(&up(true), 1280, 720), None);
         assert_eq!(size_mismatch_warning(&up(false), 1920, 1080), None);
+    }
+
+    #[test]
+    fn instance_limit_counts_only_live_runs_of_the_profile() {
+        let runs = json!([
+            { "run_id": "r1-1", "label": "mygame", "running": true },
+            { "run_id": "r1-2", "label": "mygame@b", "running": false },
+            { "run_id": "r1-3", "label": "mygame-beta", "running": true },
+            { "run_id": "r1-4", "label": "other", "running": true },
+        ]);
+        // No limit: always allowed.
+        assert!(check_instance_limit("mygame", None, &runs, None).is_ok());
+        // 1 live copy < max 2: allowed (dead mygame@b and other profiles not counted).
+        assert!(check_instance_limit("mygame", Some(2), &runs, None).is_ok());
+        // 1 live copy == max 1: refused and lists the running copy.
+        let err = check_instance_limit("mygame", Some(1), &runs, None)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("mygame (r1-1)"), "{err}");
+        assert!(err.contains("max = 1"), "{err}");
+        assert!(
+            !err.contains("r1-2"),
+            "dead run should not be listed: {err}"
+        );
+        // Restarting mygame itself at max = 1 is allowed because it will be stopped.
+        assert!(check_instance_limit("mygame", Some(1), &runs, Some("mygame")).is_ok());
+        // Starting a new instance c with --restart at max = 1 is still refused.
+        assert!(check_instance_limit("mygame", Some(1), &runs, Some("mygame@c")).is_err());
+
+        // Over the limit (3 live, max = 2): lists all 3.
+        let over = json!([
+            { "run_id": "r1-1", "label": "mygame", "running": true },
+            { "run_id": "r1-2", "label": "mygame@b", "running": true },
+            { "run_id": "r1-3", "label": "mygame@c", "running": true },
+        ]);
+        let err = check_instance_limit("mygame", Some(2), &over, None)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("mygame (r1-1)")
+                && err.contains("mygame@b (r1-2)")
+                && err.contains("mygame@c (r1-3)"),
+            "{err}"
+        );
+    }
+
+    fn vram_report(
+        total_mb: Option<f64>,
+        free_mb: Option<f64>,
+        runs: Vec<(&str, Option<&str>, Option<f64>)>,
+    ) -> crate::perf::GpuMemoryReport {
+        let known = free_mb.is_some();
+        crate::perf::GpuMemoryReport {
+            adapter: Some("Test GPU".into()),
+            source: if known { "dxgi+pdh" } else { "unknown" }.into(),
+            total_mb,
+            used_mb: total_mb.zip(free_mb).map(|(t, f)| (t - f).max(0.0)),
+            free_mb,
+            runs: runs
+                .into_iter()
+                .map(|(id, label, mb)| crate::perf::RunGpuMemory {
+                    run_id: id.into(),
+                    label: label.map(str::to_string),
+                    dedicated_mb: mb,
+                })
+                .collect(),
+            note: (!known).then(|| "PDH unavailable".into()),
+        }
+    }
+
+    #[test]
+    fn vram_check_handles_all_modes_and_sources() {
+        use crate::profile::VramPolicy;
+
+        // No other copy of this profile running -> always Ok, even with low free VRAM.
+        let low_other = vram_report(
+            Some(8192.0),
+            Some(500.0),
+            vec![("r1-1", Some("other"), Some(7500.0))],
+        );
+        assert_eq!(
+            evaluate_vram_check(
+                "mygame",
+                VramPolicy::Refuse,
+                Some(5000),
+                512,
+                &low_other,
+                None
+            ),
+            VramOutcome::Ok
+        );
+
+        // Fits with margin (6000 free >= 5000 + 512).
+        let fits = vram_report(
+            Some(12288.0),
+            Some(6000.0),
+            vec![("r1-1", Some("mygame"), Some(5000.0))],
+        );
+        assert_eq!(
+            evaluate_vram_check("mygame", VramPolicy::Refuse, None, 512, &fits, None),
+            VramOutcome::Ok
+        );
+
+        // Does not fit using largest measured running copy (3000 free < 4800 + 512).
+        let tight = vram_report(
+            Some(8192.0),
+            Some(3000.0),
+            vec![
+                ("r1-1", Some("mygame"), Some(3200.0)),
+                ("r1-2", Some("mygame@b"), Some(4800.0)),
+                ("r1-3", Some("other"), Some(400.0)),
+            ],
+        );
+        // Off mode ignores it.
+        assert_eq!(
+            evaluate_vram_check("mygame", VramPolicy::Off, None, 512, &tight, None),
+            VramOutcome::Ok
+        );
+        // Warn mode returns a warning naming free, needed, and the runs holding memory.
+        match evaluate_vram_check("mygame", VramPolicy::Warn, None, 512, &tight, None) {
+            VramOutcome::Warn(msg) => {
+                assert!(msg.contains("3000 MB free"), "{msg}");
+                assert!(msg.contains("4800 MB"), "{msg}");
+                assert!(msg.contains("512 MB margin"), "{msg}");
+                assert!(msg.contains("mygame@b (r1-2): 4800 MB"), "{msg}");
+                assert!(msg.contains("mygame (r1-1): 3200 MB"), "{msg}");
+                assert!(msg.contains("other (r1-3): 400 MB"), "{msg}");
+            }
+            other => panic!("expected Warn, got {other:?}"),
+        }
+        // Refuse mode blocks with the same numbers.
+        match evaluate_vram_check("mygame", VramPolicy::Refuse, None, 512, &tight, None) {
+            VramOutcome::Refuse(msg) => {
+                assert!(msg.contains("3000 MB free"), "{msg}");
+                assert!(msg.contains("4800 MB"), "{msg}");
+                assert!(msg.contains("--vram warn"), "{msg}");
+            }
+            other => panic!("expected Refuse, got {other:?}"),
+        }
+
+        // Configured vram_mb overrides measured usage.
+        let small_measured = vram_report(
+            Some(8192.0),
+            Some(4000.0),
+            vec![("r1-1", Some("mygame"), Some(500.0))],
+        );
+        assert_eq!(
+            evaluate_vram_check(
+                "mygame",
+                VramPolicy::Refuse,
+                None,
+                512,
+                &small_measured,
+                None
+            ),
+            VramOutcome::Ok
+        );
+        match evaluate_vram_check(
+            "mygame",
+            VramPolicy::Refuse,
+            Some(5000),
+            0,
+            &small_measured,
+            None,
+        ) {
+            VramOutcome::Refuse(msg) => {
+                assert!(msg.contains("5000 MB (from [instances] vram_mb)"), "{msg}");
+            }
+            other => panic!("expected Refuse from vram_mb, got {other:?}"),
+        }
+
+        // Unknown free memory: never blocks even in Refuse mode, skips with a note.
+        let unknown = vram_report(
+            Some(8192.0),
+            None,
+            vec![("r1-1", Some("mygame"), Some(4000.0))],
+        );
+        match evaluate_vram_check(
+            "mygame",
+            VramPolicy::Refuse,
+            Some(5000),
+            512,
+            &unknown,
+            None,
+        ) {
+            VramOutcome::Warn(msg) => {
+                assert!(
+                    msg.contains("unknown") && msg.contains("PDH unavailable"),
+                    "{msg}"
+                );
+            }
+            other => panic!("expected Warn note on unknown, got {other:?}"),
+        }
+
+        // Unknown per-run usage when vram_mb is omitted: never blocks, skips with a note.
+        let no_proc = vram_report(
+            Some(8192.0),
+            Some(1000.0),
+            vec![("r1-1", Some("mygame"), None)],
+        );
+        match evaluate_vram_check("mygame", VramPolicy::Refuse, None, 512, &no_proc, None) {
+            VramOutcome::Warn(msg) => assert!(msg.contains("vram_mb"), "{msg}"),
+            other => panic!("expected Warn note on unknown per-run usage, got {other:?}"),
+        }
+
+        // Non-GPU app (0 MB dedicated VRAM) does not warn even when free VRAM < margin.
+        let zero_vram = vram_report(
+            Some(8192.0),
+            Some(200.0),
+            vec![("r1-1", Some("notepad"), Some(0.0))],
+        );
+        assert_eq!(
+            evaluate_vram_check("notepad", VramPolicy::Refuse, None, 512, &zero_vram, None),
+            VramOutcome::Ok
+        );
     }
 }

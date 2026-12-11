@@ -129,6 +129,8 @@ struct RunArgs {
     no_hide_rdp: Option<bool>,
     instance: Option<String>,
     fresh: Option<bool>,
+    vram: Option<crate::profile::VramPolicy>,
+    handover_ms: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -623,6 +625,8 @@ fn run(args: Value, ctx: &Ctx) -> Result<Value> {
             no_hide_rdp: a.no_hide_rdp.unwrap_or(false),
             instance: a.instance,
             fresh: a.fresh.unwrap_or(false),
+            vram: a.vram,
+            handover_ms: a.handover_ms,
         },
     )?;
     Ok(text_result(res))
@@ -700,6 +704,7 @@ fn launch(args: Value, ctx: &Ctx) -> Result<Value> {
             label: a.label,
             log_files: a.log_files,
             crash_monitor: a.crash_monitor.unwrap_or(false),
+            handover_ms: None,
         },
     )
 }
@@ -1434,7 +1439,9 @@ pub static TOOLS: &[Tool] = &[
             "restart": { "type": "boolean", "description": "Stop existing profile processes before launching" },
             "no_hide_rdp": { "type": "boolean", "description": "Do not inject vink_shim.dll even if the profile sets hide_rdp = true" },
             "instance": { "type": "string", "description": "Start another copy of the app as this instance (e.g. 'b'), next to the ones already running. restart then stops only this instance, and deploy only changes its own folders ([instances] folders in the profile). Act on it with its run_id." },
-            "fresh": { "type": "boolean", "description": "With instance: stop it and delete its own version of those folders, so it starts from the originals (default false)" }
+            "fresh": { "type": "boolean", "description": "With instance: stop it and delete its own version of those folders, so it starts from the originals (default false)" },
+            "vram": { "type": "string", "enum": ["warn", "refuse", "off"], "description": "Override [instances] vram for this launch: warn (default), refuse, or off" },
+            "handover_ms": { "type": "integer", "description": "Override [instances] handover_ms: warn if another copy exits with code 0 within this many ms without showing a window (default 5000, 0 disables)" }
         }
     ),
     tool!(

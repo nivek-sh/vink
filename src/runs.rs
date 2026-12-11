@@ -114,6 +114,9 @@ pub struct RunInfo {
     pub args: Vec<String>,
     /// Milliseconds since the Unix epoch.
     pub started_ms: u64,
+    /// When the last process of the run exited (ms since Unix epoch).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended_ms: Option<u64>,
     /// Some process of the run is still running.
     pub running: bool,
     /// Exit code of the launched process, once it exited.
@@ -277,6 +280,7 @@ struct Run {
     exe: String,
     args: Vec<String>,
     started_ms: u64,
+    ended_ms: Option<u64>,
     /// When the launch began (FILETIME), to tell processes started after it.
     started_ft: u64,
     job: Option<Handle>,
@@ -301,6 +305,9 @@ impl Run {
     fn refresh(&mut self) {
         for p in &mut self.procs {
             p.refresh();
+        }
+        if !self.running() && self.ended_ms.is_none() {
+            self.ended_ms = Some(now_ms());
         }
     }
 
@@ -331,6 +338,7 @@ impl Run {
             exe: self.exe.clone(),
             args: self.args.clone(),
             started_ms: self.started_ms,
+            ended_ms: self.ended_ms,
             running: self.running(),
             exit_code: self.procs.first().and_then(|p| p.exit_code),
             processes: self.procs.iter().map(Proc::report).collect(),
@@ -672,6 +680,7 @@ pub fn register(p: NewProcess) -> String {
         exe: p.exe.to_string(),
         args: p.args.to_vec(),
         started_ms: now_ms(),
+        ended_ms: None,
         started_ft: p.started_ft,
         job,
         procs: vec![root],
@@ -814,6 +823,52 @@ pub fn pids_of(run_id: &str) -> Vec<u32> {
         run.track(pid, Ownership::Job);
     }
     run.procs.iter().map(|p| p.pid).collect()
+}
+
+/// `(run_id, label, live_pids)` for every run that still has live processes.
+pub fn live_runs_pids() -> Vec<(String, Option<String>, Vec<u32>)> {
+    let mut reg = registry();
+    let mut out = Vec::new();
+    for run in &mut reg.runs {
+        let pids = live_pids(run);
+        if !pids.is_empty() {
+            out.push((run.id.clone(), run.label.clone(), pids));
+        }
+    }
+    out
+}
+
+/// How long an ended run lived in milliseconds, using the kernel process
+/// creation/exit timestamps when available and falling back to wall clock.
+pub fn duration_ms(run_id: &str) -> Option<u64> {
+    let mut reg = registry();
+    let run = reg.get(run_id).ok()?;
+    run.refresh();
+    if run.running() {
+        return None;
+    }
+    let ft = |f: FILETIME| ((f.dwHighDateTime as u64) << 32) | f.dwLowDateTime as u64;
+    let mut min_created = u64::MAX;
+    let mut max_exited = 0u64;
+    for p in &run.procs {
+        if let Some(h) = &p.handle {
+            let (mut created, mut exited, mut kernel, mut user) = Default::default();
+            if unsafe { GetProcessTimes(h.0, &mut created, &mut exited, &mut kernel, &mut user) }
+                .is_ok()
+            {
+                let c = ft(created);
+                let e = ft(exited);
+                if c > 0 && e >= c {
+                    min_created = min_created.min(c);
+                    max_exited = max_exited.max(e);
+                }
+            }
+        }
+    }
+    if min_created < u64::MAX && max_exited >= min_created {
+        return Some((max_exited - min_created) / 10_000);
+    }
+    run.ended_ms.map(|e| e.saturating_sub(run.started_ms))
 }
 
 /// Run id owning `pid` (newest matching run).

@@ -796,6 +796,7 @@ fn act(req: AgentRequest, config: &AgentConfig, conn_id: u64) -> AgentResponse {
             label,
             log_files,
             crash_monitor,
+            handover_ms,
         } => {
             // Held until the process exists, so the checked file is the one launched.
             let guard = if config.restrict_launch {
@@ -852,6 +853,7 @@ fn act(req: AgentRequest, config: &AgentConfig, conn_id: u64) -> AgentResponse {
                 capture_output,
                 label,
                 crash_monitor,
+                handover_ms,
             }) {
                 Ok(res) => {
                     if let Some(run_id) = &res.run_id
@@ -1369,6 +1371,7 @@ fn act(req: AgentRequest, config: &AgentConfig, conn_id: u64) -> AgentResponse {
                 "perf": perf,
             }))
         }
+        AgentRequest::GpuMemory => AgentResponse::ok(crate::perf::query_gpu_memory()),
     }
 }
 

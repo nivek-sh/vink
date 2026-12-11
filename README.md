@@ -189,7 +189,7 @@ Launchers that hand off to another process, such as a game launcher that starts 
 
 ### Run health, crash forensics and benchmarks
 
-`vink health` returns a single diagnostic snapshot of a run: whether it is alive, hung (`IsHungAppWindow`), or crashed; crash forensics (exception code, `<module>+0x<offset>`, minidump path under `%LOCALAPPDATA%\vink\dumps`, and the last frame captured before the crash); FPS, frametime percentiles, stalls, per-process VRAM and GPU usage (PDH); present-vs-capture correlation (`presenting`, `app_hung`, `app_stopped_presenting`, `capture_stalled`); and the last stdout/stderr/`OutputDebugString`/log lines.
+`vink health` returns a single diagnostic snapshot of a run: whether it is alive, hung (`IsHungAppWindow`), or crashed; crash forensics (exception code, `<module>+0x<offset>`, minidump path under `%LOCALAPPDATA%\vink\dumps`, and the last frame captured before the crash); FPS, frametime percentiles, stalls, per-process VRAM and GPU usage plus adapter total and free VRAM (DXGI + PDH); present-vs-capture correlation (`presenting`, `app_hung`, `app_stopped_presenting`, `capture_stalled`); and the last stdout/stderr/`OutputDebugString`/log lines.
 
 ```powershell
 vink health --profile fl27 --out last-frame.png
@@ -353,7 +353,7 @@ Some limits:
 - Instances share the registry, and the programs (`.exe`) of the original folder.
 - 32-bit programs always use the original folders.
 - A `[[deploy]]` command only changes the instance if it installs to `{app_dir}`. A path written in the script is the original one. Pass the folder to the script: `run = '& "C:/mods/my_mod/install.ps1" -GameDir "{app_dir}"'`. vink warns about commands that do not use `{app_dir}`.
-- Both copies must fit in your GPU's memory.
+- Both copies must fit in your GPU's memory. Before starting another copy of a profile, `vink run` checks free dedicated VRAM against `[instances] vram_mb` (or the largest running copy of that profile) plus `[instances] vram_margin_mb` (default 512 MB). By default it warns (`[instances] vram = "warn"`); set `vram = "refuse"` or `"off"`, or override for one launch with `--vram warn|refuse|off`. Set `[instances] max = N` to cap how many live copies of the profile can run at once. If a second copy exits with code 0 within `[instances] handover_ms` (default 5000 ms, override with `--handover-ms`, `0` disables) without showing a window while another copy is running, `vink run` warns that the app probably handed the launch over to the running copy.
 - This uses `vink_shim.dll`, so do not use it with online games that have anti-cheat.
 
 ## Connect an MCP client

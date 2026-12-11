@@ -114,6 +114,31 @@ pub struct LogsSection {
     pub files: Vec<String>,
 }
 
+/// Default VRAM headroom (MB) kept free when checking whether another copy fits.
+pub const DEFAULT_VRAM_MARGIN_MB: u64 = 512;
+/// Default window (ms) for detecting that a second copy handed over to a
+/// running copy and exited with code 0 without showing a window.
+pub const DEFAULT_HANDOVER_MS: u64 = 5_000;
+
+/// What `vink run` does when another copy of the profile would not fit in free VRAM.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
+#[serde(rename_all = "snake_case")]
+pub enum VramPolicy {
+    /// Launch anyway, with a warning naming free and needed VRAM.
+    #[default]
+    Warn,
+    /// Refuse to launch before starting the copy.
+    Refuse,
+    /// Skip the GPU memory check.
+    Off,
+}
+
+impl VramPolicy {
+    fn is_default(&self) -> bool {
+        matches!(self, Self::Warn)
+    }
+}
+
 /// How to run several copies of the app at once (`vink run --instance`).
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct InstancesSection {
@@ -126,11 +151,37 @@ pub struct InstancesSection {
     /// `{locallow}`, `{saved_games}` or `{user}`.
     #[serde(default)]
     pub folders: Vec<String>,
+    /// Most copies of this profile allowed to run at once. Unset means no limit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max: Option<usize>,
+    /// What to do when free VRAM looks too small for another copy (`warn`, `refuse`, `off`).
+    #[serde(default, skip_serializing_if = "VramPolicy::is_default")]
+    pub vram: VramPolicy,
+    /// Dedicated VRAM (MB) one copy needs. Unset: largest use among running copies of this profile.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vram_mb: Option<u64>,
+    /// Extra free VRAM headroom (MB) required alongside `vram_mb` (default 512).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vram_margin_mb: Option<u64>,
+    /// Window (ms) for detecting that another copy handed over to a running copy
+    /// and exited with code 0 without a window (default 5000; 0 disables).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handover_ms: Option<u64>,
 }
 
 impl InstancesSection {
     pub fn is_empty(&self) -> bool {
-        self.objects.is_empty() && self.folders.is_empty()
+        self.objects.is_empty()
+            && self.folders.is_empty()
+            && self.max.is_none()
+            && self.vram.is_default()
+            && self.vram_mb.is_none()
+            && self.vram_margin_mb.is_none()
+            && self.handover_ms.is_none()
+    }
+
+    pub fn effective_vram_margin_mb(&self) -> u64 {
+        self.vram_margin_mb.unwrap_or(DEFAULT_VRAM_MARGIN_MB)
     }
 }
 
@@ -1267,5 +1318,56 @@ files = ["C:\\Games\\sider.log"]
         assert!(!tails[1].exists);
 
         let _ = fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn parses_instance_warning_settings() {
+        let minimal: Profile =
+            toml::from_str("[app]\nname = \"g\"\nlaunch_exe = \"g.exe\"\n").unwrap();
+        assert!(minimal.instances.is_empty());
+        assert_eq!(minimal.instances.max, None);
+        assert_eq!(minimal.instances.vram, VramPolicy::Warn);
+        assert_eq!(minimal.instances.vram_mb, None);
+        assert_eq!(minimal.instances.vram_margin_mb, None);
+        assert_eq!(
+            minimal.instances.effective_vram_margin_mb(),
+            DEFAULT_VRAM_MARGIN_MB
+        );
+        assert_eq!(minimal.instances.handover_ms, None);
+
+        let full: Profile = toml::from_str(
+            r#"
+[app]
+name = "g"
+launch_exe = "g.exe"
+
+[instances]
+max = 2
+vram = "refuse"
+vram_mb = 5000
+vram_margin_mb = 768
+handover_ms = 3000
+"#,
+        )
+        .unwrap();
+        assert!(!full.instances.is_empty());
+        assert_eq!(full.instances.max, Some(2));
+        assert_eq!(full.instances.vram, VramPolicy::Refuse);
+        assert_eq!(full.instances.vram_mb, Some(5000));
+        assert_eq!(full.instances.vram_margin_mb, Some(768));
+        assert_eq!(full.instances.effective_vram_margin_mb(), 768);
+        assert_eq!(full.instances.handover_ms, Some(3000));
+
+        let off: Profile = toml::from_str(
+            "[app]\nname = \"g\"\nlaunch_exe = \"g.exe\"\n[instances]\nvram = \"off\"\nhandover_ms = 0\n",
+        )
+        .unwrap();
+        assert_eq!(off.instances.vram, VramPolicy::Off);
+        assert_eq!(off.instances.handover_ms, Some(0));
+
+        let bad = toml::from_str::<Profile>(
+            "[app]\nname = \"g\"\nlaunch_exe = \"g.exe\"\n[instances]\nvram = \"explode\"\n",
+        );
+        assert!(bad.is_err());
     }
 }

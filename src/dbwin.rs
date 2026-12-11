@@ -173,6 +173,7 @@ mod tests {
             capture_output: false,
             label: Some("dbwin-test".into()),
             crash_monitor: false,
+            handover_ms: None,
         })
         .unwrap();
         let run_id = res.run_id.unwrap();
