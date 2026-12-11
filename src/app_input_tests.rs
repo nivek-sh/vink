@@ -5,34 +5,50 @@
 //! session's keyboard and mouse are not used.
 
 use std::cell::RefCell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufRead, BufReader, Read};
 use std::process::{Child, ChildStdout, Command, Stdio};
 use std::sync::Barrier;
+use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
+use windows::Win32::Devices::HumanInterfaceDevice::{
+    DIDATAFORMAT, DIDF_RELAXIS, DIDFT_ANYINSTANCE, DIDFT_AXIS, DIDFT_BUTTON, DIOBJECTDATAFORMAT,
+    DIRECTINPUT_VERSION, DISCL_FOREGROUND, DISCL_NONEXCLUSIVE, DirectInput8Create, GUID_Key,
+    GUID_SysKeyboard, GUID_SysMouse, GUID_XAxis, GUID_YAxis, IDirectInput8W, IDirectInputDevice8W,
+};
 use windows::Win32::Foundation::LRESULT;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, GetFocus, GetKeyState, VK_LEFT, VK_RIGHT,
 };
 use windows::Win32::UI::Input::{
-    GetRawInputData, HRAWINPUT, RAWINPUT, RAWINPUTDEVICE, RAWINPUTHEADER, RID_INPUT,
-    RIDEV_INPUTSINK, RIM_TYPEMOUSE, RegisterRawInputDevices,
+    GetRawInputBuffer, GetRawInputData, HRAWINPUT, RAWINPUT, RAWINPUTDEVICE, RAWINPUTHEADER,
+    RID_INPUT, RIDEV_INPUTSINK, RIM_TYPEMOUSE, RegisterRawInputDevices,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    ClipCursor, CreateWindowExW, DefWindowProcW, DispatchMessageW, GetCursorPos,
-    GetForegroundWindow, MSG, PM_REMOVE, PeekMessageW, RegisterClassW, SetCursorPos,
-    TranslateMessage, WINDOW_EX_STYLE, WM_CLOSE, WNDCLASSW, WS_OVERLAPPEDWINDOW,
+    ClipCursor, CreateWindowExW, DefWindowProcW, DispatchMessageW, GetCursorPos, HWND_MESSAGE, MSG,
+    MsgWaitForMultipleObjects, PM_REMOVE, PeekMessageW, QS_RAWINPUT, RegisterClassW, SendMessageW,
+    SetCursorPos, TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE, WM_ACTIVATE, WM_ACTIVATEAPP,
+    WM_CLOSE, WM_KILLFOCUS, WM_SETFOCUS, WNDCLASSW, WS_OVERLAPPEDWINDOW,
 };
-use windows::core::w;
+use windows::core::{Interface, w};
 
 use super::*;
+
+/// Not in the `windows` crate.
+const DIDFT_OPTIONAL: u32 = 0x8000_0000;
 
 const APP: &str = "VINK_TEST_INPUT_APP";
 /// An app whose test died must not stay behind.
 const APP_LIFETIME: Duration = Duration::from_secs(30);
+
+/// How an app reads raw input.
+const BY_MESSAGE: &str = "message";
+/// A thread of its own waits for it and reads it in blocks, as SDL3 does.
+const BY_THREAD: &str = "thread";
+const BY_DIRECT_INPUT: &str = "directinput";
 
 /// What an app noticed, through every way of reading input.
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -46,6 +62,13 @@ struct Seen {
     wheel: i32,
     raw: (i32, i32),
     raw_buttons: Vec<u16>,
+    /// Virtual keys that went down.
+    raw_keys: Vec<u16>,
+    /// `WM_ACTIVATEAPP` and `WM_SETFOCUS`, and how many said the app lost it.
+    focus_messages: Vec<(u32, usize)>,
+    /// Scan codes that DirectInput saw down, and how far its mouse went.
+    direct_keys: BTreeSet<usize>,
+    direct_mouse: (i32, i32),
     /// When `GetAsyncKeyState` first and last said the key was down, in
     /// milliseconds since 1970.
     polled: BTreeMap<u16, (u64, u64)>,
@@ -53,6 +76,27 @@ struct Seen {
     foreground: bool,
     focus: bool,
     closed: bool,
+}
+
+impl Seen {
+    fn raw_event(&mut self, raw: &RAWINPUT) {
+        if raw.header.dwType == RIM_TYPEMOUSE.0 {
+            let mouse = unsafe { raw.data.mouse };
+            if mouse.usFlags.0 & 1 == 0 {
+                self.raw.0 += mouse.lLastX;
+                self.raw.1 += mouse.lLastY;
+            }
+            let buttons = unsafe { mouse.Anonymous.Anonymous.usButtonFlags };
+            if buttons != 0 {
+                self.raw_buttons.push(buttons);
+            }
+        } else {
+            let key = unsafe { raw.data.keyboard };
+            if key.Message == WM_KEYDOWN || key.Message == WM_SYSKEYDOWN {
+                self.raw_keys.push(key.VKey);
+            }
+        }
+    }
 }
 
 thread_local! {
@@ -107,17 +151,12 @@ unsafe extern "system" fn window_proc(
                     header,
                 )
             };
-            if got != u32::MAX && raw.header.dwType == RIM_TYPEMOUSE.0 {
-                let mouse = unsafe { raw.data.mouse };
-                if mouse.usFlags.0 & 1 == 0 {
-                    seen.raw.0 += mouse.lLastX;
-                    seen.raw.1 += mouse.lLastY;
-                }
-                let buttons = unsafe { mouse.Anonymous.Anonymous.usButtonFlags };
-                if buttons != 0 {
-                    seen.raw_buttons.push(buttons);
-                }
+            if got != u32::MAX {
+                seen.raw_event(&raw);
             }
+        }
+        WM_ACTIVATEAPP | WM_ACTIVATE | WM_SETFOCUS | WM_KILLFOCUS => {
+            seen.focus_messages.push((message, wparam.0));
         }
         WM_CLOSE => seen.closed = true,
         _ => {}
@@ -128,12 +167,155 @@ unsafe extern "system" fn window_proc(
     unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
 }
 
+fn register_raw(hwnd: HWND) {
+    let devices = [2, 6].map(|usage| RAWINPUTDEVICE {
+        usUsagePage: 1,
+        usUsage: usage,
+        dwFlags: RIDEV_INPUTSINK,
+        hwndTarget: hwnd,
+    });
+    unsafe { RegisterRawInputDevices(&devices, size_of::<RAWINPUTDEVICE>() as u32) }.unwrap();
+}
+
+struct Record(RAWINPUT);
+
+// SAFETY: the device handle in it is only a number here.
+unsafe impl Send for Record {}
+
+/// Sleeps until there is raw input and sends what it reads.
+fn raw_thread(ready: Sender<()>, events: Sender<Record>) {
+    unsafe {
+        let hwnd = CreateWindowExW(
+            WINDOW_EX_STYLE::default(),
+            w!("Message"),
+            None,
+            WINDOW_STYLE::default(),
+            0,
+            0,
+            0,
+            0,
+            Some(HWND_MESSAGE),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        register_raw(hwnd);
+        ready.send(()).unwrap();
+        let header = size_of::<RAWINPUTHEADER>() as u32;
+        loop {
+            MsgWaitForMultipleObjects(None, false, u32::MAX, QS_RAWINPUT);
+            let mut size = 0;
+            assert_eq!(GetRawInputBuffer(None, &mut size, header), 0);
+            if size == 0 {
+                continue;
+            }
+            // Room for a few, so that some stay for the next turn.
+            let mut buffer = [0u64; 3 * size_of::<RAWINPUT>() / 8];
+            loop {
+                let mut size = size_of_val(&buffer) as u32;
+                let first = buffer.as_mut_ptr().cast::<RAWINPUT>();
+                let count = GetRawInputBuffer(Some(first), &mut size, header);
+                assert_ne!(count, u32::MAX);
+                if count == 0 {
+                    break;
+                }
+                let mut at = first.cast::<u8>();
+                for _ in 0..count {
+                    let len = (*at.cast::<RAWINPUTHEADER>()).dwSize as usize;
+                    let mut raw = RAWINPUT::default();
+                    std::ptr::copy_nonoverlapping(at, (&raw mut raw).cast(), len);
+                    events.send(Record(raw)).unwrap();
+                    at = at.add(len.next_multiple_of(8));
+                }
+            }
+        }
+    }
+}
+
+/// The keyboard and mouse as older games read them, only while in front.
+struct DirectInput {
+    keyboard: IDirectInputDevice8W,
+    mouse: IDirectInputDevice8W,
+}
+
+impl DirectInput {
+    fn new(hwnd: HWND) -> Self {
+        unsafe {
+            let mut out = std::ptr::null_mut();
+            let instance = GetModuleHandleW(None).unwrap();
+            DirectInput8Create(
+                instance.into(),
+                DIRECTINPUT_VERSION,
+                &IDirectInput8W::IID,
+                &mut out,
+                None,
+            )
+            .unwrap();
+            let input = IDirectInput8W::from_raw(out);
+            let device = |guid, objects: Vec<DIOBJECTDATAFORMAT>, axis, size| {
+                let mut device = None;
+                input.CreateDevice(guid, &mut device, None).unwrap();
+                let device = device.unwrap();
+                let mut objects = objects;
+                let mut format = DIDATAFORMAT {
+                    dwSize: size_of::<DIDATAFORMAT>() as u32,
+                    dwObjSize: size_of::<DIOBJECTDATAFORMAT>() as u32,
+                    dwFlags: axis,
+                    dwDataSize: size,
+                    dwNumObjs: objects.len() as u32,
+                    rgodf: objects.as_mut_ptr(),
+                };
+                device.SetDataFormat(&mut format).unwrap();
+                device
+                    .SetCooperativeLevel(hwnd, DISCL_FOREGROUND | DISCL_NONEXCLUSIVE)
+                    .unwrap();
+                device
+            };
+            let object = |guid, offset: u32, kind: u32| DIOBJECTDATAFORMAT {
+                pguid: guid,
+                dwOfs: offset,
+                dwType: kind,
+                dwFlags: 0,
+            };
+            let keys = (0..256)
+                .map(|k| object(&GUID_Key, k, DIDFT_OPTIONAL | DIDFT_BUTTON | (k << 8)))
+                .collect();
+            let axis = DIDFT_AXIS | DIDFT_ANYINSTANCE;
+            let axes = vec![object(&GUID_XAxis, 0, axis), object(&GUID_YAxis, 4, axis)];
+            Self {
+                keyboard: device(&GUID_SysKeyboard, keys, DIDF_RELAXIS, 256),
+                mouse: device(&GUID_SysMouse, axes, DIDF_RELAXIS, 8),
+            }
+        }
+    }
+
+    fn poll(&self, seen: &mut Seen) {
+        unsafe {
+            let mut keys = [0u8; 256];
+            let state = keys.as_mut_ptr().cast();
+            if self.keyboard.GetDeviceState(256, state).is_err() {
+                let _ = self.keyboard.Acquire();
+            }
+            let down = keys.iter().enumerate().filter(|(_, k)| **k & 0x80 != 0);
+            seen.direct_keys.extend(down.map(|(i, _)| i));
+            let mut moved = [0i32; 2];
+            let state = moved.as_mut_ptr().cast();
+            if self.mouse.GetDeviceState(8, state).is_err() {
+                let _ = self.mouse.Acquire();
+            }
+            seen.direct_mouse.0 += moved[0];
+            seen.direct_mouse.1 += moved[1];
+        }
+    }
+}
+
 /// The app. Does nothing unless the test below started it.
 #[test]
 fn app_process() {
-    if std::env::var_os(APP).is_none() {
+    let Ok(reads) = std::env::var(APP) else {
         return;
-    }
+    };
     unsafe {
         assert_eq!(
             crate::input_hooks::install() as usize,
@@ -164,13 +346,20 @@ fn app_process() {
             None,
         )
         .unwrap();
-        let mouse = RAWINPUTDEVICE {
-            usUsagePage: 1,
-            usUsage: 2,
-            dwFlags: RIDEV_INPUTSINK,
-            hwndTarget: hwnd,
-        };
-        RegisterRawInputDevices(&[mouse], size_of::<RAWINPUTDEVICE>() as u32).unwrap();
+        let mut events = None;
+        let mut direct = None;
+        match reads.as_str() {
+            BY_MESSAGE => register_raw(hwnd),
+            BY_THREAD => {
+                let (ready, registered) = channel();
+                let (send, receive) = channel();
+                thread::spawn(|| raw_thread(ready, send));
+                registered.recv().unwrap();
+                events = Some(receive);
+            }
+            BY_DIRECT_INPUT => direct = Some(DirectInput::new(hwnd)),
+            other => panic!("{other}"),
+        }
         println!("\nwindow {}", hwnd.0 as isize);
 
         let start = Instant::now();
@@ -181,6 +370,12 @@ fn app_process() {
                 DispatchMessageW(&msg);
             }
             SEEN.with_borrow_mut(|seen| {
+                for raw in events.iter().flat_map(Receiver::try_iter) {
+                    seen.raw_event(&raw.0);
+                }
+                if let Some(direct) = &direct {
+                    direct.poll(seen);
+                }
                 for vk in [VK_LEFT.0, VK_RIGHT.0] {
                     if GetAsyncKeyState(vk.into()) < 0 {
                         let now = now_ms();
@@ -233,10 +428,10 @@ impl Drop for App {
 }
 
 impl App {
-    fn start() -> Self {
+    fn start(reads: &str) -> Self {
         let mut process = Command::new(std::env::current_exe().unwrap())
             .args(["app_input::tests::app_process", "--exact", "--nocapture"])
-            .env(APP, "1")
+            .env(APP, reads)
             .stdout(Stdio::piped())
             .spawn()
             .unwrap();
@@ -279,7 +474,7 @@ impl App {
 
 #[test]
 fn two_apps_get_different_input_at_the_same_time() {
-    let (a, b) = (App::start(), App::start());
+    let (a, b) = (App::start(BY_MESSAGE), App::start(BY_THREAD));
     assert!(has_own_input(a.process.id()));
     assert!(!has_own_input(std::process::id()), "this one was not asked");
 
@@ -311,6 +506,7 @@ fn two_apps_get_different_input_at_the_same_time() {
         assert_eq!((seen.clicks.len(), seen.double_clicks), (1, 1));
         assert_eq!(seen.raw, by);
         assert_eq!(seen.raw_buttons.len(), 5, "two clicks and the wheel");
+        assert_eq!(seen.raw_keys, seen.key_messages);
         assert_eq!(seen.wheel, by.0.signum() * 120);
         assert!(seen.foreground && seen.focus);
     };
@@ -324,4 +520,48 @@ fn two_apps_get_different_input_at_the_same_time() {
     let (left, right) = (a.polled[&VK_LEFT.0], b.polled[&VK_RIGHT.0]);
     let both = left.1.min(right.1).saturating_sub(left.0.max(right.0));
     assert!(both > 200, "{left:?} and {right:?} overlap {both} ms");
+}
+
+#[test]
+fn an_app_keeps_the_focus_it_believes_to_have() {
+    let app = App::start(BY_MESSAGE);
+    let input = app.input();
+    input.key_sequence(&["A".into()], 0, 0).unwrap();
+    // What Windows sends when another app comes to the front.
+    let window = HWND(app.window as *mut _);
+    for message in [WM_ACTIVATE, WM_ACTIVATEAPP, WM_KILLFOCUS] {
+        unsafe { SendMessageW(window, message, Some(WPARAM(0)), Some(LPARAM(0))) };
+    }
+    input.key_sequence(&["B".into()], 0, 0).unwrap();
+    thread::sleep(Duration::from_millis(50));
+    let seen = app.close();
+    assert_eq!(seen.key_messages, [0x41, 0x42]);
+    let once = [(WM_ACTIVATEAPP, 1), (WM_ACTIVATE, 1), (WM_SETFOCUS, 0)];
+    assert_eq!(
+        seen.focus_messages, once,
+        "told once that it is in front, never that it is not"
+    );
+    assert!(seen.foreground && seen.focus);
+}
+
+#[test]
+fn direct_input_reads_the_apps_own_keyboard_and_mouse() {
+    let (a, b) = (App::start(BY_DIRECT_INPUT), App::start(BY_DIRECT_INPUT));
+    thread::scope(|s| {
+        for (app, key, by) in [(&a, "W", (40, -8)), (&b, "Left", (-9, 25))] {
+            s.spawn(move || {
+                let input = app.input();
+                // It acquires the devices once it is in front.
+                thread::sleep(Duration::from_millis(200));
+                input.key_sequence(&[key.into()], 150, 0).unwrap();
+                input.move_by(by.0, by.1, 4, 40).unwrap();
+                thread::sleep(Duration::from_millis(50));
+            });
+        }
+    });
+    let (a, b) = (a.close(), b.close());
+    // DIK_W and DIK_LEFT.
+    assert_eq!(a.direct_keys, BTreeSet::from([0x11]), "{a:#?}");
+    assert_eq!(b.direct_keys, BTreeSet::from([0xCB]), "{b:#?}");
+    assert_eq!((a.direct_mouse, b.direct_mouse), ((40, -8), (-9, 25)));
 }

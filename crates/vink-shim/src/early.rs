@@ -446,8 +446,10 @@ mod tests {
         let changed = changed.map(|_| ());
         unsafe { NtResumeProcess(process) };
         let out = app.wait_with_output().unwrap();
-        std::fs::remove_dir_all(&root).unwrap();
+        // A scanner can still hold the copied DLL; that is not a failure.
+        let _ = std::fs::remove_dir_all(&root);
         assert_eq!(changed, Ok(()));
+        assert!(out.status.success(), "{out:?}");
         let out = String::from_utf8_lossy(&out.stdout).to_lowercase();
         assert!(out.contains(r"system32\avrt.dll"), "{out}");
         assert!(

@@ -4,14 +4,18 @@
 //! Windows has one keyboard, one cursor and one foreground window per session.
 //! Here the app reads all three from shared memory (see `input_shm.rs`), which
 //! vink's agent writes, and never the session's own. Window messages need no
-//! hook: the agent posts them.
+//! hook: the agent posts them. `input_focus.rs` takes care of those that
+//! Windows sends.
 //!
-//! Not covered: `GetRawInputBuffer`, the raw input device list, DirectInput,
-//! GameInput and low-level hooks. The app still gets the `WM_KILLFOCUS` and
-//! `WM_ACTIVATEAPP` of a real focus change.
+//! DirectInput reads the keyboard and the mouse through these same functions.
+//! Not covered: GameInput, Windows.Gaming.Input and low-level hooks.
+
+#[path = "input_focus.rs"]
+mod focus;
 
 use std::ffi::c_void;
 use std::ptr::null_mut;
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicPtr, AtomicU32, AtomicUsize, Ordering};
 
 use crate::hook::install_inline_hook;
@@ -101,11 +105,22 @@ struct RawKeyboard {
     extra: u32,
 }
 
-/// The start of a `MSG`.
 #[repr(C)]
 struct Msg {
     hwnd: Handle,
     message: u32,
+    wparam: usize,
+    lparam: isize,
+    time: u32,
+    point: Point,
+    _private: u32,
+}
+
+impl Default for Msg {
+    fn default() -> Self {
+        // SAFETY: every field is valid as zero.
+        unsafe { std::mem::zeroed() }
+    }
 }
 
 #[link(name = "kernel32")]
@@ -130,6 +145,61 @@ unsafe extern "system" {
         offset_low: u32,
         bytes: usize,
     ) -> Handle;
+}
+
+/// Functions of `user32.dll` the hooks call. The shim does not import them: it
+/// can load before that DLL.
+macro_rules! user32 {
+    ($($name:ident: fn($($ty:ty),*) -> $ret:ty;)*) => {
+        #[allow(non_snake_case)]
+        struct User32 {
+            $($name: unsafe extern "system" fn($($ty),*) -> $ret,)*
+        }
+
+        impl User32 {
+            unsafe fn load(user32: Handle) -> Option<Self> {
+                Some(Self {
+                    $($name: {
+                        let name = concat!(stringify!($name), "\0");
+                        let at = unsafe { GetProcAddress(user32, name.as_ptr()) };
+                        if at.is_null() {
+                            return None;
+                        }
+                        unsafe {
+                            std::mem::transmute::<
+                                Handle,
+                                unsafe extern "system" fn($($ty),*) -> $ret,
+                            >(at)
+                        }
+                    },)*
+                })
+            }
+        }
+    };
+}
+
+user32! {
+    GetWindowThreadProcessId: fn(Handle, *mut u32) -> u32;
+    SetKeyboardState: fn(*const u8) -> Bool;
+    IsWindowUnicode: fn(Handle) -> Bool;
+    IsWindowVisible: fn(Handle) -> Bool;
+    GetWindowLongPtrW: fn(Handle, i32) -> isize;
+    GetWindowLongPtrA: fn(Handle, i32) -> isize;
+    SetWindowLongPtrW: fn(Handle, i32, isize) -> isize;
+    SetWindowLongPtrA: fn(Handle, i32, isize) -> isize;
+    CallWindowProcW: fn(isize, Handle, u32, usize, isize) -> isize;
+    CallWindowProcA: fn(isize, Handle, u32, usize, isize) -> isize;
+    DefWindowProcW: fn(Handle, u32, usize, isize) -> isize;
+    SendMessageW: fn(Handle, u32, usize, isize) -> isize;
+    SetActiveWindow: fn(Handle) -> Handle;
+    GetCurrentInputMessageSource: fn(*mut focus::InputMessageSource) -> Bool;
+}
+
+static USER32: OnceLock<User32> = OnceLock::new();
+
+/// Only for hooks: [`install`] loads it before it places them.
+fn user32() -> &'static User32 {
+    USER32.get().expect("the hooks are installed after user32")
 }
 
 static SHM: AtomicPtr<Shm> = AtomicPtr::new(null_mut());
@@ -174,7 +244,7 @@ unsafe fn create_shm() -> Option<&'static Shm> {
 /// Declares the hooks: for each, the detour, a static with the original, and
 /// an entry in `HOOKS`.
 macro_rules! hooks {
-    ($($api:literal $orig:ident: fn($($ty:ty),*) -> $ret:ty = $detour:ident;)*) => {
+    ($($api:literal $orig:ident: fn($($ty:ty),*) -> $ret:ty = $detour:expr;)*) => {
         $(
             #[allow(non_snake_case)]
             mod $orig {
@@ -228,10 +298,18 @@ hooks! {
     "GetActiveWindow" get_active_window: fn() -> Handle = on_get_active_window;
     "GetFocus" get_focus: fn() -> Handle = on_get_focus;
     "RegisterRawInputDevices" register_raw_input_devices: fn(*const RawInputDevice, u32, u32) -> Bool = on_register_raw_input_devices;
+    "GetRawInputBuffer" get_raw_input_buffer: fn(*mut c_void, *mut u32, u32) -> u32 = on_get_raw_input_buffer;
+    "CreateWindowExW" create_window_ex_w: fn(u32, *const u16, *const u16, u32, i32, i32, i32, i32, Handle, Handle, Handle, *mut c_void) -> Handle = focus::on_create_window_ex_w;
+    "CreateWindowExA" create_window_ex_a: fn(u32, *const u8, *const u8, u32, i32, i32, i32, i32, Handle, Handle, Handle, *mut c_void) -> Handle = focus::on_create_window_ex_a;
+    "PeekMessageW" peek_message_w: fn(*mut Msg, Handle, u32, u32, u32) -> Bool = focus::on_peek_message_w;
+    "PeekMessageA" peek_message_a: fn(*mut Msg, Handle, u32, u32, u32) -> Bool = focus::on_peek_message_a;
+    "GetMessageW" get_message_w: fn(*mut Msg, Handle, u32, u32) -> Bool = focus::on_get_message_w;
+    "GetMessageA" get_message_a: fn(*mut Msg, Handle, u32, u32) -> Bool = focus::on_get_message_a;
+    "MsgWaitForMultipleObjects" msg_wait_for_multiple_objects: fn(u32, *const Handle, Bool, u32, u32) -> u32 = focus::on_msg_wait;
+    "MsgWaitForMultipleObjectsEx" msg_wait_for_multiple_objects_ex: fn(u32, *const Handle, u32, u32, u32) -> u32 = focus::on_msg_wait_ex;
+    "TrackMouseEvent" track_mouse_event: fn(*mut focus::TrackMouse) -> Bool = focus::on_track_mouse_event;
     "GetRawInputData" get_raw_input_data: fn(Handle, u32, *mut c_void, *mut u32, u32) -> u32 = on_get_raw_input_data;
 }
-
-static USER32: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
 
 /// Creates the process's input and hooks what reads it. Returns the number of
 /// hooks in place, 0 when the app keeps the session's keyboard and mouse.
@@ -247,7 +325,12 @@ pub unsafe fn install() -> u32 {
     if user32.is_null() {
         return 0;
     }
-    USER32.store(user32, Ordering::Release);
+    if USER32.get().is_none() {
+        let Some(api) = (unsafe { User32::load(user32) }) else {
+            return 0;
+        };
+        let _ = USER32.set(api);
+    }
     let Some(shm) = (unsafe { create_shm() }) else {
         return 0;
     };
@@ -296,14 +379,8 @@ unsafe extern "system" fn on_translate_message(msg: *const Msg) -> Bool {
     if let (Some(shm), Some(m)) = (shm(), unsafe { msg.as_ref() })
         && matches!(m.message, WM_KEYDOWN | WM_SYSKEYDOWN)
     {
-        type SetKeyboardState = unsafe extern "system" fn(*const u8) -> Bool;
-        let user32 = USER32.load(Ordering::Acquire);
-        let set = unsafe { GetProcAddress(user32, c"SetKeyboardState".as_ptr().cast()) };
-        if !set.is_null() {
-            let state: [u8; 256] = std::array::from_fn(|i| shm.keys[i].load(Ordering::Acquire));
-            let set: SetKeyboardState = unsafe { std::mem::transmute(set) };
-            unsafe { set(state.as_ptr()) };
-        }
+        let state: [u8; 256] = std::array::from_fn(|i| shm.keys[i].load(Ordering::Acquire));
+        unsafe { (user32().SetKeyboardState)(state.as_ptr()) };
     }
     unsafe { original(msg) }
 }
@@ -388,15 +465,9 @@ fn focused_window() -> Option<Handle> {
 
 /// The same, for functions that only answer about the calling thread.
 fn focused_window_of_this_thread() -> Option<Handle> {
-    type GetWindowThreadProcessId = unsafe extern "system" fn(Handle, *mut u32) -> u32;
     let window = focused_window()?;
-    let user32 = USER32.load(Ordering::Acquire);
-    let of = unsafe { GetProcAddress(user32, c"GetWindowThreadProcessId".as_ptr().cast()) };
-    if of.is_null() {
-        return None;
-    }
-    let of: GetWindowThreadProcessId = unsafe { std::mem::transmute(of) };
-    (unsafe { of(window, null_mut()) == GetCurrentThreadId() }).then_some(window)
+    let thread = unsafe { (user32().GetWindowThreadProcessId)(window, null_mut()) };
+    (thread == unsafe { GetCurrentThreadId() }).then_some(window)
 }
 
 unsafe extern "system" fn on_get_foreground_window() -> Handle {
@@ -474,20 +545,75 @@ unsafe extern "system" fn on_get_raw_input_data(
             original(input, command, data, size, header_size)
         });
     };
-    let Some((kind, d)) = event else {
+    let Some(event) = event else {
         return u32::MAX;
     };
     if size.is_null() || header_size as usize != size_of::<RawInputHeader>() {
         return u32::MAX;
     }
+    let record = raw_record(event);
+    let needed = match command {
+        RID_INPUT => record.len(),
+        RID_HEADER => size_of::<RawInputHeader>(),
+        _ => return u32::MAX,
+    };
+    let room = unsafe { *size } as usize;
+    // As Windows does: without a buffer, the size.
+    if data.is_null() {
+        unsafe { *size = needed as u32 };
+        return 0;
+    }
+    if room < needed {
+        unsafe { *size = needed as u32 };
+        return u32::MAX;
+    }
+    unsafe { std::ptr::copy_nonoverlapping(record.as_ptr(), data.cast::<u8>(), needed) };
+    needed as u32
+}
+
+unsafe extern "system" fn on_get_raw_input_buffer(
+    data: *mut c_void,
+    size: *mut u32,
+    header_size: u32,
+) -> u32 {
+    if size.is_null() || header_size as usize != size_of::<RawInputHeader>() {
+        return u32::MAX;
+    }
+    let room = unsafe { *size };
+    // Devices the app registered for real, such as a joystick, go first.
+    let real = get_raw_input_buffer::get()
+        .map_or(0, |original| unsafe { original(data, size, header_size) });
+    let waiting = data.is_null() && unsafe { *size } != 0;
+    if real != 0 || waiting {
+        return real;
+    }
+    unsafe { *size = room };
+    match unsafe { focus::raw_buffer(data, size) } {
+        Some(result) => result,
+        None => {
+            if data.is_null() {
+                unsafe { *size = 0 };
+            }
+            0
+        }
+    }
+}
+
+/// The bytes of a `RAWINPUT`, as long as its kind needs.
+fn raw_record((kind, d): (u32, [i32; 5])) -> Vec<u8> {
     let header = |total: usize| RawInputHeader {
         kind,
         size: total as u32,
         device: null_mut(),
         wparam: 0,
     };
+    fn bytes<T>(value: T) -> Vec<u8> {
+        // SAFETY: both records are plain numbers, with every gap a field.
+        unsafe { std::slice::from_raw_parts((&raw const value).cast::<u8>(), size_of::<T>()) }
+            .to_vec()
+    }
     if kind == RAW_MOUSE {
-        let raw = RawMouse {
+        bytes(RawMouse {
             header: header(size_of::<RawMouse>()),
             flags: d[0] as u16,
             _pad: 0,
@@ -497,10 +623,9 @@ unsafe extern "system" fn on_get_raw_input_data(
             last_x: d[3],
             last_y: d[4],
             extra: 0,
-        };
-        unsafe { copy_raw(&raw, command, data, size) }
+        })
     } else {
-        let raw = RawKeyboard {
+        bytes(RawKeyboard {
             header: header(size_of::<RawKeyboard>()),
             scan: d[0] as u16,
             flags: d[1] as u16,
@@ -508,29 +633,6 @@ unsafe extern "system" fn on_get_raw_input_data(
             vk: d[2] as u16,
             message: d[3] as u32,
             extra: 0,
-        };
-        unsafe { copy_raw(&raw, command, data, size) }
+        })
     }
-}
-
-/// Answers `GetRawInputData` as Windows does: without a buffer, the size.
-unsafe fn copy_raw<T>(raw: &T, command: u32, data: *mut c_void, size: *mut u32) -> u32 {
-    let needed = match command {
-        RID_INPUT => size_of::<T>(),
-        RID_HEADER => size_of::<RawInputHeader>(),
-        _ => return u32::MAX,
-    };
-    let room = unsafe { *size } as usize;
-    if data.is_null() {
-        unsafe { *size = needed as u32 };
-        return 0;
-    }
-    if room < needed {
-        unsafe { *size = needed as u32 };
-        return u32::MAX;
-    }
-    unsafe {
-        std::ptr::copy_nonoverlapping((&raw const *raw).cast::<u8>(), data.cast::<u8>(), needed);
-    }
-    needed as u32
 }

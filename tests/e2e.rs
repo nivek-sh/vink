@@ -248,6 +248,8 @@ fn two_copies_take_turns_with_the_session_input() {
     let a = Copy::launch(&exe, "e2e-a", "session");
     let b = Copy::launch(&exe, "e2e-b", "session");
     assert_ne!(a.run, b.run);
+    // The second one took the focus.
+    a.shows(&["front 0", "lost 1"]);
 
     a.vink(&["key", "Right"]);
     b.vink(&["key", "Down", "Down"]);
@@ -265,6 +267,9 @@ fn two_copies_get_their_own_input_at_once() {
     vink(&["up", "--wait-ms", "60000"]);
     let a = Copy::launch(&exe, "e2e-a", "shim");
     let b = Copy::launch(&exe, "e2e-b", "shim");
+    // Both believe it from the start, whichever Windows put in front.
+    a.shows(&["input 0 ", "front 1 moves 0 lost 0"]);
+    b.shows(&["input 0 ", "front 1 moves 0 lost 0"]);
     let hold = Duration::from_millis(1500);
     let hold_ms = hold.as_millis().to_string();
 
@@ -293,6 +298,7 @@ fn two_copies_get_their_own_input_at_once() {
         "input 2 ",
         "raw 120,45",
         "front 1",
+        "lost 0",
     ];
     let a = polled(&a.shows(&seen));
     let seen = [
@@ -301,8 +307,30 @@ fn two_copies_get_their_own_input_at_once() {
         "input 2 ",
         "raw -30,15",
         "front 1",
+        "lost 0",
     ];
     let b = polled(&b.shows(&seen));
     assert!(a.0 > 30 && a.1 == 0, "left key only: {a:?}");
     assert!(b.1 > 30 && b.0 == 0, "right key only: {b:?}");
+}
+
+/// The session's mouse does not reach an app with its own, even under it.
+#[test]
+fn the_session_mouse_stays_away_from_an_app_with_its_own() {
+    let Some(exe) = spin() else { return };
+    vink(&["up", "--wait-ms", "60000"]);
+    let below = Copy::launch(&exe, "e2e-a", "session");
+    let above = Copy::launch(&exe, "e2e-b", "shim");
+    // Moving the mouse does not bring the window to the front, so the real
+    // cursor ends on the copy above.
+    for x in 0..10 {
+        let x = (400 + x * 10).to_string();
+        below.vink(&["mouse-move", &x, "300", "--client-area"]);
+    }
+    thread::sleep(Duration::from_secs(1));
+    let title = above.title();
+    assert!(title.contains("moves 0 lost 0"), "{title}");
+    // Input for no one in particular goes to what is in front, as always.
+    vink(&["key", "Right"]);
+    above.shows(&["player 220,200", "input 1 "]);
 }

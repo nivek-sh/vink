@@ -11,6 +11,7 @@
 //! - the title ends with what the app reads by polling, as many games do:
 //!   the arrow keys that `GetAsyncKeyState` has seen down and how many frames
 //!   they lasted, the cursor, and whether the app believes it is in front;
+//!   then how many mouse moves it got and how often it lost the focus;
 //! - the title shows the frame number, FPS, green square, last click and the
 //!   number of inputs received; it is refreshed every 30 frames and on the
 //!   first frame after each key press or click.
@@ -68,8 +69,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     DestroyWindow, DispatchMessageW, GetClientRect, GetCursorPos, GetForegroundWindow,
     GetSystemMetrics, IDC_ARROW, LoadCursorW, MSG, PM_REMOVE, PeekMessageW, PostQuitMessage,
     RegisterClassW, SM_REMOTESESSION, SetWindowTextW, TranslateMessage, WINDOW_EX_STYLE,
-    WM_DESTROY, WM_INPUT, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_QUIT, WNDCLASSW,
-    WS_OVERLAPPEDWINDOW, WS_VISIBLE,
+    WM_ACTIVATEAPP, WM_DESTROY, WM_INPUT, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_MOUSEMOVE,
+    WM_QUIT, WNDCLASSW, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
 };
 use windows::core::{HSTRING, Interface, Result, s, w};
 
@@ -123,6 +124,10 @@ struct Input {
     held_keys: HashSet<u16>,
     last_vk: u16,
     raw_mouse: (i64, i64),
+    /// `WM_MOUSEMOVE` received.
+    moves: u32,
+    /// Times the app was told that another one is in front.
+    lost_focus: u32,
     dirty: bool,
 }
 
@@ -335,6 +340,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     i.inputs += 1;
                     i.dirty = true;
                 });
+                LRESULT(0)
+            }
+            WM_MOUSEMOVE => {
+                INPUT.with_borrow_mut(|i| i.moves += 1);
+                LRESULT(0)
+            }
+            WM_ACTIVATEAPP if wparam.0 == 0 => {
+                INPUT.with_borrow_mut(|i| i.lost_focus += 1);
                 LRESULT(0)
             }
             WM_DESTROY => {
@@ -694,11 +707,12 @@ fn main() -> Result<()> {
                     .map(|(x, y)| format!("{x},{y}"))
                     .unwrap_or_else(|| "none".into());
                 let rdp = GetSystemMetrics(SM_REMOTESESSION);
+                let (moves, lost_focus) = INPUT.with_borrow(|i| (i.moves, i.lost_focus));
                 let mut cursor = POINT::default();
                 let _ = GetCursorPos(&mut cursor);
                 let pad_flag = if pad_connected { "on" } else { "off" };
                 let title = format!(
-                    "vink dx11-spin | frame {frame} | {:.0} fps | player {},{} | click {click} | input {inputs} | {}s | rdp {rdp} | held {held_count} vk=0x{last_vk:02X} | raw {},{} | pad {pad_flag} cur=0x{:04X} last=0x{:04X} lx={} rt={} hits={pad_hits} | polled L{} R{} U{} D{} cursor {},{} front {}",
+                    "vink dx11-spin | frame {frame} | {:.0} fps | player {},{} | click {click} | input {inputs} | {}s | rdp {rdp} | held {held_count} vk=0x{last_vk:02X} | raw {},{} | pad {pad_flag} cur=0x{:04X} last=0x{:04X} lx={} rt={} hits={pad_hits} | polled L{} R{} U{} D{} cursor {},{} front {} moves {moves} lost {lost_focus}",
                     fps_mark.2,
                     player.0,
                     player.1,
