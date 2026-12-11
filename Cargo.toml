@@ -90,3 +90,8 @@ features = [
 iced-x86 = { version = "1.22", default-features = false, features = ["std", "decoder", "block_encoder"] }
 minisign = "0.10"
 schemars = { version = "1", default-features = false, features = ["derive", "std"] }
+
+# DirectInput, which the tests of app_input.rs read.
+[dev-dependencies.windows]
+version = "0.62"
+features = ["Win32_Devices_HumanInterfaceDevice"]

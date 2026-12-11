@@ -24,12 +24,13 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CS_DBLCLKS, CWP_SKIPDISABLED, CWP_SKIPINVISIBLE, CWP_SKIPTRANSPARENT, ChildWindowFromPointEx,
-    GA_ROOT, GCL_STYLE, GUITHREADINFO, GetAncestor, GetClassLongPtrW, GetGUIThreadInfo,
-    GetSystemMetrics, GetWindowThreadProcessId, IsIconic, PostMessageW, SM_CXVIRTUALSCREEN,
-    SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_SHOWNOACTIVATE, ShowWindow,
-    WM_CHAR, WM_INPUT, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MBUTTONDBLCLK, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL,
-    WM_RBUTTONDBLCLK, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSKEYDOWN, WM_SYSKEYUP,
+    GA_ROOT, GCL_STYLE, GUITHREADINFO, GetAncestor, GetClassLongPtrW, GetForegroundWindow,
+    GetGUIThreadInfo, GetSystemMetrics, GetWindowThreadProcessId, IsIconic, PostMessageW,
+    SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
+    SW_SHOWNOACTIVATE, ShowWindow, WM_CHAR, WM_INPUT, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDBLCLK,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDBLCLK, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL,
+    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDBLCLK, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSKEYDOWN,
+    WM_SYSKEYUP, WindowFromPoint,
 };
 use windows::core::PCWSTR;
 
@@ -112,6 +113,20 @@ pub fn ready(window: isize) -> bool {
         }
     }
     true
+}
+
+/// The window in front, if its app has its own input: it would not notice the
+/// session's.
+pub fn in_front() -> Option<isize> {
+    let front = unsafe { GetForegroundWindow() };
+    ready(front.0 as isize).then_some(front.0 as isize)
+}
+
+/// The same for the window at a point of the screen.
+pub fn under((x, y): (i32, i32)) -> Option<isize> {
+    let there = unsafe { WindowFromPoint(POINT { x, y }) };
+    let top = unsafe { GetAncestor(there, GA_ROOT) };
+    ready(top.0 as isize).then_some(top.0 as isize)
 }
 
 /// The process of a window, when it has its own keyboard and mouse.

@@ -120,7 +120,8 @@ fn ensure_safe_for_input(allow_console_input: bool) -> Result<()> {
 /// window does not exist or cannot be focused.
 fn focus_target_window(process: Option<&str>, run_id: Option<&str>) -> Result<Option<isize>> {
     if process.is_none() && run_id.is_none() {
-        return Ok(None);
+        // It goes to the window in front, which may have its own input.
+        return Ok(crate::app_input::in_front());
     }
     let Some(win) = find_window(None, process, None, run_id)? else {
         match (process, run_id) {
@@ -145,7 +146,8 @@ fn app_of(hwnd: Option<isize>) -> Option<AppInput> {
 }
 
 /// The app with its own input that a request is for. It waits only for other
-/// input to that app, not for the session's keyboard and mouse.
+/// input to that app, not for the session's keyboard and mouse. Input without
+/// a target shares the session's lane, whoever gets it.
 fn app_lane(req: &AgentRequest) -> Option<u32> {
     use AgentRequest as R;
     let (frame, hwnd, process, title, run) = match req {
@@ -306,7 +308,9 @@ impl PointerTarget<'_> {
                 hit_test,
                 focus,
             })?;
-            let hwnd = checked.record.info.hwnd;
+            // A frame of the whole screen has no window of its own.
+            let there = || crate::app_input::under(*checked.screen.first()?);
+            let hwnd = checked.record.info.hwnd.or_else(there);
             return Ok((checked.screen.clone(), None, hwnd, Some(checked)));
         }
         let resolved = resolve_relative_rect(
@@ -316,9 +320,11 @@ impl PointerTarget<'_> {
             self.client_area,
             focus,
         )?;
-        let (rect, hwnd) = match resolved {
-            Some((r, h)) => (Some(r), Some(h)),
-            None => (None, None),
+        let (rect, hwnd) = match (resolved, points.first()) {
+            (Some((r, h)), _) => (Some(r), Some(h)),
+            // It goes to what is there, which may have its own input.
+            (None, Some(&at)) => (None, crate::app_input::under(at)),
+            (None, None) => (None, crate::app_input::in_front()),
         };
         Ok((points.to_vec(), rect, hwnd, None))
     }
