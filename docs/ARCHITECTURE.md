@@ -40,7 +40,7 @@ flowchart LR
 
 1. `vink up` starts `vink host` if it is not running and waits for the agent.
 2. The host connects the RDP control to the Child Session with your saved credentials (or Windows prompts).
-3. Windows logs on the Child Session. Autostart starts `vink agent --only-child-session` there through the windowless `vinkw.exe`: a `vink-child-agent` entry under `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` for the standard agent, or the `vink-child-agent` Scheduled Task for the elevated one. The same launchers exit immediately in your desktop session.
+3. Windows logs on the Child Session. Autostart starts `vink agent --only-child-session` there through the windowless `vinkw.exe`: a `vink-child-agent` entry under `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` for the standard agent, or the `vink-child-agent` Scheduled Task for the elevated one. The same launchers exit immediately in your desktop session. With the elevated agent, the host also keeps your startup programs out of the session (`src/host/startup.rs`): before its Explorer runs, it creates the two volatile keys under `Explorer\SessionInfo\<session id>` with which Explorer notes that it already started them. `--startup-apps` or `startup_apps = true` turns that off. Windows does not document those keys; if a Windows version ignores them, the programs start as they would at any logon.
 4. The agent creates its pipe. Each client process keeps one connection to it and sends all its requests there.
 
 ## Protocol

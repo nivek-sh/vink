@@ -115,6 +115,7 @@ struct UpArgs {
     visible: Option<bool>,
     audio: Option<bool>,
     clipboard: Option<bool>,
+    startup_apps: Option<bool>,
     wait_ms: Option<u64>,
     repair: Option<bool>,
 }
@@ -650,6 +651,7 @@ fn up(args: Value, ctx: &Ctx) -> Result<Value> {
             visible: a.visible.unwrap_or(false),
             audio: a.audio.unwrap_or(false),
             clipboard: a.clipboard.unwrap_or(false),
+            startup_apps: a.startup_apps.unwrap_or(false),
             wait_ms: a.wait_ms.unwrap_or(25_000),
             repair: a.repair.unwrap_or(false),
         },
@@ -1586,6 +1588,7 @@ pub static TOOLS: &[Tool] = &[
             "visible": { "type": "boolean", "description": "Show preview window immediately instead of starting hidden in tray" },
             "audio": { "type": "boolean", "description": "Redirect Child Session audio to host speakers" },
             "clipboard": { "type": "boolean", "description": "Share clipboard between host and Child Session" },
+            "startup_apps": { "type": "boolean", "description": "Also start the user's startup programs in the session (default false). Applies when the session opens" },
             "wait_ms": { "type": "integer", "description": "Max ms to wait for vink-agent (default 25000)" },
             "repair": { "type": "boolean", "description": "If a session is open but its agent is gone or from another vink version, log it off and start a new one. Closes apps running in that session." }
         }

@@ -119,6 +119,12 @@ pub fn startup_run_command() -> Option<String> {
     read_user_string(RUN_SUBKEY, RUN_VALUE)
 }
 
+/// Whether Explorer starts the agent along with the user's startup programs,
+/// so skipping them would leave the session without an agent.
+pub fn starts_with_the_startup_programs() -> bool {
+    startup_run_command().is_some() || startup_vbs_path().is_ok_and(|p| p.exists())
+}
+
 fn install_standard_autostart(port: u16) -> Result<String> {
     let vinkw = std::env::current_exe()
         .context("Could not locate vink.exe")?

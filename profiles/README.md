@@ -45,6 +45,7 @@ height = 720
 background = true               # keep the host window behind your other windows
 audio = false
 clipboard = false
+startup_apps = false            # start your own startup programs (Task Manager > Startup apps) in the session too
 # port = 47292                  # use a separate agent instance for this profile
 
 [capture]

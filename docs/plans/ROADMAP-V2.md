@@ -83,6 +83,10 @@ Ideas apuntadas que todavía no tienen fase.
 - [ ] **Los programas de inicio del usuario arrancan también en la Child Session** (S–M, empieza con un spike de 1 día). Para Windows es otro inicio de sesión, así que Explorer lanza lo que haya en `Run` y en la carpeta Inicio. Gasta recursos y puede llegar al escritorio del usuario: el 11-dic-2026, la copia de Docker Desktop de la sesión encontró la que ya estaba abierta, le pidió mostrar su ventana y esta apareció en el escritorio del usuario. Rompe la promesa de no molestar.
   - Opciones a mirar: arrancar la sesión sin Explorer o con otro shell, evitar que Explorer procese esas entradas solo en la Child Session, o cerrarlas al detectarlas (llega tarde para casos como Docker). Sin cambiar los programas de inicio del usuario.
   - **Hecho cuando:** `vink up` no lanza ningún programa de inicio salvo el agente y los que permita una opción, y las apps que necesitan Explorer siguen funcionando.
+  - ✅ **Hecho con el agente elevado (11-dic-2026).** Explorer apunta por sesión que ya lanzó esos programas (`SessionInfo\<id>\RunStuffHasBeenRun` y `StartupHasBeenRun`, claves volátiles). El host crea esas marcas en cuanto la sesión tiene número, casi un segundo antes de que arranque su Explorer. No toca la configuración del usuario. Se desactiva con `vink up --startup-apps` o `[session] startup_apps = true`.
+  - Probado en vivo: en cinco sesiones nuevas no arrancó ninguno de los programas de `Run` (Docker Desktop, Logitech G HUB, Realtek, Seguridad de Windows), y los 5 tests e2e pasan (`notepad_round_trip` usaba una opción que ya no existe; corregido).
+  - Sin probar en vivo: `--startup-apps` y la carpeta Inicio, vacía en este PC. Las marcas no están documentadas por Microsoft: si una versión de Windows las cambia, los programas volverían a abrirse.
+  - **Falta el agente estándar.** Él mismo es un programa de inicio (clave `Run`), así que con él no se puede omitir el resto. Opciones: ponerlo en la carpeta Inicio y marcar solo `RunStuffHasBeenRun`, o una tarea programada sin elevar.
 
 ## Mapa de etapas
 
