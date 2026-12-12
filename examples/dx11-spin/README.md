@@ -22,6 +22,7 @@ Oracle test switches (for verifying crash forensics, hang detection, `OutputDebu
 - `--still`: nothing moves by itself, so the picture depends on input only.
 - `--respond-after-ms <N>`: shows what an input did `N` ms later, as a copy that loads more slowly would.
 - `--differ-from-input <N>`: draws a blue block from the `N`-th input on, as a build with a bug would. With the two above, it tests `vink shadow`.
+- `--fail-on-starts <LIST>` (`--starts-file <PATH>`): the crash or hang above happens only in these starts, such as `2,5`, to test `vink repeat`. The file counts the starts. Keep it out of the folders that an instance has of its own, or each one counts for itself.
 
 ```powershell
 cargo build --release --manifest-path examples/dx11-spin/Cargo.toml --target-dir target
