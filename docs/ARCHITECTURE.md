@@ -28,7 +28,7 @@ flowchart LR
 
 | Component | Runs in | Source | Job |
 |---|---|---|---|
-| `vink view` | Desktop session | `src/view/` (`layout.rs`: targets, grid and pacing; `window.rs`: the window; `window/input.rs` and `control.rs`: its mouse and keyboard) | Shows one or more app windows of the Child Session live. Each target has a thread that asks the agent for a `transient` screenshot with `since_frame`, so an unchanged window sends no image and the frames do not push out the ones that AI actions refer to. Each view is its own process. With `--control`, a second thread per target sends the mouse and keyboard with `live_input`; what happens while it waits for an answer goes in the next request. |
+| `vink view` | Desktop session | `src/view/` (`layout.rs`: targets, grid and pacing; `window.rs`: the window; `window/input.rs` and `control.rs`: its mouse and keyboard; `record.rs`, `record/steps.rs` and `window/record.rs`: recording what the person does) | Shows one or more app windows of the Child Session live. Each target has a thread that asks the agent for a `transient` screenshot with `since_frame`, so an unchanged window sends no image and the frames do not push out the ones that AI actions refer to. Each view is its own process. With `--control`, a second thread per target sends the mouse and keyboard with `live_input`; what happens while it waits for an answer goes in the next request. |
 | `vink host` | Desktop session | `src/host/` (`apps.rs`: cached session app list for the tray; `rdp.rs`: the RDP client; `window.rs`: preview window and tray) | Hosts the Remote Desktop ActiveX control (`MsTscAx`) in a hidden window and connects it to the Child Session with `ConnectToChildSession`. Shows the tray icon and the optional preview window. Starts the agent as the session's start program. |
 | `vink agent` | Child Session | `src/agent.rs`, `src/transport.rs` | Serves requests on a named pipe: launch apps, inject keyboard and mouse input, capture screenshots, list windows, run commands. Input only works inside the Child Session, so your own desktop never receives it. |
 | CLI and `vink mcp` | Desktop session | `src/cli/`, `src/mcp/` (tool registry in `tools.rs`), `src/ops.rs` | Turn commands and MCP tool calls into agent requests; logic both share (profile resolution, `up`, `run`, window targeting) lives in `ops.rs`. Profiles (`src/profile.rs`) supply defaults; `[[deploy]]` steps run here, before the app starts. |
@@ -64,6 +64,17 @@ The CLI and MCP server keep the connection for the life of the process and open 
 ### Live input
 
 `live_input` (`src/live_input.rs`) carries what a person does at a view: cursor positions in pixels of the window, relative movement, and keys and buttons going down and up, without pauses. What is down belongs to the connection and has a 3 s lease that each request renews, so it goes up when the view closes or hangs. The answer says whether the app hides and confines the cursor; the view uses it to capture the mouse. For an app with its own input, the shim notes `SetCursor` and `ShowCursor`. These requests get no receipt, because there are many a second, and they are not recorded by `vink record`.
+
+### Recording a person
+
+`vink view --record` writes what a person does at the view in the format of `vink record` (`src/recorder.rs`), so `vink replay` plays it. It happens inside the view's process: the agent, the protocol and the MCP server know nothing of it, and it works with any agent that has `live_input`.
+
+- **Consent.** The option only prepares it. `Recorder::start` has one caller, the view's own menu. The bar, the title and the menu are drawn from the recorder's state, so the view cannot record without showing it. No command or MCP tool starts one. Any program of the same user can still post messages to the view's window, as to any window; vink does not defend against that.
+- **Source.** There are no hooks. Each event that the window puts in the queue of the recorded app carries a `Mark`, with its time and what the typing option was then. The sender thread hands the marked events to the recorder only after the agent accepted them. Events without a mark never join one with a mark.
+- **From events to steps** (`view/record/steps.rs`, without a window or a clock). Events become clicks, double clicks, drags, wheel turns, relative movement in parts of up to 500 ms, key presses, held keys and text. What has no request that does the same becomes a step with `blocked: "gesture"`.
+- **Left-out text.** A key that writes something is left out unless the person chose otherwise. The window asks `TranslateMessage` which characters a key makes, so this follows the desktop's layout and dead keys; when a letter key gives no answer, it counts as text. The window drops the characters itself. The codes of the keys stay in memory, to pair each press with its release. The step that is written has no character, key, count or duration.
+- **Blocked steps** carry `unlinked` too. An older `vink replay`, which does not know `blocked`, stops at them for that reason, so the format is still 2.
+- **The file** is created when the recording starts and each step is written whole, in one write. The last line is a `note` with the reason it ended. Pauses are notes as well, and their time is taken out of the clock.
 
 ### Turns between a person and the agent
 

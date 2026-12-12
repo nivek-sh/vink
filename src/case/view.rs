@@ -86,7 +86,11 @@ fn plain(text: &str) -> String {
 
 fn step(number: usize, rec: &Recorded) -> Step {
     let does = match &rec.req {
-        AgentRequest::Ping => "check".into(),
+        AgentRequest::Ping => match (&rec.note, rec.blocked) {
+            (Some(note), _) => note.describe(),
+            (None, Some(why)) => format!("nothing: {}", why.describe()),
+            (None, None) => "check".into(),
+        },
         AgentRequest::Launch { .. } => "start the app".into(),
         req => {
             let value = serde_json::to_value(req).unwrap_or_default();

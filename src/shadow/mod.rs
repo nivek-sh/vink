@@ -38,7 +38,6 @@ use windows::core::BOOL;
 
 use self::pair::Verdict;
 pub use self::report::{exit_code, render_text};
-use crate::dispatch::op_name;
 use crate::imagediff::Rect;
 use crate::profile::ShadowSection;
 use crate::protocol::{AgentRequest, VisualCondition};
@@ -209,6 +208,12 @@ fn use_of(rec: &Recorded) -> Use {
     if rec.v.is_none() {
         return refuse("an older vink recorded it, without the app it was for");
     }
+    if rec.note.is_some() {
+        return Use::Skip("it only says something about the recording");
+    }
+    if let Some(why) = rec.blocked {
+        return refuse(why.describe());
+    }
     match &rec.req {
         R::Launch { .. } => return Use::Skip("the two copies are already open"),
         R::Stop { .. } | R::Kill { .. } => {
@@ -253,14 +258,6 @@ fn use_of(rec: &Recorded) -> Use {
     }
 }
 
-fn op_of(rec: &Recorded) -> String {
-    match rec.req {
-        // A line of checks only.
-        AgentRequest::Ping => "expect".into(),
-        _ => op_name(&rec.req),
-    }
-}
-
 /// Checks that every step can be done in two copies, before anything is sent.
 pub fn plan(mut recorded: Vec<Recorded>) -> Result<Plan> {
     let mut refused = Vec::new();
@@ -268,7 +265,7 @@ pub fn plan(mut recorded: Vec<Recorded>) -> Result<Plan> {
     let mut wanted = Vec::new();
     let mut runs: Vec<RunRef> = Vec::new();
     for (i, rec) in recorded.iter().enumerate() {
-        let (step, op) = (i + 1, op_of(rec));
+        let (step, op) = (i + 1, rec.op());
         match use_of(rec) {
             Use::Do => wanted.push(i),
             Use::Skip(why) => {
@@ -321,7 +318,7 @@ pub fn plan(mut recorded: Vec<Recorded>) -> Result<Plan> {
     }
     let action = |i: usize| Action {
         step: i + 1,
-        op: op_of(&recorded[i]),
+        op: recorded[i].op(),
         rec: recorded[i].clone(),
     };
     Ok(Plan {

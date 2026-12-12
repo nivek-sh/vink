@@ -38,6 +38,10 @@ pub enum Kind {
     OtherResult,
     /// The recording does not say what the step acted on.
     Unlinked,
+    /// The person left out what they typed here.
+    HiddenText,
+    /// The person did something that no request does.
+    Gesture,
 }
 
 impl Kind {

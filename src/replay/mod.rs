@@ -36,7 +36,8 @@ use crate::protocol::{
     AgentRequest, AgentResponse, CaptureMethod, ImageFormat, VisualCondition, WindowInfo,
 };
 use crate::recorder::{
-    Check, Control, Ended, Expect, Recorded, RunRef, Target, World, is_recordable, selector,
+    Blocked, Check, Control, Ended, EndedBy, Expect, Note, Recorded, RunRef, Target, World,
+    is_recordable, selector,
 };
 use crate::uia::UiAction;
 
@@ -131,8 +132,13 @@ fn shot(port: u16, hwnd: isize, client_area: bool) -> Shot {
     }
 }
 
+/// The session of the running agent.
+pub fn live() -> impl Session + Send {
+    Live(Instant::now())
+}
+
 /// What a window shows, in full size.
-pub fn window_image(port: u16, hwnd: isize, client_area: bool) -> Result<Image> {
+fn window_image(port: u16, hwnd: isize, client_area: bool) -> Result<Image> {
     let frame = crate::frames::capture(&shot(port, hwnd, client_area), None)?;
     let _ = std::fs::remove_file(&frame.path);
     Ok(frame.image)
@@ -299,6 +305,7 @@ fn check_health(on: &Expect, id: Option<&str>, world: &World) -> Result<(), Stri
 
 /// Whether a check holds right now for the app it is recorded on.
 pub fn holds_now(
+    s: &mut dyn Session,
     port: u16,
     world: &World,
     target: &Target,
@@ -314,13 +321,7 @@ pub fn holds_now(
         .as_ref()
         .context("The app has no window to check")?;
     let folder = recording.parent().unwrap_or(Path::new(""));
-    Ok(look_for(
-        &mut Live::new(),
-        port,
-        window.hwnd,
-        &check.on,
-        folder,
-    ))
+    Ok(look_for(s, port, window.hwnd, &check.on, folder))
 }
 
 /// The points a pointer request acts on, and whether they are relative to the
@@ -478,7 +479,38 @@ fn limits(recorded: &[Recorded], allow_unlinked: bool) -> Vec<String> {
             recorded.len()
         ));
     }
-    let unlinked = recorded.iter().filter(|r| r.unlinked.is_some()).count();
+    let hidden = recorded
+        .iter()
+        .filter(|r| r.blocked == Some(Blocked::HiddenText))
+        .count();
+    if hidden > 0 {
+        out.push(format!(
+            "{hidden} steps stand for text that the person left out of the recording. The replay stops at each one unless you pass --keep-going."
+        ));
+    }
+    let notes = || recorded.iter().filter_map(|r| r.note.as_ref());
+    for note in notes() {
+        match note {
+            Note::Paused { .. } => out.push(format!(
+                "{}: what the person did then is not in it.",
+                note.describe()
+            )),
+            Note::Ended { why, .. } if *why != EndedBy::Person => {
+                out.push(format!("{}.", note.describe()));
+            }
+            _ => {}
+        }
+    }
+    if notes().any(|n| *n == Note::Started) && !notes().any(|n| matches!(n, Note::Ended { .. })) {
+        out.push(
+            "The recording has no end: the view closed without writing it, or is still recording."
+                .into(),
+        );
+    }
+    let unlinked = recorded
+        .iter()
+        .filter(|r| r.unlinked.is_some() && r.blocked.is_none())
+        .count();
     if unlinked > 0 {
         out.push(format!(
             "{unlinked} steps could not be tied to an app when they were recorded: {}",
@@ -514,6 +546,12 @@ pub fn hint(kind: Kind) -> Option<&'static str> {
             "Record the step with --profile, --run or --process, or send it as recorded with --allow-unlinked. If it names a run id, say which run that is now with --link RECORDED=RUN_ID."
         }
         Kind::Condition => "If it only takes longer, raise --timeout-ms.",
+        Kind::HiddenText => {
+            "Record it again with the text shown, or write it yourself in this line of the recording: fill in `text` and remove `blocked` and `unlinked`. --keep-going goes on without it."
+        }
+        Kind::Gesture => {
+            "Replace this line with the requests that do the same, or record another way to do it. --keep-going goes on without it."
+        }
         _ => return None,
     })
 }
@@ -917,6 +955,9 @@ impl<'a> Replayer<'a> {
     /// Does one step of a recording that says what it was for.
     fn linked(&mut self, rec: &Recorded, gap: u64) -> Step<Done> {
         use AgentRequest as R;
+        if let Some(note) = &rec.note {
+            return Ok(Done::skipped(note.describe()));
+        }
         let port = self.port(rec);
         let pauses = self.keeps_pauses();
         let speed = self.opts.speed.unwrap_or(1.0);
@@ -931,6 +972,13 @@ impl<'a> Replayer<'a> {
             for check in &rec.wait {
                 self.check(port, target, check)?;
             }
+        }
+        if let Some(why) = rec.blocked {
+            let (kind, expected) = match why {
+                Blocked::HiddenText => (Kind::HiddenText, "the text to type"),
+                Blocked::Gesture => (Kind::Gesture, "a step that vink can do"),
+            };
+            return Err(Miss::new(kind, expected, why.describe()));
         }
         if let Some(why) = &rec.unlinked {
             if !self.opts.allow_unlinked {
@@ -1580,13 +1628,9 @@ pub fn run(
             r.unlinked_line(rec, started)
         };
         r.last_end = r.s.now();
-        let op = match rec.req {
-            AgentRequest::Ping => "expect".to_string(),
-            _ => op_name(&rec.req),
-        };
         let mut step = json!({
             "step": i + 1,
-            "op": op,
+            "op": rec.op(),
             "ok": outcome.is_ok(),
             "recorded_ms": rec.t_ms,
             "at_ms": ms(began - started),
@@ -1615,7 +1659,7 @@ pub fn run(
                 if first.is_none() {
                     let mut d = serde_json::to_value(&miss)?;
                     d["step"] = (i + 1).into();
-                    d["op"] = op.into();
+                    d["op"] = rec.op().into();
                     d["recorded_ms"] = rec.t_ms.into();
                     if let Some(hint) = hint(miss.kind) {
                         d["hint"] = hint.into();

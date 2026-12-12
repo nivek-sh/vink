@@ -12,6 +12,10 @@
 //! recorder asks the agent for its runs and windows right before the request
 //! and picks the window with the agent's own rule. Lines without `v` come
 //! from an older vink and lack all of this.
+//!
+//! What a person does at a `vink view` is never part of this: the view has a
+//! recording of its own, in the same format, that only they can start (see
+//! `view/record.rs`).
 
 use std::collections::VecDeque;
 use std::fs::{self, OpenOptions};
@@ -28,6 +32,7 @@ use crate::agent::send_request;
 use crate::imagediff::Rect;
 use crate::process::select_window;
 use crate::protocol::{AgentRequest, AgentResponse, WindowInfo};
+use crate::replay::Session;
 use crate::runs::RunInfo;
 
 /// Version of a line. An older vink reads a newer line as a plain request,
@@ -72,6 +77,136 @@ pub struct Recorded {
     /// Why the request could not be tied to a window.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unlinked: Option<String>,
+    /// The person did something here that the recording does not have.
+    /// `unlinked` says it too, so an older vink also stops.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocked: Option<Blocked>,
+    /// The line is about the recording itself and does nothing in a replay.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<Note>,
+}
+
+impl Recorded {
+    pub fn new(t_ms: u64, port: u16, req: AgentRequest) -> Self {
+        Self {
+            t_ms,
+            port,
+            req,
+            v: Some(FORMAT),
+            took_ms: None,
+            target: None,
+            started: None,
+            ended: Vec::new(),
+            seen: Seen::default(),
+            wait: Vec::new(),
+            unlinked: None,
+            blocked: None,
+            note: None,
+        }
+    }
+
+    /// What the line is, for a report: a request, or what `ping` stands for.
+    pub fn op(&self) -> String {
+        match self.req {
+            AgentRequest::Ping if self.note.is_some() => "note".into(),
+            AgentRequest::Ping if self.blocked.is_some() => "gesture".into(),
+            AgentRequest::Ping => "expect".into(),
+            _ => crate::dispatch::op_name(&self.req),
+        }
+    }
+
+    /// A step that waits for `check`. A vink that does not know checks only
+    /// pings the agent.
+    pub fn expecting(t_ms: u64, port: u16, target: Target, check: Check) -> Self {
+        Self {
+            target: Some(target),
+            wait: vec![check],
+            ..Self::new(t_ms, port, AgentRequest::Ping)
+        }
+    }
+}
+
+/// Why a step of a person at a view cannot be done again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Blocked {
+    /// They typed something that was left out on purpose.
+    HiddenText,
+    /// They moved a captured mouse, pressed keys or turned the wheel while a
+    /// mouse button was down. No request does that.
+    Gesture,
+}
+
+impl Blocked {
+    pub fn describe(self) -> &'static str {
+        match self {
+            Self::HiddenText => "what was typed here was left out of the recording",
+            Self::Gesture => {
+                "a mouse button was held while something else happened, which vink cannot do again"
+            }
+        }
+    }
+}
+
+/// What happened to a recording made at a view (`view/record.rs`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "event", rename_all = "snake_case")]
+pub enum Note {
+    Started,
+    /// Nothing was written down for this long.
+    Paused {
+        ms: u64,
+    },
+    /// The last line. Without it, the view did not get to end the recording.
+    Ended {
+        why: EndedBy,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        detail: Option<String>,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EndedBy {
+    /// The person stopped it.
+    Person,
+    ViewClosed,
+    AppEnded,
+    ConnectionLost,
+    InputFailed,
+    WriteFailed,
+}
+
+impl EndedBy {
+    pub fn describe(self) -> &'static str {
+        match self {
+            Self::Person => "it was stopped",
+            Self::ViewClosed => "the view was closed",
+            Self::AppEnded => "the app ended",
+            Self::ConnectionLost => "the connection to the session was lost",
+            Self::InputFailed => "the app did not get the input",
+            Self::WriteFailed => "the file could not be written",
+        }
+    }
+}
+
+impl Note {
+    pub fn describe(&self) -> String {
+        match self {
+            Self::Started => "A person started recording at a view".into(),
+            Self::Paused { ms } => {
+                format!("The recording was paused for {:.1} s", *ms as f64 / 1000.0)
+            }
+            Self::Ended { why, detail } => {
+                let detail = detail.as_ref().map(|d| format!(" ({d})"));
+                format!(
+                    "The recording ended because {}{}",
+                    why.describe(),
+                    detail.unwrap_or_default()
+                )
+            }
+        }
+    }
 }
 
 /// A run, described by what stays the same when it is launched again. `id`
@@ -349,7 +484,7 @@ impl World {
     }
 
     /// `w` and its run, as a recording names them.
-    fn target(&self, w: &WindowInfo) -> Target {
+    pub fn target(&self, w: &WindowInfo) -> Target {
         let run = w.run_id.as_deref().map(|id| match self.run(id) {
             Some(r) => RunRef::of(r),
             None => RunRef::new(id, w.run_label.as_deref(), None, &w.process_name),
@@ -751,19 +886,7 @@ fn line(
     world: &World,
     frame_window: FrameWindow,
 ) -> Recorded {
-    let mut l = Recorded {
-        t_ms: 0,
-        port,
-        req: req.clone(),
-        v: Some(FORMAT),
-        took_ms: None,
-        target: None,
-        started: None,
-        ended: Vec::new(),
-        seen: Seen::default(),
-        wait: Vec::new(),
-        unlinked: None,
-    };
+    let mut l = Recorded::new(0, port, req.clone());
     if !note_run_changes(&mut l, data, world) {
         match req {
             AgentRequest::WaitVisual { .. } => l.seen.met = data["met"].as_bool(),
@@ -990,10 +1113,18 @@ pub fn before(port: u16, req: &AgentRequest) -> Option<Before> {
 
 fn append(path: &Path, lines: &[Recorded]) -> Result<()> {
     let mut f = OpenOptions::new().create(true).append(true).open(path)?;
+    write_lines(&mut f, lines)
+}
+
+/// Writes whole lines at once, so a recorder that is stopped halfway leaves a
+/// file that can be read.
+pub fn write_lines(f: &mut fs::File, lines: &[Recorded]) -> Result<()> {
+    let mut text = String::new();
     for l in lines {
-        writeln!(f, "{}", serde_json::to_string(l)?)?;
+        text.push_str(&serde_json::to_string(l)?);
+        text.push('\n');
     }
-    Ok(())
+    Ok(f.write_all(text.as_bytes())?)
 }
 
 /// Called for every request an agent carried out, with its response data and
@@ -1053,32 +1184,13 @@ pub fn expect(
     {
         let window = window.as_ref().context("The app has no window to save")?;
         *client_area = t.client_area;
-        *file = save_reference(&rec.path, t.port, window.hwnd, t.client_area)?;
+        let s = &mut crate::replay::live();
+        *file = save_reference(s, &rec.path, t.port, window.hwnd, t.client_area)?;
     }
     let check = Check { on, timeout_ms };
-    if let Err(found) = crate::replay::holds_now(t.port, &world, &target, &check, &rec.path)? {
-        if let Expect::Image { file, .. } = &check.on {
-            let _ = fs::remove_file(rec.path.with_file_name(file));
-        }
-        bail!(
-            "Not added: expected {}, found {found}. Add it once that is so.",
-            check.on.describe()
-        );
-    }
-    let entry = Recorded {
-        t_ms,
-        port: t.port,
-        // A vink that does not know checks only pings the agent.
-        req: AgentRequest::Ping,
-        v: Some(FORMAT),
-        took_ms: None,
-        target: Some(target),
-        started: None,
-        ended: Vec::new(),
-        seen: Seen::default(),
-        wait: vec![check],
-        unlinked: None,
-    };
+    let s = &mut crate::replay::live();
+    confirm(s, t.port, &world, &target, &check, &rec.path)?;
+    let entry = Recorded::expecting(t_ms, t.port, target, check);
     append(&rec.path, std::slice::from_ref(&entry))?;
     Ok(serde_json::json!({
         "recording": rec.path.display().to_string(),
@@ -1087,14 +1199,44 @@ pub fn expect(
     }))
 }
 
+/// Fails unless `check` holds now. Its image is then deleted.
+pub fn confirm(
+    s: &mut dyn Session,
+    port: u16,
+    world: &World,
+    target: &Target,
+    check: &Check,
+    recording: &Path,
+) -> Result<()> {
+    let held = crate::replay::holds_now(s, port, world, target, check, recording);
+    if !matches!(held, Ok(Ok(())))
+        && let Expect::Image { file, .. } = &check.on
+    {
+        let _ = fs::remove_file(recording.with_file_name(file));
+    }
+    if let Err(found) = held? {
+        bail!(
+            "Not added: expected {}, found {found}. Add it once that is so.",
+            check.on.describe()
+        );
+    }
+    Ok(())
+}
+
 /// Saves what a window shows next to the recording. Returns the file's name.
-fn save_reference(recording: &Path, port: u16, hwnd: isize, client_area: bool) -> Result<PathBuf> {
+pub fn save_reference(
+    s: &mut dyn Session,
+    recording: &Path,
+    port: u16,
+    hwnd: isize,
+    client_area: bool,
+) -> Result<PathBuf> {
     let stem = recording.file_stem().unwrap_or_default().to_string_lossy();
     let name = (1..)
         .map(|n| format!("{stem}.{n}.png"))
         .find(|n| !recording.with_file_name(n).exists())
         .context("No free file name")?;
-    let image = crate::replay::window_image(port, hwnd, client_area)?;
+    let image = s.image(port, hwnd, client_area)?;
     crate::imagediff::write_png(&recording.with_file_name(&name), &image)?;
     Ok(name.into())
 }

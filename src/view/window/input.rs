@@ -7,7 +7,7 @@
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{ClientToScreen, ScreenToClient};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, ReleaseCapture, SetCapture, VK_CONTROL, VK_MENU, VK_SHIFT,
+    GetKeyState, ReleaseCapture, SetCapture, VK_CONTROL, VK_ESCAPE, VK_MENU, VK_SHIFT,
 };
 use windows::Win32::UI::Input::{
     GetRawInputData, HRAWINPUT, MOUSE_MOVE_ABSOLUTE, RAWINPUT, RAWINPUTDEVICE, RAWINPUTHEADER,
@@ -26,12 +26,14 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::w;
 
 use super::WindowContext;
+use super::record::Pick;
 use crate::protocol::{LiveEvent, MouseButton};
 use crate::view::control::{
     ControlOptions, Hands, KeyPress, Modifiers, PointerMode, Pressed, Turn, absolute_delta, key_of,
     title_note, to_app,
 };
 use crate::view::layout::{CellStatus, Rect, fit_letterbox};
+use crate::view::record::Seen;
 
 /// The command of the window's menu that turns input on and off. Windows keeps
 /// the numbers from 0xF000 and the low four bits.
@@ -67,6 +69,10 @@ pub(super) struct WindowInput {
     character: bool,
     half: Option<u16>,
     problem: Option<&'static str>,
+    /// The characters of the key message at hand (`record::typed_by`).
+    pub(super) typed: Option<String>,
+    /// The next click picks what a recording expects.
+    pub(super) pick: Option<Pick>,
 }
 
 impl WindowInput {
@@ -86,7 +92,18 @@ impl WindowInput {
             character: false,
             half: None,
             problem: None,
+            typed: None,
+            pick: None,
         }
+    }
+
+    pub(super) fn is_on(&self) -> bool {
+        self.on
+    }
+
+    /// Keeps the mouse free until the next click on the app.
+    pub(super) fn free_mouse(&mut self) {
+        self.asked = Some(false);
     }
 
     /// The cell that has the mouse and keyboard, when the view sends them.
@@ -271,21 +288,49 @@ impl WindowContext {
         self.update_input(hwnd);
     }
 
-    fn push(&self, event: LiveEvent) {
+    fn push(&mut self, event: LiveEvent) {
+        let seen = Seen {
+            typed: self.input.typed.take(),
+            ..Default::default()
+        };
         if let Some(i) = self.input.hands.target() {
-            self.state.lanes[i].push(event);
+            self.push_to(i, event, seen);
+        }
+    }
+
+    /// The only way for an event to an app, and into a recording of it.
+    fn push_to(&self, index: usize, event: LiveEvent, seen: Seen) {
+        let size = || self.state.cells.get(index)?.lock().known_size;
+        let seen = Seen {
+            captured: self.input.captured.is_some(),
+            size: size(),
+            ..seen
+        };
+        let mark = self.state.recorder.mark(index, seen);
+        self.state.lanes[index].push_marked(event, mark);
+    }
+
+    /// What the view lets go of, the person may still hold.
+    fn push_let_go(&self, index: usize, up: Vec<LiveEvent>) {
+        for event in up {
+            let seen = Seen {
+                let_go: true,
+                ..Default::default()
+            };
+            self.push_to(index, event, seen);
         }
     }
 
     fn let_go(&mut self) {
-        for event in self.input.hands.let_go() {
-            self.push(event);
+        let up = self.input.hands.let_go();
+        if let Some(i) = self.input.hands.target() {
+            self.push_let_go(i, up);
         }
     }
 
     /// Where a live target is drawn, in the window's client area, and the size
     /// of what it shows.
-    fn image(&self, hwnd: HWND, index: usize) -> Option<(Rect, (u32, u32))> {
+    pub(super) fn image(&self, hwnd: HWND, index: usize) -> Option<(Rect, (u32, u32))> {
         let cell = self.cells(hwnd).into_iter().find(|c| c.index == index)?;
         let data = self.state.cells.get(index)?.lock();
         if data.status != CellStatus::Live {
@@ -469,6 +514,10 @@ impl WindowContext {
         double: bool,
         at: (i32, i32),
     ) {
+        if let Some(pick) = self.input.pick.filter(|_| down) {
+            self.on_pick(hwnd, pick, at);
+            return;
+        }
         let button = Pressed::Button(button);
         let captured = self.input.captured.is_some();
         if !down {
@@ -489,9 +538,7 @@ impl WindowContext {
                 return;
             };
             if let Some((old, up)) = self.input.hands.give_to(Some(hit.index)) {
-                for event in up {
-                    self.state.lanes[old].push(event);
-                }
+                self.push_let_go(old, up);
             }
             let inside = self
                 .image(hwnd, hit.index)
@@ -530,6 +577,10 @@ impl WindowContext {
             if let Some(event) = self.input.hands.release(pressed) {
                 self.push(event);
             }
+            return DONE;
+        }
+        if self.input.pick.is_some() && vk == VK_ESCAPE.0 {
+            self.cancel_pick();
             return DONE;
         }
         let repeat = lparam.0 >> 30 & 1 != 0;

@@ -15,13 +15,13 @@ Esta sección fija la secuencia. Los identificadores E0–E8 y 2c.x siguen siend
 | Referencia | Alcance comprobado |
 |---|---|
 | Publicado hasta `v0.1.0-alpha.16` | Plan v1, E0–E5 y bloque A. La última alpha incorpora 2c.1–2c.5, `compare`, menú, espejo y mosaico, entrada por proceso y control desde la vista, E6.1, el inicio del agente estándar por tarea (8.9) y los botones X1/X2 (8.10). Dos FL27 y dos Big Ambitions recibieron órdenes independientes. El control desde la vista se probó con un script. |
-| En `main`, pendiente de publicar | Las generaciones de E6.2a, E6.2b y E6.2c. El replay por condiciones de E6.3a y los casos de E6.3b. `vink shadow` de E7.7. El historial de ejecuciones de E6.4. Los turnos entre persona y agente de E7.8. El aviso de `vink update` sobre los procesos que siguen con la versión anterior. |
+| En `main`, pendiente de publicar | Las generaciones de E6.2a, E6.2b y E6.2c. El replay por condiciones de E6.3a y los casos de E6.3b. `vink shadow` de E7.7. Grabar desde `vink view` de E7.1a. El historial de ejecuciones de E6.4. Los turnos entre persona y agente de E7.8. El aviso de `vink update` sobre los procesos que siguen con la versión anterior. |
 | Límites comprobados | Sigue habiendo una sola Child Session conectada. Comparte la cuenta y sus permisos. El registro sigue compartido entre copias, y también los ejecutables de 32 bits y todos los que arranca el agente elevado. La protección frente al inicio de otras apps se probó con agente elevado. Faltan las [pruebas de 2c.6](PLAN-SESSION-BACKENDS.md#para-cerrarla-en-este-orden), el uso físico de la vista y E6.1 con un juego y `{instance_dir}`. |
 | Medición de referencia | En [cuatro tareas locales](../benchmarks/baseline.md#e3-bucle-de-agente-2026-12-10), las llamadas MCP bajaron de 24 a 7 y los tokens de imagen estimados de 5259 a 2277. Conservar por tarea los tiempos y las condiciones de espera. En dos tareas la comprobación tardó más. |
 
 ### Orden de trabajo
 
-**Siguiente · bloque B.** El bloque A se cerró el 11-dic-2026 con `alpha.16`. E6.2, E6.3, E6.4 y E7.8 están hechas. E7.7 también. Siguen E7.1a, hecha y pendiente de su prueba en vivo, E6.5, E6.6 y las decisiones de la [propuesta de 8.8a](../proposals/interface-freeze.md).
+**Siguiente · bloque B.** El bloque A se cerró el 11-dic-2026 con `alpha.16`. E6.2, E6.3, E6.4 y E7.8 están hechas. E7.7 y E7.1a también. Siguen E6.5, E6.6 y las decisiones de la [propuesta de 8.8a](../proposals/interface-freeze.md).
 
 | Bloque | Orden y dependencias | Criterio de cierre |
 |---|---|---|
@@ -481,7 +481,7 @@ Conservar la numeración de E7. Antes de cada iniciativa comprobar qué se puede
   - **Comprobado** con pruebas automáticas sobre el agente simulado: animación y cargas desiguales, un cambio en un paso conocido, cada tipo de diferencia, el cierre de una copia con teclas y mando pulsados, Ctrl+C, control de una persona, plazos, copias ambiguas, entrada compartida, capturas que faltan y una tercera copia que no recibe nada.
   - **Comprobado en vivo el 12-dic-2026** con dos `dx11-spin` y un agente estándar. Dos copias iguales, y una que responde 1,2 s más tarde, salen iguales. Una que cambia en su cuarta acción sale distinta justo en ese paso, con las dos capturas y la diferencia. Con animación hace falta `--no-image`. Al matar, parar o fallar B con una tecla y un botón del mando pulsados, la comparación se detuvo en ese paso, A siguió abierta y lo pulsado se soltó. Una copia sin entrada propia se rechazó sin enviar nada. Una tecla que cierra ambas sale igual. También por MCP.
   - **Corregido al probarlo.** Una tecla o un clic que cerraba la app nada más pulsarse daba error, porque ya no había ventana donde soltarlo, y `vink record` perdía ese paso. Ya cuenta como hecho.
-  - **Sin comprobar.** Ctrl+C en una consola y que una persona tome una copia: los cubren las pruebas automáticas. Un juego real. El agente elevado. La grabación hecha nada más abrir la app guarda su primer título, y entonces hace falta `--any-title`.
+  - **Sin comprobar.** Ctrl+C en una consola: lo cubren las pruebas automáticas. Un juego real. El agente elevado. La grabación hecha nada más abrir la app guarda su primer título, y entonces hace falta `--any-title`.
 - [x] **7.8 · Turnos entre persona y agente (M, antes de combinar vista y automatización).** Indicar en la vista y por MCP quién controla cada instancia. La intervención humana pausa al agente, cancela las órdenes pendientes y libera teclas y botones. Devolver el control explícitamente y recuperar una conexión perdida.
   - **Prueba.** Dos clientes, cambio de dueño durante un lote y desconexión. No se ejecutan órdenes antiguas ni se interrumpe una instancia ajena.
   - **Hecho.** El primer clic, tecla o giro de rueda en `vink view --control` toma esa app. Las órdenes del agente se cancelan con `person_in_control` o `control_changed` y lo que mantenía pulsado se suelta. Se devuelve desde el menú, al cerrar la vista, con `vink control release` o solo, si la vista se cuelga (`--control-lease`). `vink_control` dice quién tiene el control y espera el turno, pero no puede quitárselo a la persona.
@@ -493,8 +493,22 @@ Conservar la numeración de E7. Antes de cada iniciativa comprobar qué se puede
 
 ### E7.1 · De demostración a prueba
 
-- [ ] **7.1a · Grabar desde `vink view` (M, tras E7.8).** Capturar solo con consentimiento visible las acciones dirigidas a la app elegida. Permitir pausar, ocultar texto sensible y marcar resultados esperados.
+- [x] **7.1a · Grabar desde `vink view` (M, tras E7.8).** Capturar solo con consentimiento visible las acciones dirigidas a la app elegida. Permitir pausar, ocultar texto sensible y marcar resultados esperados.
   - **Prueba.** Un recorrido manual produce una traza revisable sin atajos ni pulsaciones del escritorio principal.
+  - **Hecho.** `vink view --control --record FICHERO` prepara la grabación. Se empieza, se pausa y se para desde el menú de la vista. Mientras graba hay una barra roja, `[RECORDING]` en el título y, en el mosaico, un borde rojo en la app grabada. El mismo menú marca resultados esperados: imagen, texto, control o app en marcha. El fichero usa el formato de `vink record` y lo reproduce `vink replay`.
+  - **Decisiones.**
+    - Ni un comando ni MCP pueden empezar una grabación, ni saber que existe. Solo el menú de la vista. Así un agente no graba a una persona sin que lo sepa.
+    - Solo se guarda lo que la vista envió a una app y el agente aceptó. No hay hooks globales. Los atajos que se queda la vista, las otras apps y el portapapeles quedan fuera.
+    - Lo que se escribe se oculta por defecto. No hay forma fiable de detectar un campo de contraseña en navegadores, juegos o controles propios, y un detector a medias daría una falsa seguridad. `--record-typing text|keys`, o el menú, lo guarda.
+    - El texto oculto no llega al disco, ni cuántos caracteres tenía. El replay se para en ese paso y explica qué hacer.
+    - Los gestos sin una orden equivalente se marcan y paran el replay, en vez de perderse en silencio.
+    - No cambian el agente, el protocolo ni MCP. El formato sigue en la versión 2 y las grabaciones anteriores se leen igual. Una versión anterior de vink se para en los pasos marcados.
+  - **Comprobado con pruebas automáticas.** La conversión de eventos en pasos, los atajos excluidos, los cambios de foco, la pausa, el texto oculto ausente de los bytes del fichero, los resultados esperados, los motivos de cierre y la ida y vuelta por el replay con un agente simulado. El menú y la barra, con una ventana que nunca se muestra.
+  - **Comprobado en vivo el 12-dic-2026** con `dx11-spin`, un agente estándar y una ventana de la vista que manejó un script. Antes de empezar no hay archivo. Ni el texto oculto, ni lo hecho antes de empezar o durante la pausa, ni lo hecho en la otra app del mosaico llegaron al archivo. El replay se paró en el texto oculto y siguió con `--keep-going`. Con el texto o las teclas a la vista, y con un arrastre, terminó entero. También las comprobaciones de imagen y de app en marcha, un gesto que no se puede repetir, el segundo archivo, y los cierres por la vista, la app, la sesión y la vista cerrada a la fuerza. Con `vink shadow` en marcha, un clic en la vista lo detuvo y soltó las teclas.
+  - **Corregido al probarlo.** En una ventana pequeña, la barra cortaba justo el aviso de que una comprobación no se añadió: ahora va delante. Si la vista se cierra a la fuerza se puede perder el último segundo, y el README ya lo dice.
+  - **Con E6.3b y E7.7.** Los casos y `vink shadow` entienden las marcas de estas grabaciones: las notas no son pasos, y lo que la persona dejó fuera se avisa o se rechaza. Una grabación de la vista no arranca la app, así que sola no sirve para un caso.
+  - **Sin comprobar.** El ratón y el teclado físicos, el ratón capturado en un juego, teclas muertas y otros métodos de escritura, y marcar un texto o un control que sí exista: `dx11-spin` no tiene ninguno.
+  - **Límites.** La traza no arranca la app. Un arrastre se reproduce en línea recta. No se guarda pasar el cursor sin pulsar. No se detecta un PIN pulsado en un teclado en pantalla ni lo privado que se vea en una imagen. No funciona con `--window-frame`.
 - [ ] **7.1b · `vink compile-trace` (M, tras E6.3a y E7.1a).** Generar un escenario editable con anclas UIA, OCR o visuales y aserciones. Ejecutarlo con `vink test` sin modelo.
   - **Prueba.** Repetir con otra posición de ventana y fallar en el paso esperado si cambia la interfaz. Una futura reparación asistida (`--heal`) propondrá cambios para revisión sin modificar silenciosamente la expectativa.
 
