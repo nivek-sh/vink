@@ -820,9 +820,47 @@ Without `state` or `generation`, the other person needs the same ones: `import` 
 
 **A case does what somebody else wrote.** `show` and `import` never run anything. They reject a file with paths that leave their place, steps that a recording does not have, or content that does not match its hashes. `run` refuses until you allow that case with `vink case trust` (`--revoke` takes it back), and MCP clients have no way to do it. vink does not check whether the steps are harmless: they may include commands, and the [Child Session is not a sandbox](docs/TROUBLESHOOTING.md#known-limitations). Trust a case as you would trust a script from the same person.
 
-**The verdict.** `run` uses an instance of its own, so it does not touch yours. `same` means that every step worked and the app ended as it did then. For a crash, that is the same exception at the same offset of the same module, or only the same exception if the profile does not have `crash_monitor = true` in `[app]`. `different` says what changed. `inconclusive` means that it could not tell, for example because a step failed before the app got there. A crash that depends on timing may need several runs.
+**The verdict.** `run` uses an instance of its own, so it does not touch yours. `same` means that every step worked and the app ended as it did then. For a crash, that is the same exception at the same offset of the same module, or only the same exception if the profile does not have `crash_monitor = true` in `[app]`. `different` says what changed. `inconclusive` means that it could not tell: a step could not be done here, for example because a person has control of the app, or somebody closed it meanwhile. A crash that depends on timing may need [several runs](#repeat-a-case).
 
 MCP clients have `vink_case`. Cases are kept in `%LOCALAPPDATA%\vink\cases`, and one protects its generation from `vink generation clean`.
+
+### Repeat a case
+
+A failure that comes only sometimes needs more than one run, and so does a fix for it. `vink repeat` (MCP tool `vink_repeat`) does a case several times, one after the other. Each attempt is a `vink case run`: it puts the case's saved state and build back first, so it does not start from what the attempt before left.
+
+```powershell
+vink repeat c-4f0c --times 20 --up                      # how often does it fail?
+vink repeat c-4f0c --times 20 --generation latest --expect passed   # does the fix hold?
+vink repeat c-4f0c --times 100 --until-failure          # stop at the first attempt that goes wrong
+```
+
+```text
+c-4f0c2a91d3b8e657  20 of 20 attempts
+  As the case: 6 of 19 (32%)
+  passed      12 (63%)
+  app failed  6 (32%)
+  timed out   1 (5%)
+  not done    1 (not in the rates)
+What went wrong:
+  6x app failed: crash 0xC0000005 mod.dll+0x1040, as in the case
+     Attempts 2, 5, 9, 11, 16, 19
+```
+
+| Class | What it means |
+|---|---|
+| `passed` | Every step went as recorded, and the app did not fail. |
+| `app_failed` | The app crashed, hung, or ended with an error code. |
+| `timed_out` | A window, a check or the end did not come in time (`--timeout-ms`). |
+| `deviated` | A step had another result than recorded, or the app ended by itself when it should not. |
+| `setup_failed` | The attempt could not be done: no session or agent, a file that changed, a person with control of the app, or somebody who closed it. Windows not being able to start the app at all is here too. |
+
+- **Not the app's fault, not in the rates.** The rates are of the attempts that could be done. Three in a row that cannot be done end the command (`--max-setup-failures`).
+- **The same failure has the same signature**: for a crash, the exception and the place in the module. `failures` groups the attempts by it, with their run ids for `vink runs --run` and `vink logs --run`. Without `crash_monitor = true` in `[app]`, vink only knows the exception, so different crashes may count as one.
+- **One build for all.** `--generation latest` is looked up once, so a build made meanwhile does not get mixed in. If the original files of the app change, the attempts that are left are not done.
+- **What is kept.** A new folder in `--out` (default: `vink\repeat` in your temporary folder) has `summary.json`, written again after each attempt, and one `attempt-NNNN.json` with all that `vink case run` says of it.
+- **Exit code.** 0 when every attempt did what `--expect` says: end as the case did (`same`, the default) or go well (`passed`). 1 when some did not, and 2 when some could not be done or the command itself failed.
+
+If the case crashed and the app no longer does, each attempt waits for the crash until `--timeout-ms` is over (15 seconds by default). An app without files of its own (`[instances]`) starts each attempt from what it left before, and `limits` says so.
 
 ## Python and TypeScript SDKs
 

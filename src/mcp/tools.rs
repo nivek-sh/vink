@@ -692,6 +692,28 @@ struct CaseArgs {
     allow_unlinked: Option<bool>,
 }
 
+/// Nobody can stop a call from here, so this one has a limit of its own.
+const REPEAT_MAX_MS: u64 = 600_000;
+
+#[derive(Deserialize)]
+struct RepeatArgs {
+    case: String,
+    times: Option<u32>,
+    expect: Option<crate::case::Expect>,
+    until_failure: Option<bool>,
+    max_setup_failures: Option<u32>,
+    max_ms: Option<u64>,
+    out_dir: Option<PathBuf>,
+    up: Option<bool>,
+    #[serde(default)]
+    env: BTreeMap<String, String>,
+    generation: Option<String>,
+    allow_other_base: Option<bool>,
+    timeout_ms: Option<u64>,
+    any_title: Option<bool>,
+    allow_unlinked: Option<bool>,
+}
+
 #[derive(Deserialize)]
 struct InstancesArgs {
     action: InstancesAction,
@@ -1767,6 +1789,35 @@ fn case(args: Value, ctx: &Ctx) -> Result<Value> {
     Ok(text_result(value))
 }
 
+fn repeat(args: Value, ctx: &Ctx) -> Result<Value> {
+    use crate::case as c;
+    let a: RepeatArgs = parse(args)?;
+    let default = c::RepeatOptions::default();
+    let opts = c::RepeatOptions {
+        times: a.times.unwrap_or(default.times),
+        expect: a.expect.unwrap_or_default(),
+        until_failure: a.until_failure.unwrap_or(false),
+        max_setup_failures: a.max_setup_failures.unwrap_or(default.max_setup_failures),
+        max_ms: a.max_ms.unwrap_or(REPEAT_MAX_MS),
+        out_dir: a.out_dir,
+        run: c::RunOptions {
+            up: a.up.unwrap_or(false),
+            env: a.env.into_iter().collect(),
+            generation: a.generation,
+            allow_other_base: a.allow_other_base.unwrap_or(false),
+            keep_open: false,
+            replay: crate::replay::ReplayOptions {
+                timeout_ms: a.timeout_ms,
+                any_title: a.any_title.unwrap_or(false),
+                allow_unlinked: a.allow_unlinked.unwrap_or(false),
+                ..Default::default()
+            },
+        },
+    };
+    let report = c::repeat(ctx.default_port, &a.case, &opts, &mut |_| {})?;
+    Ok(text_result(serde_json::to_value(report)?))
+}
+
 fn compare(args: Value, ctx: &Ctx) -> Result<Value> {
     let a: CompareArgs = parse(args)?;
     let masks = a
@@ -2705,6 +2756,29 @@ pub static TOOLS: &[Tool] = &[
             "timeout_ms": { "type": "integer", "description": "run: longest wait for each window, control and check, and for the end (default: the recording's, else 15000)" },
             "any_title": { "type": "boolean", "description": "run: accept the app's only window whatever its title" },
             "allow_unlinked": { "type": "boolean", "description": "run: also send steps that name no app, exactly as recorded" }
+        }
+    ),
+    tool!(
+        "vink_repeat",
+        RepeatArgs,
+        repeat,
+        "Do an imported case (vink_case) several times, each one from the same saved state and build, and count how each one went: to know how often a failure comes, or whether a fix in another generation holds. Each attempt has a class: passed, app_failed (crash, hang or error code), timed_out, deviated or setup_failed. setup_failed means that it could not be done here, for example because there is no session or a person has control: it tells nothing of the app and is in no rate. failures groups the attempts with the same signature and gives their run_ids, for vink_logs. The call returns when the attempts end (see max_ms); the summary and the report of each attempt are kept in dir. A person must have allowed the case with `vink case trust`.",
+        ["case"],
+        {
+            "case": { "type": "string", "description": "Id of an imported case, or its start (c-...)" },
+            "times": { "type": "integer", "description": "How many times (default 10)" },
+            "expect": { "type": "string", "enum": ["same", "passed"], "description": "What as_expected means: every attempt ended as the case did (default), or every attempt went well, to check a fix" },
+            "until_failure": { "type": "boolean", "description": "Stop at the first attempt that does not go well" },
+            "max_setup_failures": { "type": "integer", "description": "Give up after this many attempts in a row that could not be done here (default 3; 0 never)" },
+            "max_ms": { "type": "integer", "description": "Start no more attempts after this long (default 600000; 0 sets no limit). `ended` says out_of_time" },
+            "out_dir": { "type": "string", "description": "Folder for the results (default: vink\\repeat in the temporary folder). Each call gets a new one in it" },
+            "up": { "type": "boolean", "description": "Open the session first if there is none" },
+            "env": { "type": "object", "additionalProperties": { "type": "string" }, "description": "Values for the variables that the case came without" },
+            "generation": { "type": "string", "description": "Use this generation instead of the case's, to try a fix" },
+            "allow_other_base": { "type": "boolean", "description": "Go on even if the app here is another version" },
+            "timeout_ms": { "type": "integer", "description": "Longest wait for each window, control and check, and for the end (default: the recording's, else 15000)" },
+            "any_title": { "type": "boolean", "description": "Accept the app's only window whatever its title" },
+            "allow_unlinked": { "type": "boolean", "description": "Also send steps that name no app, exactly as recorded" }
         }
     ),
     tool!(

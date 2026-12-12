@@ -5,7 +5,7 @@ use serde_json::{Value, json};
 
 use super::export::{Made, make};
 use super::package::{CASE_FILE, Outcome};
-use super::run::{judge, play};
+use super::run::{Ready, judge, play};
 use super::*;
 use crate::history::{LaunchContext, RunResult};
 use crate::instances::elsewhere;
@@ -438,6 +438,54 @@ fn nothing_runs_until_a_person_allows_it() {
 }
 
 #[test]
+fn every_attempt_has_the_build_that_the_first_one_had() {
+    let temp = Temp::new("repeat");
+    let (ann, bob) = (Computer::new(&temp, "ann"), Computer::new(&temp, "bob"));
+    let file = Crash::new(&ann).file(&ann);
+    let id = bob.import(&file).unwrap().id;
+    let mut opts = RepeatOptions {
+        out_dir: Some(bob.root.join("results")),
+        ..Default::default()
+    };
+    let again = |opts: &RepeatOptions| bob.on(|| repeat(PORT, &id, opts, &mut |_| {}));
+    // What is wrong from the start is not a result of any attempt.
+    assert!(said(again(&opts)).contains("vink case trust"));
+    assert!(!bob.root.join("results").exists());
+    bob.on(|| trust(&id, false)).unwrap();
+
+    // No agent: nothing to blame the app for.
+    let out = again(&opts).unwrap();
+    assert_eq!((out.done, out.counted, out.exit_code()), (3, 0, 2));
+    assert_eq!(
+        out.case_failure.as_deref(),
+        Some("crash 0xC0000005 mod.dll+0x1040")
+    );
+    assert!(out.limits.iter().all(|l| !l.contains("files of its own")));
+    let kept = std::fs::read_to_string(Path::new(&out.dir).join("summary.json")).unwrap();
+    let kept: Value = serde_json::from_str(&kept).unwrap();
+    assert_eq!(kept, serde_json::to_value(&out).unwrap());
+    assert_ne!(again(&opts).unwrap().dir, out.dir);
+
+    bob.on(|| {
+        write(&bob.root.join(r"build\mod.dll"), "a fix");
+        let fix = generation::create(&bob.spec(), None).unwrap().info.id;
+        opts.run.generation = Some("latest".into());
+        let kept = Kept::open(&find(&bob.cases(), &id).unwrap()).unwrap();
+        let ready = Ready::of(kept, &opts.run).unwrap();
+        assert!(ready.starts_anew().unwrap());
+        // Another one is the latest now, and nobody can delete this one.
+        write(&bob.root.join(r"build\mod.dll"), "another try");
+        assert_ne!(generation::create(&bob.spec(), None).unwrap().info.id, fix);
+        assert_eq!(ready.generation(), Some(fix.as_str()));
+        assert!(generation::remove(&bob.spec(), &fix).is_err());
+
+        ready.check_same_app().unwrap();
+        write(&bob.exe(), "the game, version 2");
+        assert!(said(ready.check_same_app()).contains("changed meanwhile"));
+    });
+}
+
+#[test]
 fn another_version_of_the_app_is_noticed_before_anything_is_kept() {
     let temp = Temp::new("base");
     let (ann, bob) = (Computer::new(&temp, "ann"), Computer::new(&temp, "bob"));
@@ -743,6 +791,7 @@ fn the_verdict_tells_the_same_failure_from_another() {
     };
     let failure = crash("mod.dll", "0x1040");
     let open = ended(None, None);
+    let killed = ended(Some(RunResult::Killed), None);
     let exited = |code| ended(Some(RunResult::Exited), Some(code));
     use Verdict::*;
     for (was, now, replay, verdict) in [
@@ -759,6 +808,13 @@ fn the_verdict_tells_the_same_failure_from_another() {
         // Not being able to do the steps says nothing of the app.
         (&open, &open, &stopped_at("ambiguous_run"), Inconclusive),
         (&failure, &open, &stopped_at("other_size"), Inconclusive),
+        (&failure, &open, &stopped_at("no_agent"), Inconclusive),
+        (&open, &open, &stopped_at("other_control"), Inconclusive),
+        (&open, &open, &stopped_at("hidden_text"), Inconclusive),
+        // Somebody closed it before it could get there.
+        (&failure, &killed, &clean, Inconclusive),
+        (&open, &killed, &stopped_at("run_ended"), Inconclusive),
+        (&open, &killed, &clean, Same),
         (&exited(3), &exited(3), &clean, Same),
         (&exited(3), &exited(0), &clean, Different),
         (&exited(0), &open, &clean, Different),

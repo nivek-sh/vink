@@ -1420,6 +1420,11 @@ pub enum Commands {
         quality: Option<u8>,
     },
 
+    /// Do a case several times, each from the same start, and count how each one went: to know how often a failure comes, or whether a fix holds
+    ///
+    /// Each attempt is a `vink case run`. One that could not be done here, for example because there is no session, is reported apart and is in no rate. Exits with 0 when every attempt did what --expect says, 1 when some did not, and 2 when some could not be done or the command itself failed.
+    Repeat(Box<RepeatArgs>),
+
     /// Experimental: do the steps of a recording in two running copies at once, and find the first one after which they differ
     ///
     /// Both copies need a keyboard and mouse of their own (`--input shim`). Exits with 0 when they are the same, 1 when they differ and 2 when that cannot be told. Ctrl+C lets go of everything both hold.
@@ -1788,6 +1793,67 @@ fn parse_env(s: &str) -> Result<(String, String), String> {
     }
 }
 
+#[derive(clap::Args)]
+pub struct RepeatArgs {
+    /// Id of an imported case, or its start
+    pub case: String,
+    /// How many times
+    #[arg(short = 'n', long, value_name = "N", default_value_t = crate::case::DEFAULT_TIMES, value_parser = clap::value_parser!(u32).range(1..))]
+    pub times: u32,
+    /// What each attempt should do: `same` as the case, or go well (`passed`), to check a fix
+    #[arg(long, value_enum, default_value_t)]
+    pub expect: crate::case::Expect,
+    /// Stop at the first attempt that does not go well
+    #[arg(long)]
+    pub until_failure: bool,
+    /// Give up after this many attempts in a row that could not be done here; 0 never gives up
+    #[arg(long, value_name = "N", default_value_t = crate::case::DEFAULT_SETUP_FAILURES)]
+    pub max_setup_failures: u32,
+    /// Start no more attempts after this long; 0 sets no limit
+    #[arg(long, value_name = "MS", default_value_t = 0)]
+    pub max_ms: u64,
+    /// Folder for the results (default: vink\repeat in the temporary folder). Each time gets a new one in it
+    #[arg(long, value_name = "DIR")]
+    pub out: Option<std::path::PathBuf>,
+    #[command(flatten)]
+    pub how: CaseHow,
+}
+
+/// How a case is done.
+#[derive(clap::Args)]
+pub struct CaseHow {
+    /// Open the session first if there is none
+    #[arg(long)]
+    pub up: bool,
+    /// Value for a variable that the case came without (repeatable)
+    #[arg(long = "env", value_name = "NAME=VALUE", value_parser = parse_env)]
+    pub env: Vec<(String, String)>,
+    /// Use this generation instead of the case's, to try a fix: an id or its start, an alias, or latest
+    #[arg(long, value_name = "GENERATION")]
+    pub generation: Option<String>,
+    /// Run it even if the app here is another version
+    #[arg(long)]
+    pub allow_other_base: bool,
+    /// Longest wait for each window, control and check, and for the end (default: the recording's, else 15000)
+    #[arg(long, value_name = "MS")]
+    pub timeout_ms: Option<u64>,
+    /// Also keep the recorded pauses; 2 plays them twice as fast
+    #[arg(long, value_name = "FACTOR")]
+    pub speed: Option<f64>,
+    /// How long a window must stay unchanged before the next input; 0 turns it off
+    #[arg(long, value_name = "MS", default_value_t = crate::replay::DEFAULT_SETTLE_MS)]
+    pub settle_ms: u64,
+    /// Pixels a side a window may differ from its recorded size
+    #[arg(long, value_name = "PX", default_value_t = crate::replay::DEFAULT_SIZE_TOLERANCE)]
+    pub size_tolerance: u32,
+    /// Accept the app's only window even if its title is not the recorded one
+    #[arg(long)]
+    pub any_title: bool,
+    /// Also send steps that name no app, exactly as recorded
+    #[arg(long)]
+    pub allow_unlinked: bool,
+}
+
 #[derive(Subcommand)]
 pub enum CaseCommand {
     /// Show everything a case would have, and write it once that is reviewed
@@ -1849,39 +1915,11 @@ pub enum CaseCommand {
     Run {
         /// Id of the case, or its start
         case: String,
-        /// Open the session first if there is none
-        #[arg(long)]
-        up: bool,
-        /// Value for a variable that the case came without (repeatable)
-        #[arg(long = "env", value_name = "NAME=VALUE", value_parser = parse_env)]
-        env: Vec<(String, String)>,
-        /// Use this generation instead of the case's, to try a fix: an id or its start, an alias, or latest
-        #[arg(long, value_name = "GENERATION")]
-        generation: Option<String>,
-        /// Run it even if the app here is another version
-        #[arg(long)]
-        allow_other_base: bool,
         /// Leave the app open at the end
         #[arg(long)]
         keep_open: bool,
-        /// Longest wait for each window, control and check, and for the end (default: the recording's, else 15000)
-        #[arg(long, value_name = "MS")]
-        timeout_ms: Option<u64>,
-        /// Also keep the recorded pauses; 2 plays them twice as fast
-        #[arg(long, value_name = "FACTOR")]
-        speed: Option<f64>,
-        /// How long a window must stay unchanged before the next input; 0 turns it off
-        #[arg(long, value_name = "MS", default_value_t = crate::replay::DEFAULT_SETTLE_MS)]
-        settle_ms: u64,
-        /// Pixels a side a window may differ from its recorded size
-        #[arg(long, value_name = "PX", default_value_t = crate::replay::DEFAULT_SIZE_TOLERANCE)]
-        size_tolerance: u32,
-        /// Accept the app's only window even if its title is not the recorded one
-        #[arg(long)]
-        any_title: bool,
-        /// Also send steps that name no app, exactly as recorded
-        #[arg(long)]
-        allow_unlinked: bool,
+        #[command(flatten)]
+        how: CaseHow,
     },
     /// List the cases kept here
     List,

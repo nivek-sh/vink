@@ -458,6 +458,10 @@ Instalación base comprobada
 
 - [ ] **6.5 · `vink repeat` (M).** Reponer los mismos datos antes de cada intento. Clasificar éxito, fallo de la app, timeout, desviación y error de infraestructura. Guardar frecuencia, firma del fallo y enlace a cada ejecución.
   - **Prueba.** Un escenario controlado falla en intentos conocidos y el resumen refleja exactamente esos intentos. Los errores de entorno no se atribuyen a la build.
+  - **Hecho.** `vink repeat CASO --times N` y la herramienta `vink_repeat`. Cada intento es un `vink case run`, que repone el estado y la generación. Clases: `passed`, `app_failed`, `timed_out`, `deviated` y `setup_failed`. Los fallos se agrupan por firma, con sus intentos y sus `run_id`. Se guardan `summary.json` y un `attempt-NNNN.json` por intento.
+  - **Decisiones.** Los intentos que no se pudieron hacer no entran en las frecuencias, y tres seguidos terminan la orden. `--expect passed` sirve para probar un arreglo. La generación se elige una sola vez, aunque `latest` cambie. Una app que Windows no puede arrancar cuenta como `setup_failed`.
+  - **Corregido de paso.** `vink case run` daba `different` si el agente no respondía, si una persona tomaba el control, si alguien cerraba la app o si la grabación ocultaba un texto. Ahora da `inconclusive`.
+  - **Comprobado.** Pruebas con resultados conocidos, y con un caso real sin agente. Falta la prueba en vivo.
 - [ ] **6.6 · `vink report` (M).** Generar HTML autónomo y datos estructurados a partir del caso. Incluir acciones, primera diferencia, capturas, logs, tiempos de frame, FPS, VRAM, fallos y datos ausentes. Aplicar la revisión de privacidad de E6.3 y tratar títulos y logs como texto sin ejecutar.
   - **Prueba.** Abrir sin conexión ni instalación de vink, localizar el primer paso fallido y comparar con la ejecución corregida.
 

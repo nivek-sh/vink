@@ -13,7 +13,7 @@ use serde_json::Value;
 
 use super::package::{Outcome, Package};
 use super::{Kept, cases_root, check_base, find, local_profile, missing, own_name, places};
-use crate::generation;
+use crate::generation::{self, Generation};
 use crate::history::{Environment, LaunchContext, RunResult, StartedFrom};
 use crate::imagediff::Image;
 use crate::ocr::OcrOutput;
@@ -75,108 +75,195 @@ pub struct RunReport {
 }
 
 pub fn run(port: u16, spec: &str, opts: &RunOptions) -> Result<RunReport> {
-    let kept = Kept::open(&find(&cases_root()?, spec)?)?;
-    let package = &kept.package;
-    let case = &package.case;
-    ensure!(
-        kept.local.trusted_ms.is_some(),
-        "{0} was made somewhere else, and running it does its {1} steps on this computer. A person has to look at it with `vink case show {0}` and allow it with `vink case trust {0}`",
-        package.id,
-        package.recorded.len()
-    );
-    let exe = kept.exe();
-    let mut prof = local_profile(package, exe)?;
-    let mut unset: Vec<&String> = case.env_left_out.iter().collect();
-    for (name, value) in &opts.env {
-        unset.retain(|n| !n.eq_ignore_ascii_case(name));
-        prof.instances.env.insert(name.clone(), value.clone());
-    }
-    ensure!(
-        unset.is_empty(),
-        "The case came without the value of some variables. Give them with --env NAME=VALUE: {}",
-        unset
-            .iter()
-            .map(|n| n.as_str())
-            .collect::<Vec<_>>()
-            .join(", ")
-    );
-    let mut limits = case.limits.clone();
-    let wrong = super::other_base(case, exe)?;
-    if opts.generation.is_none() && !opts.allow_other_base {
-        check_base(case, exe)?;
-    }
-    if !wrong.is_empty() {
-        limits.push(format!("It ran with other files: {}", wrong.join("; ")));
-    }
-    let mut needed = missing(case, &prof)?;
-    if let Some(spec) = &opts.generation {
-        generation::find_for(&prof, spec)?;
-        needed.retain(|n| !n.starts_with("the generation"));
-    }
-    ensure!(
-        needed.is_empty(),
-        "The case cannot run yet. It needs {}",
-        needed.join("; and ")
-    );
+    Ready::new(spec, opts)?.run(port, opts)
+}
 
-    let mut value = serde_json::to_value(&package.recorded)?;
-    places(package, exe)?.show_all(&mut value)?;
-    let recorded: Vec<Recorded> = serde_json::from_value(value)?;
+/// A case that can run here, as it was when that was checked.
+pub(super) struct Ready {
+    kept: Kept,
+    prof: Profile,
+    recorded: Vec<Recorded>,
+    limits: Vec<String>,
+    /// The original files that are not the ones of the case.
+    other_files: Vec<String>,
+    /// Takes the place of the case's. Nobody can delete it while it is here.
+    generation: Option<Generation>,
+}
 
-    let mut starter = Starter {
-        port,
-        package,
-        prof: &prof,
-        dir: &kept.dir,
-        opts,
-        warnings: Vec::new(),
-    };
-    let replay_opts = ReplayOptions {
-        port: Some(port),
-        ..opts.replay.clone()
-    };
-    let mut live = replay::Live::new();
-    let mut start = |nth: usize, from: &LaunchContext| starter.launch(nth, from);
-    let played = play(&mut live, &mut start, &recorded, &kept.dir, &replay_opts);
-    let warnings = starter.warnings;
-    let Played { run_id, replay } = played?;
-    let wait = Duration::from_millis(opts.replay.timeout_ms.unwrap_or(replay::DEFAULT_TIMEOUT_MS));
-    let info = wait_for_end(port, &run_id, &case.outcome, &replay, wait)?;
-    let found = Outcome::of(&info);
-    let still_open = info.running && opts.keep_open;
-    if info.running && !opts.keep_open {
-        let stop = AgentRequest::Stop {
-            run_id: Some(run_id.clone()),
-            label: None,
-            grace_ms: crate::protocol::default_grace_ms(),
-        };
-        let stopped = match crate::client::send_request(port, &stop) {
-            Ok(AgentResponse::Ok { .. }) => Ok(()),
-            Ok(AgentResponse::Error { message, .. }) => Err(anyhow::anyhow!(message)),
-            Err(e) => Err(e),
-        };
-        stopped.context("The case ended, but its app could not be closed")?;
+impl Ready {
+    pub(super) fn new(spec: &str, opts: &RunOptions) -> Result<Self> {
+        Self::of(Kept::open(&find(&cases_root()?, spec)?)?, opts)
     }
-    let (verdict, why) = judge(&case.outcome, &found, &replay);
-    let here = info.origin.unwrap_or_default();
-    Ok(RunReport {
-        case: package.id.clone(),
-        verdict,
-        why,
-        expected: case.outcome.clone(),
-        found,
-        run_id,
-        instance: case.instance.then(|| own_name(&package.id)),
-        generation: opts.generation.clone(),
-        differences: differences(
-            (&case.environment, &case.vink_version),
-            (&here.environment, &here.vink_version),
-        ),
-        limits,
-        warnings,
-        still_open,
-        replay,
-    })
+
+    pub(super) fn of(kept: Kept, opts: &RunOptions) -> Result<Self> {
+        let package = &kept.package;
+        let case = &package.case;
+        ensure!(
+            kept.local.trusted_ms.is_some(),
+            "{0} was made somewhere else, and running it does its {1} steps on this computer. A person has to look at it with `vink case show {0}` and allow it with `vink case trust {0}`",
+            package.id,
+            package.recorded.len()
+        );
+        let exe = kept.exe();
+        let mut prof = local_profile(package, exe)?;
+        let mut unset: Vec<&String> = case.env_left_out.iter().collect();
+        for (name, value) in &opts.env {
+            unset.retain(|n| !n.eq_ignore_ascii_case(name));
+            prof.instances.env.insert(name.clone(), value.clone());
+        }
+        ensure!(
+            unset.is_empty(),
+            "The case came without the value of some variables. Give them with --env NAME=VALUE: {}",
+            unset
+                .iter()
+                .map(|n| n.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+        let mut limits = case.limits.clone();
+        let wrong = super::other_base(case, exe)?;
+        if opts.generation.is_none() && !opts.allow_other_base {
+            check_base(case, exe)?;
+        }
+        if !wrong.is_empty() {
+            limits.push(format!("It ran with other files: {}", wrong.join("; ")));
+        }
+        let mut needed = missing(case, &prof)?;
+        let mut other = None;
+        if let Some(spec) = &opts.generation {
+            // Found once: what an alias or `latest` names may change meanwhile.
+            other = Some(generation::find_for(&prof, spec)?);
+            needed.retain(|n| !n.starts_with("the generation"));
+        }
+        ensure!(
+            needed.is_empty(),
+            "The case cannot run yet. It needs {}",
+            needed.join("; and ")
+        );
+
+        let mut value = serde_json::to_value(&package.recorded)?;
+        places(package, exe)?.show_all(&mut value)?;
+        let recorded: Vec<Recorded> = serde_json::from_value(value)?;
+        Ok(Self {
+            kept,
+            prof,
+            recorded,
+            limits,
+            other_files: wrong,
+            generation: other,
+        })
+    }
+
+    pub(super) fn package(&self) -> &Package {
+        &self.kept.package
+    }
+
+    pub(super) fn generation(&self) -> Option<&str> {
+        let own = || {
+            self.package()
+                .case
+                .generation
+                .as_ref()
+                .map(|b| b.id.as_str())
+        };
+        self.other_generation().or_else(own)
+    }
+
+    fn other_generation(&self) -> Option<&str> {
+        self.generation.as_ref().map(|g| g.info.id.as_str())
+    }
+
+    pub(super) fn limits(&self) -> &[String] {
+        &self.limits
+    }
+
+    /// Whether the app starts each time from what the case says, and not from
+    /// what the last time left.
+    pub(super) fn starts_anew(&self) -> Result<bool> {
+        Ok(self.package().case.instance && has_files(&self.prof, &own_name(&self.package().id))?)
+    }
+
+    /// Fails if the app here is not the one it was when the case was checked.
+    pub(super) fn check_same_app(&self) -> Result<()> {
+        ensure!(
+            super::other_base(&self.package().case, self.kept.exe())? == self.other_files,
+            "The files of the app changed meanwhile"
+        );
+        Ok(())
+    }
+
+    pub(super) fn run(&self, port: u16, opts: &RunOptions) -> Result<RunReport> {
+        let Self {
+            kept,
+            prof,
+            recorded,
+            ..
+        } = self;
+        let package = &kept.package;
+        let case = &package.case;
+        let mut starter = Starter {
+            port,
+            package,
+            prof,
+            generation: self.other_generation(),
+            dir: &kept.dir,
+            up: opts.up,
+            warnings: Vec::new(),
+        };
+        let replay_opts = ReplayOptions {
+            port: Some(port),
+            ..opts.replay.clone()
+        };
+        let mut live = replay::Live::new();
+        let mut start = |nth: usize, from: &LaunchContext| starter.launch(nth, from);
+        let played = play(&mut live, &mut start, recorded, &kept.dir, &replay_opts);
+        let warnings = starter.warnings;
+        let Played { run_id, replay } = played?;
+        let wait =
+            Duration::from_millis(opts.replay.timeout_ms.unwrap_or(replay::DEFAULT_TIMEOUT_MS));
+        let info = wait_for_end(port, &run_id, &case.outcome, &replay, wait)?;
+        let found = Outcome::of(&info);
+        let still_open = info.running && opts.keep_open;
+        if info.running && !opts.keep_open {
+            let stop = AgentRequest::Stop {
+                run_id: Some(run_id.clone()),
+                label: None,
+                grace_ms: crate::protocol::default_grace_ms(),
+            };
+            let stopped = match crate::client::send_request(port, &stop) {
+                Ok(AgentResponse::Ok { .. }) => Ok(()),
+                Ok(AgentResponse::Error { message, .. }) => Err(anyhow::anyhow!(message)),
+                Err(e) => Err(e),
+            };
+            stopped.context("The case ended, but its app could not be closed")?;
+        }
+        let (verdict, why) = judge(&case.outcome, &found, &replay);
+        let here = info.origin.unwrap_or_default();
+        Ok(RunReport {
+            case: package.id.clone(),
+            verdict,
+            why,
+            expected: case.outcome.clone(),
+            found,
+            run_id,
+            instance: case.instance.then(|| own_name(&package.id)),
+            generation: self.other_generation().map(str::to_string),
+            differences: differences(
+                (&case.environment, &case.vink_version),
+                (&here.environment, &here.vink_version),
+            ),
+            limits: self.limits.clone(),
+            warnings,
+            still_open,
+            replay,
+        })
+    }
+}
+
+/// Whether the copy `name` has files of its own, which can start anew.
+fn has_files(prof: &Profile, name: &str) -> Result<bool> {
+    Ok(!prof.instances.folders.is_empty()
+        || prof.resolve_launch(Some(name))?.instance_dir.is_some())
 }
 
 /// Starts the app of a case from its profile.
@@ -184,8 +271,10 @@ struct Starter<'a> {
     port: u16,
     package: &'a Package,
     prof: &'a Profile,
+    /// Instead of the case's.
+    generation: Option<&'a str>,
     dir: &'a Path,
-    opts: &'a RunOptions,
+    up: bool,
     warnings: Vec<String>,
 }
 
@@ -194,19 +283,14 @@ impl Starter<'_> {
     fn options(&self, nth: usize, from: &LaunchContext) -> Result<ops::RunOptions> {
         let case = &self.package.case;
         let mut run = ops::RunOptions {
-            up: self.opts.up && nth == 0,
+            up: self.up && nth == 0,
             ..Default::default()
         };
         if !case.instance {
             return Ok(run);
         }
         let name = own_name(&self.package.id);
-        let has_files = !self.prof.instances.folders.is_empty()
-            || self
-                .prof
-                .resolve_launch(Some(&name))?
-                .instance_dir
-                .is_some();
+        let has_files = has_files(self.prof, &name)?;
         run.instance = Some(name);
         let kind = from.initial_state.as_ref().map(|s| s.kind);
         // The first time nobody has used the instance, whatever the run had.
@@ -215,10 +299,8 @@ impl Starter<'_> {
         run.restart = anew;
         if anew && has_files {
             run.fresh = true;
-            run.generation = match &self.opts.generation {
-                Some(other) => Some(other.clone()),
-                None => case.generation.as_ref().map(|b| b.id.clone()),
-            };
+            let own = || case.generation.as_ref().map(|b| b.id.clone());
+            run.generation = self.generation.map(str::to_string).or_else(own);
             if kind == Some(StartedFrom::Saved) {
                 run.state = super::state_for(case, self.prof)?;
             }
@@ -375,6 +457,33 @@ fn other_crash(expected: &Outcome, found: &Outcome) -> Option<String> {
     None
 }
 
+pub(super) fn deviation_kind(replay: &Value) -> Option<Kind> {
+    serde_json::from_value(replay["deviation"]["kind"].clone()).unwrap_or_default()
+}
+
+/// Why what happened tells nothing of the app, when something else is to
+/// blame for it: the steps could not be done, or somebody else closed the app.
+pub(super) fn not_the_app(expected: &Outcome, found: &Outcome, replay: &Value) -> Option<String> {
+    use RunResult::{Crashed, Exited, Killed, Stopped, Unknown};
+    if found.result == Some(Crashed) {
+        return None;
+    }
+    let deviation = replay::deviation_text(replay);
+    if deviation_kind(replay).is_some_and(Kind::is_of_the_setup) {
+        return deviation;
+    }
+    // After every step, it only matters if the app had to end by itself.
+    let closed = matches!(found.result, Some(Stopped | Killed | Unknown));
+    let too_early = deviation.is_some() || matches!(expected.result, Some(Exited | Crashed));
+    (closed && too_early).then(|| {
+        let when = deviation.map_or_else(String::new, |d| format!(". {d}"));
+        format!(
+            "The app {}, and not by a step of the case{when}",
+            found.text()
+        )
+    })
+}
+
 /// Whether the case ended here as it had, and how one can tell.
 pub fn judge(expected: &Outcome, found: &Outcome, replay: &Value) -> (Verdict, String) {
     let crashed = expected.crash.is_some() || expected.result == Some(RunResult::Crashed);
@@ -406,15 +515,11 @@ pub fn judge(expected: &Outcome, found: &Outcome, replay: &Value) -> (Verdict, S
             format!("It {}, and here it {}", expected.text(), found.text()),
         );
     }
+    if let Some(why) = not_the_app(expected, found, replay) {
+        return (Verdict::Inconclusive, why);
+    }
     if let Some(text) = replay::deviation_text(replay) {
-        let kind: Option<Kind> =
-            serde_json::from_value(replay["deviation"]["kind"].clone()).unwrap_or_default();
-        // The steps could not be done: that says nothing of the app.
-        let verdict = match kind {
-            Some(k) if k.is_of_the_setup() => Verdict::Inconclusive,
-            _ => Verdict::Different,
-        };
-        return (verdict, text);
+        return (Verdict::Different, text);
     }
     let ended = |o: &Outcome| o.result == Some(RunResult::Exited);
     let same = if crashed {
