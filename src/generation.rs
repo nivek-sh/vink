@@ -575,7 +575,7 @@ fn limits(info: &Info, prof: &Profile) -> Vec<String> {
     let mut all = info.warnings.clone();
     if prof.generations.base.is_empty() {
         all.push(
-            "Of the app's original files, only its program is checked: list the ones it needs in [generations] base".into(),
+            "The app's original files are not checked, other than the program that runs from there: list the ones it needs in [generations] base".into(),
         );
     }
     if prof.state.paths.is_empty() {
