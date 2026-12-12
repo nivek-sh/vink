@@ -135,7 +135,7 @@ pub struct Scope {
 
 /// `path` relative to `base`, comparing names as Windows does, or `None`
 /// when it is not inside it.
-fn inside(path: &Path, base: &Path) -> Option<PathBuf> {
+pub(crate) fn inside(path: &Path, base: &Path) -> Option<PathBuf> {
     let mut rest = path.components();
     for wanted in base.components() {
         let got = rest.next()?;
@@ -300,19 +300,19 @@ fn copy_tree(src: &Path, dst: &Path, out: &mut Copied) -> Result<()> {
 
 /// One file of a saved state.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-struct SavedFile {
+pub(crate) struct SavedFile {
     /// Relative to the state, like `C\Users\me\Documents\My Game\slot1.sav`.
-    path: String,
-    bytes: u64,
-    sha256: String,
+    pub path: String,
+    pub bytes: u64,
+    pub sha256: String,
 }
 
-fn hex(hash: impl AsRef<[u8]>) -> String {
+pub(crate) fn hex(hash: impl AsRef<[u8]>) -> String {
     hash.as_ref().iter().map(|b| format!("{b:02x}")).collect()
 }
 
 /// The files of `parts` under `root`, sorted by path.
-fn inventory(root: &Path, parts: &[PathBuf]) -> Result<Vec<SavedFile>> {
+pub(crate) fn inventory(root: &Path, parts: &[PathBuf]) -> Result<Vec<SavedFile>> {
     fn add(root: &Path, path: &Path, out: &mut Vec<SavedFile>) -> Result<()> {
         let failed = || format!("Could not read {}", path.display());
         let meta = match std::fs::symlink_metadata(path) {
@@ -322,7 +322,7 @@ fn inventory(root: &Path, parts: &[PathBuf]) -> Result<Vec<SavedFile>> {
         };
         ensure!(
             !instances::is_reparse_point(&meta),
-            "{} is a link, and saved states have none",
+            "{} is a link, and vink keeps only files",
             path.display()
         );
         if meta.is_dir() {
@@ -398,34 +398,39 @@ impl Expected {
                 return Ok(());
             }
         };
-        let by_path = |list: &[SavedFile]| -> std::collections::BTreeMap<String, SavedFile> {
-            list.iter().map(|f| (f.path.clone(), f.clone())).collect()
-        };
-        let (wanted, found) = (by_path(wanted), by_path(found));
-        let mut wrong: Vec<String> = wanted
-            .values()
-            .filter_map(|f| match found.get(&f.path) {
-                None => Some(format!("{} is missing", f.path)),
-                Some(other) if other != f => Some(format!("{} was changed", f.path)),
-                Some(_) => None,
-            })
-            .collect();
-        wrong.extend(
-            found
-                .keys()
-                .filter(|p| !wanted.contains_key(*p))
-                .map(|p| format!("{p} was added")),
-        );
-        if wrong.is_empty() {
-            return Ok(());
-        }
-        let more = wrong.len().saturating_sub(SHOWN_DIFFERENCES);
-        wrong.truncate(SHOWN_DIFFERENCES);
-        if more > 0 {
-            wrong.push(format!("and {more} more"));
-        }
-        bail!("{}", wrong.join(", "))
+        check_files(wanted, found)
     }
+}
+
+/// Fails unless `found` is exactly `wanted`, naming what differs.
+pub(crate) fn check_files(wanted: &[SavedFile], found: &[SavedFile]) -> Result<()> {
+    let by_path = |list: &[SavedFile]| -> std::collections::BTreeMap<String, SavedFile> {
+        list.iter().map(|f| (f.path.clone(), f.clone())).collect()
+    };
+    let (wanted, found) = (by_path(wanted), by_path(found));
+    let mut wrong: Vec<String> = wanted
+        .values()
+        .filter_map(|f| match found.get(&f.path) {
+            None => Some(format!("{} is missing", f.path)),
+            Some(other) if other != f => Some(format!("{} was changed", f.path)),
+            Some(_) => None,
+        })
+        .collect();
+    wrong.extend(
+        found
+            .keys()
+            .filter(|p| !wanted.contains_key(*p))
+            .map(|p| format!("{p} was added")),
+    );
+    if wrong.is_empty() {
+        return Ok(());
+    }
+    let more = wrong.len().saturating_sub(SHOWN_DIFFERENCES);
+    wrong.truncate(SHOWN_DIFFERENCES);
+    if more > 0 {
+        wrong.push(format!("and {more} more"));
+    }
+    bail!("{}", wrong.join(", "))
 }
 
 /// A saved state, ready to be restored.
@@ -883,7 +888,7 @@ pub fn ensure_no_other_run(port: u16, prof: &Profile, instance: &str) -> Result<
     Ok(())
 }
 
-fn ensure_stopped(port: u16, prof: &Profile, spec: &str, instance: &str) -> Result<()> {
+pub(crate) fn ensure_stopped(port: u16, prof: &Profile, spec: &str, instance: &str) -> Result<()> {
     ensure!(
         !is_running(port, prof, instance)?,
         "Instance {instance} of {} is running: stop it first with `vink stop --profile {spec} --instance {instance}`",
@@ -1120,6 +1125,11 @@ pub fn render_list_text(report: &ListReport) -> String {
             ]
         })
         .collect();
+    table(headers, rows)
+}
+
+/// `rows` under `headers`, in columns as wide as they need.
+pub(crate) fn table<const N: usize>(headers: [&str; N], rows: Vec<[String; N]>) -> String {
     let mut widths = headers.map(str::len);
     for row in &rows {
         for (w, col) in widths.iter_mut().zip(row) {

@@ -22,6 +22,8 @@ pub struct Profile {
     pub instances: InstancesSection,
     #[serde(default, skip_serializing_if = "StateSection::is_empty")]
     pub state: StateSection,
+    #[serde(default, skip_serializing_if = "GenerationsSection::is_empty")]
+    pub generations: GenerationsSection,
     #[serde(default)]
     pub deploy: Vec<DeployEntry>,
 }
@@ -233,8 +235,28 @@ impl InstancesSection {
     }
 }
 
-/// One `[[deploy]]` step: either copy `from` -> `to`, or `run` a shell command
-/// on the host (e.g. a build or install script). Steps run in order.
+/// What a generation of the app records besides its files (`vink generation`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct GenerationsSection {
+    /// Original files or folders the build needs as they are now, besides
+    /// the app's executable. Full paths, or starting with `{app_dir}` or
+    /// another folder variable.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub base: Vec<String>,
+    /// Git folder the build comes from: its commit is noted down.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+}
+
+impl GenerationsSection {
+    pub fn is_empty(&self) -> bool {
+        self.base.is_empty() && self.source.is_none()
+    }
+}
+
+/// One `[[deploy]]` step: copy `from` -> `to`, `run` a shell command on the
+/// host (e.g. a build or install script), or `remove` an original from what
+/// an instance sees. Steps run in order.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct DeployEntry {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -244,6 +266,10 @@ pub struct DeployEntry {
     /// Shell command to run on the host instead of copying files.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run: Option<String>,
+    /// File the instance must not see, or folder whose files it must not
+    /// see. The original stays, so it has to be in `[instances] folders`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remove: Option<String>,
     /// Shell for `run`: auto (pwsh, falling back to powershell), pwsh, powershell, or cmd.
     #[serde(default)]
     pub shell: ExecShell,
@@ -305,6 +331,9 @@ pub struct DeployReport {
     pub commands: Vec<DeployCommandReport>,
     pub copied: Vec<String>,
     pub skipped: Vec<String>,
+    /// Originals the instance no longer sees (`remove` steps).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub removed: Vec<String>,
     pub bytes_copied: u64,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
@@ -981,6 +1010,119 @@ fn deploy_destination(from: &Path, to: &Path, instance: Option<&DeployInstance>)
     }
 }
 
+/// Hides `path` from the instance, or every file in it when it is a folder.
+/// The originals stay as they are.
+fn remove_for_instance(
+    path: &str,
+    profile: &Profile,
+    instance: Option<&DeployInstance>,
+    dry_run: bool,
+    report: &mut DeployReport,
+) -> Result<()> {
+    fn originals(path: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
+        let Ok(meta) = fs::symlink_metadata(path) else {
+            return Ok(());
+        };
+        if meta.is_dir() && !crate::instances::is_reparse_point(&meta) {
+            for entry in
+                fs::read_dir(path).with_context(|| format!("Could not list {}", path.display()))?
+            {
+                originals(&entry?.path(), out)?;
+            }
+        } else {
+            out.push(path.to_path_buf());
+        }
+        Ok(())
+    }
+    let name = instance.map_or("", |i| i.name.as_str());
+    // Where the original is, not the instance's version of it.
+    let path = PathBuf::from(resolve_step(
+        &path.replace("{instance}", name),
+        profile,
+        None,
+    )?);
+    let own = instance
+        .and_then(|i| i.files.as_ref())
+        .and_then(|f| Some((f, f.stored(&path)?)));
+    let Some((files, stored)) = own else {
+        bail!(
+            "`remove` never deletes originals: {} has to be inside [instances] folders, and the deploy has to be for an instance (--instance) or a generation",
+            path.display()
+        );
+    };
+    let mut found = Vec::new();
+    originals(&path, &mut found)?;
+    ensure!(
+        !found.is_empty() || stored.exists(),
+        "There is no {} to remove",
+        path.display()
+    );
+    if !dry_run {
+        crate::instances::remove_store(&stored)?;
+    }
+    for original in found {
+        if !dry_run {
+            let stored = files.stored(&original).context("Not a separated folder")?;
+            let mut mark = stored.into_os_string();
+            mark.push(crate::instances::DELETED_MARK);
+            let mark = PathBuf::from(mark);
+            if let Some(parent) = mark.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            fs::write(&mark, []).with_context(|| format!("Could not write {}", mark.display()))?;
+        }
+        report.removed.push(original.display().to_string());
+    }
+    Ok(())
+}
+
+/// Fails when a step of a deploy made for no particular instance would
+/// depend on one, or copy something outside `target`'s folders. Returns what
+/// it cannot tell.
+pub(crate) fn check_deploy_stays_inside(
+    profile: &Profile,
+    target: &DeployInstance,
+) -> Result<Vec<String>> {
+    let store = target.files.as_ref().map(|f| f.store.as_path());
+    let mut warnings = Vec::new();
+    for (i, entry) in profile.deploy.iter().enumerate() {
+        let texts = [
+            &entry.run,
+            &entry.from,
+            &entry.to,
+            &entry.remove,
+            &entry.cwd,
+        ];
+        ensure!(
+            !texts
+                .into_iter()
+                .flatten()
+                .any(|t| t.contains("{instance}")),
+            "[[deploy]] step #{} uses {{instance}}, and a generation is the same for all of them",
+            i + 1
+        );
+        if let (Some(from), Some(to)) = (&entry.from, &entry.to) {
+            let to = resolve_step(to, profile, Some(target))?;
+            let to = deploy_destination(Path::new(from), Path::new(&to), Some(target));
+            ensure!(
+                store.is_some_and(|s| to.starts_with(s)),
+                "[[deploy]] step #{} copies to {}, which is not inside [instances] folders, so a generation cannot hold it",
+                i + 1,
+                to.display()
+            );
+        }
+        if let Some(cmd) = &entry.run
+            && !cmd.contains("{app_dir}")
+        {
+            warnings.push(format!(
+                "[[deploy]] step #{} does not use {{app_dir}}. If it installs files, they went to the original folders and the generation does not have them: {cmd}",
+                i + 1
+            ));
+        }
+    }
+    Ok(warnings)
+}
+
 pub fn run_deploy(
     profile: &Profile,
     force: bool,
@@ -1001,6 +1143,7 @@ pub fn run_deploy(
         commands: Vec::new(),
         copied: Vec::new(),
         skipped: Vec::new(),
+        removed: Vec::new(),
         bytes_copied: 0,
         warnings: Vec::new(),
         launch,
@@ -1008,8 +1151,8 @@ pub fn run_deploy(
 
     let resolve = |text: &str| resolve_step(text, profile, instance);
     for (i, entry) in profile.deploy.iter().enumerate() {
-        match (&entry.run, &entry.from, &entry.to) {
-            (Some(cmd), None, None) => {
+        match (&entry.run, &entry.from, &entry.to, &entry.remove) {
+            (Some(cmd), None, None, None) => {
                 if let Some(b) = instance.filter(|i| i.files.is_some()) {
                     if !cmd.contains("{app_dir}") {
                         report.warnings.push(format!(
@@ -1026,14 +1169,18 @@ pub fn run_deploy(
                 let cmd_report = run_deploy_command(&entry, &resolve(cmd)?, dry_run)?;
                 report.commands.push(cmd_report);
             }
-            (None, Some(from), Some(to)) => {
+            (None, Some(from), Some(to), None) => {
                 let (from, to) = (resolve(from)?, resolve(to)?);
                 let from = Path::new(&from);
                 let to = deploy_destination(from, Path::new(&to), instance);
                 copy_path_recursive(from, &to, force, dry_run, &mut report)?;
             }
+            (None, None, None, Some(path)) => {
+                remove_for_instance(path, profile, instance, dry_run, &mut report)
+                    .with_context(|| format!("[[deploy]] step #{}", i + 1))?;
+            }
             _ => bail!(
-                "Invalid [[deploy]] entry #{}: set either `run`, or both `from` and `to`.",
+                "Invalid [[deploy]] entry #{}: set either `run`, both `from` and `to`, or `remove`.",
                 i + 1
             ),
         }
@@ -1171,6 +1318,7 @@ files = ["C:\\Games\\sider.log"]
             logs: LogsSection::default(),
             instances: Default::default(),
             state: Default::default(),
+            generations: Default::default(),
             deploy: vec![DeployEntry {
                 from: Some(src_dir.display().to_string()),
                 to: Some(dst_dir.display().to_string()),
@@ -1459,6 +1607,7 @@ files = ["C:\\Games\\sider.log"]
             capture: CaptureSection::default(),
             instances: Default::default(),
             state: Default::default(),
+            generations: Default::default(),
             logs: LogsSection {
                 files: vec![tmp.display().to_string(), r"C:\does\not\exist.log".into()],
             },

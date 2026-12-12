@@ -25,6 +25,7 @@ mod elevate;
 mod events;
 mod frames;
 mod gamepad;
+mod generation;
 mod health;
 #[cfg(test)]
 #[allow(non_snake_case, non_camel_case_types, clippy::upper_case_acronyms)]

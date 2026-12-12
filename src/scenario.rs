@@ -415,6 +415,7 @@ impl Runner<'_> {
                         fresh: false,
                         state: None,
                         clean_state: false,
+                        generation: None,
                         vram: None,
                         handover_ms: None,
                     },

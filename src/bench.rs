@@ -155,6 +155,7 @@ pub fn run(default_port: u16, opts: &BenchOptions) -> Result<Value> {
                 fresh: false,
                 state: None,
                 clean_state: false,
+                generation: None,
                 vram: None,
                 handover_ms: None,
             },

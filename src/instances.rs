@@ -358,6 +358,10 @@ pub(crate) fn app_key(exe: &Path) -> Result<String> {
 /// separated.
 pub(crate) const INSTANCE_DATA_SUBDIR: &str = "data";
 
+/// Added to the name of an original that the instance must not see. The
+/// shim's `files.rs` writes and reads these marks.
+pub(crate) const DELETED_MARK: &str = ".vink-deleted";
+
 /// Where `%LOCALAPPDATA%\vink\instances` lives.
 fn store_in(base: &Path, exe: &Path, name: &str) -> Result<PathBuf> {
     crate::protocol::check_instance_name(name)?;
@@ -532,16 +536,21 @@ impl Files {
     /// of them with the other copies.
     pub fn of(exe: &Path, instance: &Instance) -> Result<Option<Self>> {
         instance.check()?;
-        if instance.folders.is_empty() {
+        Self::in_store(&store_dir(exe, &instance.name)?, exe, &instance.folders)
+    }
+
+    /// The same for `folders` of the app `exe`, kept in `store`.
+    pub fn in_store(store: &Path, exe: &Path, folders: &[String]) -> Result<Option<Self>> {
+        if folders.is_empty() {
             return Ok(None);
         }
-        let store = store_dir(exe, &instance.name)?;
-        let folders = instance
-            .folders
-            .iter()
-            .map(|f| expand(f, exe))
-            .collect::<Result<_>>()?;
-        Ok(Some(Self { store, folders }))
+        Ok(Some(Self {
+            store: store.to_path_buf(),
+            folders: folders
+                .iter()
+                .map(|f| expand(f, exe))
+                .collect::<Result<_>>()?,
+        }))
     }
 
     /// Creates the separated folders in the store, and returns the

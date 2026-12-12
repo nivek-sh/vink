@@ -7,12 +7,13 @@ pub mod output;
 
 use std::time::Instant;
 
+use crate::generation;
 use anyhow::{Context, Result};
 use clap::{CommandFactory, FromArgMatches};
 
 pub use args::{
-    AllowCommand, AuthAction, Cli, Commands, InstancesCommand, MetricsAction, ProfileCommand,
-    RecordCommand, StateCommand,
+    AllowCommand, AuthAction, Cli, Commands, GenerationCommand, InstancesCommand, MetricsAction,
+    ProfileCommand, RecordCommand, StateCommand,
 };
 
 fn print_json(value: &impl serde::Serialize) -> Result<()> {
@@ -340,6 +341,7 @@ fn dispatch(cli: Cli) -> Result<()> {
             fresh,
             state,
             clean_state,
+            generation,
             vram,
             handover_ms,
         } => print_json(&crate::ops::run_profile(
@@ -355,6 +357,7 @@ fn dispatch(cli: Cli) -> Result<()> {
                 fresh,
                 state,
                 clean_state,
+                generation,
                 vram,
                 handover_ms,
             },
@@ -516,6 +519,65 @@ fn dispatch(cli: Cli) -> Result<()> {
                 output::print_with(&report, |_| {
                     Some(format!(
                         "Removed state {} ({}).\n",
+                        report.removed, report.dir
+                    ))
+                })
+            }
+        },
+        C::Generation { action } => match action {
+            GenerationCommand::Create { profile, alias } => {
+                let report = generation::create(&profile, alias.as_deref())?;
+                output::print_with(&report, |_| Some(generation::render_create_text(&report)))
+            }
+            GenerationCommand::Use {
+                generation,
+                profile,
+                instance,
+            } => {
+                let report = generation::use_one(port, &profile, &instance, &generation)?;
+                output::print_with(&report, |_| Some(generation::render_use_text(&report)))
+            }
+            GenerationCommand::Rollback { profile, instance } => {
+                let report = generation::rollback(port, &profile, &instance)?;
+                output::print_with(&report, |_| Some(generation::render_use_text(&report)))
+            }
+            GenerationCommand::List { profile } => {
+                let report = generation::list(profile.as_deref())?;
+                output::print_with(&report, |_| Some(generation::render_list_text(&report)))
+            }
+            GenerationCommand::Alias {
+                alias,
+                generation,
+                profile,
+            } => {
+                let report = generation::name(&profile, &alias, &generation)?;
+                output::print_with(&report, |_| {
+                    Some(format!("{} is now {}.\n", report.alias, report.id))
+                })
+            }
+            GenerationCommand::Rm {
+                alias: Some(alias),
+                profile,
+                ..
+            } => {
+                let report = generation::unname(&profile, &alias)?;
+                output::print_with(&report, |_| {
+                    Some(format!(
+                        "Removed the alias {}. {} stays.\n",
+                        report.removed_alias, report.id
+                    ))
+                })
+            }
+            GenerationCommand::Rm {
+                generation,
+                profile,
+                ..
+            } => {
+                let generation = generation.context("Give the generation to remove")?;
+                let report = generation::remove(&profile, &generation)?;
+                output::print_with(&report, |_| {
+                    Some(format!(
+                        "Removed generation {} ({}).\n",
                         report.removed, report.dir
                     ))
                 })

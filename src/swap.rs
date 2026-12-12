@@ -101,13 +101,15 @@ struct Change {
     has_new: bool,
 }
 
-/// `text` as a part of a store: below a drive folder (`C\Saves`) or `data`.
+/// `text` as a part of a store: below a drive folder (`C\Saves`), `data`, or
+/// the record of its generation.
 pub fn part(text: &str) -> Result<PathBuf> {
     let path = PathBuf::from(text);
     let first = path.components().next();
     let known = matches!(
         first,
         Some(Component::Normal(n)) if n.len() == 1 || n.eq_ignore_ascii_case(instances::INSTANCE_DATA_SUBDIR)
+            || text == crate::generation::RECORD_FILE
     );
     ensure!(
         known && path.components().all(|c| matches!(c, Component::Normal(_))),
@@ -308,15 +310,16 @@ fn replace_with<T>(
 }
 
 fn plan(store: &Path, new: &Path, parts: &[PathBuf]) -> Result<Vec<Change>> {
-    for (i, a) in parts.iter().enumerate() {
-        for b in &parts[..i] {
-            ensure!(
-                !a.starts_with(b) && !b.starts_with(a),
-                "{} and {} overlap",
-                a.display(),
-                b.display()
-            );
-        }
+    // Sorted, what is inside a part comes right after it.
+    let mut sorted: Vec<&PathBuf> = parts.iter().collect();
+    sorted.sort();
+    for pair in sorted.windows(2) {
+        ensure!(
+            !pair[1].starts_with(pair[0]),
+            "{} and {} overlap",
+            pair[0].display(),
+            pair[1].display()
+        );
     }
     parts
         .iter()
