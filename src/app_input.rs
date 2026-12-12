@@ -8,7 +8,6 @@
 //! window stays where it is, so several apps can be driven at once.
 
 use std::sync::atomic::Ordering;
-use std::thread;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
@@ -44,6 +43,7 @@ use crate::input_shm::{
     TAKEN_MESSAGES, TAKEN_RAW, VERSION, mapping_name,
 };
 use crate::protocol::MouseButton;
+use crate::turns;
 
 /// `RIDEV_NOLEGACY`: the app asked for raw input instead of window messages.
 const NO_LEGACY: u32 = 0x30;
@@ -403,7 +403,17 @@ impl AppInput {
         }
     }
 
+    /// Presses a key, unless the app is no longer this request's to control.
+    /// Keys that go up always go.
     fn key(&self, key: ScancodeKey, down: bool) -> Result<()> {
+        if down {
+            turns::send(|| self.send_key(key, true))
+        } else {
+            self.send_key(key, false)
+        }
+    }
+
+    fn send_key(&self, key: ScancodeKey, down: bool) -> Result<()> {
         let layout = unsafe { GetKeyboardLayout(self.thread) };
         let scan = u32::from(key.code) | if key.extended { 0xE000 } else { 0 };
         let vk = unsafe { MapVirtualKeyExW(scan, MAPVK_VSC_TO_VK_EX, Some(layout)) } as u16;
@@ -479,15 +489,15 @@ impl AppInput {
         }
         for (i, step) in keys.iter().enumerate() {
             let combo = parse_key_combo(step)?;
-            let pressed = self.keys_down(&combo);
-            if pressed.is_ok() {
-                thread::sleep(Duration::from_millis(hold_ms.max(MIN_KEY_HOLD_MS)));
-            }
+            let hold = Duration::from_millis(hold_ms.max(MIN_KEY_HOLD_MS));
+            let pressed = self
+                .keys_down(&combo)
+                .and_then(|()| Ok(turns::pause(hold)?));
             // Also after an error, so no key stays down.
             let released = self.keys_up(&combo);
             pressed.and(released)?;
             if i + 1 < keys.len() {
-                thread::sleep(Duration::from_millis(delay_ms));
+                turns::pause(Duration::from_millis(delay_ms))?;
             }
         }
         Ok(())
@@ -503,13 +513,16 @@ impl AppInput {
                 '\t' => self.key_sequence(&["Tab".into()], hold_ms, 0)?,
                 _ => {
                     let mut units = [0u16; 2];
-                    for unit in ch.encode_utf16(&mut units) {
-                        self.post(self.key_window(), WM_CHAR, usize::from(*unit), 1)?;
-                    }
+                    let units = ch.encode_utf16(&mut units);
+                    turns::send(|| {
+                        units.iter().try_for_each(|&unit| {
+                            self.post(self.key_window(), WM_CHAR, usize::from(unit), 1)
+                        })
+                    })?;
                 }
             }
             if i + 1 < chars.len() {
-                thread::sleep(Duration::from_millis(delay_ms));
+                turns::pause(Duration::from_millis(delay_ms))?;
             }
         }
         Ok(chars.len())
@@ -550,6 +563,10 @@ impl AppInput {
 
     /// Moves the app's cursor to a point of the screen.
     pub fn move_to(&self, x: i32, y: i32) -> Result<()> {
+        turns::send(|| self.send_move(x, y))
+    }
+
+    fn send_move(&self, x: i32, y: i32) -> Result<()> {
         let shm = self.shm();
         let (x, y) = shm.confine(x, y);
         shm.set_cursor(x, y);
@@ -561,7 +578,17 @@ impl AppInput {
         Ok(())
     }
 
+    /// Presses a button, unless the app is no longer this request's to
+    /// control. One that goes up always goes.
     fn button(&self, button: &Button, down: bool, double: bool) -> Result<()> {
+        if down {
+            turns::send(|| self.send_button(button, true, double))
+        } else {
+            self.send_button(button, false, double)
+        }
+    }
+
+    fn send_button(&self, button: &Button, down: bool, double: bool) -> Result<()> {
         let shm = self.shm();
         shm.set_key(button.vk as u8, down);
         let raw = if down { button.raw_down } else { button.raw_up };
@@ -598,15 +625,15 @@ impl AppInput {
     ) -> Result<()> {
         let button = button_of(button);
         self.move_to(x, y)?;
-        thread::sleep(SETTLE);
+        turns::pause(SETTLE)?;
         for second in 0..=u32::from(double) {
             if second == 1 {
-                thread::sleep(DOUBLE_CLICK_GAP);
+                turns::pause(DOUBLE_CLICK_GAP)?;
             }
-            let pressed = self.button(&button, true, second == 1);
-            if pressed.is_ok() {
-                thread::sleep(Duration::from_millis(hold_ms.max(MIN_CLICK_HOLD_MS)));
-            }
+            let hold = Duration::from_millis(hold_ms.max(MIN_CLICK_HOLD_MS));
+            let pressed = self
+                .button(&button, true, second == 1)
+                .and_then(|()| Ok(turns::pause(hold)?));
             let released = self.button(&button, false, false);
             pressed.and(released)?;
         }
@@ -623,7 +650,7 @@ impl AppInput {
     ) -> Result<()> {
         let button = button_of(button);
         self.move_to(x1, y1)?;
-        thread::sleep(SETTLE);
+        turns::pause(SETTLE)?;
         let moved = self.button(&button, true, false).and_then(|()| {
             let steps = steps.max(1);
             let pause = Duration::from_millis((duration_ms / u64::from(steps)).max(5));
@@ -631,7 +658,7 @@ impl AppInput {
             for (dx, dy) in split_relative_deltas(x2 - x1, y2 - y1, steps) {
                 (x, y) = (x + dx, y + dy);
                 self.move_to(x, y)?;
-                thread::sleep(pause);
+                turns::pause(pause)?;
             }
             Ok(())
         });
@@ -645,6 +672,10 @@ impl AppInput {
 
     /// The same in units: one notch is 120.
     pub fn wheel(&self, units: i32, horizontal: bool) -> Result<()> {
+        turns::send(|| self.send_wheel(units, horizontal))
+    }
+
+    fn send_wheel(&self, units: i32, horizontal: bool) -> Result<()> {
         let shm = self.shm();
         let raw = if horizontal { 0x0800 } else { 0x0400 };
         if !self.raw(&shm.raw_mouse, RAW_MOUSE, [0, raw, units, 0, 0])? {
@@ -670,17 +701,20 @@ impl AppInput {
         let pause = Duration::from_millis(duration_ms / chunks.len() as u64);
         let screen = virtual_screen();
         for (i, &(dx, dy)) in chunks.iter().enumerate() {
-            let shm = self.shm();
-            let (x, y) = shm.cursor();
-            let x = x.saturating_add(dx).clamp(screen.left, screen.right - 1);
-            let y = y.saturating_add(dy).clamp(screen.top, screen.bottom - 1);
-            let (x, y) = shm.confine(x, y);
-            shm.set_cursor(x, y);
-            if self.raw(&shm.raw_mouse, RAW_MOUSE, [0, 0, 0, dx, dy])? {
-                self.post_mouse(WM_MOUSEMOVE, 0)?;
-            }
+            turns::send(|| {
+                let shm = self.shm();
+                let (x, y) = shm.cursor();
+                let x = x.saturating_add(dx).clamp(screen.left, screen.right - 1);
+                let y = y.saturating_add(dy).clamp(screen.top, screen.bottom - 1);
+                let (x, y) = shm.confine(x, y);
+                shm.set_cursor(x, y);
+                if self.raw(&shm.raw_mouse, RAW_MOUSE, [0, 0, 0, dx, dy])? {
+                    self.post_mouse(WM_MOUSEMOVE, 0)?;
+                }
+                Ok(())
+            })?;
             if i + 1 < chunks.len() {
-                thread::sleep(pause);
+                turns::pause(pause)?;
             }
         }
         Ok(())

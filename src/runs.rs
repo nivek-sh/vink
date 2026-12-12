@@ -154,6 +154,10 @@ pub struct RunInfo {
     /// Processes with their own keyboard and mouse, and how they read them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub own_input: Vec<crate::app_input::OwnInput>,
+    /// Who controls it while it runs: the agent, or a person at a live view.
+    /// Absent in agents without the feature `control_turns`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub controller: Option<crate::turns::Controller>,
 }
 
 /// What a run wrote, newest last: its captured output and the lines its log
@@ -371,6 +375,7 @@ impl Run {
             hung_windows: Vec::new(),
             covered_by: Vec::new(),
             own_input: Vec::new(),
+            controller: None,
         }
     }
 
@@ -808,6 +813,10 @@ fn usage(process: HANDLE) -> (Option<f64>, Option<u64>) {
 }
 
 fn populate_windows(info: &mut RunInfo) {
+    info.controller = info.running.then(|| {
+        let place = crate::turns::place_of_run(&info.run_id);
+        crate::turns::controller_of(&place, 0).0
+    });
     if !info.running || info.crash.is_some() {
         return;
     }
@@ -831,6 +840,14 @@ pub fn info(run_id: &str) -> Result<RunInfo> {
     let mut info = registry().get(run_id)?.info();
     populate_windows(&mut info);
     Ok(info)
+}
+
+/// Whether some process of the run is still running.
+pub fn is_running(run_id: &str) -> bool {
+    registry().get(run_id).is_ok_and(|run| {
+        run.refresh();
+        run.running() || !run.job_pids().is_empty()
+    })
 }
 
 /// Every run, or those with `label`, newest last.

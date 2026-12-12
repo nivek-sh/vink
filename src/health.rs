@@ -57,6 +57,9 @@ pub struct RunHealthReport {
     /// Processes with their own keyboard and mouse, and how they read them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub own_input: Vec<crate::app_input::OwnInput>,
+    /// Who controls it while it runs: the agent, or a person at a live view.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub controller: Option<crate::turns::Controller>,
     pub performance: crate::perf::PerfSnapshot,
     pub processes: Vec<crate::runs::RunProcess>,
     /// Processes of the run the crash monitor is debugging (empty when it is
@@ -143,6 +146,7 @@ pub fn build(
         hung_windows: info.hung_windows,
         covered_by: info.covered_by,
         own_input: info.own_input,
+        controller: info.controller,
         performance,
         processes: info.processes,
         crash_monitor_pids: crate::crash::watched_of(&pids),

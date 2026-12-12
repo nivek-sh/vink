@@ -91,6 +91,7 @@ pub fn lane_of(req: &AgentRequest) -> Lane {
         | R::RunHealth { .. }
         | R::GpuMemory
         | R::LiveInput { .. }
+        | R::Control { .. }
         | R::Shutdown => Lane::Free,
     }
 }

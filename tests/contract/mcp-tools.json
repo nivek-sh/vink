@@ -114,6 +114,15 @@
       "tail": "integer",
       "threshold": "integer"
     },
+    "vink_control": {
+      "hwnd": "integer",
+      "instance": "string",
+      "process": "string",
+      "profile": "string",
+      "run_id": "string",
+      "title": "string",
+      "wait_ms": "integer"
+    },
     "vink_deploy": {
       "dry_run": "boolean",
       "force": "boolean",

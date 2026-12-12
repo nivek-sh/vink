@@ -10,6 +10,7 @@ use std::io::{BufRead, BufReader, Read};
 use std::process::{Child, ChildStdout, Command, Stdio};
 use std::sync::Barrier;
 use std::sync::mpsc::{Receiver, Sender, channel};
+use std::thread;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -859,4 +860,164 @@ fn x_buttons_work_for_clicks_double_clicks_both_held_and_releases() {
     assert_eq!(seen_close.x_messages.last().unwrap().1, 0);
     let raw_ups: BTreeSet<u16> = seen_close.raw_buttons[2..].iter().copied().collect();
     assert_eq!(raw_ups, BTreeSet::from([RI_X1_UP, RI_X2_UP]));
+}
+
+/// The whole way through the agent: pipe, lanes, batch and live input.
+#[test]
+fn a_person_takes_an_app_from_the_agent_in_the_middle_of_a_batch() {
+    use crate::client::Connection;
+    use crate::protocol::{AgentRequest as R, AgentResponse, LiveEvent as E};
+    use crate::provenance::Area;
+    use std::sync::Arc;
+
+    const WAIT: Duration = Duration::from_secs(20);
+    let (a, b) = (App::start(BY_MESSAGE), App::start(BY_MESSAGE));
+    let (name, server) = crate::agent::serve_with_input("turns", 4);
+    let open = || Connection::open(&name, Duration::from_secs(5)).unwrap();
+    let (agent, other_agent, person, old_view) = (open(), open(), open(), open());
+
+    let click = |app: &App| R::Click {
+        x: 200,
+        y: 200,
+        button: MouseButton::Left,
+        double: false,
+        relative_to_process: None,
+        relative_to_hwnd: Some(app.window),
+        run_id: None,
+        client_area: true,
+        hold_ms: 30,
+        frame_id: None,
+    };
+    let drag_and_click = |app: &App, duration_ms| R::Batch {
+        steps: vec![
+            R::Drag {
+                x1: 10,
+                y1: 10,
+                x2: 150,
+                y2: 150,
+                button: MouseButton::Left,
+                steps: 50,
+                duration_ms,
+                relative_to_process: None,
+                relative_to_hwnd: Some(app.window),
+                run_id: None,
+                client_area: true,
+                frame_id: None,
+            },
+            click(app),
+        ],
+        // A person who takes control ends it anyway.
+        stop_on_error: false,
+    };
+    let live = |events, control_lease_ms| R::LiveInput {
+        hwnd: a.window,
+        run_id: None,
+        area: Area::Client,
+        events,
+        lease_ms: 3_000,
+        control_lease_ms,
+    };
+    let press = || {
+        vec![
+            E::Move { x: 30, y: 40 },
+            E::Button {
+                button: MouseButton::Right,
+                down: true,
+                double: false,
+            },
+        ]
+    };
+    let send = |conn: &Arc<Connection>, req: &R| match conn.send(req, WAIT).unwrap().resp {
+        AgentResponse::Ok { data } => Ok(data),
+        AgentResponse::Error { code, .. } => Err(code.unwrap_or_default()),
+    };
+    let in_control = || Err("person_in_control".to_string());
+
+    thread::scope(|s| {
+        // Far longer than the test, unless it is cancelled.
+        let batch = s.spawn(|| send(&agent, &drag_and_click(&a, 15_000)));
+        let behind_it = s.spawn(|| {
+            thread::sleep(Duration::from_millis(150));
+            send(&agent, &click(&a))
+        });
+        let elsewhere = s.spawn(|| send(&other_agent, &drag_and_click(&b, 900)));
+        thread::sleep(Duration::from_millis(400));
+
+        let started = Instant::now();
+        let reply = send(&person, &live(press(), Some(10_000))).unwrap();
+        assert!(started.elapsed() < Duration::from_secs(5), "it waited");
+        assert_eq!((&reply["sent"], &reply["held"]), (&2.into(), &1.into()));
+        assert_eq!(reply["has_control"], true);
+
+        let batch = batch.join().unwrap().unwrap();
+        assert_eq!(batch["completed"], 0, "{batch}");
+        assert_eq!(batch["failed_step"], 0);
+        assert_eq!(batch["steps"].as_array().unwrap().len(), 1, "{batch}");
+        assert_eq!(batch["steps"][0]["code"], "person_in_control");
+        assert_eq!(behind_it.join().unwrap(), in_control());
+        // Another app's batch never noticed.
+        assert_eq!(elsewhere.join().unwrap().unwrap()["completed"], 2);
+    });
+
+    // Orders are refused and reads are not.
+    assert_eq!(send(&agent, &click(&a)), in_control());
+    assert_eq!(send(&agent, &drag_and_click(&a, 100)), in_control());
+    let windows = R::Windows {
+        only_visible: false,
+    };
+    let windows = send(&agent, &windows).unwrap();
+    let controller = |app: &App| {
+        let all = windows.as_array().unwrap();
+        let window = all.iter().find(|w| w["hwnd"] == app.window).unwrap();
+        window["controller"].clone()
+    };
+    assert_eq!(controller(&a), "person");
+    assert!(controller(&b).is_null());
+
+    // A view of an older vink shares apps, but not with another person. Its
+    // cursor over the app is not an error.
+    assert_eq!(send(&old_view, &live(press(), None)), in_control());
+    let hover = live(vec![E::Move { x: 1, y: 1 }], None);
+    let reply = send(&old_view, &hover).unwrap();
+    assert_eq!(
+        (&reply["sent"], &reply["controller"]),
+        (&0.into(), &"person".into())
+    );
+
+    // The view is gone, with a button down.
+    person.close();
+    drop(person);
+    let status = |wait_ms| R::Control {
+        action: Default::default(),
+        run_id: None,
+        pid: Some(a.process.id()),
+        process_name: None,
+        title_contains: None,
+        hwnd: None,
+        wait_ms,
+    };
+    let state = send(&agent, &status(10_000)).unwrap();
+    assert_eq!(state["free"], true, "{state}");
+    assert_eq!(state["apps"][0]["controller"], "agent");
+    send(&agent, &click(&a)).unwrap();
+    // And now the older view shares it, without taking it.
+    let reply = send(&old_view, &live(press(), None)).unwrap();
+    assert_eq!(
+        (&reply["sent"], &reply["controller"]),
+        (&2.into(), &"agent".into())
+    );
+    send(&agent, &click(&a)).unwrap();
+
+    for conn in [agent, other_agent, old_view] {
+        conn.close();
+    }
+    server.join().unwrap();
+    thread::sleep(Duration::from_millis(50));
+    let (a, b) = (a.close(), b.close());
+    // The agent's drag ends when the person takes over, whose button goes up
+    // with the connection. Then one click, and the older view's button around
+    // another one.
+    assert_eq!(a.raw_buttons, [1, 2, 4, 8, 1, 2, 4, 1, 2, 8], "{a:#?}");
+    assert_eq!(a.clicks, [(10, 10), (200, 200), (200, 200)]);
+    assert_eq!(b.raw_buttons, [1, 2, 1, 2]);
 }

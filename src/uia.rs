@@ -300,6 +300,10 @@ pub fn act(
     if !node.enabled {
         bail!("Control '{}' is disabled", node.name);
     }
+    // Finding the control may have taken a while. What follows is not under
+    // the lock of `turns::send`: an app may show a dialog and answer only once
+    // a person closes it.
+    crate::turns::check()?;
 
     let done = unsafe {
         match action {

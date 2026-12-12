@@ -150,6 +150,7 @@ pub fn window_info(hwnd: isize) -> Option<WindowInfo> {
             client_height: (client_rect.bottom - client_rect.top).max(0),
             run_id: None,
             run_label: None,
+            controller: None,
         })
     }
 }
@@ -196,6 +197,7 @@ pub fn list_windows(only_visible: bool) -> Vec<WindowInfo> {
     if !pid_runs.is_empty() {
         attach_run_info(&mut ctx.windows, &pid_runs);
     }
+    crate::turns::mark_windows(&mut ctx.windows);
     ctx.windows
 }
 
@@ -1389,7 +1391,8 @@ pub fn wait_for_window(
                 bail!("Timed out after {timeout_ms}ms waiting for window to appear");
             }
         }
-        thread::sleep(Duration::from_millis(150));
+        // Inside a batch, ends when a person takes control.
+        crate::turns::pause(Duration::from_millis(150))?;
     }
 }
 
@@ -1797,6 +1800,7 @@ mod tests {
             client_height: h,
             run_id: None,
             run_label: None,
+            controller: None,
         }
     }
 

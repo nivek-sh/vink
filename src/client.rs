@@ -134,6 +134,9 @@ impl Connection {
         if uses_mouse_x_buttons(req) {
             self.require("mouse_x_buttons")?;
         }
+        if matches!(req, AgentRequest::Control { .. }) {
+            self.require("control_turns")?;
+        }
         Ok(())
     }
 
@@ -389,6 +392,9 @@ fn read_timeout(req: &AgentRequest) -> Duration {
         | AgentRequest::WaitVisual { timeout_ms, .. } => {
             Duration::from_millis(timeout_ms.saturating_add(15_000)).max(Duration::from_secs(60))
         }
+        AgentRequest::Control { wait_ms, .. } => {
+            Duration::from_millis(wait_ms.saturating_add(15_000)).max(Duration::from_secs(60))
+        }
         AgentRequest::MouseMoveRelative { duration_ms, .. } => {
             Duration::from_millis(duration_ms.saturating_add(15_000)).max(Duration::from_secs(60))
         }
@@ -571,6 +577,7 @@ mod tests {
                 double: false,
             }],
             lease_ms: 1000,
+            control_lease_ms: None,
         };
         // Older buttons still work against an older agent.
         for b in [MouseButton::Left, MouseButton::Right, MouseButton::Middle] {
@@ -594,6 +601,11 @@ mod tests {
                 assert!(err.contains("0.1.0-alpha.14"), "{err}");
             }
         }
+
+        let control = serde_json::from_value(serde_json::json!({ "op": "control" })).unwrap();
+        let err = conn.check_request(&control).unwrap_err().to_string();
+        assert!(err.contains("control_turns"), "{err}");
+        assert!(err.contains("0.1.0-alpha.14"), "{err}");
 
         conn.close();
         drop(conn);

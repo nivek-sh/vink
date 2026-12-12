@@ -26,6 +26,7 @@ use windows::core::{BOOL, PCWSTR};
 
 use crate::keys::{MAX_LEASE_MS, MIN_LEASE_MS};
 use crate::protocol::{GamepadStep, ReplyData};
+use crate::turns::{self, Place};
 
 const XINPUT_SHM_MAGIC: u32 = 0x564B_5850; // "VKXP"
 const XINPUT_SHM_VERSION: u32 = 1;
@@ -204,10 +205,11 @@ impl ShmMapping {
     }
 }
 
-#[derive(Clone, Copy)]
 struct HoldLease {
     expires: Instant,
     disconnect_owner: Option<u64>,
+    /// The app it is held in, for whoever takes control of it.
+    place: Option<Place>,
 }
 
 struct RegistryState {
@@ -237,7 +239,7 @@ fn registry() -> &'static Registry {
     })
 }
 
-fn process_alive(pid: u32) -> bool {
+pub(crate) fn process_alive(pid: u32) -> bool {
     unsafe {
         let Ok(h) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
             return false;
@@ -440,6 +442,7 @@ pub fn execute(params: GamepadParams<'_>) -> Result<ReplyData<'static>> {
         params.title_contains,
         params.run_id,
     )?;
+    turns::aim_at_pid(pid)?;
 
     // Ensure shared memory exists and prune any exited PIDs.
     let needs_inject = {
@@ -510,28 +513,37 @@ pub fn execute(params: GamepadParams<'_>) -> Result<ReplyData<'static>> {
     let mut held_lease_ms = None;
     for (idx, &(wire, hold_ms, delay_ms)) in compiled.iter().enumerate() {
         let is_last = idx + 1 == compiled.len();
-        clear_lease();
-        write_state(true, wire);
+        let keep = params.hold && is_last;
+        let clamped = params.lease_ms.clamp(MIN_LEASE_MS, MAX_LEASE_MS);
+        let place = turns::aimed();
+        // Pressed and noted at once for whoever takes control of the app.
+        turns::send(|| {
+            clear_lease();
+            write_state(true, wire);
+            if keep {
+                let mut st = registry().state.lock().unwrap_or_else(|e| e.into_inner());
+                st.leases.insert(
+                    (pid, params.slot),
+                    HoldLease {
+                        expires: Instant::now() + Duration::from_millis(clamped),
+                        disconnect_owner: params.disconnect_owner,
+                        place,
+                    },
+                );
+                registry().wake.notify_one();
+            }
+            Ok(())
+        })?;
 
-        if params.hold && is_last {
-            let clamped = params.lease_ms.clamp(MIN_LEASE_MS, MAX_LEASE_MS);
-            let mut st = registry().state.lock().unwrap_or_else(|e| e.into_inner());
-            st.leases.insert(
-                (pid, params.slot),
-                HoldLease {
-                    expires: Instant::now() + Duration::from_millis(clamped),
-                    disconnect_owner: params.disconnect_owner,
-                },
-            );
-            registry().wake.notify_one();
+        if keep {
             held_lease_ms = Some(clamped);
         } else {
-            if hold_ms > 0 {
-                std::thread::sleep(Duration::from_millis(hold_ms));
-            }
+            let held = turns::pause(Duration::from_millis(hold_ms));
+            // Also when control changed, so nothing stays pressed.
             write_state(true, XInputGamepadWire::default());
+            held?;
             if !is_last && delay_ms > 0 {
-                std::thread::sleep(Duration::from_millis(delay_ms));
+                turns::pause(Duration::from_millis(delay_ms))?;
             }
         }
     }
@@ -549,15 +561,23 @@ pub fn execute(params: GamepadParams<'_>) -> Result<ReplyData<'static>> {
 
 /// Reset any held gamepad slots owned by a disconnecting client connection.
 pub fn release_for_connection(conn_id: u64) -> usize {
+    release_where(|lease| lease.disconnect_owner == Some(conn_id))
+}
+
+/// Reset the gamepad slots held in an app that a person takes control of.
+pub(crate) fn release_place(place: &Place) -> usize {
+    release_where(|lease| lease.place.as_ref().is_some_and(|p| p.is(place)))
+}
+
+fn release_where(which: impl Fn(&HoldLease) -> bool) -> usize {
     let mut st = registry().state.lock().unwrap_or_else(|e| e.into_inner());
     let mut owned = Vec::new();
     st.leases.retain(|&key, lease| {
-        if lease.disconnect_owner == Some(conn_id) {
+        let this = which(lease);
+        if this {
             owned.push(key);
-            false
-        } else {
-            true
         }
+        !this
     });
     for &(pid, slot) in &owned {
         if let Some(m) = st.mappings.get(&pid) {

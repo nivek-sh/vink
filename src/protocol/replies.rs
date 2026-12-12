@@ -140,6 +140,7 @@ pub enum ReplyData<'a> {
     RunHealth(&'a crate::health::RunHealthReport),
     GpuMemory(&'a crate::perf::GpuMemoryReport),
     LiveInput(&'a crate::live_input::LiveInputReply),
+    Control(&'a crate::turns::ControlReport),
     Receipt {
         receipt: &'a Receipt,
         response: Option<&'a AgentResponse>,
@@ -188,14 +189,18 @@ pub enum BatchStep {
 }
 
 /// Codes this agent emits. The response reader accepts unfamiliar strings.
-#[derive(Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum ErrorCode {
     Busy,
+    /// A person took control after the request arrived, and gave it back.
+    ControlChanged,
     Expired,
     IdReused,
     Indeterminate,
+    /// A person controls the app; see `control`.
+    PersonInControl,
     StaleFrame,
     UnknownId,
     UnknownSub,

@@ -5,7 +5,7 @@ use anyhow::{Context, Result, bail};
 use super::Commands;
 use crate::agent::send_request;
 use crate::ops::WindowTarget;
-use crate::protocol::{AgentRequest, AgentResponse};
+use crate::protocol::{AgentRequest, AgentResponse, ControlAction};
 
 pub(crate) fn send(port: u16, req: AgentRequest) -> Result<()> {
     match send_request(port, &req)? {
@@ -383,6 +383,51 @@ pub fn run(port: u16, command: Commands) -> Result<()> {
                     process_name: t.process,
                 },
             )
+        }
+        C::Control {
+            action,
+            profile,
+            instance,
+            run,
+            pid,
+            hwnd,
+            process,
+            title,
+            wait,
+        } => {
+            let t = target(profile, instance, run, process, title, hwnd, false).resolve(port)?;
+            let request = AgentRequest::Control {
+                action,
+                run_id: t.run_id,
+                pid,
+                process_name: t.process,
+                title_contains: t.title,
+                hwnd: t.hwnd,
+                wait_ms: wait,
+            };
+            if action == ControlAction::Release
+                && let AgentRequest::Control {
+                    run_id: None,
+                    pid: None,
+                    process_name: None,
+                    title_contains: None,
+                    hwnd: None,
+                    ..
+                } = &request
+            {
+                bail!(
+                    "Name the app to give back, such as --run or --profile. `vink control` lists the ones that a person controls."
+                );
+            }
+            let report: crate::turns::ControlReport = match send_request(t.port, &request)? {
+                AgentResponse::Ok { data } => serde_json::from_value(data)?,
+                AgentResponse::Error { message, .. } => bail!("Agent error: {message}"),
+            };
+            super::print_json(&report)?;
+            if wait > 0 && !report.free {
+                bail!("A person still has control after {wait} ms");
+            }
+            Ok(())
         }
         C::Focus {
             profile,

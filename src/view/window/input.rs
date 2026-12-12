@@ -14,20 +14,21 @@ use windows::Win32::UI::Input::{
     RID_INPUT, RIDEV_REMOVE, RIM_TYPEMOUSE, RegisterRawInputDevices,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CheckMenuItem, ClipCursor, GetClientRect, GetCursorPos, GetSystemMenu,
-    GetSystemMetrics, HTCLIENT, IDC_ARROW, LoadCursorW, MF_BYCOMMAND, MF_CHECKED, MF_SEPARATOR,
-    MF_STRING, MF_UNCHECKED, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SetCursor, SetCursorPos,
-    WM_CHAR, WM_INPUT, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MBUTTONDBLCLK, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE,
-    WM_MOUSEWHEEL, WM_RBUTTONDBLCLK, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SETFOCUS,
-    WM_SYSKEYDOWN, WM_SYSKEYUP, WM_XBUTTONDBLCLK, WM_XBUTTONDOWN, WM_XBUTTONUP, XBUTTON1, XBUTTON2,
+    AppendMenuW, CheckMenuItem, ClipCursor, EnableMenuItem, GetClientRect, GetCursorPos,
+    GetSystemMenu, GetSystemMetrics, HTCLIENT, IDC_ARROW, LoadCursorW, MF_BYCOMMAND, MF_CHECKED,
+    MF_ENABLED, MF_GRAYED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, SM_CXVIRTUALSCREEN,
+    SM_CYVIRTUALSCREEN, SetCursor, SetCursorPos, WM_CHAR, WM_INPUT, WM_KEYDOWN, WM_KEYUP,
+    WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDBLCLK, WM_MBUTTONDOWN,
+    WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDBLCLK, WM_RBUTTONDOWN,
+    WM_RBUTTONUP, WM_SETCURSOR, WM_SETFOCUS, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_XBUTTONDBLCLK,
+    WM_XBUTTONDOWN, WM_XBUTTONUP, XBUTTON1, XBUTTON2,
 };
 use windows::core::w;
 
 use super::WindowContext;
 use crate::protocol::{LiveEvent, MouseButton};
 use crate::view::control::{
-    ControlOptions, Hands, KeyPress, Modifiers, PointerMode, Pressed, absolute_delta, key_of,
+    ControlOptions, Hands, KeyPress, Modifiers, PointerMode, Pressed, Turn, absolute_delta, key_of,
     title_note, to_app,
 };
 use crate::view::layout::{CellStatus, Rect, fit_letterbox};
@@ -35,6 +36,8 @@ use crate::view::layout::{CellStatus, Rect, fit_letterbox};
 /// The command of the window's menu that turns input on and off. Windows keeps
 /// the numbers from 0xF000 and the low four bits.
 pub(super) const CONTROL_COMMAND: usize = 0x0010;
+/// The one that returns the apps the person controls to the agent.
+pub(super) const GIVE_BACK_COMMAND: usize = 0x0020;
 
 const OLD_AGENT: &str =
     "the agent is older than this vink; run `vink shutdown` and `vink up` to update it";
@@ -188,8 +191,23 @@ pub(super) fn add_menu(hwnd: HWND, on: bool) {
             CONTROL_COMMAND,
             w!("Control with mouse and keyboard"),
         );
+        let _ = AppendMenuW(
+            menu,
+            MF_STRING | MF_GRAYED,
+            GIVE_BACK_COMMAND,
+            w!("Give control back to the agent"),
+        );
     }
     check_menu(hwnd, on);
+}
+
+/// The menu only offers to give back what the person has.
+fn enable_give_back(hwnd: HWND, enabled: bool) {
+    let state = if enabled { MF_ENABLED } else { MF_GRAYED };
+    unsafe {
+        let menu = GetSystemMenu(hwnd, false);
+        let _ = EnableMenuItem(menu, GIVE_BACK_COMMAND as u32, MF_BYCOMMAND | state);
+    }
 }
 
 fn check_menu(hwnd: HWND, on: bool) {
@@ -208,9 +226,14 @@ impl WindowContext {
             return format!(" ({problem})");
         }
         let answer = input.target().map(|i| self.state.lanes[i].answer());
+        // In a grid, the header of each cell says it too.
+        let only = (self.state.cells.len() == 1).then_some(0);
+        let turn = input.target().or(only).map(|i| self.state.turn(i));
         title_note(
             input.on,
             input.captured.is_some(),
+            input.options.lease_ms > 0,
+            turn.unwrap_or(Turn::Unknown),
             answer.as_ref().and_then(|a| a.error.as_deref()),
             &input.options.release_key,
         )
@@ -224,7 +247,7 @@ impl WindowContext {
             self.input.problem = Some(OLD_AGENT);
         } else {
             if !on {
-                self.let_go();
+                self.give_back(hwnd);
             }
             self.input.on = on;
             self.input.asked = None;
@@ -232,6 +255,20 @@ impl WindowContext {
         }
         self.update_input(hwnd);
         super::notify_repaint(&self.state);
+    }
+
+    /// Returns every app the person controls to the agent. The next click or
+    /// key takes control again.
+    pub(super) fn give_back(&mut self, hwnd: HWND) {
+        self.let_go();
+        self.input.engaged = false;
+        self.input.asked = None;
+        for lane in &self.state.lanes {
+            if lane.answer().has_control {
+                lane.give_back();
+            }
+        }
+        self.update_input(hwnd);
     }
 
     fn push(&self, event: LiveEvent) {
@@ -266,6 +303,8 @@ impl WindowContext {
         for (i, lane) in self.state.lanes.iter().enumerate() {
             lane.set_active(target == Some(i));
         }
+        let mut lanes = self.state.lanes.iter();
+        enable_give_back(hwnd, lanes.any(|lane| lane.answer().has_control));
         let place = target.and_then(|i| Some((i, self.image(hwnd, i)?.0)));
         let wanted = place.filter(|(i, _)| {
             self.input
@@ -579,6 +618,54 @@ mod tests {
     use super::*;
     use crate::view::window::{create_window, get_ctx};
     use windows::Win32::UI::WindowsAndMessaging::{DestroyWindow, SendMessageW, WM_SYSCOMMAND};
+
+    #[test]
+    fn the_window_says_who_has_control_and_gives_it_back() {
+        use crate::live_input::LiveInputReply;
+        use crate::turns::Controller;
+        use std::sync::Arc;
+
+        let state = crate::view::tests::state_showing(&[Some((400, 200))]);
+        let control = ControlOptions {
+            on: true,
+            pointer: PointerMode::Free,
+            ..Default::default()
+        };
+        let hwnd = create_window(&state, control).unwrap();
+        let note = || unsafe { get_ctx(hwnd) }.unwrap().input_note();
+        state.cells[0].lock().controller = Some(Controller::Agent);
+        assert!(note().contains("the agent has control"), "{}", note());
+
+        let (gave, given) = std::sync::mpsc::channel();
+        let lane = std::thread::spawn({
+            let lane = Arc::clone(&state.lanes[0]);
+            move || {
+                let taken = |_| {
+                    Ok(LiveInputReply {
+                        has_control: true,
+                        ..Default::default()
+                    })
+                };
+                lane.run(taken, || Ok(gave.send(())?), || {});
+            }
+        });
+        state.lanes[0].push(LiveEvent::MoveBy { dx: 1, dy: 1 });
+        let started = std::time::Instant::now();
+        while !state.lanes[0].answer().has_control {
+            assert!(started.elapsed().as_secs() < 5);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(note(), " (you have control)");
+        let command = Some(WPARAM(GIVE_BACK_COMMAND));
+        unsafe { SendMessageW(hwnd, WM_SYSCOMMAND, command, Some(LPARAM(0))) };
+        given
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+        state.lanes[0].stop();
+        lane.join().unwrap();
+        assert!(note().contains("the agent has control"), "{}", note());
+        unsafe { DestroyWindow(hwnd) }.unwrap();
+    }
 
     /// The window is never shown, and nothing captures the desktop's mouse.
     #[test]

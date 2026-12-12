@@ -587,6 +587,38 @@ pub enum Commands {
         timeout_ms: Option<u64>,
     },
 
+    /// Say who controls an app, the agent or a person at a live view, or give it back to the agent
+    ///
+    /// The first click or key of a person in `vink view --control` takes control of that app: input from commands and MCP tools is refused, and what was queued or half done is cancelled, until the person gives it back. Without a target, `status` lists the apps that a person controls.
+    Control {
+        #[arg(value_enum, default_value_t = crate::protocol::ControlAction::Status)]
+        action: crate::protocol::ControlAction,
+        #[arg(short = 'P', long)]
+        profile: Option<String>,
+        /// With --profile: the running copy launched as this instance (e.g. b)
+        #[arg(
+            long,
+            value_name = "NAME",
+            requires = "profile",
+            conflicts_with = "run"
+        )]
+        instance: Option<String>,
+        /// The app of this run (from `vink launch` or `vink run`)
+        #[arg(long = "run", value_name = "RUN_ID")]
+        run: Option<String>,
+        #[arg(long)]
+        pid: Option<u32>,
+        #[arg(long)]
+        hwnd: Option<isize>,
+        #[arg(long)]
+        process: Option<String>,
+        #[arg(long)]
+        title: Option<String>,
+        /// With `status`: wait up to this long for the person to give control back, and fail if they do not
+        #[arg(long, value_name = "MS", default_value_t = 0)]
+        wait: u64,
+    },
+
     /// Focus a window inside the Child Session
     Focus {
         #[arg(short = 'P', long)]
@@ -1416,7 +1448,18 @@ pub enum Commands {
         /// Keys that give you the mouse back, or capture it
         #[arg(long, value_name = "KEYS", default_value = crate::view::control::DEFAULT_RELEASE_KEY)]
         release_key: crate::view::control::ReleaseKey,
+        /// Your first click or key takes control of the app from the agent, until you give it back in the menu of the view's title bar or close the view. If the view hangs, the agent gets it back after this many ms (1000..=600000). 0 shares the app with the agent
+        #[arg(long, value_name = "MS", default_value_t = crate::turns::DEFAULT_LEASE_MS, value_parser = parse_control_lease)]
+        control_lease: u64,
     },
+}
+
+fn parse_control_lease(text: &str) -> Result<u64, String> {
+    use crate::turns::{MAX_LEASE_MS, MIN_LEASE_MS};
+    match text.parse() {
+        Ok(ms) if ms == 0 || (MIN_LEASE_MS..=MAX_LEASE_MS).contains(&ms) => Ok(ms),
+        _ => Err(format!("use 0, or {MIN_LEASE_MS} to {MAX_LEASE_MS}")),
+    }
 }
 
 #[derive(Subcommand)]

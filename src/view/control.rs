@@ -19,6 +19,7 @@ use super::layout::Rect;
 use crate::input::{PAUSE, ScancodeKey, parse_key_combo};
 use crate::live_input::LiveInputReply;
 use crate::protocol::{LiveEvent, MouseButton};
+use crate::turns::Controller;
 
 /// Default combination that gives the mouse back, or captures it.
 pub const DEFAULT_RELEASE_KEY: &str = "Ctrl+Alt+Shift+M";
@@ -48,6 +49,9 @@ pub struct ControlOptions {
     pub on: bool,
     pub pointer: PointerMode,
     pub release_key: ReleaseKey,
+    /// How long the agent waits for a view that hangs before it takes control
+    /// back (see `turns.rs`). With 0 the view never takes control.
+    pub lease_ms: u64,
 }
 
 impl Default for ControlOptions {
@@ -56,6 +60,7 @@ impl Default for ControlOptions {
             on: false,
             pointer: PointerMode::Auto,
             release_key: DEFAULT_RELEASE_KEY.parse().expect("a valid default"),
+            lease_ms: crate::turns::DEFAULT_LEASE_MS,
         }
     }
 }
@@ -196,6 +201,9 @@ struct Queue {
     events: Vec<LiveEvent>,
     /// The view is in front and this target has its mouse and keyboard.
     active: bool,
+    /// The view controls this target, so it says now and then that it is there.
+    in_control: bool,
+    give_back: bool,
     stopped: bool,
 }
 
@@ -243,7 +251,16 @@ pub fn drop_side_buttons(events: &mut Vec<LiveEvent>) {
 pub struct Answer {
     pub cursor_hidden: bool,
     pub cursor_confined: bool,
+    /// The person at this view controls the app.
+    pub has_control: bool,
     pub error: Option<String>,
+}
+
+/// What a lane does next.
+enum Next {
+    /// No events when it is only time to ask again.
+    Send(Vec<LiveEvent>),
+    GiveBack,
 }
 
 /// The input of one target on its way to the agent.
@@ -274,6 +291,12 @@ impl Lane {
         }
     }
 
+    /// Gives control back to the agent, after the events that wait.
+    pub fn give_back(&self) {
+        self.lock().give_back = true;
+        self.wake.notify_one();
+    }
+
     pub fn stop(&self) {
         self.lock().stopped = true;
         self.wake.notify_one();
@@ -296,25 +319,27 @@ impl Lane {
         *self.sent.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// The next events to send; none when it is only time to ask again.
     /// `None` at the end.
-    fn next(&self) -> Option<Vec<LiveEvent>> {
+    fn next(&self) -> Option<Next> {
         let due = Instant::now() + POLL;
         let mut queue = self.lock();
         loop {
             if !queue.events.is_empty() {
-                return Some(std::mem::take(&mut queue.events));
+                return Some(Next::Send(std::mem::take(&mut queue.events)));
             }
             if queue.stopped {
                 return None;
             }
-            if !queue.active {
+            if std::mem::take(&mut queue.give_back) {
+                return Some(Next::GiveBack);
+            }
+            if !queue.active && !queue.in_control {
                 queue = self.wake.wait(queue).unwrap_or_else(|e| e.into_inner());
                 continue;
             }
             let left = due.saturating_duration_since(Instant::now());
             if left.is_zero() {
-                return Some(Vec::new());
+                return Some(Next::Send(Vec::new()));
             }
             (queue, _) = self
                 .wake
@@ -323,29 +348,37 @@ impl Lane {
         }
     }
 
-    /// Sends the events until [`Lane::stop`]. `changed` hears when an answer
-    /// says something new.
+    /// Sends the events until [`Lane::stop`]. `give_back` returns control to
+    /// the agent, and `changed` hears when an answer says something new.
     pub fn run(
         &self,
         mut send: impl FnMut(Vec<LiveEvent>) -> Result<LiveInputReply>,
+        give_back: impl Fn() -> Result<()>,
         changed: impl Fn(),
     ) {
-        while let Some(events) = self.next() {
-            let count = events.len() as u64;
-            let answer = match send(events) {
-                Ok(reply) => {
-                    *self.sent.lock().unwrap_or_else(|e| e.into_inner()) += count;
-                    Answer {
-                        cursor_hidden: reply.cursor_hidden,
-                        cursor_confined: reply.cursor_confined,
-                        error: None,
-                    }
+        while let Some(next) = self.next() {
+            let answer = match next {
+                Next::Send(events) => {
+                    let count = events.len() as u64;
+                    send(events).map(|reply| {
+                        *self.sent.lock().unwrap_or_else(|e| e.into_inner()) += count;
+                        Answer {
+                            cursor_hidden: reply.cursor_hidden,
+                            cursor_confined: reply.cursor_confined,
+                            has_control: reply.has_control,
+                            error: None,
+                        }
+                    })
                 }
-                Err(e) => Answer {
-                    error: Some(format!("{e:#}")),
-                    ..Answer::default()
-                },
+                Next::GiveBack => give_back().map(|()| Answer::default()),
             };
+            let answer = answer.unwrap_or_else(|e| Answer {
+                // Still so, until the agent says otherwise.
+                has_control: self.answer().has_control,
+                error: Some(format!("{e:#}")),
+                ..Answer::default()
+            });
+            self.lock().in_control = answer.has_control;
             let mut last = self.answer.lock().unwrap_or_else(|e| e.into_inner());
             if *last != answer {
                 *last = answer;
@@ -438,14 +471,71 @@ impl Hands {
     }
 }
 
-/// What the window title says about input.
-pub fn title_note(on: bool, captured: bool, error: Option<&str>, release: &ReleaseKey) -> String {
-    match (on, error) {
-        (false, _) => String::new(),
-        (true, Some(error)) => format!(" (input failed: {error})"),
-        (true, None) if captured => format!(" ({release} releases the mouse)"),
-        (true, None) => " (controlling)".into(),
+/// Who controls an app, seen from one view.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Turn {
+    /// The agent is older than `control_turns`: whoever sends input.
+    Unknown,
+    Agent,
+    You,
+    /// Someone at another view.
+    Other,
+}
+
+impl Turn {
+    pub fn of(controller: Option<Controller>, has_control: bool) -> Self {
+        match controller {
+            _ if has_control => Self::You,
+            None => Self::Unknown,
+            Some(Controller::Agent) => Self::Agent,
+            Some(Controller::Person) => Self::Other,
+        }
     }
+
+    fn text(self) -> Option<&'static str> {
+        match self {
+            Self::Unknown => None,
+            Self::Agent => Some("the agent has control"),
+            Self::You => Some("you have control"),
+            Self::Other => Some("another person has control"),
+        }
+    }
+}
+
+/// What the header of a cell says.
+pub fn cell_label(label: &str, turn: Turn) -> String {
+    match turn.text() {
+        Some(text) => format!("{label} - {text}"),
+        None => label.into(),
+    }
+}
+
+/// What the window title says about input to the app that gets it, or to the
+/// only one. `takes` is whether a click there takes control.
+pub fn title_note(
+    on: bool,
+    captured: bool,
+    takes: bool,
+    turn: Turn,
+    error: Option<&str>,
+    release: &ReleaseKey,
+) -> String {
+    let who = turn.text();
+    let note = match error {
+        _ if !on => who.map(String::from),
+        Some(error) => Some(format!("input failed: {error}")),
+        None if captured => {
+            let who = who.map(|w| format!("{w}; ")).unwrap_or_default();
+            Some(format!("{who}{release} releases the mouse"))
+        }
+        None => Some(match (turn, who) {
+            (Turn::You, Some(who)) => who.into(),
+            (_, Some(who)) if takes => format!("{who} until you click or type"),
+            (Turn::Other, Some(who)) => who.into(),
+            _ => "controlling".into(),
+        }),
+    };
+    note.map(|n| format!(" ({n})")).unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -513,6 +603,7 @@ mod tests {
                             ..Default::default()
                         })
                     },
+                    || Ok(()),
                     || {
                         changes.fetch_add(1, Ordering::SeqCst);
                     },
@@ -542,6 +633,47 @@ mod tests {
         thread.join().unwrap();
         assert_eq!(lane.answer().error.as_deref(), Some("gone"));
         assert_eq!((lane.sent(), changes.load(Ordering::SeqCst)), (1, 2));
+    }
+
+    #[test]
+    fn a_lane_in_control_says_it_is_there_until_it_gives_control_back() {
+        let lane = Arc::new(Lane::default());
+        let (tell, told) = std::sync::mpsc::channel();
+        let thread = std::thread::spawn({
+            let lane = Arc::clone(&lane);
+            move || {
+                let gave = tell.clone();
+                lane.run(
+                    |events| {
+                        tell.send(format!("{} events", events.len())).unwrap();
+                        Ok(LiveInputReply {
+                            has_control: true,
+                            ..Default::default()
+                        })
+                    },
+                    || {
+                        gave.send("give back".into()).unwrap();
+                        Ok(())
+                    },
+                    || {},
+                )
+            }
+        });
+        // Never active: as when another window is in front.
+        lane.push(LiveEvent::Move { x: 1, y: 2 });
+        assert_eq!(told.recv().unwrap(), "1 events");
+        assert_eq!(told.recv_timeout(POLL * 8).unwrap(), "0 events");
+        assert!(lane.answer().has_control);
+
+        lane.give_back();
+        let mut last = told.recv_timeout(POLL * 8).unwrap();
+        while last != "give back" {
+            last = told.recv_timeout(POLL * 8).unwrap();
+        }
+        assert!(told.recv_timeout(POLL * 2).is_err(), "it went on asking");
+        assert!(!lane.answer().has_control);
+        lane.stop();
+        thread.join().unwrap();
     }
 
     #[test]
@@ -662,15 +794,47 @@ mod tests {
     #[test]
     fn the_title_says_how_to_get_the_mouse_back() {
         let release: ReleaseKey = "Ctrl+Alt+Q".parse().unwrap();
-        assert_eq!(title_note(false, false, Some("x"), &release), "");
-        assert_eq!(title_note(true, false, None, &release), " (controlling)");
+        // As with an agent that does not know turns.
+        let note =
+            |on, captured, error| title_note(on, captured, true, Turn::Unknown, error, &release);
+        assert_eq!(note(false, false, Some("x")), "");
+        assert_eq!(note(true, false, None), " (controlling)");
+        assert_eq!(note(true, true, None), " (Ctrl+Alt+Q releases the mouse)");
         assert_eq!(
-            title_note(true, true, None, &release),
-            " (Ctrl+Alt+Q releases the mouse)"
-        );
-        assert_eq!(
-            title_note(true, true, Some("no agent"), &release),
+            note(true, true, Some("no agent")),
             " (input failed: no agent)"
         );
+    }
+
+    #[test]
+    fn the_view_says_who_has_control() {
+        let release: ReleaseKey = "Ctrl+Alt+Q".parse().unwrap();
+        let note = |on, takes, turn| title_note(on, false, takes, turn, None, &release);
+        assert_eq!(note(false, true, Turn::Agent), " (the agent has control)");
+        assert_eq!(
+            note(true, true, Turn::Agent),
+            " (the agent has control until you click or type)"
+        );
+        assert_eq!(note(true, true, Turn::You), " (you have control)");
+        assert_eq!(
+            note(true, true, Turn::Other),
+            " (another person has control until you click or type)"
+        );
+        // Without a lease the app is shared.
+        assert_eq!(note(true, false, Turn::Agent), " (controlling)");
+        assert_eq!(
+            note(true, false, Turn::Other),
+            " (another person has control)"
+        );
+        assert_eq!(
+            title_note(true, true, true, Turn::You, None, &release),
+            " (you have control; Ctrl+Alt+Q releases the mouse)"
+        );
+
+        assert_eq!(cell_label("game", Turn::Unknown), "game");
+        assert_eq!(cell_label("game", Turn::You), "game - you have control");
+        assert_eq!(Turn::of(Some(Controller::Person), true), Turn::You);
+        assert_eq!(Turn::of(Some(Controller::Person), false), Turn::Other);
+        assert_eq!(Turn::of(None, false), Turn::Unknown);
     }
 }
