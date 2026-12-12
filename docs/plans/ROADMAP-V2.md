@@ -15,13 +15,13 @@ Esta sección fija la secuencia. Los identificadores E0–E8 y 2c.x siguen siend
 | Referencia | Alcance comprobado |
 |---|---|
 | Publicado hasta `v0.1.0-alpha.16` | Plan v1, E0–E5 y bloque A. La última alpha incorpora 2c.1–2c.5, `compare`, menú, espejo y mosaico, entrada por proceso y control desde la vista, E6.1, el inicio del agente estándar por tarea (8.9) y los botones X1/X2 (8.10). Dos FL27 y dos Big Ambitions recibieron órdenes independientes. El control desde la vista se probó con un script. |
-| En `main`, pendiente de publicar | Las generaciones de E6.2a. El replay por condiciones de E6.3a. El aviso de `vink update` sobre los procesos que siguen con la versión anterior. |
+| En `main`, pendiente de publicar | Las generaciones de E6.2a. El replay por condiciones de E6.3a. Los turnos entre persona y agente de E7.8. El aviso de `vink update` sobre los procesos que siguen con la versión anterior. |
 | Límites comprobados | Sigue habiendo una sola Child Session conectada. Comparte la cuenta y sus permisos. Los ejecutables y el registro siguen compartidos entre copias. La protección frente al inicio de otras apps se probó con agente elevado. Faltan las [pruebas de 2c.6](PLAN-SESSION-BACKENDS.md#para-cerrarla-en-este-orden), el uso físico de la vista y E6.1 con un juego y `{instance_dir}`. |
 | Medición de referencia | En [cuatro tareas locales](../benchmarks/baseline.md#e3-bucle-de-agente-2026-12-10), las llamadas MCP bajaron de 24 a 7 y los tokens de imagen estimados de 5259 a 2277. Conservar por tarea los tiempos y las condiciones de espera. En dos tareas la comprobación tardó más. |
 
 ### Orden de trabajo
 
-**Siguiente · bloque B.** El bloque A se cerró el 11-dic-2026 con `alpha.16`. E6.2a y E6.3a están hechas. Sigue E6.2b. En paralelo: E6.4, la prueba en vivo de E7.8 y las decisiones de la propuesta de 8.8a.
+**Siguiente · bloque B.** El bloque A se cerró el 11-dic-2026 con `alpha.16`. E6.2a, E6.3a y E7.8 están hechas. Sigue E6.2b. En paralelo: E6.4 y las decisiones de la [propuesta de 8.8a](../proposals/interface-freeze.md).
 
 | Bloque | Orden y dependencias | Criterio de cierre |
 |---|---|---|
@@ -443,8 +443,12 @@ Conservar la numeración de E7. Antes de cada iniciativa comprobar qué se puede
 
 - [ ] **7.7 · `vink shadow` (L, tras E6.3a).** Enviar las mismas acciones lógicas a dos instancias con entrada independiente. Esperar a ambas en cada punto de control, con plazo, tolerancias y regiones ignoradas por perfil. Conservar la primera diferencia de imagen, ventana, error o respuesta con las acciones previas.
   - **Prueba.** Dos copias equivalentes con animación y cargas desiguales pasan. Un cambio conocido en B queda localizado en el paso correcto. Si una se cierra, cancelar y soltar los controles de ambas.
-- [ ] **7.8 · Turnos entre persona y agente (M, antes de combinar vista y automatización).** Indicar en la vista y por MCP quién controla cada instancia. La intervención humana pausa al agente, cancela las órdenes pendientes y libera teclas y botones. Devolver el control explícitamente y recuperar una conexión perdida.
+- [x] **7.8 · Turnos entre persona y agente (M, antes de combinar vista y automatización).** Indicar en la vista y por MCP quién controla cada instancia. La intervención humana pausa al agente, cancela las órdenes pendientes y libera teclas y botones. Devolver el control explícitamente y recuperar una conexión perdida.
   - **Prueba.** Dos clientes, cambio de dueño durante un lote y desconexión. No se ejecutan órdenes antiguas ni se interrumpe una instancia ajena.
+  - **Hecho.** El primer clic, tecla o giro de rueda en `vink view --control` toma esa app. Las órdenes del agente se cancelan con `person_in_control` o `control_changed` y lo que mantenía pulsado se suelta. Se devuelve desde el menú, al cerrar la vista, con `vink control release` o solo, si la vista se cuelga (`--control-lease`). `vink_control` dice quién tiene el control y espera el turno, pero no puede quitárselo a la persona.
+  - **Comprobado el 12-dic-2026** con tres `dx11-spin`, uno de ellos con la entrada de la sesión, y un agente estándar de esta versión. Un clic cortó un lote, un arrastre de 6 s y un texto largo en menos de 0,1 s. No se ejecutó nada después ni quedó nada pulsado. El lote de la otra app terminó entero y conservó su tecla y su mando. También se probaron las cuatro formas de devolver el control, una vista cerrada a la fuerza, otra colgada, dos vistas en la misma app, el mosaico, las lecturas, la espera por MCP, `ui-act`, el modo compartido y las dos combinaciones con `alpha.16`.
+  - **Fallos que encontró la prueba, ya corregidos.** Una tecla mantenida en una app con la entrada de la sesión bloqueaba el agente entero. El cursor al pasar por la app esperaba a la acción en curso y retenía detrás el clic que debía cortarla.
+  - **Falta.** Los clics se enviaron a la ventana de la vista con un script. El ratón y el teclado físicos y un juego real quedan para 8.10.
 - [ ] **7.9 · Presupuestos de rendimiento (M, tras E6.5).** Permitir límites por escenario de arranque, FPS, p99 de tiempo de frame, VRAM y crashes. Registrar fuente, calentamiento y entorno. Usar pruebas secuenciales repetidas para emitir un veredicto de rendimiento porque en paralelo se comparte la GPU.
   - **Prueba.** Detectar una ralentización conocida, aceptar el control y declarar inconclusa una métrica ausente o incompatible.
 
@@ -473,6 +477,7 @@ Conservar la numeración de E7. Antes de cada iniciativa comprobar qué se puede
     - Con `--startup-apps`, Docker Desktop mostró su ventana en el escritorio principal, porque ya estaba abierto allí. Es lo que esa opción pide, y la ayuda ahora avisa. No se repite esa prueba en un PC en uso.
     - *Sin probar:* un inicio de sesión normal, una cuenta sin derechos de administrador (la del PC los tiene, aunque se usó sin elevar) y la reacción de Defender fuera de las carpetas excluidas.
 - [ ] **8.10 · Vista y recuperación (M).** Probar teclado y ratón físicos, captura y liberación en un juego, DPI mixto, puntero absoluto por RDP y reinicio del agente. Añadir y probar X1/X2. Verificar que un proceso compartido o una desconexión no desvían órdenes al escritorio principal. Documentar los límites de los modos de input en la matriz.
+  - **Por investigar.** La prueba `direct_input_reads_the_apps_own_keyboard_and_mouse` falla a veces, con todas las pruebas a la vez (1 de 25 pasadas en `main`, 4 de 25 en otra rama), y nunca sola. Falta uno de los movimientos enviados. Averiguar si se pierde en el shim o al leer DirectInput en la app de prueba. Si es el shim, un juego también lo perdería.
   - ✅ **X1/X2 hechos (11-dic-2026).** Funcionan en clics, arrastres, planes, escenarios, input en vivo y la vista, con el input de la sesión y con el propio de cada app. Los protege la función de protocolo `mouse_x_buttons`: con un agente anterior, la orden dice que hay que actualizarlo, y la vista solo descarta esos botones. Además, un paso `drag` de un plan ahora respeta su `button`, que antes se ignoraba.
     - Probado en vivo con un agente estándar: clic, doble clic, arrastre y plan llegaron a una ventana de prueba con el botón correcto, con el input de la sesión y con el propio de la app. En el Explorador, X1 volvió atrás y X2 adelante. El agente elevado, más antiguo, rechazó la orden con el aviso de actualizar.
     - *Sin probar en vivo:* los botones físicos en `vink view --control`, DirectInput y apps de 32 bits.
