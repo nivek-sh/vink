@@ -77,6 +77,7 @@ env = {}                        # extra environment variables for --instance (sa
 # base = ["{app_dir}/data.pak"] # originals the build needs as they are now, besides the app's .exe
 # source = "C:/src/my_app"      # git folder the build comes from: its commit is noted down
 # max_mb = 20000                # space this app's generations may take, in MiB: one that does not fit is not created (unset: no limit but VINK_GENERATIONS_MB)
+
 # When two copies of the app count as the same, for `vink shadow` (experimental). Flags replace these; --mask adds to `ignore`.
 # [shadow]
 # ignore = ["0,0,300,40"]       # regions of the client area that may differ: "x,y,width,height"
