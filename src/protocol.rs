@@ -853,7 +853,7 @@ fn default_exec_timeout_ms() -> u64 {
     30_000
 }
 
-fn default_grace_ms() -> u64 {
+pub(crate) fn default_grace_ms() -> u64 {
     3_000
 }
 

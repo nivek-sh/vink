@@ -541,6 +541,12 @@ fn active() -> Option<ActiveRecording> {
     serde_json::from_str(&text).ok()
 }
 
+/// Whether `path` is the recording that is being made now.
+pub fn is_active(path: &Path) -> bool {
+    let full = std::path::absolute(path).unwrap_or_else(|_| path.into());
+    active().is_some_and(|rec| rec.path == full)
+}
+
 /// Requests worth replaying: the ones that change the session.
 pub fn is_recordable(req: &AgentRequest) -> bool {
     !matches!(
@@ -1148,11 +1154,16 @@ pub fn status() -> Value {
 pub fn load(path: &Path) -> Result<Vec<Recorded>> {
     let text =
         fs::read_to_string(path).with_context(|| format!("Could not read {}", path.display()))?;
+    parse(&text, &path.display().to_string())
+}
+
+/// The lines of a recording; `name` is what errors call it.
+pub fn parse(text: &str, name: &str) -> Result<Vec<Recorded>> {
     text.lines()
         .enumerate()
         .filter(|(_, l)| !l.trim().is_empty())
         .map(|(i, l)| {
-            let at = || format!("{}:{}", path.display(), i + 1);
+            let at = || format!("{name}:{}", i + 1);
             let rec: Recorded = serde_json::from_str(l).with_context(at)?;
             if rec.v.is_some_and(|v| v > FORMAT) {
                 bail!("{}: recorded by a newer vink; update this one", at());

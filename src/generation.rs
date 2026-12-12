@@ -77,7 +77,7 @@ const FILE_SHARE_READ: u32 = 1;
 const SHOWN: usize = 5;
 /// Folders that are not in the same place everywhere. The first one wins when
 /// two lead to the same folder.
-const ROOTS: [&str; 7] = [
+pub(crate) const ROOTS: [&str; 7] = [
     "app_dir",
     "saved_games",
     "documents",
@@ -209,7 +209,7 @@ fn app_dir(exe: &Path) -> Result<PathBuf> {
     Ok(generations_root()?.join(instances::app_key(exe)?))
 }
 
-fn expand_root(root: &str, exe: &Path) -> Result<PathBuf> {
+pub(crate) fn expand_root(root: &str, exe: &Path) -> Result<PathBuf> {
     let vars = TemplateVars {
         exe,
         instance: None,
@@ -220,7 +220,7 @@ fn expand_root(root: &str, exe: &Path) -> Result<PathBuf> {
 
 /// `path` as a manifest writes it: `app_dir\mods\a.dll`, or `D\Data\a.dll`
 /// when it is in no known folder.
-fn portable(path: &Path, exe: &Path) -> Result<PathBuf> {
+pub(crate) fn portable(path: &Path, exe: &Path) -> Result<PathBuf> {
     let path = instances::plain(path)?;
     let mut best: Option<(usize, PathBuf)> = None;
     for root in ROOTS {
@@ -251,7 +251,7 @@ fn portable(path: &Path, exe: &Path) -> Result<PathBuf> {
 }
 
 /// The path that `portable` wrote as `name`.
-fn located(name: &str, exe: &Path) -> Result<PathBuf> {
+pub(crate) fn located(name: &str, exe: &Path) -> Result<PathBuf> {
     let strange = || format!("{name:?} is not a path of a generation");
     let mut parts = Path::new(name).components();
     let Some(Component::Normal(first)) = parts.next() else {
@@ -297,7 +297,7 @@ fn names_in(dir: &Path) -> Result<Vec<PathBuf>> {
 }
 
 /// The folders below `dir` with nothing in them, relative to it.
-fn empty_folders(dir: &Path) -> Result<Vec<String>> {
+pub(crate) fn empty_folders(dir: &Path) -> Result<Vec<String>> {
     fn look(root: &Path, dir: &Path, out: &mut Vec<String>) -> Result<()> {
         let names = names_in(dir)?;
         if names.is_empty() && dir != root {
@@ -410,19 +410,7 @@ fn create_in(
         prof.app.name
     );
     let exe = Path::new(&prof.app.launch_exe);
-    std::fs::create_dir_all(app_dir)
-        .with_context(|| format!("Could not create {}", app_dir.display()))?;
-    let (staging, held) = {
-        let _lock = swap::Lock::wait(app_dir)?;
-        tidy(app_dir);
-        let id = std::process::id();
-        let staging = app_dir.join(format!("{PARTIAL}{id}-{}", instances::now_ms()));
-        std::fs::create_dir(&staging)
-            .with_context(|| format!("Could not create {}", staging.display()))?;
-        // It tells the others that somebody is working in there.
-        let held = swap::Lock::wait(&staging)?;
-        (staging, held)
-    };
+    let (staging, held) = stage(app_dir)?;
     let built = build(&staging, exe, prof);
     let lock = swap::Lock::wait(app_dir);
     drop(held);
@@ -448,6 +436,21 @@ fn create_in(
         let _ = instances::remove_store(&staging);
     }
     published.context("No generation was created")
+}
+
+/// A new folder to make a generation in. Its lock tells the others that
+/// somebody is working in there.
+fn stage(app_dir: &Path) -> Result<(PathBuf, swap::Lock)> {
+    std::fs::create_dir_all(app_dir)
+        .with_context(|| format!("Could not create {}", app_dir.display()))?;
+    let _lock = swap::Lock::wait(app_dir)?;
+    tidy(app_dir);
+    let id = std::process::id();
+    let staging = app_dir.join(format!("{PARTIAL}{id}-{}", instances::now_ms()));
+    std::fs::create_dir(&staging)
+        .with_context(|| format!("Could not create {}", staging.display()))?;
+    let held = swap::Lock::wait(&staging)?;
+    Ok((staging, held))
 }
 
 /// Runs the deploy in `staging` and describes the result there. Also returns
@@ -730,7 +733,7 @@ fn outermost(folders: &[PathBuf]) -> Vec<PathBuf> {
 }
 
 /// The original files a generation of this profile needs.
-fn base_files(prof: &Profile, exe: &Path) -> Result<Vec<SavedFile>> {
+pub(crate) fn base_files(prof: &Profile, exe: &Path) -> Result<Vec<SavedFile>> {
     let vars = TemplateVars {
         exe,
         instance: None,
@@ -911,6 +914,142 @@ fn find(app_dir: &Path, spec: &str) -> Result<Generation> {
 /// The generation `spec` of the profile's app.
 pub fn find_for(prof: &Profile, spec: &str) -> Result<Generation> {
     find(&app_dir(Path::new(&prof.app.launch_exe))?, spec)
+}
+
+/// A generation as a case carries it.
+pub(crate) struct Carried {
+    /// `manifest.json`, whose SHA-256 is the generation's.
+    pub manifest: String,
+    /// Its files, named as the manifest does, and where each one is.
+    pub files: Vec<(SavedFile, PathBuf)>,
+}
+
+impl Generation {
+    /// The original files it needs.
+    pub(crate) fn base(&self) -> &[SavedFile] {
+        &self.manifest.base
+    }
+
+    /// Everything that makes it, after checking that it is whole.
+    pub(crate) fn carry(&self) -> Result<Carried> {
+        self.check_files()?;
+        let path = self.dir.join(MANIFEST_FILE);
+        Ok(Carried {
+            manifest: std::fs::read_to_string(&path)
+                .with_context(|| format!("Could not read {}", path.display()))?,
+            files: self
+                .manifest
+                .files
+                .iter()
+                .map(|f| (f.clone(), self.dir.join(FILES).join(&f.path)))
+                .collect(),
+        })
+    }
+}
+
+/// The files and the needed originals in the text of a manifest.
+pub(crate) fn read_manifest(text: &str) -> Result<(Vec<SavedFile>, Vec<SavedFile>)> {
+    let manifest: Manifest = serde_json::from_str(text)?;
+    ensure!(
+        manifest.format == FORMAT,
+        "The generation was made by a newer vink: update this one"
+    );
+    Ok((manifest.files, manifest.base))
+}
+
+/// Keeps a generation that came from somewhere else as one of the profile's
+/// app. `write` puts the file that the manifest calls by that name where it
+/// is told to. Nobody can delete it while the caller has what this returns.
+pub(crate) fn adopt(
+    prof: &Profile,
+    manifest: &str,
+    origin: &str,
+    write: &mut dyn FnMut(&str, &Path) -> Result<()>,
+) -> Result<Generation> {
+    let app_dir = app_dir(Path::new(&prof.app.launch_exe))?;
+    adopt_in(&app_dir, prof, manifest, origin, &Quota::of(prof)?, write)
+}
+
+fn adopt_in(
+    app_dir: &Path,
+    prof: &Profile,
+    text: &str,
+    origin: &str,
+    quota: &Quota,
+    write: &mut dyn FnMut(&str, &Path) -> Result<()>,
+) -> Result<Generation> {
+    let exe = Path::new(&prof.app.launch_exe);
+    let (wanted, _) = read_manifest(text)?;
+    let manifest: Manifest = serde_json::from_str(text)?;
+    // Nothing is written before every name is known to be one.
+    for name in wanted
+        .iter()
+        .map(|f| &f.path)
+        .chain(&manifest.removed)
+        .chain(&manifest.empty_folders)
+    {
+        located(name, exe)?;
+    }
+    let (staging, held) = stage(app_dir)?;
+    let written = (|| -> Result<Info> {
+        let kept = staging.join(FILES);
+        std::fs::create_dir_all(&kept)
+            .with_context(|| format!("Could not create {}", kept.display()))?;
+        for folder in &manifest.empty_folders {
+            std::fs::create_dir_all(kept.join(folder))?;
+        }
+        for file in &wanted {
+            let to = kept.join(&file.path);
+            std::fs::create_dir_all(to.parent().context("It has no folder")?)?;
+            write(&file.path, &to)?;
+        }
+        state::check_files(&wanted, &inventory(&kept, &names_in(&kept)?)?)
+            .context("The generation is damaged")?;
+        let work = staging.join(WORK);
+        storage::share(&staging, &kept, &work.join(storage::ASIDE), &wanted)?;
+        let _ = instances::remove_store(&work);
+        let sha256 = hex(Sha256::digest(text.as_bytes()));
+        let profile = serde_json::to_string_pretty(prof)?;
+        swap::write_whole(&staging.join(MANIFEST_FILE), text)?;
+        swap::write_whole(&staging.join(PROFILE_FILE), &profile)?;
+        let now = instances::now_ms();
+        let info = Info {
+            id: format!("{ID_PREFIX}{}", &sha256[..ID_DIGITS]),
+            sha256,
+            exe: instances::plain(exe)?.display().to_string(),
+            profile: prof.app.name.clone(),
+            profile_sha256: hex(Sha256::digest(profile.as_bytes())),
+            vink_version: env!("CARGO_PKG_VERSION").into(),
+            created_ms: now,
+            built_ms: now,
+            files: wanted.len() as u64,
+            bytes: wanted.iter().map(|f| f.bytes).sum(),
+            removed: manifest.removed.len() as u64,
+            source: None,
+            warnings: vec![format!("It was not built here: it came with {origin}")],
+        };
+        swap::write_whole(
+            &staging.join(INFO_FILE),
+            &serde_json::to_string_pretty(&info)?,
+        )?;
+        Ok(info)
+    })();
+    let lock = swap::Lock::wait(app_dir);
+    drop(held);
+    let adopted = written.and_then(|info| {
+        let _lock = lock?;
+        // One that is here already was built here, and stays as it was.
+        if let Ok(there) = open(&app_dir.join(&info.id))
+            && there.info.sha256 == info.sha256
+            && there.check_files().is_ok()
+        {
+            return Ok(there);
+        }
+        let (info, _) = publish(app_dir, &staging, info, quota)?;
+        open(&app_dir.join(info.id))
+    });
+    let _ = instances::remove_store(&staging);
+    adopted.context("The generation was not kept")
 }
 
 /// The generations in `app_dir` whose description can be read.
@@ -1532,6 +1671,9 @@ pub struct Entry {
     /// Saved states of instances that had it.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub states: Vec<String>,
+    /// Cases kept here that are about it.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub cases: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1554,6 +1696,7 @@ fn entries(places: &Places, holders: &Holders) -> Vec<Entry> {
             aliases: holders.aliases(&info.id),
             used_by: holders.instances(&info.id),
             states: holders.states(&info.id),
+            cases: holders.cases(&info.id),
             info,
         })
         .collect()
@@ -1709,7 +1852,8 @@ pub fn render_list_text(report: &ListReport) -> String {
     let dash = |text: String| if text.is_empty() { "-".into() } else { text };
     let rows = report.generations.iter().map(|g| {
         let states = g.states.iter().map(|s| format!("state {s}"));
-        let users: Vec<String> = g.used_by.iter().cloned().chain(states).collect();
+        let users = g.used_by.iter().cloned().chain(states);
+        let users: Vec<String> = users.chain(g.cases.iter().cloned()).collect();
         [
             g.info.id.clone(),
             dash(g.aliases.join(",")),

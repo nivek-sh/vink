@@ -2,6 +2,7 @@
 
 mod admin;
 mod args;
+mod case;
 mod control;
 pub mod output;
 
@@ -567,6 +568,7 @@ fn dispatch(cli: Cli) -> Result<()> {
                 })
             }
         },
+        C::Case { action } => case::run(port, action),
         C::Generation { action } => match action {
             GenerationCommand::Create { profile, alias } => {
                 let report = generation::create(&profile, alias.as_deref())?;

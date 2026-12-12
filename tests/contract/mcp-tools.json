@@ -68,6 +68,28 @@
       "seconds": "integer",
       "warmup": "integer"
     },
+    "vink_case": {
+      "action": "\"export\"|\"import\"|\"list\"|\"remove\"|\"run\"|\"show\"!",
+      "allow_other_base": "boolean",
+      "allow_unlinked": "boolean",
+      "any_title": "boolean",
+      "case": "string",
+      "env": "map[string]",
+      "exe": "string",
+      "file": "string",
+      "force": "boolean",
+      "generation": "string",
+      "include": "[\"dump\"|\"env\"|\"generation\"|\"logs\"|\"output\"|\"state\"]",
+      "keep_open": "boolean",
+      "max_mb": "integer",
+      "no_frame": "boolean",
+      "profile": "string",
+      "recording": "string",
+      "reviewed": "string",
+      "run_id": "string",
+      "timeout_ms": "integer",
+      "up": "boolean"
+    },
     "vink_click": {
       "button": "\"left\"|\"middle\"|\"right\"|\"x1\"|\"x2\"",
       "client_area": "boolean",

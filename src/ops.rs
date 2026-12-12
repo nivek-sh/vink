@@ -370,8 +370,17 @@ pub struct RunOptions {
 /// Launch a profile's app: optionally bring the session up, stop running
 /// instances and run the deploy steps first.
 pub fn run_profile(default_port: u16, spec: &str, opts: &RunOptions) -> Result<serde_json::Value> {
-    let (prof_path, prof) = load_profile(spec)?;
-    let port = prof.effective_port(default_port);
+    let (path, prof) = load_profile(spec)?;
+    run_loaded(prof.effective_port(default_port), &path, &prof, opts)
+}
+
+/// `run_profile` for a profile that was read already, from `prof_path`.
+pub fn run_loaded(
+    port: u16,
+    prof_path: &std::path::Path,
+    prof: &Profile,
+    opts: &RunOptions,
+) -> Result<serde_json::Value> {
     let resolved = prof.resolve_launch(opts.instance.as_deref())?;
 
     let up_result = if opts.up {
@@ -386,7 +395,7 @@ pub fn run_profile(default_port: u16, spec: &str, opts: &RunOptions) -> Result<s
     };
     check_elevation(
         port,
-        &prof,
+        prof,
         opts.instance.as_deref(),
         &resolved.args,
         &resolved.env,
@@ -419,9 +428,9 @@ pub fn run_profile(default_port: u16, spec: &str, opts: &RunOptions) -> Result<s
             .instance
             .as_deref()
             .context("--state and --clean-state need --instance: a state belongs to an instance")?;
-        let scope = crate::state::Scope::of_profile(&prof, name)?;
+        let scope = crate::state::Scope::of_profile(prof, name)?;
         if let Some(state) = &opts.state {
-            state_parts = crate::state::check_saved(&prof, state)?;
+            state_parts = crate::state::check_saved(prof, state)?;
         }
         // Otherwise what the instance has from a generation goes away first.
         if !opts.fresh && opts.generation.is_none() {
@@ -446,9 +455,9 @@ pub fn run_profile(default_port: u16, spec: &str, opts: &RunOptions) -> Result<s
                 opts.state.is_none() || !prof.state.paths.is_empty(),
                 "Without [state] paths in the profile, a saved state may also hold deployed files, and they would mix with the generation's: list its saves and settings there"
             );
-            let generation = crate::generation::find_for(&prof, spec)?;
-            generation.check(&prof, name)?;
-            generation.check_apart_from(&prof, name, &state_parts)?;
+            let generation = crate::generation::find_for(prof, spec)?;
+            generation.check(prof, name)?;
+            generation.check_apart_from(prof, name, &state_parts)?;
             Some(generation)
         }
         (None, _) => None,
@@ -467,7 +476,7 @@ pub fn run_profile(default_port: u16, spec: &str, opts: &RunOptions) -> Result<s
         && let Some(agent) = no_own_programs(port)
     {
         warnings.extend(crate::generation::check_programs(
-            &prof,
+            prof,
             name,
             generation.as_ref(),
             agent,
@@ -490,12 +499,7 @@ pub fn run_profile(default_port: u16, spec: &str, opts: &RunOptions) -> Result<s
 
     // Nothing below may change the instance's files unless it is known to have ended.
     let stopped = if replaces {
-        Some(stop_profile_runs(
-            port,
-            &prof,
-            Some(&label),
-            Duration::ZERO,
-        )?)
+        Some(stop_profile_runs(port, prof, Some(&label), Duration::ZERO)?)
     } else {
         None
     };
@@ -503,10 +507,10 @@ pub fn run_profile(default_port: u16, spec: &str, opts: &RunOptions) -> Result<s
     if let Some(name) = opts.instance.as_deref()
         && touches_files
     {
-        crate::state::ensure_no_other_run(port, &prof, name)?;
+        crate::state::ensure_no_other_run(port, prof, name)?;
     }
 
-    check_vram_before_launch(port, &prof, opts.vram, &mut warnings)?;
+    check_vram_before_launch(port, prof, opts.vram, &mut warnings)?;
 
     if let Some(name) = opts.instance.as_deref()
         && crate::state::recover_instance(std::path::Path::new(&prof.app.launch_exe), name)?
@@ -523,7 +527,7 @@ pub fn run_profile(default_port: u16, spec: &str, opts: &RunOptions) -> Result<s
     // What a crash left in the instance, kept before anything changes it.
     let failure_state = match opts.instance.as_deref() {
         Some(name) if own_files.is_some() || resolved.instance_dir.is_some() => {
-            crate::state::keep_failure(port, &prof, name)?
+            crate::state::keep_failure(port, prof, name)?
         }
         _ => None,
     };
@@ -539,20 +543,20 @@ pub fn run_profile(default_port: u16, spec: &str, opts: &RunOptions) -> Result<s
     let (mut cleaned, mut restored, mut placed) = (None, None, None);
     if let Some(name) = opts.instance.as_deref() {
         if opts.clean_state {
-            cleaned = Some(crate::state::clean_profile(&prof, name)?);
+            cleaned = Some(crate::state::clean_profile(prof, name)?);
         }
         if let Some(generation) = &generation {
-            let report = crate::generation::place(&prof, name, generation, None)?;
+            let report = crate::generation::place(prof, name, generation, None)?;
             placed = Some(serde_json::to_value(report)?);
         }
         if let Some(state) = &opts.state {
-            restored = Some(crate::state::restore_profile(&prof, name, state)?);
+            restored = Some(crate::state::restore_profile(prof, name, state)?);
         }
     }
 
     let deploy_report = if opts.deploy || opts.force_deploy {
         Some(crate::profile::run_deploy(
-            &prof,
+            prof,
             opts.force_deploy,
             false,
             deploy_instance.as_ref(),
@@ -565,7 +569,7 @@ pub fn run_profile(default_port: u16, spec: &str, opts: &RunOptions) -> Result<s
         && own_files.is_some()
         && let Some(name) = opts.instance.as_deref()
     {
-        match crate::generation::status(&prof, name) {
+        match crate::generation::status(prof, name) {
             Ok(Some(status)) => placed = Some(serde_json::to_value(status)?),
             Ok(None) => {}
             Err(e) => warnings.push(format!("Its generation is unknown: {e:#}")),
@@ -579,7 +583,7 @@ pub fn run_profile(default_port: u16, spec: &str, opts: &RunOptions) -> Result<s
 
     let context = LaunchContext {
         profile: Some(prof.app.name.clone()),
-        profile_sha256: Some(applied_profile_sha256(&prof, opts)?),
+        profile_sha256: Some(applied_profile_sha256(prof, opts)?),
         generation: placed
             .as_ref()
             .and_then(|p| p["id"].as_str())
@@ -680,7 +684,7 @@ fn no_own_programs(port: u16) -> Option<crate::generation::NoPrograms> {
 
 /// SHA-256 of the profile with its defaults and what `opts` change of it, as
 /// a generation's is made. Two runs with the same one were told the same.
-fn applied_profile_sha256(prof: &Profile, opts: &RunOptions) -> Result<String> {
+pub(crate) fn applied_profile_sha256(prof: &Profile, opts: &RunOptions) -> Result<String> {
     let mut applied = prof.clone();
     applied.app.hide_rdp &= !opts.no_hide_rdp;
     applied.instances.vram = opts.vram.unwrap_or(applied.instances.vram);

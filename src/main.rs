@@ -8,6 +8,7 @@ mod autostart;
 mod base64;
 mod bench;
 mod capture;
+mod case;
 mod cli;
 mod client;
 mod clipboard;

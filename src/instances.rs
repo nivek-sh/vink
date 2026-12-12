@@ -277,7 +277,37 @@ pub(crate) fn no_agent(error: &anyhow::Error) -> bool {
 
 /// Root directory of all instance stores (`%LOCALAPPDATA%\vink\instances`).
 pub fn stores_root() -> Result<PathBuf> {
+    #[cfg(test)]
+    if let Some(root) = elsewhere::root() {
+        return Ok(root);
+    }
     Ok(known_folder("localappdata")?.join(r"vink\instances"))
+}
+
+/// Lets a test keep instances, states, generations and cases in a folder of
+/// its own, instead of with the user's.
+#[cfg(test)]
+pub(crate) mod elsewhere {
+    use std::cell::RefCell;
+    use std::path::{Path, PathBuf};
+
+    thread_local!(static ROOT: RefCell<Option<PathBuf>> = const { RefCell::new(None) });
+
+    pub fn root() -> Option<PathBuf> {
+        ROOT.with_borrow(Clone::clone)
+    }
+
+    /// Runs `work` as if `%LOCALAPPDATA%\vink` were `home`, in this thread.
+    pub fn with<T>(home: &Path, work: impl FnOnce() -> T) -> T {
+        struct Back(Option<PathBuf>);
+        impl Drop for Back {
+            fn drop(&mut self) {
+                ROOT.replace(self.0.take());
+            }
+        }
+        let _back = Back(ROOT.replace(Some(home.join("instances"))));
+        work()
+    }
 }
 
 /// Configured total store size warning limit in MiB (`VINK_INSTANCES_WARN_MB`,
