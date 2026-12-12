@@ -400,6 +400,43 @@ fn a_request_that_fails_because_the_app_ended_says_so() {
 }
 
 #[test]
+fn who_kept_a_step_from_being_done_is_told_apart_from_the_app() {
+    /// No agent answers.
+    struct Gone(Fake);
+    impl Session for Gone {
+        fn send(&mut self, _: u16, _: &AgentRequest) -> Result<AgentResponse> {
+            bail!("no agent")
+        }
+        fn world(&mut self, _: u16) -> Result<World> {
+            bail!("no agent")
+        }
+        fn image(&mut self, port: u16, hwnd: isize, area: bool) -> Result<Image> {
+            self.0.image(port, hwnd, area)
+        }
+        fn text(&mut self, port: u16, hwnd: isize, lang: Option<&str>) -> Result<OcrOutput> {
+            self.0.text(port, hwnd, lang)
+        }
+        fn now(&self) -> Duration {
+            self.0.now()
+        }
+        fn sleep(&mut self, time: Duration) {
+            self.0.sleep(time);
+        }
+    }
+
+    let mut rec = Recording::default();
+    let key = json!({ "op": "key", "keys": ["A"], "run_id": "r1-1" });
+    rec.add(&mut one("r1-1", 11, 101), 0, key);
+    let mut on = one("r9-1", 91, 901);
+    on.world.runs[0].controller = Some(crate::turns::Controller::Person);
+    let out = replay(&mut on, &rec, &ReplayOptions::default());
+    assert_eq!(deviation(&out), (1, "other_control"));
+    let mut gone = Gone(one("r9-1", 91, 901));
+    let out = run(&mut gone, &rec.0, Path::new(""), &ReplayOptions::default()).unwrap();
+    assert_eq!(deviation(&out), (1, "no_agent"));
+}
+
+#[test]
 fn a_resized_window_is_a_deviation_for_points_only() {
     let mut on = one("r1-1", 11, 101);
     let mut rec = Recording::default();

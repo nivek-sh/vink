@@ -21,7 +21,7 @@ Esta sección fija la secuencia. Los identificadores E0–E8 y 2c.x siguen siend
 
 ### Orden de trabajo
 
-**Siguiente · bloque B.** El bloque A se cerró el 11-dic-2026 con `alpha.16`. E6.2, E6.3, E6.4 y E7.8 están hechas. E7.7 y E7.1a también. Siguen E6.5, E6.6 y las decisiones de la [propuesta de 8.8a](../proposals/interface-freeze.md).
+**Siguiente · bloque B.** El bloque A se cerró el 11-dic-2026 con `alpha.16`. E6.2, E6.3, E6.4 y E7.8 están hechas. E7.7 y E7.1a también. Siguen E6.5, E6.6 y E7.1b, y después E8.8a, con sus [decisiones aprobadas](../proposals/interface-freeze.md#decisiones-tomadas).
 
 | Bloque | Orden y dependencias | Criterio de cierre |
 |---|---|---|
@@ -35,6 +35,7 @@ Esta sección fija la secuencia. Los identificadores E0–E8 y 2c.x siguen siend
 
 - Cada PR identifica el punto, su tamaño (S pequeño, M mediano, L grande), las dependencias y las pruebas que lo cierran. Registrar las ideas nuevas antes de programarlas.
 - La configuración propia de cada app va en perfiles o argumentos. Mantener el comportamiento compartido entre CLI y MCP y comprobar el [contrato](../PROTOCOL.md) cuando cambien las interfaces.
+- **En alpha se pueden romper los nombres antiguos** (decidido el 12-dic-2026). Al cambiar un comando, una opción, una herramienta MCP o un campo, elegir el mejor nombre y quitar el anterior, sin alias ni código de compatibilidad. Anotarlo en las notas de la versión. La compatibilidad se promete desde `0.1.0`.
 - Distinguir pruebas unitarias, pruebas en sesión real y validación por otra persona. Anotar versión, entorno, resultado y lo que quedó sin probar. Conservar los casos incompatibles.
 - Para cada bloque ejecutable, volver a medir los escenarios afectados de [la línea base](../benchmarks/baseline.md). Incluir errores, tiempos y coste del agente. Evitar comparar flujos con esperas o criterios de éxito diferentes sin explicarlo.
 
@@ -457,6 +458,10 @@ Instalación base comprobada
 
 - [ ] **6.5 · `vink repeat` (M).** Reponer los mismos datos antes de cada intento. Clasificar éxito, fallo de la app, timeout, desviación y error de infraestructura. Guardar frecuencia, firma del fallo y enlace a cada ejecución.
   - **Prueba.** Un escenario controlado falla en intentos conocidos y el resumen refleja exactamente esos intentos. Los errores de entorno no se atribuyen a la build.
+  - **Hecho.** `vink repeat CASO --times N` y la herramienta `vink_repeat`. Cada intento es un `vink case run`, que repone el estado y la generación. Clases: `passed`, `app_failed`, `timed_out`, `deviated` y `setup_failed`. Los fallos se agrupan por firma, con sus intentos y sus `run_id`. Se guardan `summary.json` y un `attempt-NNNN.json` por intento.
+  - **Decisiones.** Los intentos que no se pudieron hacer no entran en las frecuencias, y tres seguidos terminan la orden. `--expect passed` sirve para probar un arreglo. La generación se elige una sola vez, aunque `latest` cambie. Una app que Windows no puede arrancar cuenta como `setup_failed`.
+  - **Corregido de paso.** `vink case run` daba `different` si el agente no respondía, si una persona tomaba el control, si alguien cerraba la app o si la grabación ocultaba un texto. Ahora da `inconclusive`.
+  - **Comprobado.** Pruebas con resultados conocidos, y con un caso real sin agente. Falta la prueba en vivo.
 - [ ] **6.6 · `vink report` (M).** Generar HTML autónomo y datos estructurados a partir del caso. Incluir acciones, primera diferencia, capturas, logs, tiempos de frame, FPS, VRAM, fallos y datos ausentes. Aplicar la revisión de privacidad de E6.3 y tratar títulos y logs como texto sin ejecutar.
   - **Prueba.** Abrir sin conexión ni instalación de vink, localizar el primer paso fallido y comparar con la ejecución corregida.
   - **Hecho, falta la prueba en vivo.** `vink report <caso o .zip> [--with <resultado>]... --out report.html [--json report.json]` y la herramienta MCP `vink_report`. La página lleva todo dentro: no tiene scripts y no carga nada de fuera. Arriba está el resultado de cada ejecución. Después, la primera diferencia, los pasos en paralelo, las pruebas y lo que falta. `--with` acepta lo que escriben `vink case run`, `vink shadow` y `vink bench`. Sin él, el informe es de la ejecución original.
@@ -566,8 +571,10 @@ La autenticidad de la descarga (A4), el editor verificado por Windows y las dete
 ### E8.8 · Salida de 0.1.0
 
 - [x] **Contrato bajo prueba.** `cargo test` comprueba el protocolo 3, incluidas solicitudes, respuestas, errores y eventos, y los nombres y entradas de MCP. Ver [PROTOCOL.md](../PROTOCOL.md).
-- [ ] **8.8a · Congelar la interfaz (M).** Revisar las decisiones siguientes, sus migraciones y la negociación de capacidades. Probar cliente anterior con agente nuevo y a la inversa. Publicar la referencia del protocolo 3 y los nombres MCP una vez aprobadas las interfaces estables.
-  - **Decisiones abiertas antes de congelar la interfaz**
+- [ ] **8.8a · Congelar la interfaz (M).** Programar las [decisiones aprobadas](../proposals/interface-freeze.md#decisiones-tomadas), en el orden de PR que propone. Probar cliente anterior con agente nuevo y a la inversa. Publicar la referencia del protocolo 3 y los nombres MCP una vez aprobadas las interfaces estables.
+  - **Decidido el 12-dic-2026.** Los argumentos MCP desconocidos se rechazan. Los nombres antiguos se quitan sin alias. `0.1.0` garantiza los perfiles, los escenarios y que no desaparezcan claves del JSON de la CLI. El tiempo agotado se queda como está y se documenta. El agente más antiguo admitido es `alpha.16`.
+  - **Fallos que corregir con esto.** `vink_kill` con `process` e `instance` termina todas las copias. `vink_bench` con un perfil cierra todas las copias al terminar. `vink_act`, `vink_wait_visual` y `vink_verify_change` devuelven dos textos, y los SDK pierden los datos.
+  - **Lo que se vio y la propuesta resuelve**
     - `image` significa cuatro cosas: ruta de archivo (`vink_ocr`), sí o no (`vink_clipboard`, `vink_compare`) y cuándo enviar la imagen (`vink_observe`).
     - `vink_health`, `vink_logs`, `vink_bench` y `vink_kill` no aceptan `instance`, y las demás sí.
     - Los eventos de proceso llaman `label` a lo que los de ventana llaman `run_label`. Además, la ayuda de `vink_wait_event` no nombra `process_crashed`.

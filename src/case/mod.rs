@@ -5,6 +5,8 @@
 //! keeps such a file here, and `vink case run` does it again and says
 //! whether it ended the same way.
 //!
+//! `vink repeat` does it several times and counts how each one went.
+//!
 //! A case comes from somebody else, so nothing in it runs by itself:
 //!
 //! - `show` only reads the file.
@@ -24,6 +26,7 @@
 mod export;
 mod package;
 mod places;
+mod repeat;
 mod run;
 #[cfg(test)]
 pub mod tests;
@@ -41,6 +44,7 @@ use self::package::{
 };
 pub use self::package::{DEFAULT_MAX_MB, EVIDENCE, IMAGES, Outcome};
 pub use self::places::Places;
+pub use self::repeat::{DEFAULT_SETUP_FAILURES, DEFAULT_TIMES, Expect, RepeatOptions, repeat};
 #[cfg(test)]
 pub use self::run::judge;
 pub use self::run::{OTHER_FILES, RunOptions, RunReport, Verdict, run};

@@ -390,6 +390,22 @@
       "run_id": "string"
     },
     "vink_profiles": {},
+    "vink_repeat": {
+      "allow_other_base": "boolean",
+      "allow_unlinked": "boolean",
+      "any_title": "boolean",
+      "case": "string!",
+      "env": "map[string]",
+      "expect": "\"passed\"|\"same\"",
+      "generation": "string",
+      "max_ms": "integer",
+      "max_setup_failures": "integer",
+      "out_dir": "string",
+      "timeout_ms": "integer",
+      "times": "integer",
+      "until_failure": "boolean",
+      "up": "boolean"
+    },
     "vink_report": {
       "case": "string!",
       "force": "boolean",

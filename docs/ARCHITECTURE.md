@@ -178,6 +178,14 @@ The CLI and MCP server give every action an id, except `live_input`. When a resp
 
 The tests (`src/shadow/tests.rs`) run two copies of a made-up app on the fake agent of the replay tests, with a clock that only moves when someone waits.
 
+## The same case several times
+
+`vink repeat` (`src/case/repeat.rs`) is a loop over `vink case run`, and it adds nothing to how a case is done. `Ready` (`src/case/run.rs`) is what the two share: a case that was checked once, with its generation chosen and held open so that nobody deletes it.
+
+- **Two questions, two answers.** `judge` says whether an attempt ended as the case did (`verdict`). `classify` says how it went, whatever the case expects (`class`): for a case that crashed, the attempt that shows the bug again is `same` and `app_failed`.
+- **Whose fault it was.** `not_the_app` decides it for both, so `inconclusive` and `setup_failed` always go together. It looks at the kind of the replay's deviation (`Kind::is_of_the_setup`) and at whether a request from outside ended the run. An error before or between the steps is also of the setup.
+- **The loop knows no agent.** It gets its attempts, its clock and its folder from a `Stage`, so the tests give it attempts with known results.
+
 ## Security boundaries
 
 See [SECURITY.md](../SECURITY.md). In short: the pipe admits only your account, an elevated agent limits what standard clients can do, and the elevated task runs from `%ProgramFiles%\vink`.

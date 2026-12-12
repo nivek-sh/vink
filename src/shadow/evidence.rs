@@ -22,8 +22,8 @@ pub fn keep(root: &Path, out: &mut Value, plan: &Plan, rules: &Rules, trace: &Tr
     };
 }
 
-/// A folder that did not exist.
-fn new_folder(root: &Path) -> Result<PathBuf> {
+/// A folder in `root` that did not exist, named after `what` and the time.
+pub(crate) fn new_folder(root: &Path, what: &str) -> Result<PathBuf> {
     let root = std::path::absolute(root)?;
     fs::create_dir_all(&root).with_context(|| format!("Could not create {}", root.display()))?;
     let now = SystemTime::now().duration_since(UNIX_EPOCH);
@@ -31,8 +31,8 @@ fn new_folder(root: &Path) -> Result<PathBuf> {
     let mut n = 0;
     loop {
         let name = match n {
-            0 => format!("shadow-{now}"),
-            n => format!("shadow-{now}-{n}"),
+            0 => format!("{what}-{now}"),
+            n => format!("{what}-{now}-{n}"),
         };
         let folder = root.join(name);
         match fs::create_dir(&folder) {
@@ -46,7 +46,7 @@ fn new_folder(root: &Path) -> Result<PathBuf> {
 }
 
 fn write(root: &Path, out: &Value, plan: &Plan, rules: &Rules, trace: &Trace) -> Result<Value> {
-    let folder = new_folder(root)?;
+    let folder = new_folder(root, "shadow")?;
     let write_json = |name: &str, v: &Value| {
         let text = serde_json::to_string_pretty(v)? + "\n";
         fs::write(folder.join(name), text).with_context(|| format!("Could not write {name}"))
