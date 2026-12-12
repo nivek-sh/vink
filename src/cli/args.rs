@@ -1017,7 +1017,7 @@ pub enum Commands {
         /// Accept an app's only window even if its title is not the recorded one
         #[arg(long)]
         any_title: bool,
-        /// Also send steps that name no app, or only a handle of the recorded session, exactly as recorded
+        /// Also send steps that name no app, or only an id or handle of the recorded session, exactly as recorded
         #[arg(long)]
         allow_unlinked: bool,
     },

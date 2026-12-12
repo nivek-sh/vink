@@ -638,7 +638,7 @@ vink replay session.jsonl
 - Two copies started outside vink look the same to it. Start them with `vink run` or `vink launch`.
 - Commands (`vink exec`) run as recorded, with any pid or path written in them.
 - Deploys, saved states and other changes to files are not in it. Put them back yourself before the replay.
-- Recordings made by 0.1.0-alpha.16 or older do not say which run and window each step was for. They still play, at their recorded times (`--speed` as before), and the result says so in `limits`: a slower load, a moved window or another result goes unnoticed. The replay stops if two copies of the app are open, or if a step has only a pid or a window handle. Record them again to get the rest.
+- Recordings made by 0.1.0-alpha.16 or older do not say which run and window each step was for. They still play, at their recorded times (`--speed` as before), and the result says so in `limits`: a slower load, a moved window or another result goes unnoticed. The replay stops if two copies of the app are open, or if a step names a run id, a pid, a window handle or a screenshot of the recorded session, because the same id may belong to another app now. For a run id, say which run it is with `--link RECORDED=RUN_ID`. Record them again to get the rest.
 
 A recording holds what you typed, the titles of the windows and, with `--image`, what they showed. Look through it before you share it.
 

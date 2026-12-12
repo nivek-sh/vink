@@ -371,8 +371,18 @@ fn asked_title(req: &AgentRequest) -> Option<String> {
     selector(&mut req)?.title?.clone()
 }
 
-/// Why a line without run and window cannot be sent as it is: it names a pid
-/// or window of another session, or two copies of the app are open.
+/// The run id a request names.
+fn named_run(req: &mut AgentRequest) -> Option<&mut Option<String>> {
+    match req {
+        AgentRequest::Stop { run_id, .. } | AgentRequest::Kill { run_id, .. } => Some(run_id),
+        _ => selector(req).map(|s| s.run_id),
+    }
+}
+
+/// Why a line without run and window cannot be sent as it is: it names a
+/// run, pid, window or frame of another session, or two copies of the app are
+/// open. An id of another session says nothing here: this one may have given
+/// the same id to another app.
 fn old_line_miss(req: &AgentRequest, world: &World) -> Option<Miss> {
     use AgentRequest as R;
     let handle = |what: &str| {
@@ -402,17 +412,14 @@ fn old_line_miss(req: &AgentRequest, world: &World) -> Option<Miss> {
             )
         })
     };
+    if named_run(&mut req.clone()).is_some_and(|r| r.is_some()) {
+        return handle("a run id");
+    }
     match req {
         R::Kill { pid: Some(_), .. } | R::Gamepad { pid: Some(_), .. } => handle("a pid"),
-        R::Kill {
-            run_id: None,
-            process_name,
-            ..
-        } => copies(process_name.as_deref(), None),
+        R::Kill { process_name, .. } => copies(process_name.as_deref(), None),
         R::Stop {
-            run_id: None,
-            label: Some(label),
-            ..
+            label: Some(label), ..
         } => {
             let n = world
                 .runs
@@ -434,9 +441,11 @@ fn old_line_miss(req: &AgentRequest, world: &World) -> Option<Miss> {
             if sel.hwnd.as_ref().is_some_and(|h| h.is_some()) {
                 return handle("a window handle");
             }
+            if sel.frame_id.is_some_and(|f| f.is_some()) {
+                return handle("a screenshot");
+            }
             let title = sel.title.and_then(|t| t.clone());
-            // The agent refuses a run id of another session by itself.
-            if sel.run_id.is_some() || (sel.process.is_none() && title.is_none()) {
+            if sel.process.is_none() && title.is_none() {
                 return None;
             }
             copies(sel.process.as_deref(), title.as_deref())
@@ -493,7 +502,7 @@ fn hint(kind: Kind) -> Option<&'static str> {
             "Give the window its recorded size, or accept the difference with --size-tolerance."
         }
         Kind::Unlinked => {
-            "Record the step with --profile, --run or --process, or send it as recorded with --allow-unlinked."
+            "Record the step with --profile, --run or --process, or send it as recorded with --allow-unlinked. If it names a run id, say which run that is now with --link RECORDED=RUN_ID."
         }
         Kind::Condition => "If it only takes longer, raise --timeout-ms.",
         _ => return None,
@@ -1291,17 +1300,44 @@ impl Replayer<'_> {
             }
         }
         let port = self.port(rec);
-        if !self.opts.allow_unlinked {
+        let mut req = rec.req.clone();
+        let given = named_run(&mut req).and_then(|named| {
+            let was = named.as_deref()?;
+            let (_, now) = self.opts.links.iter().find(|(id, _)| id == was)?;
+            // The rest of the line is still to be checked.
+            *named = None;
+            Some(now.clone())
+        });
+        if given.is_some() || !self.opts.allow_unlinked {
             let world = self.world(port)?;
-            if let Some(miss) = old_line_miss(&rec.req, &world) {
+            if let Some(id) = &given
+                && !world.run(id).is_some_and(|r| r.running)
+            {
+                return Err(Miss::new(
+                    Kind::MissingRun,
+                    format!("run {id}, given with --link, to be running"),
+                    "no such running run",
+                ));
+            }
+            // Within a given run, other copies do not matter.
+            let miss = old_line_miss(&req, &world).filter(|m| {
+                !self.opts.allow_unlinked && (given.is_none() || m.kind == Kind::Unlinked)
+            });
+            if let Some(miss) = miss {
                 return Err(miss);
             }
         }
-        let data = self.send(port, &rec.req)?;
-        self.note_held(port, &rec.req);
+        if let Some(named) = named_run(&mut req)
+            && given.is_some()
+        {
+            named.clone_from(&given);
+        }
+        let data = self.send(port, &req)?;
+        self.note_held(port, &req);
         Ok(Done {
             sent: true,
             result: data,
+            run_id: given,
             ..Done::default()
         })
     }

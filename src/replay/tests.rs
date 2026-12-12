@@ -676,6 +676,55 @@ fn older_lines_with_handles_or_pids_are_not_sent() {
 }
 
 #[test]
+fn a_run_id_of_an_older_recording_is_not_trusted() {
+    // The new session gave the recorded id to another copy. Nothing is read
+    // from the id itself.
+    let recorded = "0f/Run id:7";
+    let mut on = Fake::new(world(
+        vec![
+            game(recorded, Some("game@a"), 91),
+            game("another=kind.of+id", Some("game@b"), 92),
+        ],
+        vec![window(901, 91, "Game"), window(902, 92, "Game")],
+    ));
+    let key = json!({ "op": "key", "keys": ["F5"], "run_id": recorded });
+    let line = |req: &Value| old(&json!({ "t_ms": 0, "port": 1, "req": req }).to_string());
+    let others = [
+        json!({ "op": "stop", "run_id": recorded }),
+        json!({ "op": "kill", "run_id": recorded }),
+        json!({ "op": "key_up", "keys": ["W"], "run_id": recorded }),
+        json!({ "op": "key", "keys": ["F5"], "frame_id": "1-2" }),
+    ];
+    for req in others.iter().chain([&key]) {
+        let out = replay(&mut on, &line(req), &ReplayOptions::default());
+        assert_eq!(deviation(&out), (1, "unlinked"), "{req}");
+        let hint = out["deviation"]["hint"].as_str().unwrap();
+        assert!(hint.contains("--link"));
+    }
+    assert!(on.sent.is_empty() && on.got.is_empty());
+
+    let linked = |to: &str| ReplayOptions {
+        links: vec![parse_link(&format!("{recorded}={to}")).unwrap()],
+        ..ReplayOptions::default()
+    };
+    let out = replay(&mut on, &line(&key), &linked("gone"));
+    assert_eq!(deviation(&out), (1, "missing_run"));
+    assert!(on.sent.is_empty());
+    let out = replay(&mut on, &line(&key), &linked("another=kind.of+id"));
+    ok(&out);
+    assert_eq!(out["steps"][0]["run_id"], "another=kind.of+id");
+    assert_eq!(on.got, [("key".to_string(), 92, None)]);
+
+    on.got.clear();
+    let as_recorded = ReplayOptions {
+        allow_unlinked: true,
+        ..ReplayOptions::default()
+    };
+    ok(&replay(&mut on, &line(&key), &as_recorded));
+    assert_eq!(on.got, [("key".to_string(), 91, None)]);
+}
+
+#[test]
 fn an_older_vink_can_read_new_lines() {
     #[derive(Deserialize)]
     struct Old {
