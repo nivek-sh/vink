@@ -19,6 +19,9 @@ Oracle test switches (for verifying crash forensics, hang detection, `OutputDebu
 - `--debug-log <TEXT>` (`--debug-every-frames <N>`, default 60): emits `OutputDebugStringW` at startup and periodically.
 - `--frame-delay-ms <N>`: sleeps `N` ms per frame (via `crash_mod.dll` when present) to test FPS deltas.
 - `--stop-present-after-ms <N>`: stops calling `Present()` while continuing to pump messages (tests "app stopped presenting" without hanging).
+- `--still`: nothing moves by itself, so the picture depends on input only.
+- `--respond-after-ms <N>`: shows what an input did `N` ms later, as a copy that loads more slowly would.
+- `--differ-from-input <N>`: draws a blue block from the `N`-th input on, as a build with a bug would. With the two above, it tests `vink shadow`.
 
 ```powershell
 cargo build --release --manifest-path examples/dx11-spin/Cargo.toml --target-dir target
