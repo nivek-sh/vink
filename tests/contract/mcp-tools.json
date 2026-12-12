@@ -395,7 +395,7 @@
       "client_area": "boolean",
       "find": "string",
       "hwnd": "integer",
-      "image": "string",
+      "image_path": "string",
       "instance": "string",
       "lang": "string",
       "process": "string",
@@ -568,8 +568,8 @@
       "profile": "string",
       "repair": "boolean = false",
       "startup_apps": "boolean = false",
+      "timeout_ms": "integer = 25000",
       "visible": "boolean = false",
-      "wait_ms": "integer = 25000",
       "width": "integer"
     },
     "vink_verify_change": {

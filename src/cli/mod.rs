@@ -378,7 +378,7 @@ fn dispatch(cli: Cli) -> Result<()> {
             audio,
             clipboard,
             startup_apps,
-            wait_ms,
+            timeout_ms,
             repair,
         } => print_json(&crate::ops::up(
             port,
@@ -390,7 +390,7 @@ fn dispatch(cli: Cli) -> Result<()> {
                 audio,
                 clipboard,
                 startup_apps,
-                wait_ms,
+                timeout_ms,
                 repair,
             },
         )?),

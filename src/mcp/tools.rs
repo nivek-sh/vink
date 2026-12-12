@@ -151,7 +151,7 @@ struct UpArgs {
     audio: bool,
     clipboard: bool,
     startup_apps: bool,
-    wait_ms: u64,
+    timeout_ms: u64,
     repair: bool,
 }
 
@@ -496,7 +496,7 @@ struct DiffArgs {
 struct OcrArgs {
     #[serde(flatten)]
     target: Target,
-    image: Option<String>,
+    image_path: Option<String>,
     lang: Option<String>,
     find: Option<String>,
 }
@@ -858,7 +858,7 @@ fn up(args: Value, ctx: &Ctx) -> Result<Value> {
             audio: a.audio,
             clipboard: a.clipboard,
             startup_apps: a.startup_apps,
-            wait_ms: a.wait_ms,
+            timeout_ms: a.timeout_ms,
             repair: a.repair,
         },
     )?;
@@ -1406,7 +1406,7 @@ fn diff(args: Value, _ctx: &Ctx) -> Result<Value> {
 
 fn ocr(args: Value, ctx: &Ctx) -> Result<Value> {
     let a: OcrArgs = parse(args)?;
-    let source = match a.image {
+    let source = match a.image_path {
         Some(path) => crate::ocr::OcrSource::File(path.into()),
         None => {
             let t = a.target.resolve(ctx.default_port)?;
@@ -1915,7 +1915,7 @@ pub static TOOLS: &[Tool] = &[
             "audio": { "type": "boolean", "default": false, "description": "Redirect Child Session audio to host speakers" },
             "clipboard": { "type": "boolean", "default": false, "description": "Share clipboard between host and Child Session" },
             "startup_apps": { "type": "boolean", "default": false, "description": "Also start the user's startup programs in the session. Applies when the session opens" },
-            "wait_ms": { "type": "integer", "default": 25_000, "description": "Max ms to wait for vink-agent (default 25000)" },
+            "timeout_ms": { "type": "integer", "default": 25_000, "description": "Max ms to wait for vink-agent (default 25000)" },
             "repair": { "type": "boolean", "default": false, "description": "If a session is open but its agent is gone or from another vink version, log it off and start a new one. Closes apps running in that session." }
         }
     ),
@@ -2492,7 +2492,7 @@ pub static TOOLS: &[Tool] = &[
             "title": { "type": "string" },
             "hwnd": { "type": "integer" },
             "client_area": { "type": "boolean", "description": "Capture only the client area; match this in vink_click" },
-            "image": { "type": "string", "description": "Read this PNG instead of capturing" },
+            "image_path": { "type": "string", "description": "Read this PNG instead of capturing" },
             "lang": { "type": "string", "description": "OCR language tag such as en-US (default: the Windows display languages)" },
             "find": { "type": "string", "description": "Text to look for (case-insensitive, whole words)" }
         }
@@ -2823,7 +2823,7 @@ pub static TOOLS: &[Tool] = &[
             "run_ids": { "type": "array", "items": { "type": "string" }, "description": "Exactly 2 run ids to compare (e.g. ['r1-1', 'r1-2']), with or without profile" },
             "seconds": { "type": "integer", "default": 0, "description": "Sample FPS and VRAM over this many seconds before reporting (default 0: instantaneous health snapshot)" },
             "tail": { "type": "integer", "default": 20, "description": "Trailing lines per output stream and log file inspected for error lines" },
-            "image": { "type": "boolean", "default": true, "description": "Capture windows, compute visual diff, and attach the side-by-side image inline (default true; false for numbers only)" },
+            "image": { "type": "boolean", "default": true, "description": "Capture windows, compute visual diff, and attach the side-by-side image inline (default true). false also skips the capture and the visual diff: numbers and logs only" },
             "highlight": { "type": "boolean", "default": false, "description": "Add a third panel highlighting changed pixels in red when window sizes match" },
             "threshold": { "type": "integer", "default": 8, "description": "Largest per-channel pixel difference (0-255) still counted as equal" },
             "masks": { "type": "array", "items": { "type": "string" }, "description": "Regions to ignore during pixel comparison, each 'x,y,width,height'" },
@@ -3010,6 +3010,9 @@ mod tests {
                 json!({ "exe": "x", "working_dir": "x" }),
                 "cwd",
             ),
+            // Names of an earlier alpha.
+            ("vink_up", json!({ "wait_ms": 5 }), "timeout_ms"),
+            ("vink_ocr", json!({ "image": "x.png" }), "image_path"),
         ] {
             let why = call(tool, args, 1).unwrap_err().to_string();
             assert!(why.contains(&format!("did you mean `{name}`?")), "{why}");

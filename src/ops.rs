@@ -236,7 +236,7 @@ pub struct UpOptions {
     pub clipboard: bool,
     /// Let Windows start the user's startup programs in the session.
     pub startup_apps: bool,
-    pub wait_ms: u64,
+    pub timeout_ms: u64,
     /// Close a session whose agent is gone or outdated before starting.
     pub repair: bool,
 }
@@ -270,7 +270,7 @@ pub fn up(default_port: u16, opts: &UpOptions) -> Result<serde_json::Value> {
     } else {
         None
     };
-    let mut res = ensure_session_up(port, &session, opts.wait_ms)?;
+    let mut res = ensure_session_up(port, &session, opts.timeout_ms)?;
     if let Some(closed) = repaired {
         res["repaired"] = closed;
     }
@@ -1607,7 +1607,7 @@ pub fn clipboard_get(port: u16, image: bool) -> Result<(serde_json::Value, Vec<u
 pub fn ensure_session_up(
     port: u16,
     session: &SessionSection,
-    wait_ms: u64,
+    timeout_ms: u64,
 ) -> Result<serde_json::Value> {
     if let Some(data) = probe_agent(port)? {
         return Ok(serde_json::json!({
@@ -1647,7 +1647,7 @@ pub fn ensure_session_up(
         host_spawned = true;
     }
 
-    let deadline = Instant::now() + Duration::from_millis(wait_ms.max(2_000));
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms.max(2_000));
     while Instant::now() < deadline {
         if let Some(data) = probe_agent(port)? {
             return Ok(serde_json::json!({
@@ -1661,7 +1661,7 @@ pub fn ensure_session_up(
     }
 
     bail!(
-        "Timed out after {wait_ms}ms waiting for vink-agent (instance {port}). Check `vink auth status` and `vink autostart status`, or inspect the session with `vink preview show`. If a session is open but its agent is gone, `vink up --repair` restarts it."
+        "Timed out after {timeout_ms}ms waiting for vink-agent (instance {port}). Check `vink auth status` and `vink autostart status`, or inspect the session with `vink preview show`. If a session is open but its agent is gone, `vink up --repair` restarts it."
     );
 }
 

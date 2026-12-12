@@ -212,7 +212,7 @@ export class Vink {
   scroll(delta: number, target: Omit<Target, "title"> & { x?: number; y?: number } = {}) {
     return this.call("vink_scroll", { delta, ...target });
   }
-  ocr(target: Target & { find?: string; lang?: string; image?: string } = {}) {
+  ocr(target: Target & { find?: string; lang?: string; image_path?: string } = {}) {
     return this.call("vink_ocr", target);
   }
   uiTree(target: Omit<Target, "client_area"> & { name?: string; control_type?: string } = {}) {

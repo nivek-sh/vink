@@ -152,7 +152,7 @@ pub enum Commands {
         startup_apps: bool,
         /// Max milliseconds to wait for vink-agent to come online
         #[arg(long, default_value_t = 25000)]
-        wait_ms: u64,
+        timeout_ms: u64,
         /// If a session is open but its agent is gone or from another vink version, log it off and start a new one (closes apps running in it)
         #[arg(long)]
         repair: bool,
@@ -2229,6 +2229,13 @@ mod tests {
         ]));
         assert!(!parse(&["vink", "view", "--hwnd", "1", "--method", "gdi"]));
         assert!(!parse(&["vink", "view", "--hwnd", "1", "--method", "dxgi"]));
+    }
+
+    #[test]
+    fn up_waits_for_timeout_ms_like_the_other_commands() {
+        let up = Cli::try_parse_from(["vink", "up", "--timeout-ms", "5"]).unwrap();
+        assert!(matches!(up.command, crate::cli::Commands::Up { timeout_ms: 5, .. }));
+        assert!(Cli::try_parse_from(["vink", "up", "--wait-ms", "5"]).is_err());
     }
 
     #[test]
