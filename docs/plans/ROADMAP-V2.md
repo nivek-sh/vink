@@ -456,12 +456,14 @@ Instalación base comprobada
 
 ### E6.5 y E6.6 · Repetición e informes
 
-- [ ] **6.5 · `vink repeat` (M).** Reponer los mismos datos antes de cada intento. Clasificar éxito, fallo de la app, timeout, desviación y error de infraestructura. Guardar frecuencia, firma del fallo y enlace a cada ejecución.
+- [x] **6.5 · `vink repeat` (M).** Reponer los mismos datos antes de cada intento. Clasificar éxito, fallo de la app, timeout, desviación y error de infraestructura. Guardar frecuencia, firma del fallo y enlace a cada ejecución.
   - **Prueba.** Un escenario controlado falla en intentos conocidos y el resumen refleja exactamente esos intentos. Los errores de entorno no se atribuyen a la build.
   - **Hecho.** `vink repeat CASO --times N` y la herramienta `vink_repeat`. Cada intento es un `vink case run`, que repone el estado y la generación. Clases: `passed`, `app_failed`, `timed_out`, `deviated` y `setup_failed`. Los fallos se agrupan por firma, con sus intentos y sus `run_id`. Se guardan `summary.json` y un `attempt-NNNN.json` por intento.
   - **Decisiones.** Los intentos que no se pudieron hacer no entran en las frecuencias, y tres seguidos terminan la orden. `--expect passed` sirve para probar un arreglo. La generación se elige una sola vez, aunque `latest` cambie. Una app que Windows no puede arrancar cuenta como `setup_failed`.
   - **Corregido de paso.** `vink case run` daba `different` si el agente no respondía, si una persona tomaba el control, si alguien cerraba la app o si la grabación ocultaba un texto. Ahora da `inconclusive`.
-  - **Comprobado.** Pruebas con resultados conocidos, y con un caso real sin agente. Falta la prueba en vivo.
+  - **Comprobado.** Pruebas automáticas con resultados conocidos. En vivo, con `dx11-spin` y un agente sin permisos de administrador: un caso que falla en los arranques 4 y 6 dio exactamente los intentos 3 y 5, con la firma del fallo original. También un cuelgue en un arranque conocido, una app cerrada desde fuera, el agente apagado durante un intento y antes de empezar, `--until-failure`, `--expect passed`, `--max-ms`, `--up`, los códigos de salida, los archivos y la herramienta MCP.
+  - **Corregido en la prueba en vivo.** Si el caso terminó con la app colgada, vink no esperaba a que se colgara otra vez y el intento contaba como bueno.
+  - **Sin comprobar.** En vivo, una persona que toma el control durante un intento y Ctrl+C: lo cubren las pruebas automáticas. Un juego real. El agente elevado.
 - [ ] **6.6 · `vink report` (M).** Generar HTML autónomo y datos estructurados a partir del caso. Incluir acciones, primera diferencia, capturas, logs, tiempos de frame, FPS, VRAM, fallos y datos ausentes. Aplicar la revisión de privacidad de E6.3 y tratar títulos y logs como texto sin ejecutar.
   - **Prueba.** Abrir sin conexión ni instalación de vink, localizar el primer paso fallido y comparar con la ejecución corregida.
 
