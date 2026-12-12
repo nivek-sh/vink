@@ -688,6 +688,38 @@ mod tests {
     }
 
     #[test]
+    fn taking_control_of_an_app_lets_go_of_its_gamepad_only() {
+        let pids = [0x7100_0021, 0x7100_0022];
+        let place = |pid| Place {
+            pid,
+            ..Place::default()
+        };
+        let pressed = XInputGamepadWire {
+            buttons: 0x1000,
+            ..Default::default()
+        };
+        let buttons = |pid| {
+            let st = registry().state.lock().unwrap();
+            unsafe { (*st.mappings[&pid].view).slots[1].gamepad.buttons }
+        };
+        for pid in pids {
+            let mapping = ShmMapping::create(pid).unwrap();
+            mapping.write_slot(1, true, pressed);
+            let lease = HoldLease {
+                expires: Instant::now() + Duration::from_secs(60),
+                disconnect_owner: None,
+                place: Some(place(pid)),
+            };
+            let mut st = registry().state.lock().unwrap();
+            st.mappings.insert(pid, mapping);
+            st.leases.insert((pid, 1), lease);
+        }
+        assert_eq!(release_place(&place(pids[0])), 1);
+        assert_eq!(pids.map(buttons), [0, 0x1000]);
+        assert_eq!(release_place(&place(pids[1])), 1);
+    }
+
+    #[test]
     fn select_run_process_pid_picks_matching_live_process_in_run() {
         let procs = vec![
             crate::runs::RunProcess {

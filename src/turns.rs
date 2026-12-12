@@ -307,15 +307,6 @@ pub enum Controller {
     Person,
 }
 
-impl std::fmt::Display for Controller {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(match self {
-            Self::Agent => "the agent",
-            Self::Person => "a person",
-        })
-    }
-}
-
 /// Who controls one app, as `control` answers.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(test, derive(schemars::JsonSchema))]
@@ -674,9 +665,13 @@ pub fn people() -> Vec<u64> {
     table().held().map(|(_, p)| p.connection).collect()
 }
 
-/// Forgets the people whose app ended.
-fn drop_ended() {
-    let held: Vec<Place> = table().held().map(|(place, _)| place.clone()).collect();
+/// Forgets the person of `place`, or everyone, whose app ended.
+fn drop_ended(place: Option<&Place>) {
+    let held: Vec<Place> = table()
+        .held()
+        .filter(|(held, _)| place.is_none_or(|p| held.is(p)))
+        .map(|(held, _)| held.clone())
+        .collect();
     let ended: Vec<Place> = held
         .into_iter()
         .filter(|place| {
@@ -696,7 +691,7 @@ fn drop_ended() {
 pub fn status(place: Option<&Place>, wait: Duration) -> ControlReport {
     let end = Instant::now() + wait;
     loop {
-        drop_ended();
+        drop_ended(place);
         let table = table();
         let now = Instant::now();
         let apps: Vec<ControlState> = match place {
@@ -1018,6 +1013,34 @@ mod tests {
         assert!(state.free && started.elapsed() < Duration::from_secs(5));
         assert_eq!(state.apps[0].controller, Controller::Agent);
         closer.join().unwrap();
+    }
+
+    #[test]
+    fn the_wait_of_a_batch_ends_when_a_person_takes_its_app() {
+        let (agent, view) = (75_001, 75_002);
+        connect(agent);
+        connect(view);
+        let app = pid(FAKE + 4);
+        let order = Order::accept(agent);
+        let _entered = order.enter();
+        aim_at(app.clone()).unwrap();
+        let taker = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            take(&app, view, DEFAULT_LEASE_MS);
+        });
+        let started = Instant::now();
+        let error = crate::process::wait_for_window(
+            Some("vink-no-such-process.exe"),
+            None,
+            None,
+            false,
+            20_000,
+        )
+        .unwrap_err();
+        assert!(error.downcast_ref::<Refusal>().is_some(), "{error:#}");
+        assert!(started.elapsed() < Duration::from_secs(5));
+        taker.join().unwrap();
+        disconnect(view);
     }
 
     #[test]
