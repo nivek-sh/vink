@@ -1785,7 +1785,22 @@ pub enum GenerationCommand {
         #[arg(short = 'P', long)]
         profile: String,
     },
-    /// Remove a generation that no instance or alias uses, or only an alias
+    /// Delete the generations that no instance, alias or saved state needs. The last one built stays
+    Clean {
+        /// Only the generations of this profile's app
+        #[arg(short = 'P', long)]
+        profile: Option<String>,
+        /// Only the ones last built at least this many days ago
+        #[arg(long, value_name = "DAYS")]
+        older_than: Option<u64>,
+        /// How many of the last ones built to keep for each app [default: 1]
+        #[arg(long, value_name = "N")]
+        keep: Option<usize>,
+        /// Print what would be deleted, what would stay and why, without deleting anything
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Remove a generation that no instance, alias or saved state uses, or only an alias
     Rm {
         /// Id or its start, or latest
         #[arg(required_unless_present = "alias")]

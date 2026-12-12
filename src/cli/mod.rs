@@ -598,6 +598,20 @@ fn dispatch(cli: Cli) -> Result<()> {
                     Some(format!("{} is now {}.\n", report.alias, report.id))
                 })
             }
+            GenerationCommand::Clean {
+                profile,
+                older_than,
+                keep,
+                dry_run,
+            } => {
+                let what = generation::Cleaning {
+                    older_than_days: older_than,
+                    keep,
+                    dry_run,
+                };
+                let report = generation::clean(profile.as_deref(), &what)?;
+                output::print_with(&report, |_| Some(generation::render_clean_text(&report)))
+            }
             GenerationCommand::Rm {
                 alias: Some(alias),
                 profile,

@@ -638,6 +638,7 @@ enum GenerationAction {
     List,
     Alias,
     Remove,
+    Clean,
 }
 
 #[derive(Deserialize)]
@@ -647,6 +648,9 @@ struct GenerationArgs {
     instance: Option<String>,
     generation: Option<String>,
     alias: Option<String>,
+    older_than_days: Option<u64>,
+    keep: Option<usize>,
+    dry_run: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -1644,6 +1648,14 @@ fn generation(args: Value, ctx: &Ctx) -> Result<Value> {
             &need(&a.alias, "alias")?,
             &generation()?,
         )?)?,
+        GenerationAction::Clean => {
+            let what = g::Cleaning {
+                older_than_days: a.older_than_days,
+                keep: a.keep,
+                dry_run: a.dry_run.unwrap_or(false),
+            };
+            serde_json::to_value(g::clean(a.profile.as_deref(), &what)?)?
+        }
         GenerationAction::Remove => match (&a.alias, &a.generation) {
             (Some(alias), None) => serde_json::to_value(g::unname(&profile()?, alias)?)?,
             (Some(_), Some(_)) => {
@@ -2548,14 +2560,17 @@ pub static TOOLS: &[Tool] = &[
         "vink_generation",
         GenerationArgs,
         generation,
-        "Keep complete, checked copies (generations) of what a profile's [[deploy]] steps produce, and choose which one an instance uses. create runs the deploy into a new generation without touching any instance, and gives it an id that depends only on its files, what it removes and the originals it needs; use puts it in a stopped instance, all at once, leaving its [state] paths alone; rollback gives the instance the one it had before; alias makes a name such as 'stable' stand for one; list shows them, the last one built first, with the instances that have each; remove deletes one that nothing uses, or only an alias. vink_run takes generation to do the same as use and launch. The profile needs [instances] folders and [[deploy]].",
+        "Keep complete, checked copies (generations) of what a profile's [[deploy]] steps produce, and choose which one an instance uses. create runs the deploy into a new generation without touching any instance, and gives it an id that depends only on its files, what it removes and the originals it needs; use puts it in a stopped instance, all at once, leaving its [state] paths alone; rollback gives the instance the one it had before; alias makes a name such as 'stable' stand for one; list shows them, the last one built first, with the instances that have each and the states saved with it; remove deletes one that nothing uses, or only an alias; clean deletes all the ones that no instance, alias or saved state needs, except the last one built of each app, and says why the rest stay (call it with dry_run first). Generations with the same files share them on disk. vink_run takes generation to do the same as use and launch. The profile needs [instances] folders and [[deploy]].",
         ["action"],
         {
-            "action": { "type": "string", "enum": ["create", "use", "rollback", "list", "alias", "remove"], "description": "What to do" },
-            "profile": { "type": "string", "description": "Profile name or path (required except for list, where it filters by the profile's app)" },
+            "action": { "type": "string", "enum": ["create", "use", "rollback", "list", "alias", "remove", "clean"], "description": "What to do" },
+            "profile": { "type": "string", "description": "Profile name or path (required except for list and clean, where it filters by the profile's app)" },
             "instance": { "type": "string", "description": "use, rollback: the instance to change" },
             "generation": { "type": "string", "description": "use, alias, remove: an id or its start, an alias, or 'latest'" },
-            "alias": { "type": "string", "description": "create: also give it this name; alias: the name to give (letters, digits, -, _ and .); remove, without generation: the name to forget" }
+            "alias": { "type": "string", "description": "create: also give it this name; alias: the name to give (letters, digits, -, _ and .); remove, without generation: the name to forget" },
+            "older_than_days": { "type": "integer", "description": "clean: only the ones last built at least this many days ago" },
+            "keep": { "type": "integer", "description": "clean: how many of the last ones built stay for each app (default 1)" },
+            "dry_run": { "type": "boolean", "description": "clean: report what would be deleted, what would stay and why, and how many bytes would be freed, without deleting anything" }
         }
     ),
     tool!(

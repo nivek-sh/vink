@@ -263,11 +263,16 @@ pub struct GenerationsSection {
     /// Git folder the build comes from: its commit is noted down.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<String>,
+    /// Space that this app's generations may take, in MiB. One that does not
+    /// fit is not created. Unset or 0: no limit but `VINK_GENERATIONS_MB`,
+    /// which is for all apps together.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_mb: Option<u64>,
 }
 
 impl GenerationsSection {
     pub fn is_empty(&self) -> bool {
-        self.base.is_empty() && self.source.is_none()
+        self.base.is_empty() && self.source.is_none() && self.max_mb.is_none()
     }
 }
 
