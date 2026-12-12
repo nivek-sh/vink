@@ -273,6 +273,11 @@ pub struct Opened {
 pub fn open(spec: &str, max_mb: u64) -> Result<Opened> {
     let root = cases_root()?;
     if !Path::new(spec).is_file() {
+        let named = Path::new(spec);
+        ensure!(
+            named.extension().is_none() && named.components().count() < 2,
+            "There is no file {spec}"
+        );
         let kept = Kept::open(&find(&root, spec)?)?;
         return Ok(Opened {
             from: Box::new(Folder(kept.dir)),
