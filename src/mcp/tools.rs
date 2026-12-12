@@ -37,9 +37,9 @@ pub struct Tool {
     properties: fn() -> Value,
     required: &'static [&'static str],
     handler: fn(Value, &Ctx) -> Result<Value>,
-    /// Deserializes arguments without running the tool (used by tests).
-    #[cfg_attr(not(test), allow(dead_code))]
-    check: fn(Value) -> Result<()>,
+    /// Deserializes prepared arguments without running the tool.
+    #[cfg(test)]
+    reads: fn(Value) -> Result<()>,
 }
 
 impl Tool {
@@ -54,6 +54,32 @@ impl Tool {
             }
         })
     }
+
+    /// The arguments as the handler reads them: those of the call, and the
+    /// defaults its schema announces.
+    fn prepare(&self, args: Value) -> Result<Value> {
+        let mut args = match args {
+            Value::Null => serde_json::Map::new(),
+            Value::Object(args) => args,
+            other => bail!("Invalid arguments: expected an object, got {other}"),
+        };
+        // An explicit null is the same as leaving it out.
+        args.retain(|_, value| !value.is_null());
+        let schema = (self.properties)();
+        for (name, prop) in schema.as_object().into_iter().flatten() {
+            if let Some(default) = prop.get("default")
+                && !args.contains_key(name)
+            {
+                args.insert(name.clone(), default.clone());
+            }
+        }
+        Ok(Value::Object(args))
+    }
+
+    #[cfg(test)]
+    fn check(&self, args: Value) -> Result<()> {
+        (self.reads)(self.prepare(args)?)
+    }
 }
 
 pub fn find(name: &str) -> Option<&'static Tool> {
@@ -67,17 +93,19 @@ pub fn exists(name: &str) -> bool {
 pub fn call(name: &str, args: Value, default_port: u16) -> Result<Value> {
     let tool = find(name).with_context(|| format!("Unknown MCP tool '{name}'"))?;
     let started = std::time::Instant::now();
-    let result = (tool.handler)(args, &Ctx { default_port });
+    let result = tool
+        .prepare(args)
+        .and_then(|args| (tool.handler)(args, &Ctx { default_port }));
     crate::metrics::record("mcp", tool.name, result.is_ok(), started.elapsed());
     result
 }
 
 fn parse<T: DeserializeOwned>(args: Value) -> Result<T> {
-    let args = if args.is_null() { json!({}) } else { args };
     serde_json::from_value(args).map_err(|e| anyhow::anyhow!("Invalid arguments: {e}"))
 }
 
-fn check<T: DeserializeOwned>(args: Value) -> Result<()> {
+#[cfg(test)]
+fn reads<T: DeserializeOwned>(args: Value) -> Result<()> {
     parse::<T>(args).map(|_| ())
 }
 
@@ -114,26 +142,26 @@ struct UpArgs {
     profile: Option<String>,
     width: Option<i32>,
     height: Option<i32>,
-    visible: Option<bool>,
-    audio: Option<bool>,
-    clipboard: Option<bool>,
-    startup_apps: Option<bool>,
-    wait_ms: Option<u64>,
-    repair: Option<bool>,
+    visible: bool,
+    audio: bool,
+    clipboard: bool,
+    startup_apps: bool,
+    wait_ms: u64,
+    repair: bool,
 }
 
 #[derive(Deserialize)]
 struct RunArgs {
     profile: String,
-    up: Option<bool>,
-    deploy: Option<bool>,
-    force_deploy: Option<bool>,
-    restart: Option<bool>,
-    no_hide_rdp: Option<bool>,
+    up: bool,
+    deploy: bool,
+    force_deploy: bool,
+    restart: bool,
+    no_hide_rdp: bool,
     instance: Option<String>,
-    fresh: Option<bool>,
+    fresh: bool,
     state: Option<String>,
-    clean_state: Option<bool>,
+    clean_state: bool,
     generation: Option<String>,
     vram: Option<crate::profile::VramPolicy>,
     handover_ms: Option<u64>,
@@ -142,8 +170,8 @@ struct RunArgs {
 #[derive(Deserialize)]
 struct DeployArgs {
     profile: String,
-    force: Option<bool>,
-    dry_run: Option<bool>,
+    force: bool,
+    dry_run: bool,
     instance: Option<String>,
 }
 
@@ -151,9 +179,9 @@ struct DeployArgs {
 struct LogsArgs {
     profile: Option<String>,
     run_id: Option<String>,
-    tail: Option<usize>,
+    tail: usize,
     file: Option<String>,
-    history: Option<bool>,
+    history: bool,
 }
 
 #[derive(Deserialize)]
@@ -161,7 +189,7 @@ struct StopArgs {
     profile: Option<String>,
     run_id: Option<String>,
     instance: Option<String>,
-    grace_ms: Option<u64>,
+    grace_ms: u64,
 }
 
 #[derive(Deserialize)]
@@ -171,37 +199,35 @@ struct LaunchArgs {
     args: Vec<String>,
     cwd: Option<String>,
     wait_process: Option<String>,
-    timeout_ms: Option<u64>,
-    run_as_invoker: Option<bool>,
-    hide_rdp: Option<bool>,
-    gamepad: Option<bool>,
-    #[serde(default)]
+    timeout_ms: u64,
+    run_as_invoker: bool,
+    hide_rdp: bool,
+    gamepad: bool,
     input: crate::protocol::InputSource,
-    steam: Option<bool>,
+    steam: bool,
     instance: Option<String>,
     #[serde(default)]
     instance_objects: Vec<String>,
     #[serde(default)]
     instance_folders: Vec<String>,
-    capture_output: Option<bool>,
+    capture_output: bool,
     label: Option<String>,
     #[serde(default)]
     log_files: Vec<String>,
-    crash_monitor: Option<bool>,
+    crash_monitor: bool,
 }
 
 #[derive(Deserialize)]
 struct ExecArgs {
     command: String,
-    #[serde(default)]
     shell: ExecShell,
     cwd: Option<String>,
-    timeout_ms: Option<u64>,
+    timeout_ms: u64,
 }
 
 #[derive(Deserialize)]
 struct WindowsArgs {
-    all: Option<bool>,
+    all: bool,
 }
 
 #[derive(Deserialize)]
@@ -214,25 +240,24 @@ struct TargetArgs {
 struct ControlArgs {
     #[serde(flatten)]
     target: Target,
-    wait_ms: Option<u64>,
+    wait_ms: u64,
 }
 
 #[derive(Deserialize)]
 struct WaitWindowArgs {
     #[serde(flatten)]
     target: Target,
-    gone: Option<bool>,
-    timeout_ms: Option<u64>,
+    gone: bool,
+    timeout_ms: u64,
 }
 
 #[derive(Deserialize)]
 struct ObserveToolArgs {
     #[serde(flatten)]
     target: Target,
-    ui: Option<bool>,
-    ocr: Option<bool>,
+    ui: bool,
+    ocr: bool,
     lang: Option<String>,
-    #[serde(default)]
     image: observe::ImagePolicy,
     max_width: Option<u32>,
 }
@@ -241,15 +266,14 @@ struct ObserveToolArgs {
 struct VerifyArgs {
     profile: String,
     instance: Option<String>,
-    deploy: Option<bool>,
-    force_deploy: Option<bool>,
-    wait: Option<bool>,
-    quiet_ms: Option<u64>,
-    timeout_ms: Option<u64>,
-    tail: Option<usize>,
-    screenshot: Option<bool>,
+    deploy: bool,
+    force_deploy: bool,
+    wait: bool,
+    quiet_ms: u64,
+    timeout_ms: u64,
+    tail: usize,
+    screenshot: bool,
     max_width: Option<u32>,
-    #[serde(default)]
     format: ImageFormat,
 }
 
@@ -258,10 +282,9 @@ struct ActArgs {
     #[serde(flatten)]
     target: Target,
     steps: Vec<crate::plan::Step>,
-    stop_on_error: Option<bool>,
-    screenshot: Option<bool>,
+    stop_on_error: bool,
+    screenshot: bool,
     max_width: Option<u32>,
-    #[serde(default)]
     format: ImageFormat,
 }
 
@@ -279,8 +302,8 @@ struct ClipboardArgs {
     action: ClipboardAction,
     text: Option<String>,
     image_path: Option<String>,
-    image: Option<bool>,
-    paste: Option<bool>,
+    image: bool,
+    paste: bool,
 }
 
 #[derive(Deserialize)]
@@ -288,12 +311,11 @@ struct WaitVisualArgs {
     #[serde(flatten)]
     target: Target,
     condition: crate::protocol::VisualCondition,
-    quiet_ms: Option<u64>,
+    quiet_ms: u64,
     threshold: Option<f64>,
-    timeout_ms: Option<u64>,
-    screenshot: Option<bool>,
+    timeout_ms: u64,
+    screenshot: bool,
     max_width: Option<u32>,
-    #[serde(default)]
     format: ImageFormat,
 }
 
@@ -310,7 +332,7 @@ struct WaitEventArgs {
     contains: Option<String>,
     quiet_ms: Option<u64>,
     after_seq: Option<u64>,
-    timeout_ms: Option<u64>,
+    timeout_ms: u64,
 }
 
 #[derive(Deserialize)]
@@ -327,10 +349,8 @@ struct ScreenshotArgs {
     target: Target,
     max_width: Option<u32>,
     out_path: Option<String>,
-    #[serde(default)]
     method: CaptureMethod,
-    diff: Option<bool>,
-    #[serde(default)]
+    diff: bool,
     format: ImageFormat,
     quality: Option<u8>,
 }
@@ -338,8 +358,8 @@ struct ScreenshotArgs {
 /// `observe` options shared by the input tools.
 #[derive(Deserialize, Default)]
 struct ObserveArgs {
-    observe: Option<bool>,
-    observe_ms: Option<u64>,
+    observe: bool,
+    observe_ms: u64,
 }
 
 #[derive(Deserialize)]
@@ -350,8 +370,8 @@ struct KeyArgs {
     target: Target,
     #[serde(flatten)]
     observe: ObserveArgs,
-    hold_ms: Option<u64>,
-    delay_ms: Option<u64>,
+    hold_ms: u64,
+    delay_ms: u64,
 }
 
 #[derive(Deserialize)]
@@ -362,8 +382,8 @@ struct TypeArgs {
     target: Target,
     #[serde(flatten)]
     observe: ObserveArgs,
-    hold_ms: Option<u64>,
-    delay_ms: Option<u64>,
+    hold_ms: u64,
+    delay_ms: u64,
 }
 
 use crate::plan::CoordSpace;
@@ -372,7 +392,6 @@ use crate::plan::CoordSpace;
 struct MouseMoveArgs {
     x: i32,
     y: i32,
-    #[serde(default)]
     coord_space: CoordSpace,
     frame_id: Option<String>,
     #[serde(flatten)]
@@ -385,13 +404,11 @@ struct MouseMoveArgs {
 struct ClickArgs {
     x: i32,
     y: i32,
-    #[serde(default)]
     coord_space: CoordSpace,
     frame_id: Option<String>,
-    #[serde(default)]
     button: MouseButton,
-    double: Option<bool>,
-    hold_ms: Option<u64>,
+    double: bool,
+    hold_ms: u64,
     #[serde(flatten)]
     target: Target,
     #[serde(flatten)]
@@ -404,13 +421,11 @@ struct DragArgs {
     y1: i32,
     x2: i32,
     y2: i32,
-    #[serde(default)]
     coord_space: CoordSpace,
     frame_id: Option<String>,
-    #[serde(default)]
     button: MouseButton,
-    steps: Option<u32>,
-    duration_ms: Option<u64>,
+    steps: u32,
+    duration_ms: u64,
     #[serde(flatten)]
     target: Target,
     #[serde(flatten)]
@@ -420,10 +435,9 @@ struct DragArgs {
 #[derive(Deserialize)]
 struct ScrollArgs {
     delta: i32,
-    horizontal: Option<bool>,
+    horizontal: bool,
     x: Option<i32>,
     y: Option<i32>,
-    #[serde(default)]
     coord_space: CoordSpace,
     frame_id: Option<String>,
     #[serde(flatten)]
@@ -451,23 +465,22 @@ enum PreviewArg {
 
 #[derive(Deserialize)]
 struct PreviewArgs {
-    #[serde(default)]
     action: PreviewArg,
 }
 
 #[derive(Deserialize)]
 struct ShutdownArgs {
-    keep_session: Option<bool>,
+    keep_session: bool,
 }
 
 #[derive(Deserialize)]
 struct DiffArgs {
     expected: String,
     actual: String,
-    threshold: Option<u8>,
+    threshold: u8,
     #[serde(default)]
     masks: Vec<String>,
-    max_ratio: Option<f64>,
+    max_ratio: f64,
     out_path: Option<String>,
 }
 
@@ -486,8 +499,8 @@ struct UiTreeArgs {
     target: Target,
     name: Option<String>,
     control_type: Option<String>,
-    max_depth: Option<u32>,
-    max_nodes: Option<usize>,
+    max_depth: u32,
+    max_nodes: usize,
 }
 
 #[derive(Deserialize)]
@@ -496,8 +509,7 @@ struct UiActArgs {
     target: Target,
     name: Option<String>,
     control_type: Option<String>,
-    exact: Option<bool>,
-    #[serde(default)]
+    exact: bool,
     action: crate::uia::UiAction,
     value: Option<String>,
     #[serde(flatten)]
@@ -507,7 +519,7 @@ struct UiActArgs {
 #[derive(Deserialize)]
 struct KeyDownArgs {
     keys: Vec<String>,
-    lease_ms: Option<u64>,
+    lease_ms: u64,
     frame_id: Option<String>,
     #[serde(flatten)]
     target: Target,
@@ -529,8 +541,8 @@ struct KeyUpArgs {
 struct MouseMoveRelativeArgs {
     dx: i32,
     dy: i32,
-    steps: Option<u32>,
-    duration_ms: Option<u64>,
+    steps: u32,
+    duration_ms: u64,
     frame_id: Option<String>,
     #[serde(flatten)]
     target: Target,
@@ -543,7 +555,7 @@ struct GamepadArgs {
     #[serde(flatten)]
     target: Target,
     pid: Option<u32>,
-    slot: Option<u8>,
+    slot: u8,
     #[serde(default)]
     buttons: Vec<String>,
     lx: Option<f32>,
@@ -552,14 +564,14 @@ struct GamepadArgs {
     ry: Option<f32>,
     lt: Option<f32>,
     rt: Option<f32>,
-    hold_ms: Option<u64>,
-    delay_ms: Option<u64>,
+    hold_ms: u64,
+    delay_ms: u64,
     #[serde(default)]
     steps: Vec<crate::protocol::GamepadStep>,
-    hold: Option<bool>,
-    lease_ms: Option<u64>,
-    reset: Option<bool>,
-    disconnect: Option<bool>,
+    hold: bool,
+    lease_ms: u64,
+    reset: bool,
+    disconnect: bool,
     #[serde(flatten)]
     observe: ObserveArgs,
 }
@@ -568,10 +580,9 @@ struct GamepadArgs {
 struct HealthArgs {
     run_id: Option<String>,
     profile: Option<String>,
-    tail: Option<usize>,
-    frame: Option<bool>,
-    max_width: Option<u32>,
-    #[serde(default)]
+    tail: usize,
+    frame: bool,
+    max_width: u32,
     format: ImageFormat,
 }
 
@@ -582,9 +593,9 @@ struct BenchArgs {
     times: Option<u32>,
     seconds: Option<u64>,
     warmup: Option<u64>,
-    deploy: Option<bool>,
-    force_deploy: Option<bool>,
-    keep_running: Option<bool>,
+    deploy: bool,
+    force_deploy: bool,
+    keep_running: bool,
     out_path: Option<String>,
     compare_path: Option<String>,
 }
@@ -607,11 +618,11 @@ enum HistoryAction {
 struct HistoryArgs {
     action: HistoryAction,
     label: Option<String>,
-    limit: Option<usize>,
+    limit: usize,
     #[serde(default)]
     run_ids: Vec<String>,
     older_than_days: Option<u64>,
-    all: Option<bool>,
+    all: bool,
 }
 
 #[derive(Deserialize)]
@@ -629,7 +640,7 @@ struct StateArgs {
     profile: Option<String>,
     instance: Option<String>,
     name: Option<String>,
-    force: Option<bool>,
+    force: bool,
 }
 
 #[derive(Deserialize)]
@@ -653,7 +664,7 @@ struct GenerationArgs {
     alias: Option<String>,
     older_than_days: Option<u64>,
     keep: Option<usize>,
-    dry_run: Option<bool>,
+    dry_run: bool,
 }
 
 #[derive(Deserialize)]
@@ -677,20 +688,20 @@ struct CaseArgs {
     run_id: Option<String>,
     #[serde(default)]
     include: Vec<crate::case::Extra>,
-    no_frame: Option<bool>,
+    no_frame: bool,
     reviewed: Option<String>,
-    force: Option<bool>,
+    force: bool,
     exe: Option<PathBuf>,
-    allow_other_base: Option<bool>,
-    max_mb: Option<u64>,
-    up: Option<bool>,
+    allow_other_base: bool,
+    max_mb: u64,
+    up: bool,
     #[serde(default)]
     env: BTreeMap<String, String>,
     generation: Option<String>,
-    keep_open: Option<bool>,
+    keep_open: bool,
     timeout_ms: Option<u64>,
-    any_title: Option<bool>,
-    allow_unlinked: Option<bool>,
+    any_title: bool,
+    allow_unlinked: bool,
 }
 
 /// Nobody can stop a call from here, so the long ones have a limit.
@@ -699,11 +710,11 @@ const ATTEMPTS_MAX_MS: u64 = 600_000;
 #[derive(Deserialize)]
 struct RepeatArgs {
     case: String,
-    times: Option<u32>,
-    expect: Option<crate::case::Expect>,
-    until_failure: Option<bool>,
-    max_setup_failures: Option<u32>,
-    max_ms: Option<u64>,
+    times: u32,
+    expect: crate::case::Expect,
+    until_failure: bool,
+    max_setup_failures: u32,
+    max_ms: u64,
     out_dir: Option<PathBuf>,
     generation: Option<String>,
     #[serde(flatten)]
@@ -717,12 +728,12 @@ struct BisectArgs {
     bad: Option<String>,
     #[serde(default)]
     among: Vec<String>,
-    times: Option<u32>,
-    max_times: Option<u32>,
-    any_failure: Option<bool>,
-    all: Option<bool>,
-    max_setup_failures: Option<u32>,
-    max_ms: Option<u64>,
+    times: u32,
+    max_times: u32,
+    any_failure: bool,
+    all: bool,
+    max_setup_failures: u32,
+    max_ms: u64,
     out_dir: Option<PathBuf>,
     #[serde(flatten)]
     how: CaseHow,
@@ -731,27 +742,27 @@ struct BisectArgs {
 /// How a case is done several times.
 #[derive(Deserialize)]
 struct CaseHow {
-    up: Option<bool>,
+    up: bool,
     #[serde(default)]
     env: BTreeMap<String, String>,
-    allow_other_base: Option<bool>,
+    allow_other_base: bool,
     timeout_ms: Option<u64>,
-    any_title: Option<bool>,
-    allow_unlinked: Option<bool>,
+    any_title: bool,
+    allow_unlinked: bool,
 }
 
 impl From<CaseHow> for crate::case::RunOptions {
     fn from(how: CaseHow) -> Self {
         Self {
-            up: how.up.unwrap_or(false),
+            up: how.up,
             env: how.env.into_iter().collect(),
             generation: None,
-            allow_other_base: how.allow_other_base.unwrap_or(false),
+            allow_other_base: how.allow_other_base,
             keep_open: false,
             replay: crate::replay::ReplayOptions {
                 timeout_ms: how.timeout_ms,
-                any_title: how.any_title.unwrap_or(false),
-                allow_unlinked: how.allow_unlinked.unwrap_or(false),
+                any_title: how.any_title,
+                allow_unlinked: how.allow_unlinked,
                 ..Default::default()
             },
         }
@@ -765,9 +776,9 @@ struct ReportArgs {
     with: Vec<PathBuf>,
     out: PathBuf,
     json: Option<PathBuf>,
-    no_pictures: Option<bool>,
-    force: Option<bool>,
-    max_mb: Option<u64>,
+    no_pictures: bool,
+    force: bool,
+    max_mb: u64,
 }
 
 #[derive(Deserialize)]
@@ -775,9 +786,9 @@ struct InstancesArgs {
     action: InstancesAction,
     target: Option<String>,
     instance: Option<String>,
-    all: Option<bool>,
+    all: bool,
     older_than_days: Option<u64>,
-    dry_run: Option<bool>,
+    dry_run: bool,
     warn_mb: Option<u64>,
 }
 
@@ -788,20 +799,18 @@ struct CompareArgs {
     instances: Vec<String>,
     #[serde(default)]
     run_ids: Vec<String>,
-    seconds: Option<u64>,
-    tail: Option<usize>,
-    image: Option<bool>,
-    highlight: Option<bool>,
-    threshold: Option<u8>,
+    seconds: u64,
+    tail: usize,
+    image: bool,
+    highlight: bool,
+    threshold: u8,
     #[serde(default)]
     masks: Vec<String>,
-    max_ratio: Option<f64>,
+    max_ratio: f64,
     client_area: Option<bool>,
     max_width: Option<u32>,
-    #[serde(default)]
     format: ImageFormat,
     quality: Option<u8>,
-    #[serde(default)]
     method: CaptureMethod,
     out_path: Option<String>,
 }
@@ -835,12 +844,12 @@ fn up(args: Value, ctx: &Ctx) -> Result<Value> {
             profile: a.profile,
             width: a.width,
             height: a.height,
-            visible: a.visible.unwrap_or(false),
-            audio: a.audio.unwrap_or(false),
-            clipboard: a.clipboard.unwrap_or(false),
-            startup_apps: a.startup_apps.unwrap_or(false),
-            wait_ms: a.wait_ms.unwrap_or(25_000),
-            repair: a.repair.unwrap_or(false),
+            visible: a.visible,
+            audio: a.audio,
+            clipboard: a.clipboard,
+            startup_apps: a.startup_apps,
+            wait_ms: a.wait_ms,
+            repair: a.repair,
         },
     )?;
     Ok(text_result(res))
@@ -852,15 +861,15 @@ fn run(args: Value, ctx: &Ctx) -> Result<Value> {
         ctx.default_port,
         &a.profile,
         &RunOptions {
-            up: a.up.unwrap_or(true),
-            deploy: a.deploy.unwrap_or(false),
-            force_deploy: a.force_deploy.unwrap_or(false),
-            restart: a.restart.unwrap_or(false),
-            no_hide_rdp: a.no_hide_rdp.unwrap_or(false),
+            up: a.up,
+            deploy: a.deploy,
+            force_deploy: a.force_deploy,
+            restart: a.restart,
+            no_hide_rdp: a.no_hide_rdp,
             instance: a.instance,
-            fresh: a.fresh.unwrap_or(false),
+            fresh: a.fresh,
             state: a.state,
-            clean_state: a.clean_state.unwrap_or(false),
+            clean_state: a.clean_state,
             generation: a.generation,
             vram: a.vram,
             handover_ms: a.handover_ms,
@@ -871,7 +880,7 @@ fn run(args: Value, ctx: &Ctx) -> Result<Value> {
 
 fn stop(args: Value, ctx: &Ctx) -> Result<Value> {
     let a: StopArgs = parse(args)?;
-    let grace_ms = a.grace_ms.unwrap_or(3000);
+    let grace_ms = a.grace_ms;
     if a.instance.is_some() && (a.profile.is_none() || a.run_id.is_some()) {
         anyhow::bail!("instance goes with profile, not with run_id");
     }
@@ -898,12 +907,7 @@ fn deploy(args: Value, _ctx: &Ctx) -> Result<Value> {
     let a: DeployArgs = parse(args)?;
     let (_, prof) = load_profile(&a.profile)?;
     let instance = a.instance.map(|i| prof.deploy_instance(&i)).transpose()?;
-    let report = run_deploy(
-        &prof,
-        a.force.unwrap_or(false),
-        a.dry_run.unwrap_or(false),
-        instance.as_ref(),
-    )?;
+    let report = run_deploy(&prof, a.force, a.dry_run, instance.as_ref())?;
     Ok(text_result(serde_json::to_value(report)?))
 }
 
@@ -916,9 +920,9 @@ fn logs(args: Value, ctx: &Ctx) -> Result<Value> {
         ctx.default_port,
         a.profile.as_deref(),
         a.run_id.as_deref(),
-        a.tail.unwrap_or(80),
+        a.tail,
         a.file.as_deref(),
-        a.history.unwrap_or(false),
+        a.history,
     )?))
 }
 
@@ -939,21 +943,21 @@ fn launch(args: Value, ctx: &Ctx) -> Result<Value> {
             env: Default::default(),
             working_dir: a.cwd,
             wait_process: a.wait_process,
-            timeout_ms: a.timeout_ms.unwrap_or(30_000),
-            run_as_invoker: a.run_as_invoker.unwrap_or(false),
-            hide_rdp: a.hide_rdp.unwrap_or(false),
-            gamepad: a.gamepad.unwrap_or(false),
+            timeout_ms: a.timeout_ms,
+            run_as_invoker: a.run_as_invoker,
+            hide_rdp: a.hide_rdp,
+            gamepad: a.gamepad,
             input: a.input,
-            steam: a.steam.unwrap_or(false),
+            steam: a.steam,
             instance: a.instance.map(|name| crate::protocol::Instance {
                 name,
                 objects: a.instance_objects,
                 folders: a.instance_folders,
             }),
-            capture_output: a.capture_output.unwrap_or(false),
+            capture_output: a.capture_output,
             label: a.label,
             log_files: a.log_files,
-            crash_monitor: a.crash_monitor.unwrap_or(false),
+            crash_monitor: a.crash_monitor,
             handover_ms: None,
             context: None,
         },
@@ -968,7 +972,7 @@ fn exec(args: Value, ctx: &Ctx) -> Result<Value> {
             command: a.command,
             shell: a.shell,
             working_dir: a.cwd,
-            timeout_ms: a.timeout_ms.unwrap_or(30_000),
+            timeout_ms: a.timeout_ms,
         },
     )
 }
@@ -978,7 +982,7 @@ fn windows(args: Value, ctx: &Ctx) -> Result<Value> {
     agent(
         ctx.default_port,
         AgentRequest::Windows {
-            only_visible: !a.all.unwrap_or(false),
+            only_visible: !a.all,
         },
     )
 }
@@ -995,7 +999,7 @@ fn control(args: Value, ctx: &Ctx) -> Result<Value> {
             process_name: t.process,
             title_contains: t.title,
             hwnd: t.hwnd,
-            wait_ms: a.wait_ms.unwrap_or(0),
+            wait_ms: a.wait_ms,
         },
     )
 }
@@ -1023,8 +1027,8 @@ fn wait_window(args: Value, ctx: &Ctx) -> Result<Value> {
             process_name: t.process,
             title_contains: t.title,
             run_id: t.run_id,
-            gone: a.gone.unwrap_or(false),
-            timeout_ms: a.timeout_ms.unwrap_or(15_000),
+            gone: a.gone,
+            timeout_ms: a.timeout_ms,
         },
     )
 }
@@ -1032,14 +1036,7 @@ fn wait_window(args: Value, ctx: &Ctx) -> Result<Value> {
 fn observe_tool(args: Value, ctx: &Ctx) -> Result<Value> {
     let a: ObserveToolArgs = parse(args)?;
     let t = a.target.resolve(ctx.default_port)?;
-    observe::observe(
-        &t,
-        a.ui.unwrap_or(true),
-        a.ocr.unwrap_or(true),
-        a.lang.as_deref(),
-        a.image,
-        a.max_width,
-    )
+    observe::observe(&t, a.ui, a.ocr, a.lang.as_deref(), a.image, a.max_width)
 }
 
 fn verify_change(args: Value, ctx: &Ctx) -> Result<Value> {
@@ -1049,17 +1046,17 @@ fn verify_change(args: Value, ctx: &Ctx) -> Result<Value> {
         &a.profile,
         &crate::ops::VerifyOptions {
             up: true,
-            deploy: a.deploy.unwrap_or(true),
-            force_deploy: a.force_deploy.unwrap_or(false),
-            wait: a.wait.unwrap_or(true),
-            quiet_ms: a.quiet_ms.unwrap_or(1_000),
-            timeout_ms: a.timeout_ms.unwrap_or(30_000),
-            tail: a.tail.unwrap_or(40),
+            deploy: a.deploy,
+            force_deploy: a.force_deploy,
+            wait: a.wait,
+            quiet_ms: a.quiet_ms,
+            timeout_ms: a.timeout_ms,
+            tail: a.tail,
             instance: a.instance,
         },
     )?;
     let mut result = text_result(report);
-    if a.screenshot.unwrap_or(true) {
+    if a.screenshot {
         let shot = Shot::new(&t, a.max_width, CaptureMethod::Auto);
         match observe::screenshot(&shot, None, false, a.format, None) {
             Ok(frame) => {
@@ -1085,7 +1082,7 @@ fn verify_change(args: Value, ctx: &Ctx) -> Result<Value> {
 fn act(args: Value, ctx: &Ctx) -> Result<Value> {
     let a: ActArgs = parse(args)?;
     let t = a.target.resolve(ctx.default_port)?;
-    let data = crate::plan::run(&t, a.steps, a.stop_on_error.unwrap_or(true), &|c| {
+    let data = crate::plan::run(&t, a.steps, a.stop_on_error, &|c| {
         frame_for(&t, c.coord_space, c.frame_id.clone())
     })?;
     let failed = !data["failed_step"].is_null();
@@ -1101,7 +1098,7 @@ fn act(args: Value, ctx: &Ctx) -> Result<Value> {
     }
     let mut result = text_result(data);
     result["isError"] = failed.into();
-    if a.screenshot.unwrap_or(false) {
+    if a.screenshot {
         // What the plan left on screen, in the same call.
         let shot = Shot::new(&t, a.max_width, CaptureMethod::Auto);
         let frame = observe::screenshot(&shot, None, false, a.format, None)?;
@@ -1120,7 +1117,7 @@ fn clipboard(args: Value, ctx: &Ctx) -> Result<Value> {
     let t = a.target.resolve(ctx.default_port)?;
     match a.action {
         ClipboardAction::Get => {
-            let want_image = a.image.unwrap_or(false) || a.image_path.is_some();
+            let want_image = a.image || a.image_path.is_some();
             let (mut data, png) = crate::ops::clipboard_get(t.port, want_image)?;
             let mut content = Vec::new();
             if !png.is_empty() {
@@ -1129,7 +1126,7 @@ fn clipboard(args: Value, ctx: &Ctx) -> Result<Value> {
                         .with_context(|| format!("Could not write {path}"))?;
                     data["image_path"] = path.clone().into();
                 }
-                if a.image.unwrap_or(false) {
+                if a.image {
                     content.push(json!({
                         "type": "image",
                         "data": crate::base64::encode(&png),
@@ -1150,10 +1147,7 @@ fn clipboard(args: Value, ctx: &Ctx) -> Result<Value> {
                 .map(|p| std::fs::read(p).with_context(|| format!("Could not read {p}")))
                 .transpose()?;
             Ok(text_result(crate::ops::clipboard_set(
-                &t,
-                a.text,
-                png,
-                a.paste.unwrap_or(false),
+                &t, a.text, png, a.paste,
             )?))
         }
     }
@@ -1168,13 +1162,13 @@ fn wait_visual(args: Value, ctx: &Ctx) -> Result<Value> {
         title_contains: t.title.clone(),
         run_id: t.run_id.clone(),
         condition: a.condition,
-        quiet_ms: a.quiet_ms.unwrap_or(500),
+        quiet_ms: a.quiet_ms,
         threshold: a.threshold,
-        timeout_ms: a.timeout_ms.unwrap_or(15_000),
+        timeout_ms: a.timeout_ms,
     };
     let waited = unwrap_agent(send_request(t.port, &req)?)?;
     let mut result = text_result(waited);
-    if a.screenshot.unwrap_or(false) {
+    if a.screenshot {
         // The frame the wait ended on, in the same call.
         let shot = Shot::new(&t, a.max_width, CaptureMethod::Auto);
         let frame = observe::screenshot(&shot, None, false, a.format, None)?;
@@ -1205,7 +1199,7 @@ fn wait_event(args: Value, ctx: &Ctx) -> Result<Value> {
             after_seq: a.after_seq,
         },
     )?;
-    let timeout = Duration::from_millis(a.timeout_ms.unwrap_or(30_000));
+    let timeout = Duration::from_millis(a.timeout_ms);
     let deadline = Instant::now() + timeout;
     let mut newest = stream.seq.max(a.after_seq.unwrap_or(0));
     loop {
@@ -1274,22 +1268,16 @@ fn screenshot(args: Value, ctx: &Ctx) -> Result<Value> {
     let a: ScreenshotArgs = parse(args)?;
     let t = a.target.resolve(ctx.default_port)?;
     let shot = Shot::new(&t, a.max_width, a.method);
-    observe::screenshot(
-        &shot,
-        a.out_path,
-        a.diff.unwrap_or(false),
-        a.format,
-        a.quality,
-    )
+    observe::screenshot(&shot, a.out_path, a.diff, a.format, a.quality)
 }
 
 /// Sends an input request; with `observe`, also returns what it changed.
 fn input(t: ResolvedTarget, obs: &ObserveArgs, req: AgentRequest) -> Result<Value> {
-    if !obs.observe.unwrap_or(false) {
+    if !obs.observe {
         return agent(t.port, req);
     }
     let shot = Shot::new(&t, None, CaptureMethod::Auto);
-    let settle = Duration::from_millis(obs.observe_ms.unwrap_or(400));
+    let settle = Duration::from_millis(obs.observe_ms);
     observe::observed(&shot, t.profile.as_ref(), settle, || {
         unwrap_agent(send_request(t.port, &req)?)
     })
@@ -1303,8 +1291,8 @@ fn key(args: Value, ctx: &Ctx) -> Result<Value> {
     let t = a.target.resolve(ctx.default_port)?;
     let req = AgentRequest::Key {
         keys: a.keys,
-        hold_ms: a.hold_ms.unwrap_or(80),
-        delay_ms: a.delay_ms.unwrap_or(80),
+        hold_ms: a.hold_ms,
+        delay_ms: a.delay_ms,
         focus_process: t.process.clone(),
         run_id: t.run_id.clone(),
         frame_id: a.frame_id,
@@ -1317,8 +1305,8 @@ fn type_text(args: Value, ctx: &Ctx) -> Result<Value> {
     let t = a.target.resolve(ctx.default_port)?;
     let req = AgentRequest::TypeText {
         text: a.text,
-        hold_ms: a.hold_ms.unwrap_or(20),
-        delay_ms: a.delay_ms.unwrap_or(25),
+        hold_ms: a.hold_ms,
+        delay_ms: a.delay_ms,
         focus_process: t.process.clone(),
         run_id: t.run_id.clone(),
         frame_id: a.frame_id,
@@ -1374,12 +1362,12 @@ fn click(args: Value, ctx: &Ctx) -> Result<Value> {
         x: a.x,
         y: a.y,
         button: a.button,
-        double: a.double.unwrap_or(false),
+        double: a.double,
         relative_to_process: t.process.clone(),
         relative_to_hwnd: t.hwnd,
         run_id: t.run_id.clone(),
         client_area: t.client_area,
-        hold_ms: a.hold_ms.unwrap_or(60),
+        hold_ms: a.hold_ms,
         frame_id,
     };
     input(t, &a.observe, req)
@@ -1395,8 +1383,8 @@ fn drag(args: Value, ctx: &Ctx) -> Result<Value> {
         x2: a.x2,
         y2: a.y2,
         button: a.button,
-        steps: a.steps.unwrap_or(15),
-        duration_ms: a.duration_ms.unwrap_or(250),
+        steps: a.steps,
+        duration_ms: a.duration_ms,
         relative_to_process: t.process.clone(),
         relative_to_hwnd: t.hwnd,
         run_id: t.run_id.clone(),
@@ -1416,7 +1404,7 @@ fn scroll(args: Value, ctx: &Ctx) -> Result<Value> {
     };
     let req = AgentRequest::Scroll {
         delta: a.delta,
-        horizontal: a.horizontal.unwrap_or(false),
+        horizontal: a.horizontal,
         x: a.x,
         y: a.y,
         relative_to_process: t.process.clone(),
@@ -1455,7 +1443,7 @@ fn shutdown(args: Value, ctx: &Ctx) -> Result<Value> {
     let a: ShutdownArgs = parse(args)?;
     Ok(text_result(shutdown_session(
         ctx.default_port,
-        a.keep_session.unwrap_or(false),
+        a.keep_session,
     )))
 }
 
@@ -1470,7 +1458,7 @@ fn diff(args: Value, _ctx: &Ctx) -> Result<Value> {
         })
         .collect::<Result<Vec<_>>>()?;
     let opts = crate::imagediff::DiffOptions {
-        threshold: a.threshold.unwrap_or(8),
+        threshold: a.threshold,
         masks,
     };
     let result = crate::imagediff::compare_files(
@@ -1479,7 +1467,7 @@ fn diff(args: Value, _ctx: &Ctx) -> Result<Value> {
         &opts,
         a.out_path.as_deref().map(std::path::Path::new),
     )?;
-    let max_ratio = a.max_ratio.unwrap_or(0.0);
+    let max_ratio = a.max_ratio;
     Ok(text_result(json!({
         "matches": result.changed_ratio <= max_ratio,
         "max_ratio": max_ratio,
@@ -1519,8 +1507,8 @@ fn ui_tree(args: Value, ctx: &Ctx) -> Result<Value> {
             run_id: t.run_id,
             name: a.name,
             control_type: a.control_type,
-            max_depth: a.max_depth.unwrap_or(12),
-            max_nodes: a.max_nodes.unwrap_or(300),
+            max_depth: a.max_depth,
+            max_nodes: a.max_nodes,
         },
     )
 }
@@ -1535,7 +1523,7 @@ fn ui_act(args: Value, ctx: &Ctx) -> Result<Value> {
         run_id: t.run_id.clone(),
         name: a.name,
         control_type: a.control_type,
-        exact: a.exact.unwrap_or(false),
+        exact: a.exact,
         action: a.action,
         value: a.value,
     };
@@ -1550,7 +1538,7 @@ fn key_down(args: Value, ctx: &Ctx) -> Result<Value> {
     let t = a.target.resolve(ctx.default_port)?;
     let req = AgentRequest::KeyDown {
         keys: a.keys,
-        lease_ms: a.lease_ms.unwrap_or(crate::keys::DEFAULT_LEASE_MS),
+        lease_ms: a.lease_ms,
         focus_process: t.process.clone(),
         run_id: t.run_id.clone(),
         frame_id: a.frame_id,
@@ -1576,8 +1564,8 @@ fn mouse_move_relative(args: Value, ctx: &Ctx) -> Result<Value> {
     let req = AgentRequest::MouseMoveRelative {
         dx: a.dx,
         dy: a.dy,
-        steps: a.steps.unwrap_or(1),
-        duration_ms: a.duration_ms.unwrap_or(0),
+        steps: a.steps,
+        duration_ms: a.duration_ms,
         focus_process: t.process.clone(),
         run_id: t.run_id.clone(),
         frame_id: a.frame_id,
@@ -1588,8 +1576,8 @@ fn mouse_move_relative(args: Value, ctx: &Ctx) -> Result<Value> {
 fn gamepad(args: Value, ctx: &Ctx) -> Result<Value> {
     let a: GamepadArgs = parse(args)?;
     let t = a.target.resolve(ctx.default_port)?;
-    let reset = a.reset.unwrap_or(false);
-    let disconnect = a.disconnect.unwrap_or(false);
+    let reset = a.reset;
+    let disconnect = a.disconnect;
     let steps = if reset || disconnect {
         Vec::new()
     } else if !a.steps.is_empty() {
@@ -1603,8 +1591,8 @@ fn gamepad(args: Value, ctx: &Ctx) -> Result<Value> {
             ry: a.ry,
             lt: a.lt,
             rt: a.rt,
-            hold_ms: a.hold_ms.unwrap_or(100),
-            delay_ms: a.delay_ms.unwrap_or(60),
+            hold_ms: a.hold_ms,
+            delay_ms: a.delay_ms,
         }]
     };
     let req = AgentRequest::Gamepad {
@@ -1613,10 +1601,10 @@ fn gamepad(args: Value, ctx: &Ctx) -> Result<Value> {
         title_contains: t.title.clone(),
         hwnd: t.hwnd,
         run_id: t.run_id.clone(),
-        slot: a.slot.unwrap_or(0),
+        slot: a.slot,
         steps,
-        hold: a.hold.unwrap_or(false),
-        lease_ms: a.lease_ms.unwrap_or(crate::keys::DEFAULT_LEASE_MS),
+        hold: a.hold,
+        lease_ms: a.lease_ms,
         reset,
         disconnect,
         release_on_disconnect: true,
@@ -1626,14 +1614,14 @@ fn gamepad(args: Value, ctx: &Ctx) -> Result<Value> {
 
 fn health(args: Value, ctx: &Ctx) -> Result<Value> {
     let a: HealthArgs = parse(args)?;
-    let want_frame = a.frame.unwrap_or(true);
+    let want_frame = a.frame;
     let (report, frame_bytes) = crate::health::query(
         ctx.default_port,
         a.profile.as_deref(),
         a.run_id.as_deref(),
-        a.tail.unwrap_or(20),
+        a.tail,
         want_frame,
-        a.max_width.or(Some(1024)),
+        Some(a.max_width),
         a.format,
     )?;
     let mut result = text_result(report);
@@ -1660,9 +1648,9 @@ fn bench(args: Value, ctx: &Ctx) -> Result<Value> {
             times: a.times.map(|n| n.min(crate::limits::MOST_TIMES)),
             seconds: a.seconds,
             warmup: a.warmup,
-            deploy: a.deploy.unwrap_or(false),
-            force_deploy: a.force_deploy.unwrap_or(false),
-            keep_running: a.keep_running.unwrap_or(false),
+            deploy: a.deploy,
+            force_deploy: a.force_deploy,
+            keep_running: a.keep_running,
             out: a.out_path.map(std::path::PathBuf::from),
             compare: a.compare_path.map(std::path::PathBuf::from),
         },
@@ -1682,14 +1670,10 @@ fn instances(args: Value, ctx: &Ctx) -> Result<Value> {
             let selector = crate::instances::resolve_remove_selector(
                 a.target,
                 a.instance,
-                a.all.unwrap_or(false),
+                a.all,
                 a.older_than_days,
             )?;
-            let report = crate::instances::remove_stores(
-                ctx.default_port,
-                &selector,
-                a.dry_run.unwrap_or(false),
-            )?;
+            let report = crate::instances::remove_stores(ctx.default_port, &selector, a.dry_run)?;
             Ok(text_result(serde_json::to_value(report)?))
         }
     }
@@ -1699,13 +1683,9 @@ fn history(args: Value, ctx: &Ctx) -> Result<Value> {
     use crate::history as h;
     let a: HistoryArgs = parse(args)?;
     Ok(text_result(match a.action {
-        HistoryAction::List => h::list(
-            ctx.default_port,
-            a.label.as_deref(),
-            a.limit.unwrap_or(h::DEFAULT_SHOWN),
-        )?,
+        HistoryAction::List => h::list(ctx.default_port, a.label.as_deref(), a.limit)?,
         HistoryAction::Remove => {
-            let what = h::Selector::new(a.run_ids, a.older_than_days, a.all.unwrap_or(false))?;
+            let what = h::Selector::new(a.run_ids, a.older_than_days, a.all)?;
             serde_json::to_value(h::forget(ctx.default_port, &what)?)?
         }
     }))
@@ -1723,7 +1703,7 @@ fn state(args: Value, ctx: &Ctx) -> Result<Value> {
             &need(a.profile, "profile")?,
             &need(a.instance, "instance")?,
             &need(a.name, "name")?,
-            a.force.unwrap_or(false),
+            a.force,
         )?)?,
         StateAction::Restore => serde_json::to_value(crate::state::restore(
             ctx.default_port,
@@ -1771,7 +1751,7 @@ fn generation(args: Value, ctx: &Ctx) -> Result<Value> {
             let what = g::Cleaning {
                 older_than_days: a.older_than_days,
                 keep: a.keep,
-                dry_run: a.dry_run.unwrap_or(false),
+                dry_run: a.dry_run,
             };
             serde_json::to_value(g::clean(a.profile.as_deref(), &what)?)?
         }
@@ -1792,7 +1772,7 @@ fn case(args: Value, ctx: &Ctx) -> Result<Value> {
     let port = ctx.default_port;
     let id = || a.case.clone().context("case is required for this action");
     let file = || a.file.clone().context("file is required for this action");
-    let max_mb = a.max_mb.unwrap_or(c::DEFAULT_MAX_MB);
+    let max_mb = a.max_mb;
     let value = match a.action {
         CaseAction::List => serde_json::to_value(c::list()?)?,
         CaseAction::Show => {
@@ -1814,30 +1794,30 @@ fn case(args: Value, ctx: &Ctx) -> Result<Value> {
                 profile: a.profile.clone(),
                 run: a.run_id.clone(),
                 include: a.include.clone(),
-                no_frame: a.no_frame.unwrap_or(false),
+                no_frame: a.no_frame,
                 reviewed: a.reviewed.clone(),
-                force: a.force.unwrap_or(false),
+                force: a.force,
             },
         )?)?,
         CaseAction::Import => serde_json::to_value(c::import(&c::ImportOptions {
             file: file()?,
             exe: a.exe.clone(),
-            allow_other_base: a.allow_other_base.unwrap_or(false),
+            allow_other_base: a.allow_other_base,
             max_mb,
         })?)?,
         CaseAction::Run => serde_json::to_value(c::run(
             port,
             &id()?,
             &c::RunOptions {
-                up: a.up.unwrap_or(false),
+                up: a.up,
                 env: a.env.clone().into_iter().collect(),
                 generation: a.generation.clone(),
-                allow_other_base: a.allow_other_base.unwrap_or(false),
-                keep_open: a.keep_open.unwrap_or(false),
+                allow_other_base: a.allow_other_base,
+                keep_open: a.keep_open,
                 replay: crate::replay::ReplayOptions {
                     timeout_ms: a.timeout_ms,
-                    any_title: a.any_title.unwrap_or(false),
-                    allow_unlinked: a.allow_unlinked.unwrap_or(false),
+                    any_title: a.any_title,
+                    allow_unlinked: a.allow_unlinked,
                     ..Default::default()
                 },
             },
@@ -1850,13 +1830,12 @@ fn case(args: Value, ctx: &Ctx) -> Result<Value> {
 fn repeat(args: Value, ctx: &Ctx) -> Result<Value> {
     use crate::case as c;
     let a: RepeatArgs = parse(args)?;
-    let default = c::RepeatOptions::default();
     let opts = c::RepeatOptions {
-        times: a.times.unwrap_or(default.times),
-        expect: a.expect.unwrap_or_default(),
-        until_failure: a.until_failure.unwrap_or(false),
-        max_setup_failures: a.max_setup_failures.unwrap_or(default.max_setup_failures),
-        max_ms: a.max_ms.unwrap_or(ATTEMPTS_MAX_MS),
+        times: a.times,
+        expect: a.expect,
+        until_failure: a.until_failure,
+        max_setup_failures: a.max_setup_failures,
+        max_ms: a.max_ms,
         out_dir: a.out_dir,
         run: c::RunOptions {
             generation: a.generation,
@@ -1870,17 +1849,16 @@ fn repeat(args: Value, ctx: &Ctx) -> Result<Value> {
 fn bisect(args: Value, ctx: &Ctx) -> Result<Value> {
     use crate::case as c;
     let a: BisectArgs = parse(args)?;
-    let default = c::BisectOptions::default();
     let opts = c::BisectOptions {
         good: a.good,
         bad: a.bad,
         among: a.among,
-        times: a.times.unwrap_or(default.times),
-        max_times: a.max_times.unwrap_or(default.max_times),
-        any_failure: a.any_failure.unwrap_or(false),
-        all: a.all.unwrap_or(false),
-        max_setup_failures: a.max_setup_failures.unwrap_or(default.max_setup_failures),
-        max_ms: a.max_ms.unwrap_or(ATTEMPTS_MAX_MS),
+        times: a.times,
+        max_times: a.max_times,
+        any_failure: a.any_failure,
+        all: a.all,
+        max_setup_failures: a.max_setup_failures,
+        max_ms: a.max_ms,
         out_dir: a.out_dir,
         run: a.how.into(),
     };
@@ -1898,7 +1876,7 @@ fn compare(args: Value, ctx: &Ctx) -> Result<Value> {
                 .map_err(anyhow::Error::msg)
         })
         .collect::<Result<Vec<_>>>()?;
-    let want_image = a.image.unwrap_or(true);
+    let want_image = a.image;
     let prof_max_width = a
         .profile
         .as_deref()
@@ -1911,13 +1889,13 @@ fn compare(args: Value, ctx: &Ctx) -> Result<Value> {
             profile: a.profile,
             instances: a.instances,
             runs: a.run_ids,
-            seconds: a.seconds.unwrap_or(0),
-            tail: a.tail.unwrap_or(20),
+            seconds: a.seconds,
+            tail: a.tail,
             no_image: !want_image,
-            highlight: a.highlight.unwrap_or(false),
-            threshold: a.threshold.unwrap_or(8),
+            highlight: a.highlight,
+            threshold: a.threshold,
             masks,
-            max_ratio: a.max_ratio.unwrap_or(0.0),
+            max_ratio: a.max_ratio,
             client_area: a.client_area,
             max_width,
             method: a.method,
@@ -1949,9 +1927,9 @@ fn report(args: Value, _ctx: &Ctx) -> Result<Value> {
         with: a.with,
         out: a.out,
         json: a.json,
-        no_pictures: a.no_pictures.unwrap_or(false),
-        force: a.force.unwrap_or(false),
-        max_mb: a.max_mb.unwrap_or(crate::case::DEFAULT_MAX_MB),
+        no_pictures: a.no_pictures,
+        force: a.force,
+        max_mb: a.max_mb,
     })?;
     Ok(text_result(serde_json::to_value(written)?))
 }
@@ -1973,7 +1951,8 @@ macro_rules! tool {
             properties: || json!($props),
             required: &[$($req),*],
             handler: $handler,
-            check: check::<$args>,
+            #[cfg(test)]
+            reads: reads::<$args>,
         }
     };
 }
@@ -2013,12 +1992,12 @@ pub static TOOLS: &[Tool] = &[
             "profile": { "type": "string", "description": "Optional profile name (e.g. 'fl27') or path to .toml" },
             "width": { "type": "integer", "description": "Virtual desktop width (default 1280)" },
             "height": { "type": "integer", "description": "Virtual desktop height (default 720)" },
-            "visible": { "type": "boolean", "description": "Show preview window immediately instead of starting hidden in tray" },
-            "audio": { "type": "boolean", "description": "Redirect Child Session audio to host speakers" },
-            "clipboard": { "type": "boolean", "description": "Share clipboard between host and Child Session" },
-            "startup_apps": { "type": "boolean", "description": "Also start the user's startup programs in the session (default false). Applies when the session opens" },
-            "wait_ms": { "type": "integer", "description": "Max ms to wait for vink-agent (default 25000)" },
-            "repair": { "type": "boolean", "description": "If a session is open but its agent is gone or from another vink version, log it off and start a new one. Closes apps running in that session." }
+            "visible": { "type": "boolean", "default": false, "description": "Show preview window immediately instead of starting hidden in tray" },
+            "audio": { "type": "boolean", "default": false, "description": "Redirect Child Session audio to host speakers" },
+            "clipboard": { "type": "boolean", "default": false, "description": "Share clipboard between host and Child Session" },
+            "startup_apps": { "type": "boolean", "default": false, "description": "Also start the user's startup programs in the session. Applies when the session opens" },
+            "wait_ms": { "type": "integer", "default": 25_000, "description": "Max ms to wait for vink-agent (default 25000)" },
+            "repair": { "type": "boolean", "default": false, "description": "If a session is open but its agent is gone or from another vink version, log it off and start a new one. Closes apps running in that session." }
         }
     ),
     tool!(
@@ -2029,15 +2008,15 @@ pub static TOOLS: &[Tool] = &[
         ["profile"],
         {
             "profile": { "type": "string", "description": "Profile name (e.g. 'fl27') or path to .toml" },
-            "up": { "type": "boolean", "description": "Automatically run vink_up if vink-agent is not running yet (default true)" },
-            "deploy": { "type": "boolean", "description": "Run the profile [[deploy]] steps (file copies and host commands such as build/install scripts) before launching; a failing command aborts the launch" },
-            "force_deploy": { "type": "boolean", "description": "Like deploy, but copy files even if unchanged" },
-            "restart": { "type": "boolean", "description": "Stop existing profile processes before launching" },
-            "no_hide_rdp": { "type": "boolean", "description": "Do not inject vink_shim.dll even if the profile sets hide_rdp = true" },
+            "up": { "type": "boolean", "default": true, "description": "Automatically run vink_up if vink-agent is not running yet" },
+            "deploy": { "type": "boolean", "default": false, "description": "Run the profile [[deploy]] steps (file copies and host commands such as build/install scripts) before launching; a failing command aborts the launch" },
+            "force_deploy": { "type": "boolean", "default": false, "description": "Like deploy, but copy files even if unchanged" },
+            "restart": { "type": "boolean", "default": false, "description": "Stop existing profile processes before launching" },
+            "no_hide_rdp": { "type": "boolean", "default": false, "description": "Do not inject vink_shim.dll even if the profile sets hide_rdp = true" },
             "instance": { "type": "string", "description": "Start another copy of the app as this instance (e.g. 'b'), next to the ones already running. Applies the profile's [instances] args, env, objects and folders (expanding {instance} and {instance_dir}). restart then stops only this instance, and deploy only changes its own folders. Target it afterwards with profile + instance or its run_id." },
-            "fresh": { "type": "boolean", "description": "With instance: stop it and delete its own files ([instances] folders and {instance_dir}), so it starts clean (default false)" },
+            "fresh": { "type": "boolean", "default": false, "description": "With instance: stop it and delete its own files ([instances] folders and {instance_dir}), so it starts clean" },
             "state": { "type": "string", "description": "With instance: stop it and put this saved state back first (see vink_state). Runs after fresh and before deploy" },
-            "clean_state": { "type": "boolean", "description": "With instance: stop it and delete only its [state] paths (saves, settings, caches), keeping what was deployed (default false)" },
+            "clean_state": { "type": "boolean", "default": false, "description": "With instance: stop it and delete only its [state] paths (saves, settings, caches), keeping what was deployed" },
             "generation": { "type": "string", "description": "With instance: stop it and give it the files of this generation first: an id or its start, an alias, or 'latest' (see vink_generation). Not with deploy. Its [state] paths stay as they are" },
             "vram": { "type": "string", "enum": ["warn", "refuse", "off"], "description": "Override [instances] vram for this launch: warn (default), refuse, or off" },
             "handover_ms": { "type": "integer", "description": "Override [instances] handover_ms: warn if another copy exits with code 0 within this many ms without showing a window (default 5000, 0 disables)" }
@@ -2053,7 +2032,7 @@ pub static TOOLS: &[Tool] = &[
             "profile": { "type": "string", "description": "Profile name (e.g. 'fl27') or path to .toml" },
             "run_id": { "type": "string", "description": "Run id returned by vink_launch or vink_run" },
             "instance": { "type": "string", "description": "With profile: stop only this named copy (e.g. 'b'), not the others" },
-            "grace_ms": { "type": "integer", "description": "Ms to wait after WM_CLOSE before terminating (default 3000)" }
+            "grace_ms": { "type": "integer", "default": 3000, "description": "Ms to wait after WM_CLOSE before terminating" }
         }
     ),
     tool!(
@@ -2064,8 +2043,8 @@ pub static TOOLS: &[Tool] = &[
         ["profile"],
         {
             "profile": { "type": "string", "description": "Profile name or path to .toml" },
-            "force": { "type": "boolean", "description": "Overwrite unchanged files" },
-            "dry_run": { "type": "boolean", "description": "Preview what would be copied or run without changing anything" },
+            "force": { "type": "boolean", "default": false, "description": "Overwrite unchanged files" },
+            "dry_run": { "type": "boolean", "default": false, "description": "Preview what would be copied or run without changing anything" },
             "instance": { "type": "string", "description": "Deploy to this instance's own folders ([instances] folders in the profile); the original files stay as they are" }
         }
     ),
@@ -2078,9 +2057,9 @@ pub static TOOLS: &[Tool] = &[
         {
             "profile": { "type": "string", "description": "Profile name (e.g. 'fl27') or path to .toml: reads its newest run" },
             "run_id": { "type": "string", "description": "Run to read (from vink_run or vink_launch)" },
-            "tail": { "type": "integer", "description": "At most this many of the newest lines per file or stream (default 80)" },
+            "tail": { "type": "integer", "default": 80, "description": "At most this many of the newest lines per file or stream" },
             "file": { "type": "string", "description": "Optional substring filter for log file paths" },
-            "history": { "type": "boolean", "description": "With a profile: the end of each log file, including lines from earlier runs (default false)" }
+            "history": { "type": "boolean", "default": false, "description": "With a profile: the end of each log file, including lines from earlier runs" }
         }
     ),
     tool!(
@@ -2094,19 +2073,19 @@ pub static TOOLS: &[Tool] = &[
             "args": { "type": "array", "items": { "type": "string" } },
             "cwd": { "type": "string", "description": "Optional working directory" },
             "wait_process": { "type": "string", "description": "Optional process name to wait for (e.g. FL_2027.exe)" },
-            "timeout_ms": { "type": "integer", "description": "Wait timeout in ms (default 30000)" },
-            "run_as_invoker": { "type": "boolean" },
-            "hide_rdp": { "type": "boolean", "description": "Inject vink_shim.dll to hide SM_REMOTESESSION (default false). Only for apps that refuse to run in a remote session; avoid with anti-cheat games." },
-            "gamepad": { "type": "boolean", "description": "Inject vink_shim.dll with virtual XInput gamepad hooks enabled at launch (default false). Avoid with anti-cheat games." },
-            "input": { "type": "string", "enum": ["session", "shim"], "description": "Where its keyboard and mouse come from. session (default): the session's, shared by every app, so input brings the window to the front first. shim: its own, through vink_shim.dll, so several apps can be driven at the same time without the focus. Avoid with anti-cheat games." },
-            "steam": { "type": "boolean", "description": "For a Steam game: let it use the Steam client open on the user's desktop, which stays there (default false). Use the game's own executable. Fails when Steam is not running." },
+            "timeout_ms": { "type": "integer", "default": 30_000, "description": "Wait timeout in ms (default 30000)" },
+            "run_as_invoker": { "type": "boolean", "default": false },
+            "hide_rdp": { "type": "boolean", "default": false, "description": "Inject vink_shim.dll to hide SM_REMOTESESSION. Only for apps that refuse to run in a remote session; avoid with anti-cheat games." },
+            "gamepad": { "type": "boolean", "default": false, "description": "Inject vink_shim.dll with virtual XInput gamepad hooks enabled at launch. Avoid with anti-cheat games." },
+            "input": { "type": "string", "enum": ["session", "shim"], "default": "session", "description": "Where its keyboard and mouse come from. session (default): the session's, shared by every app, so input brings the window to the front first. shim: its own, through vink_shim.dll, so several apps can be driven at the same time without the focus. Avoid with anti-cheat games." },
+            "steam": { "type": "boolean", "default": false, "description": "For a Steam game: let it use the Steam client open on the user's desktop, which stays there. Use the game's own executable. Fails when Steam is not running." },
             "instance": { "type": "string", "description": "Start another copy of an app that allows only one, as this instance (e.g. 'b'). Injects vink_shim.dll; avoid with anti-cheat games." },
             "instance_objects": { "type": "array", "items": { "type": "string" }, "description": "With instance: mutexes or other named objects the app uses to find its other copies; * matches any text" },
             "instance_folders": { "type": "array", "items": { "type": "string" }, "description": "With instance: folders it gets its own version of, e.g. '{app_dir}' or '{documents}/My Game'. It reads the originals, and what it changes or deletes is kept apart, in the returned instance_files. Also {appdata}, {localappdata}, {locallow}, {saved_games}, {user}, or full paths" },
-            "capture_output": { "type": "boolean", "description": "Keep stdout and stderr (read them with vink_logs run_id). The process gets no console window" },
+            "capture_output": { "type": "boolean", "default": false, "description": "Keep stdout and stderr (read them with vink_logs run_id). The process gets no console window" },
             "label": { "type": "string", "description": "Label for the run, to find it later with vink_process_status label" },
             "log_files": { "type": "array", "items": { "type": "string" }, "description": "Log files the app writes: vink_logs run_id then returns only the lines this launch added" },
-            "crash_monitor": { "type": "boolean", "description": "Run under vink's in-agent mini-debugger for crash forensics: minidump and module+offset (default false). A debugger changes how some apps behave (anti-debug checks; on x64 an exception escaping a window procedure becomes fatal)." }
+            "crash_monitor": { "type": "boolean", "default": false, "description": "Run under vink's in-agent mini-debugger for crash forensics: minidump and module+offset. A debugger changes how some apps behave (anti-debug checks; on x64 an exception escaping a window procedure becomes fatal)." }
         }
     ),
     tool!(
@@ -2117,9 +2096,9 @@ pub static TOOLS: &[Tool] = &[
         ["command"],
         {
             "command": { "type": "string", "description": "Command to execute" },
-            "shell": { "type": "string", "enum": ["auto", "pwsh", "powershell", "cmd"], "description": "Shell to use (default 'auto': pwsh v7+ or powershell v5)" },
+            "shell": { "type": "string", "enum": ["auto", "pwsh", "powershell", "cmd"], "default": "auto", "description": "Shell to use (default 'auto': pwsh v7+ or powershell v5)" },
             "cwd": { "type": "string" },
-            "timeout_ms": { "type": "integer", "description": "Timeout in ms (default 30000)" }
+            "timeout_ms": { "type": "integer", "default": 30_000, "description": "Timeout in ms (default 30000)" }
         }
     ),
     tool!(
@@ -2129,7 +2108,7 @@ pub static TOOLS: &[Tool] = &[
         "List active windows inside the Child Session with HWND, PID, process_name, title, outer rect, client-area rect, and (when owned by a known run) run_id and run_label.",
         [],
         {
-            "all": { "type": "boolean", "description": "Include hidden/untitled windows (default false)" }
+            "all": { "type": "boolean", "default": false, "description": "Include hidden/untitled windows" }
         }
     ),
     tool!(
@@ -2145,7 +2124,7 @@ pub static TOOLS: &[Tool] = &[
             "process": { "type": "string" },
             "title": { "type": "string" },
             "hwnd": { "type": "integer" },
-            "wait_ms": { "type": "integer", "description": "Wait up to this long until no person has control (default 0); the answer says in free whether that happened" }
+            "wait_ms": { "type": "integer", "default": 0, "description": "Wait up to this long until no person has control; the answer says in free whether that happened" }
         }
     ),
     tool!(
@@ -2175,8 +2154,8 @@ pub static TOOLS: &[Tool] = &[
             "run_id": { "type": "string", "description": "Only consider windows belonging to this run (from vink_launch or vink_run)" },
             "process": { "type": "string" },
             "title": { "type": "string" },
-            "gone": { "type": "boolean" },
-            "timeout_ms": { "type": "integer", "description": "Timeout in ms (default 15000)" }
+            "gone": { "type": "boolean", "default": false },
+            "timeout_ms": { "type": "integer", "default": 15_000, "description": "Timeout in ms (default 15000)" }
         }
     ),
     tool!(
@@ -2192,10 +2171,10 @@ pub static TOOLS: &[Tool] = &[
             "process": { "type": "string" },
             "title": { "type": "string" },
             "hwnd": { "type": "integer" },
-            "ui": { "type": "boolean", "description": "List UI Automation controls (default true)" },
-            "ocr": { "type": "boolean", "description": "Read text with OCR (default true)" },
+            "ui": { "type": "boolean", "default": true, "description": "List UI Automation controls" },
+            "ocr": { "type": "boolean", "default": true, "description": "Read text with OCR" },
             "lang": { "type": "string", "description": "OCR language tag such as en-US or es-ES (default: the user's)" },
-            "image": { "type": "string", "enum": ["auto", "always", "never"], "description": "When to attach an image (default auto)" },
+            "image": { "type": "string", "enum": ["auto", "always", "never"], "default": "auto", "description": "When to attach an image" },
             "max_width": { "type": "integer", "description": "Width of an attached full frame (default 1024)" }
         }
     ),
@@ -2208,15 +2187,15 @@ pub static TOOLS: &[Tool] = &[
         {
             "profile": { "type": "string", "description": "Profile name (e.g. 'fl27') or path to .toml" },
             "instance": { "type": "string", "description": "Verify this instance of the profile (e.g. 'b'); stops, deploys and checks only this copy" },
-            "deploy": { "type": "boolean", "description": "Run the profile's deploy steps first (default true)" },
-            "force_deploy": { "type": "boolean", "description": "Copy every deploy file even when unchanged" },
-            "wait": { "type": "boolean", "description": "Wait for the window to show something and settle (default true)" },
-            "quiet_ms": { "type": "integer", "description": "How long the window must not change to count as settled (default 1000)" },
-            "timeout_ms": { "type": "integer", "description": "How long to wait for it (default 30000)" },
-            "tail": { "type": "integer", "description": "New lines kept per log file and stream (default 40)" },
-            "screenshot": { "type": "boolean", "description": "Return the settled frame (default true)" },
+            "deploy": { "type": "boolean", "default": true, "description": "Run the profile's deploy steps first" },
+            "force_deploy": { "type": "boolean", "default": false, "description": "Copy every deploy file even when unchanged" },
+            "wait": { "type": "boolean", "default": true, "description": "Wait for the window to show something and settle" },
+            "quiet_ms": { "type": "integer", "default": 1_000, "description": "How long the window must not change to count as settled (default 1000)" },
+            "timeout_ms": { "type": "integer", "default": 30_000, "description": "How long to wait for it (default 30000)" },
+            "tail": { "type": "integer", "default": 40, "description": "New lines kept per log file and stream" },
+            "screenshot": { "type": "boolean", "default": true, "description": "Return the settled frame" },
             "max_width": { "type": "integer", "description": "Screenshot width (default: the profile's, else 1024)" },
-            "format": { "type": "string", "enum": ["png", "jpeg"], "description": "png (default) or jpeg" }
+            "format": { "type": "string", "enum": ["png", "jpeg"], "default": "png", "description": "png (default) or jpeg" }
         }
     ),
     tool!(
@@ -2278,10 +2257,10 @@ pub static TOOLS: &[Tool] = &[
             "title": { "type": "string" },
             "hwnd": { "type": "integer" },
             "client_area": { "type": "boolean" },
-            "stop_on_error": { "type": "boolean", "description": "Stop at the first failed step (default true)" },
-            "screenshot": { "type": "boolean", "description": "Also return the frame after the plan (default false)" },
+            "stop_on_error": { "type": "boolean", "default": true, "description": "Stop at the first failed step" },
+            "screenshot": { "type": "boolean", "default": false, "description": "Also return the frame after the plan" },
             "max_width": { "type": "integer", "description": "With screenshot: downscale width (default 1024)" },
-            "format": { "type": "string", "enum": ["png", "jpeg"], "description": "With screenshot: png (default) or jpeg" }
+            "format": { "type": "string", "enum": ["png", "jpeg"], "default": "png", "description": "With screenshot: png (default) or jpeg" }
         }
     ),
     tool!(
@@ -2294,8 +2273,8 @@ pub static TOOLS: &[Tool] = &[
             "action": { "type": "string", "enum": ["get", "set"] },
             "text": { "type": "string", "description": "set: text to copy" },
             "image_path": { "type": "string", "description": "set: PNG file to copy. get: save the clipboard's image here" },
-            "image": { "type": "boolean", "description": "get: also return the clipboard's image inline" },
-            "paste": { "type": "boolean", "description": "set: then press Ctrl+V in the target window (default false)" },
+            "image": { "type": "boolean", "default": false, "description": "get: also return the clipboard's image inline" },
+            "paste": { "type": "boolean", "default": false, "description": "set: then press Ctrl+V in the target window" },
             "profile": { "type": "string", "description": "Optional profile name (applies target_process)" },
             "instance": { "type": "string", "description": "With profile: paste into the running copy launched as this instance (e.g. 'b')" },
             "run_id": { "type": "string", "description": "set with paste: paste into a window belonging to this run" },
@@ -2316,12 +2295,12 @@ pub static TOOLS: &[Tool] = &[
             "process": { "type": "string", "description": "Window of this process; waits for it to appear. Without a target, the whole screen" },
             "title": { "type": "string" },
             "hwnd": { "type": "integer" },
-            "quiet_ms": { "type": "integer", "description": "For stable: how long nothing may change (default 500)" },
+            "quiet_ms": { "type": "integer", "default": 500, "description": "For stable: how long nothing may change" },
             "threshold": { "type": "number", "description": "Share of pixels (0-1) that must differ to count as a change (default 0.005 for stable, 0.0002 for changed)" },
-            "timeout_ms": { "type": "integer", "description": "Timeout in ms (default 15000)" },
-            "screenshot": { "type": "boolean", "description": "Also return the frame the wait ended on (default false)" },
+            "timeout_ms": { "type": "integer", "default": 15_000, "description": "Timeout in ms (default 15000)" },
+            "screenshot": { "type": "boolean", "default": false, "description": "Also return the frame the wait ended on" },
             "max_width": { "type": "integer", "description": "With screenshot: downscale width in pixels (default 1024)" },
-            "format": { "type": "string", "enum": ["png", "jpeg"], "description": "With screenshot: png (default) or jpeg" }
+            "format": { "type": "string", "enum": ["png", "jpeg"], "default": "png", "description": "With screenshot: png (default) or jpeg" }
         }
     ),
     tool!(
@@ -2342,7 +2321,7 @@ pub static TOOLS: &[Tool] = &[
             "contains": { "type": "string", "description": "Only log lines containing this (any case)" },
             "quiet_ms": { "type": "integer", "description": "How long the screen or window must stay unchanged to count as stable (default 1000)" },
             "after_seq": { "type": "integer", "description": "Replay kept window and process events newer than this seq first" },
-            "timeout_ms": { "type": "integer", "description": "Timeout in ms (default 30000)" }
+            "timeout_ms": { "type": "integer", "default": 30_000, "description": "Timeout in ms (default 30000)" }
         }
     ),
     tool!(
@@ -2376,10 +2355,10 @@ pub static TOOLS: &[Tool] = &[
             "client_area": { "type": "boolean", "description": "Crop to window client area (excludes Windows titlebar)" },
             "max_width": { "type": "integer", "description": "Downscale width in pixels (default 1024 if omitted and not set by profile)" },
             "out_path": { "type": "string", "description": "Optional file path to save the image" },
-            "format": { "type": "string", "enum": ["png", "jpeg"], "description": "png (default) or jpeg (smaller and faster for large or photographic frames). diff always compares PNG frames" },
+            "format": { "type": "string", "enum": ["png", "jpeg"], "default": "png", "description": "png (default) or jpeg (smaller and faster for large or photographic frames). diff always compares PNG frames" },
             "quality": { "type": "integer", "description": "JPEG quality 1-100 (default 85)" },
-            "method": { "type": "string", "enum": ["auto", "dxgi", "print_window", "gdi", "wgc"] },
-            "diff": { "type": "boolean", "description": "Return only the region that changed since the previous screenshot of the same target (no image when nothing changed). The first call returns the full frame" }
+            "method": { "type": "string", "enum": ["auto", "dxgi", "print_window", "gdi", "wgc"], "default": "auto" },
+            "diff": { "type": "boolean", "default": false, "description": "Return only the region that changed since the previous screenshot of the same target (no image when nothing changed). The first call returns the full frame" }
         }
     ),
     tool!(
@@ -2395,10 +2374,10 @@ pub static TOOLS: &[Tool] = &[
             "run_id": { "type": "string", "description": "Focus a window belonging to this run before sending keys" },
             "process": { "type": "string", "description": "Optional process to focus before sending keys" },
             "frame_id": { "type": "string", "description": "capture.frame.id of a vink_screenshot: its window is focused and gets the input. If that window changed or another window is in front, vink sends nothing and returns a stale_frame error" },
-            "hold_ms": { "type": "integer", "description": "Key hold duration in ms (default 80; games need ~60-100ms)" },
-            "delay_ms": { "type": "integer", "description": "Delay between keys in ms (default 80)" },
-            "observe": { "type": "boolean", "description": "Capture the target before and after the action and return only the region that changed (no image when nothing changed), plus new lines in the profile log files" },
-            "observe_ms": { "type": "integer", "description": "With observe: ms to wait after the action before the second capture (default 400)" }
+            "hold_ms": { "type": "integer", "default": 80, "description": "Key hold duration in ms (default 80; games need ~60-100ms)" },
+            "delay_ms": { "type": "integer", "default": 80, "description": "Delay between keys in ms" },
+            "observe": { "type": "boolean", "default": false, "description": "Capture the target before and after the action and return only the region that changed (no image when nothing changed), plus new lines in the profile log files" },
+            "observe_ms": { "type": "integer", "default": 400, "description": "With observe: ms to wait after the action before the second capture" }
         }
     ),
     tool!(
@@ -2414,10 +2393,10 @@ pub static TOOLS: &[Tool] = &[
             "run_id": { "type": "string", "description": "Focus a window belonging to this run before typing" },
             "process": { "type": "string" },
             "frame_id": { "type": "string", "description": "capture.frame.id of a vink_screenshot: its window is focused and gets the input. If that window changed or another window is in front, vink sends nothing and returns a stale_frame error" },
-            "hold_ms": { "type": "integer" },
-            "delay_ms": { "type": "integer" },
-            "observe": { "type": "boolean", "description": "Capture the target before and after the action and return only the region that changed (no image when nothing changed), plus new lines in the profile log files" },
-            "observe_ms": { "type": "integer", "description": "With observe: ms to wait after the action before the second capture (default 400)" }
+            "hold_ms": { "type": "integer", "default": 20 },
+            "delay_ms": { "type": "integer", "default": 25 },
+            "observe": { "type": "boolean", "default": false, "description": "Capture the target before and after the action and return only the region that changed (no image when nothing changed), plus new lines in the profile log files" },
+            "observe_ms": { "type": "integer", "default": 400, "description": "With observe: ms to wait after the action before the second capture" }
         }
     ),
     tool!(
@@ -2429,7 +2408,7 @@ pub static TOOLS: &[Tool] = &[
         {
             "x": { "type": "integer" },
             "y": { "type": "integer" },
-            "coord_space": { "type": "string", "enum": ["window", "image"], "description": "window (default): x/y are pixels of the target window (its client area with client_area), as vink_ui_tree and vink_ocr report them. image: x/y are pixels of the last vink_screenshot of the same target (like passing its frame_id)" },
+            "coord_space": { "type": "string", "enum": ["window", "image"], "default": "window", "description": "window (default): x/y are pixels of the target window (its client area with client_area), as vink_ui_tree and vink_ocr report them. image: x/y are pixels of the last vink_screenshot of the same target (like passing its frame_id)" },
             "frame_id": { "type": "string", "description": "capture.frame.id of a vink_screenshot: x/y are pixels of that image. Before sending input vink checks that the window is still the captured one, in the same place and size, focused and not covered at the point; if not, it sends nothing and returns a stale_frame error, so take a new screenshot" },
             "profile": { "type": "string" },
             "instance": { "type": "string", "description": "With profile: target the running copy launched as this instance (e.g. 'b')" },
@@ -2437,8 +2416,8 @@ pub static TOOLS: &[Tool] = &[
             "process": { "type": "string" },
             "hwnd": { "type": "integer" },
             "client_area": { "type": "boolean" },
-            "observe": { "type": "boolean", "description": "Capture the target before and after the action and return only the region that changed (no image when nothing changed), plus new lines in the profile log files" },
-            "observe_ms": { "type": "integer", "description": "With observe: ms to wait after the action before the second capture (default 400)" }
+            "observe": { "type": "boolean", "default": false, "description": "Capture the target before and after the action and return only the region that changed (no image when nothing changed), plus new lines in the profile log files" },
+            "observe_ms": { "type": "integer", "default": 400, "description": "With observe: ms to wait after the action before the second capture" }
         }
     ),
     tool!(
@@ -2450,9 +2429,9 @@ pub static TOOLS: &[Tool] = &[
         {
             "x": { "type": "integer" },
             "y": { "type": "integer" },
-            "button": { "type": "string", "enum": ["left", "right", "middle", "x1", "x2"] },
-            "double": { "type": "boolean" },
-            "coord_space": { "type": "string", "enum": ["window", "image"], "description": "window (default): x/y are pixels of the target window (its client area with client_area), as vink_ui_tree and vink_ocr report them. image: x/y are pixels of the last vink_screenshot of the same target (like passing its frame_id)" },
+            "button": { "type": "string", "enum": ["left", "right", "middle", "x1", "x2"], "default": "left" },
+            "double": { "type": "boolean", "default": false },
+            "coord_space": { "type": "string", "enum": ["window", "image"], "default": "window", "description": "window (default): x/y are pixels of the target window (its client area with client_area), as vink_ui_tree and vink_ocr report them. image: x/y are pixels of the last vink_screenshot of the same target (like passing its frame_id)" },
             "frame_id": { "type": "string", "description": "capture.frame.id of a vink_screenshot: x/y are pixels of that image. Before sending input vink checks that the window is still the captured one, in the same place and size, focused and not covered at the point; if not, it sends nothing and returns a stale_frame error, so take a new screenshot" },
             "profile": { "type": "string" },
             "instance": { "type": "string", "description": "With profile: click inside the running copy launched as this instance (e.g. 'b')" },
@@ -2460,9 +2439,9 @@ pub static TOOLS: &[Tool] = &[
             "process": { "type": "string" },
             "hwnd": { "type": "integer" },
             "client_area": { "type": "boolean" },
-            "hold_ms": { "type": "integer" },
-            "observe": { "type": "boolean", "description": "Capture the target before and after the action and return only the region that changed (no image when nothing changed), plus new lines in the profile log files" },
-            "observe_ms": { "type": "integer", "description": "With observe: ms to wait after the action before the second capture (default 400)" }
+            "hold_ms": { "type": "integer", "default": 60 },
+            "observe": { "type": "boolean", "default": false, "description": "Capture the target before and after the action and return only the region that changed (no image when nothing changed), plus new lines in the profile log files" },
+            "observe_ms": { "type": "integer", "default": 400, "description": "With observe: ms to wait after the action before the second capture" }
         }
     ),
     tool!(
@@ -2476,10 +2455,10 @@ pub static TOOLS: &[Tool] = &[
             "y1": { "type": "integer" },
             "x2": { "type": "integer" },
             "y2": { "type": "integer" },
-            "button": { "type": "string", "enum": ["left", "right", "middle", "x1", "x2"] },
-            "steps": { "type": "integer" },
-            "duration_ms": { "type": "integer" },
-            "coord_space": { "type": "string", "enum": ["window", "image"], "description": "window (default): x/y are pixels of the target window (its client area with client_area), as vink_ui_tree and vink_ocr report them. image: x/y are pixels of the last vink_screenshot of the same target (like passing its frame_id)" },
+            "button": { "type": "string", "enum": ["left", "right", "middle", "x1", "x2"], "default": "left" },
+            "steps": { "type": "integer", "default": 15 },
+            "duration_ms": { "type": "integer", "default": 250 },
+            "coord_space": { "type": "string", "enum": ["window", "image"], "default": "window", "description": "window (default): x/y are pixels of the target window (its client area with client_area), as vink_ui_tree and vink_ocr report them. image: x/y are pixels of the last vink_screenshot of the same target (like passing its frame_id)" },
             "frame_id": { "type": "string", "description": "capture.frame.id of a vink_screenshot: x/y are pixels of that image. Before sending input vink checks that the window is still the captured one, in the same place and size, focused and not covered at the point; if not, it sends nothing and returns a stale_frame error, so take a new screenshot" },
             "profile": { "type": "string" },
             "instance": { "type": "string", "description": "With profile: drag inside the running copy launched as this instance (e.g. 'b')" },
@@ -2487,8 +2466,8 @@ pub static TOOLS: &[Tool] = &[
             "process": { "type": "string" },
             "hwnd": { "type": "integer" },
             "client_area": { "type": "boolean" },
-            "observe": { "type": "boolean", "description": "Capture the target before and after the action and return only the region that changed (no image when nothing changed), plus new lines in the profile log files" },
-            "observe_ms": { "type": "integer", "description": "With observe: ms to wait after the action before the second capture (default 400)" }
+            "observe": { "type": "boolean", "default": false, "description": "Capture the target before and after the action and return only the region that changed (no image when nothing changed), plus new lines in the profile log files" },
+            "observe_ms": { "type": "integer", "default": 400, "description": "With observe: ms to wait after the action before the second capture" }
         }
     ),
     tool!(
@@ -2499,10 +2478,10 @@ pub static TOOLS: &[Tool] = &[
         ["delta"],
         {
             "delta": { "type": "integer" },
-            "horizontal": { "type": "boolean" },
+            "horizontal": { "type": "boolean", "default": false },
             "x": { "type": "integer" },
             "y": { "type": "integer" },
-            "coord_space": { "type": "string", "enum": ["window", "image"], "description": "window (default): x/y are pixels of the target window (its client area with client_area), as vink_ui_tree and vink_ocr report them. image: x/y are pixels of the last vink_screenshot of the same target (like passing its frame_id)" },
+            "coord_space": { "type": "string", "enum": ["window", "image"], "default": "window", "description": "window (default): x/y are pixels of the target window (its client area with client_area), as vink_ui_tree and vink_ocr report them. image: x/y are pixels of the last vink_screenshot of the same target (like passing its frame_id)" },
             "frame_id": { "type": "string", "description": "capture.frame.id of a vink_screenshot: x/y are pixels of that image. Before sending input vink checks that the window is still the captured one, in the same place and size, focused and not covered at the point; if not, it sends nothing and returns a stale_frame error, so take a new screenshot" },
             "profile": { "type": "string" },
             "instance": { "type": "string", "description": "With profile: scroll inside the running copy launched as this instance (e.g. 'b')" },
@@ -2510,8 +2489,8 @@ pub static TOOLS: &[Tool] = &[
             "process": { "type": "string" },
             "hwnd": { "type": "integer" },
             "client_area": { "type": "boolean" },
-            "observe": { "type": "boolean", "description": "Capture the target before and after the action and return only the region that changed (no image when nothing changed), plus new lines in the profile log files" },
-            "observe_ms": { "type": "integer", "description": "With observe: ms to wait after the action before the second capture (default 400)" }
+            "observe": { "type": "boolean", "default": false, "description": "Capture the target before and after the action and return only the region that changed (no image when nothing changed), plus new lines in the profile log files" },
+            "observe_ms": { "type": "integer", "default": 400, "description": "With observe: ms to wait after the action before the second capture" }
         }
     ),
     tool!(
@@ -2531,9 +2510,9 @@ pub static TOOLS: &[Tool] = &[
         PreviewArgs,
         preview,
         "Show, hide to system tray, toggle, or check status of the `vink host` preview window.",
-        ["action"],
+        [],
         {
-            "action": { "type": "string", "enum": ["show", "hide", "toggle", "status"] }
+            "action": { "type": "string", "enum": ["show", "hide", "toggle", "status"], "default": "status", "description": "status only looks" }
         }
     ),
     tool!(
@@ -2551,8 +2530,8 @@ pub static TOOLS: &[Tool] = &[
             "hwnd": { "type": "integer" },
             "name": { "type": "string", "description": "Only controls whose name contains this text" },
             "control_type": { "type": "string", "description": "Only this type: button, edit, menu_item, check_box, list_item, tab_item, ..." },
-            "max_depth": { "type": "integer", "description": "Tree depth to walk (default 12)" },
-            "max_nodes": { "type": "integer", "description": "Most controls to return (default 300)" }
+            "max_depth": { "type": "integer", "default": 12, "description": "Tree depth to walk" },
+            "max_nodes": { "type": "integer", "default": 300, "description": "Most controls to return" }
         }
     ),
     tool!(
@@ -2570,11 +2549,11 @@ pub static TOOLS: &[Tool] = &[
             "hwnd": { "type": "integer" },
             "name": { "type": "string", "description": "Control name (contains, case-insensitive)" },
             "control_type": { "type": "string", "description": "Control type such as button or edit" },
-            "exact": { "type": "boolean", "description": "Name must match exactly (still case-insensitive)" },
-            "action": { "type": "string", "enum": ["invoke", "click", "focus", "set_value"], "description": "Default invoke: the control's own action, or a click when it has none" },
+            "exact": { "type": "boolean", "default": false, "description": "Name must match exactly (still case-insensitive)" },
+            "action": { "type": "string", "enum": ["invoke", "click", "focus", "set_value"], "default": "invoke", "description": "Default invoke: the control's own action, or a click when it has none" },
             "value": { "type": "string", "description": "Text for set_value" },
-            "observe": { "type": "boolean", "description": "Capture the window before and after and return what changed" },
-            "observe_ms": { "type": "integer", "description": "With observe: ms to wait before the second capture (default 400)" }
+            "observe": { "type": "boolean", "default": false, "description": "Capture the window before and after and return what changed" },
+            "observe_ms": { "type": "integer", "default": 400, "description": "With observe: ms to wait before the second capture" }
         }
     ),
     tool!(
@@ -2605,9 +2584,9 @@ pub static TOOLS: &[Tool] = &[
         {
             "expected": { "type": "string", "description": "Path of the baseline PNG" },
             "actual": { "type": "string", "description": "Path of the PNG to check" },
-            "threshold": { "type": "integer", "description": "Largest per-channel difference (0-255) still counted as equal (default 8)" },
+            "threshold": { "type": "integer", "default": 8, "description": "Largest per-channel difference (0-255) still counted as equal" },
             "masks": { "type": "array", "items": { "type": "string" }, "description": "Regions to ignore, each 'x,y,width,height'" },
-            "max_ratio": { "type": "number", "description": "Largest share of changed pixels (0.0-1.0) that still counts as a match (default 0)" },
+            "max_ratio": { "type": "number", "default": 0.0, "description": "Largest share of changed pixels (0.0-1.0) that still counts as a match (default 0)" },
             "out_path": { "type": "string", "description": "Optional path for an image with the changed pixels in red" }
         }
     ),
@@ -2618,7 +2597,7 @@ pub static TOOLS: &[Tool] = &[
         "Stop vink-agent, close vink host, and log off the Child Session cleanly (frees RAM/VRAM/file locks).",
         [],
         {
-            "keep_session": { "type": "boolean", "description": "If true, only stop vink-agent without closing host or logging off" }
+            "keep_session": { "type": "boolean", "default": false, "description": "If true, only stop vink-agent without closing host or logging off" }
         }
     ),
     tool!(
@@ -2629,14 +2608,14 @@ pub static TOOLS: &[Tool] = &[
         ["keys"],
         {
             "keys": { "type": "array", "items": { "type": "string" }, "description": "Keys or combos to hold down (e.g. ['W', 'Shift'], Numpad0-9, punctuation, 0x1C, 0xE048)" },
-            "lease_ms": { "type": "integer", "description": "Auto-release lease in ms if vink_key_up is not called (100..=60000, default 5000)" },
+            "lease_ms": { "type": "integer", "default": crate::keys::DEFAULT_LEASE_MS, "description": "Auto-release lease in ms if vink_key_up is not called (100..=60000, default 5000)" },
             "profile": { "type": "string" },
             "instance": { "type": "string", "description": "With profile: focus and hold keys on the running copy launched as this instance (e.g. 'b')" },
             "run_id": { "type": "string", "description": "Focus a window belonging to this run before holding keys" },
             "process": { "type": "string", "description": "Optional process to focus before holding keys" },
             "frame_id": { "type": "string", "description": "capture.frame.id of a vink_screenshot to verify and focus before holding keys" },
-            "observe": { "type": "boolean" },
-            "observe_ms": { "type": "integer" }
+            "observe": { "type": "boolean", "default": false },
+            "observe_ms": { "type": "integer", "default": 400 }
         }
     ),
     tool!(
@@ -2651,8 +2630,8 @@ pub static TOOLS: &[Tool] = &[
             "instance": { "type": "string", "description": "With profile: select the running copy launched as this instance (e.g. 'b')" },
             "run_id": { "type": "string", "description": "Target run for observe (from vink_launch or vink_run)" },
             "process": { "type": "string" },
-            "observe": { "type": "boolean" },
-            "observe_ms": { "type": "integer" }
+            "observe": { "type": "boolean", "default": false },
+            "observe_ms": { "type": "integer", "default": 400 }
         }
     ),
     tool!(
@@ -2664,15 +2643,15 @@ pub static TOOLS: &[Tool] = &[
         {
             "dx": { "type": "integer", "description": "Horizontal delta in mouse counts (negative = left, positive = right)" },
             "dy": { "type": "integer", "description": "Vertical delta in mouse counts (negative = up, positive = down)" },
-            "steps": { "type": "integer", "description": "Split the delta across this many steps (default 1)" },
-            "duration_ms": { "type": "integer", "description": "Duration across multi-step moves in ms (default 0)" },
+            "steps": { "type": "integer", "default": 1, "description": "Split the delta across this many steps" },
+            "duration_ms": { "type": "integer", "default": 0, "description": "Duration across multi-step moves in ms" },
             "profile": { "type": "string" },
             "instance": { "type": "string", "description": "With profile: focus the running copy launched as this instance (e.g. 'b')" },
             "run_id": { "type": "string", "description": "Focus a window belonging to this run before moving" },
             "process": { "type": "string", "description": "Optional process to focus before moving" },
             "frame_id": { "type": "string", "description": "capture.frame.id of a vink_screenshot to verify and focus before moving" },
-            "observe": { "type": "boolean" },
-            "observe_ms": { "type": "integer" }
+            "observe": { "type": "boolean", "default": false },
+            "observe_ms": { "type": "integer", "default": 400 }
         }
     ),
     tool!(
@@ -2689,7 +2668,7 @@ pub static TOOLS: &[Tool] = &[
             "title": { "type": "string" },
             "hwnd": { "type": "integer" },
             "pid": { "type": "integer", "description": "Target PID inside the Child Session" },
-            "slot": { "type": "integer", "description": "XInput controller slot 0..=3 (default 0)" },
+            "slot": { "type": "integer", "default": 0, "description": "XInput controller slot 0..=3" },
             "buttons": { "type": "array", "items": { "type": "string" }, "description": "Single-step buttons: a, b, x, y, lb, rb, ls, rs, start, back, guide, dpad_up, dpad_down, dpad_left, dpad_right (or aliases up/down/left/right/l1/r1/l3/r3)" },
             "lx": { "type": "number", "description": "Left stick X axis (-1.0..=1.0)" },
             "ly": { "type": "number", "description": "Left stick Y axis (-1.0..=1.0)" },
@@ -2697,8 +2676,8 @@ pub static TOOLS: &[Tool] = &[
             "ry": { "type": "number", "description": "Right stick Y axis (-1.0..=1.0)" },
             "lt": { "type": "number", "description": "Left trigger (0.0..=1.0)" },
             "rt": { "type": "number", "description": "Right trigger (0.0..=1.0)" },
-            "hold_ms": { "type": "integer", "description": "Hold duration for a single input in ms (default 100)" },
-            "delay_ms": { "type": "integer", "description": "Neutral pause in ms (default 60)" },
+            "hold_ms": { "type": "integer", "default": 100, "description": "Hold duration for a single input in ms" },
+            "delay_ms": { "type": "integer", "default": 60, "description": "Neutral pause in ms" },
             "steps": { "type": "array", "items": { "type": "object", "properties": {
                 "buttons": { "type": "array", "items": { "type": "string" } },
                 "lx": { "type": "number" },
@@ -2710,12 +2689,12 @@ pub static TOOLS: &[Tool] = &[
                 "hold_ms": { "type": "integer" },
                 "delay_ms": { "type": "integer" }
             } }, "description": "Timed sequence of gamepad states to execute in order" },
-            "hold": { "type": "boolean", "description": "Keep the final step held until lease_ms expires or reset/disconnect is called (default false)" },
-            "lease_ms": { "type": "integer", "description": "Auto-reset lease in ms when hold is true (100..=60000, default 5000)" },
-            "reset": { "type": "boolean", "description": "Reset slot to neutral (connected, zeroed axes/buttons)" },
-            "disconnect": { "type": "boolean", "description": "Disconnect virtual controller in this slot" },
-            "observe": { "type": "boolean" },
-            "observe_ms": { "type": "integer" }
+            "hold": { "type": "boolean", "default": false, "description": "Keep the final step held until lease_ms expires or reset/disconnect is called" },
+            "lease_ms": { "type": "integer", "default": crate::keys::DEFAULT_LEASE_MS, "description": "Auto-reset lease in ms when hold is true (100..=60000, default 5000)" },
+            "reset": { "type": "boolean", "default": false, "description": "Reset slot to neutral (connected, zeroed axes/buttons)" },
+            "disconnect": { "type": "boolean", "default": false, "description": "Disconnect virtual controller in this slot" },
+            "observe": { "type": "boolean", "default": false },
+            "observe_ms": { "type": "integer", "default": 400 }
         }
     ),
     tool!(
@@ -2727,10 +2706,10 @@ pub static TOOLS: &[Tool] = &[
         {
             "run_id": { "type": "string", "description": "Run id from vink_launch or vink_run (default: newest run, or newest run of profile)" },
             "profile": { "type": "string", "description": "Profile name or path to inspect its newest run" },
-            "tail": { "type": "integer", "description": "Trailing lines per stream and log file (default 20)" },
-            "frame": { "type": "boolean", "description": "Attach the last frame inline as an image (default true)" },
-            "max_width": { "type": "integer", "description": "Downscale attached frame to at most this width (default 1024)" },
-            "format": { "type": "string", "enum": ["png", "jpeg"], "description": "Image format for the attached frame (default png)" }
+            "tail": { "type": "integer", "default": 20, "description": "Trailing lines per stream and log file" },
+            "frame": { "type": "boolean", "default": true, "description": "Attach the last frame inline as an image" },
+            "max_width": { "type": "integer", "default": 1024, "description": "Downscale attached frame to at most this width" },
+            "format": { "type": "string", "enum": ["png", "jpeg"], "default": "png", "description": "Image format for the attached frame" }
         }
     ),
     tool!(
@@ -2745,9 +2724,9 @@ pub static TOOLS: &[Tool] = &[
             "times": { "type": "integer", "description": "How many times to start the profile and measure it, one after the other, 1 to 100 (default: the profile's [limits], or 1 without limits)" },
             "seconds": { "type": "integer", "description": "How long each measurement takes, in seconds (default: the profile's [limits], or 10)" },
             "warmup": { "type": "integer", "description": "Seconds to wait before each measurement (default: the profile's [limits], or 2)" },
-            "deploy": { "type": "boolean", "description": "Run profile [[deploy]] steps before launching" },
-            "force_deploy": { "type": "boolean", "description": "Like deploy, copying unchanged files too" },
-            "keep_running": { "type": "boolean", "description": "Leave the launched profile running afterwards" },
+            "deploy": { "type": "boolean", "default": false, "description": "Run profile [[deploy]] steps before launching" },
+            "force_deploy": { "type": "boolean", "default": false, "description": "Like deploy, copying unchanged files too" },
+            "keep_running": { "type": "boolean", "default": false, "description": "Leave the launched profile running afterwards" },
             "out_path": { "type": "string", "description": "Optional path to write the benchmark JSON report" },
             "compare_path": { "type": "string", "description": "Optional path to a previous benchmark JSON to compute FPS/VRAM deltas" }
         }
@@ -2762,9 +2741,9 @@ pub static TOOLS: &[Tool] = &[
             "action": { "type": "string", "enum": ["list", "remove"], "description": "list stores or remove stopped stores" },
             "target": { "type": "string", "description": "remove: profile name, executable path, or app store key (e.g. 'fl27' or 'game-1a2b3c4d')" },
             "instance": { "type": "string", "description": "remove: instance name to remove (used with target)" },
-            "all": { "type": "boolean", "description": "remove: remove every stopped instance store" },
+            "all": { "type": "boolean", "default": false, "description": "remove: remove every stopped instance store" },
             "older_than_days": { "type": "integer", "description": "remove: remove stopped stores not used for at least this many days" },
-            "dry_run": { "type": "boolean", "description": "remove: report what would be removed and how many bytes would be freed without deleting anything" },
+            "dry_run": { "type": "boolean", "default": false, "description": "remove: report what would be removed and how many bytes would be freed without deleting anything" },
             "warn_mb": { "type": "integer", "description": "list: override the total size warning limit in MiB (0 disables; default from VINK_INSTANCES_WARN_MB or 5120)" }
         }
     ),
@@ -2777,10 +2756,10 @@ pub static TOOLS: &[Tool] = &[
         {
             "action": { "type": "string", "enum": ["list", "remove"], "description": "list past runs or delete them" },
             "label": { "type": "string", "description": "list: only runs with this label (profile name, or profile@instance)" },
-            "limit": { "type": "integer", "description": "list: how many runs at most (default 50)" },
+            "limit": { "type": "integer", "default": crate::history::DEFAULT_SHOWN, "description": "list: how many runs at most (default 50)" },
             "run_ids": { "type": "array", "items": { "type": "string" }, "description": "remove: the runs to delete" },
             "older_than_days": { "type": "integer", "description": "remove: delete the runs that ended at least this many days ago" },
-            "all": { "type": "boolean", "description": "remove: delete every run that ended" }
+            "all": { "type": "boolean", "default": false, "description": "remove: delete every run that ended" }
         }
     ),
     tool!(
@@ -2794,7 +2773,7 @@ pub static TOOLS: &[Tool] = &[
             "profile": { "type": "string", "description": "Profile name or path (required except for list, where it filters by the profile's app)" },
             "instance": { "type": "string", "description": "save: instance to save from; restore: instance to put it into" },
             "name": { "type": "string", "description": "save, restore, remove: state name (letters, digits, -, _ and .)" },
-            "force": { "type": "boolean", "description": "save: replace a saved state with the same name (default false)" }
+            "force": { "type": "boolean", "default": false, "description": "save: replace a saved state with the same name" }
         }
     ),
     tool!(
@@ -2811,7 +2790,7 @@ pub static TOOLS: &[Tool] = &[
             "alias": { "type": "string", "description": "create: also give it this name; alias: the name to give (letters, digits, -, _ and .); remove, without generation: the name to forget" },
             "older_than_days": { "type": "integer", "description": "clean: only the ones last built at least this many days ago" },
             "keep": { "type": "integer", "description": "clean: how many of the last ones built stay for each app (default 1)" },
-            "dry_run": { "type": "boolean", "description": "clean: report what would be deleted, what would stay and why, and how many bytes would be freed, without deleting anything" }
+            "dry_run": { "type": "boolean", "default": false, "description": "clean: report what would be deleted, what would stay and why, and how many bytes would be freed, without deleting anything" }
         }
     ),
     tool!(
@@ -2828,19 +2807,19 @@ pub static TOOLS: &[Tool] = &[
             "profile": { "type": "string", "description": "export: profile of the app (default: the one the run had)" },
             "run_id": { "type": "string", "description": "export: which run of the recording (default: the last one it starts)" },
             "include": { "type": "array", "items": { "type": "string", "enum": ["state", "generation", "env", "dump", "output", "logs"] }, "description": "export: also put in what may be private or large: the saved state it started from, the files of the build, values of variables, the crash dump, what the app printed, what its logs gained. Without state and generation, the other person needs their own" },
-            "no_frame": { "type": "boolean", "description": "export: leave out the last image before the crash" },
+            "no_frame": { "type": "boolean", "default": false, "description": "export: leave out the last image before the crash" },
             "reviewed": { "type": "string", "description": "export: the id returned before, once a person agreed to what it has. Then the file is written" },
-            "force": { "type": "boolean", "description": "export: replace the file if it exists" },
+            "force": { "type": "boolean", "default": false, "description": "export: replace the file if it exists" },
             "exe": { "type": "string", "description": "import: the app here, when it is not where the case had it" },
-            "allow_other_base": { "type": "boolean", "description": "import, run: go on even if the app here is another version" },
-            "max_mb": { "type": "integer", "description": "show, import: most it may unpack to, in MB (default 8192)" },
-            "up": { "type": "boolean", "description": "run: open the session first if there is none" },
+            "allow_other_base": { "type": "boolean", "default": false, "description": "import, run: go on even if the app here is another version" },
+            "max_mb": { "type": "integer", "default": crate::case::DEFAULT_MAX_MB, "description": "show, import: most it may unpack to, in MB (default 8192)" },
+            "up": { "type": "boolean", "default": false, "description": "run: open the session first if there is none" },
             "env": { "type": "object", "additionalProperties": { "type": "string" }, "description": "run: values for the variables that the case came without" },
             "generation": { "type": "string", "description": "run: use this generation instead of the case's, to try a fix" },
-            "keep_open": { "type": "boolean", "description": "run: leave the app open at the end" },
+            "keep_open": { "type": "boolean", "default": false, "description": "run: leave the app open at the end" },
             "timeout_ms": { "type": "integer", "description": "run: longest wait for each window, control and check, and for the end (default: the recording's, else 15000)" },
-            "any_title": { "type": "boolean", "description": "run: accept the app's only window whatever its title" },
-            "allow_unlinked": { "type": "boolean", "description": "run: also send steps that name no app, exactly as recorded" }
+            "any_title": { "type": "boolean", "default": false, "description": "run: accept the app's only window whatever its title" },
+            "allow_unlinked": { "type": "boolean", "default": false, "description": "run: also send steps that name no app, exactly as recorded" }
         }
     ),
     tool!(
@@ -2854,9 +2833,9 @@ pub static TOOLS: &[Tool] = &[
             "with": { "type": "array", "items": { "type": "string" }, "description": "Files with results, named as the report should call them (broken.json, fixed.json): what vink_case run returned, the summary.json in the folder vink_repeat or vink_bisect kept, the report.json in the one of vink_shadow, or what vink_bench wrote to out_path" },
             "out": { "type": "string", "description": "HTML file to write" },
             "json": { "type": "string", "description": "Also write the same content as JSON to this file" },
-            "no_pictures": { "type": "boolean", "description": "Leave out every picture" },
-            "force": { "type": "boolean", "description": "Replace the files if they exist" },
-            "max_mb": { "type": "integer", "description": "Most the case may unpack to, in MB (default 8192)" }
+            "no_pictures": { "type": "boolean", "default": false, "description": "Leave out every picture" },
+            "force": { "type": "boolean", "default": false, "description": "Replace the files if they exist" },
+            "max_mb": { "type": "integer", "default": crate::case::DEFAULT_MAX_MB, "description": "Most the case may unpack to, in MB (default 8192)" }
         }
     ),
     tool!(
@@ -2867,19 +2846,19 @@ pub static TOOLS: &[Tool] = &[
         ["case"],
         {
             "case": { "type": "string", "description": "Id of an imported case, or its start (c-...)" },
-            "times": { "type": "integer", "description": "How many times (default 10)" },
-            "expect": { "type": "string", "enum": ["same", "passed"], "description": "What as_expected means: every attempt ended as the case did (default), or every attempt went well, to check a fix" },
-            "until_failure": { "type": "boolean", "description": "Stop at the first attempt that does not go well" },
-            "max_setup_failures": { "type": "integer", "description": "Give up after this many attempts in a row that could not be done here (default 3; 0 never)" },
-            "max_ms": { "type": "integer", "description": "Start no more attempts after this long (default 600000; 0 sets no limit). `ended` says out_of_time" },
+            "times": { "type": "integer", "default": crate::case::DEFAULT_TIMES, "description": "How many times (default 10)" },
+            "expect": { "type": "string", "enum": ["same", "passed"], "default": "same", "description": "What as_expected means: every attempt ended as the case did (default), or every attempt went well, to check a fix" },
+            "until_failure": { "type": "boolean", "default": false, "description": "Stop at the first attempt that does not go well" },
+            "max_setup_failures": { "type": "integer", "default": crate::case::DEFAULT_SETUP_FAILURES, "description": "Give up after this many attempts in a row that could not be done here (default 3; 0 never)" },
+            "max_ms": { "type": "integer", "default": ATTEMPTS_MAX_MS, "description": "Start no more attempts after this long (default 600000; 0 sets no limit). `ended` says out_of_time" },
             "out_dir": { "type": "string", "description": "Folder for the results (default: vink\\repeat in the temporary folder). Each call gets a new one in it" },
-            "up": { "type": "boolean", "description": "Open the session first if there is none" },
+            "up": { "type": "boolean", "default": false, "description": "Open the session first if there is none" },
             "env": { "type": "object", "additionalProperties": { "type": "string" }, "description": "Values for the variables that the case came without" },
             "generation": { "type": "string", "description": "Use this generation instead of the case's, to try a fix" },
-            "allow_other_base": { "type": "boolean", "description": "Go on even if the app here is another version" },
+            "allow_other_base": { "type": "boolean", "default": false, "description": "Go on even if the app here is another version" },
             "timeout_ms": { "type": "integer", "description": "Longest wait for each window, control and check, and for the end (default: the recording's, else 15000)" },
-            "any_title": { "type": "boolean", "description": "Accept the app's only window whatever its title" },
-            "allow_unlinked": { "type": "boolean", "description": "Also send steps that name no app, exactly as recorded" }
+            "any_title": { "type": "boolean", "default": false, "description": "Accept the app's only window whatever its title" },
+            "allow_unlinked": { "type": "boolean", "default": false, "description": "Also send steps that name no app, exactly as recorded" }
         }
     ),
     tool!(
@@ -2893,19 +2872,19 @@ pub static TOOLS: &[Tool] = &[
             "good": { "type": "string", "description": "A generation that does not fail: an id or its start, an alias, or 'latest'" },
             "bad": { "type": "string", "description": "A later one that does (default: the one of the case)" },
             "among": { "type": "array", "items": { "type": "string" }, "description": "The ones between them, the oldest first (default: all that were made after the good one and before the bad one)" },
-            "times": { "type": "integer", "description": "How many times a generation has to go well, at least, to be good (default 3)" },
-            "max_times": { "type": "integer", "description": "Give up when that would be more than this, or when the bad one did not fail in this many (default 20)" },
-            "any_failure": { "type": "boolean", "description": "Any failure makes a generation bad, not only the one of the case" },
-            "all": { "type": "boolean", "description": "Try every generation, to see if the failure came more than once" },
-            "max_setup_failures": { "type": "integer", "description": "Leave a generation after this many attempts in a row that could not be done here (default 3)" },
-            "max_ms": { "type": "integer", "description": "Start no more attempts after this long (default 600000; 0 sets no limit). `outcome` says out_of_time" },
+            "times": { "type": "integer", "default": crate::case::DEFAULT_BISECT_TIMES, "description": "How many times a generation has to go well, at least, to be good (default 3)" },
+            "max_times": { "type": "integer", "default": crate::case::DEFAULT_MAX_TIMES, "description": "Give up when that would be more than this, or when the bad one did not fail in this many (default 20)" },
+            "any_failure": { "type": "boolean", "default": false, "description": "Any failure makes a generation bad, not only the one of the case" },
+            "all": { "type": "boolean", "default": false, "description": "Try every generation, to see if the failure came more than once" },
+            "max_setup_failures": { "type": "integer", "default": crate::case::DEFAULT_SETUP_FAILURES, "description": "Leave a generation after this many attempts in a row that could not be done here (default 3)" },
+            "max_ms": { "type": "integer", "default": ATTEMPTS_MAX_MS, "description": "Start no more attempts after this long (default 600000; 0 sets no limit). `outcome` says out_of_time" },
             "out_dir": { "type": "string", "description": "Folder for the results (default: vink\\bisect in the temporary folder). Each call gets a new one in it" },
-            "up": { "type": "boolean", "description": "Open the session first if there is none" },
+            "up": { "type": "boolean", "default": false, "description": "Open the session first if there is none" },
             "env": { "type": "object", "additionalProperties": { "type": "string" }, "description": "Values for the variables that the case came without" },
-            "allow_other_base": { "type": "boolean", "description": "Go on even if the app here is another version" },
+            "allow_other_base": { "type": "boolean", "default": false, "description": "Go on even if the app here is another version" },
             "timeout_ms": { "type": "integer", "description": "Longest wait for each window, control and check, and for the end (default: the recording's, else 15000)" },
-            "any_title": { "type": "boolean", "description": "Accept the app's only window whatever its title" },
-            "allow_unlinked": { "type": "boolean", "description": "Also send steps that name no app, exactly as recorded" }
+            "any_title": { "type": "boolean", "default": false, "description": "Accept the app's only window whatever its title" },
+            "allow_unlinked": { "type": "boolean", "default": false, "description": "Also send steps that name no app, exactly as recorded" }
         }
     ),
     tool!(
@@ -2918,18 +2897,18 @@ pub static TOOLS: &[Tool] = &[
             "profile": { "type": "string", "description": "Profile name or path (required with instances; optional with run_ids for capture defaults)" },
             "instances": { "type": "array", "items": { "type": "string" }, "description": "With profile: 1 instance name (['b']) to compare the unnamed copy against b, or 2 (['a', 'b']) to compare a against b" },
             "run_ids": { "type": "array", "items": { "type": "string" }, "description": "Exactly 2 run ids to compare (e.g. ['r1-1', 'r1-2']), with or without profile" },
-            "seconds": { "type": "integer", "description": "Sample FPS and VRAM over this many seconds before reporting (default 0: instantaneous health snapshot)" },
-            "tail": { "type": "integer", "description": "Trailing lines per output stream and log file inspected for error lines (default 20)" },
-            "image": { "type": "boolean", "description": "Capture windows, compute visual diff, and attach the side-by-side image inline (default true; false for numbers only)" },
-            "highlight": { "type": "boolean", "description": "Add a third panel highlighting changed pixels in red when window sizes match (default false)" },
-            "threshold": { "type": "integer", "description": "Largest per-channel pixel difference (0-255) still counted as equal (default 8)" },
+            "seconds": { "type": "integer", "default": 0, "description": "Sample FPS and VRAM over this many seconds before reporting (default 0: instantaneous health snapshot)" },
+            "tail": { "type": "integer", "default": 20, "description": "Trailing lines per output stream and log file inspected for error lines" },
+            "image": { "type": "boolean", "default": true, "description": "Capture windows, compute visual diff, and attach the side-by-side image inline (default true; false for numbers only)" },
+            "highlight": { "type": "boolean", "default": false, "description": "Add a third panel highlighting changed pixels in red when window sizes match" },
+            "threshold": { "type": "integer", "default": 8, "description": "Largest per-channel pixel difference (0-255) still counted as equal" },
             "masks": { "type": "array", "items": { "type": "string" }, "description": "Regions to ignore during pixel comparison, each 'x,y,width,height'" },
-            "max_ratio": { "type": "number", "description": "Largest share of changed pixels (0.0-1.0) that still counts as a visual match (default 0)" },
+            "max_ratio": { "type": "number", "default": 0.0, "description": "Largest share of changed pixels (0.0-1.0) that still counts as a visual match (default 0)" },
             "client_area": { "type": "boolean", "description": "Capture only each window's client area (default: from profile, else false)" },
             "max_width": { "type": "integer", "description": "Downscale the side-by-side image proportionally to at most this width (default: from profile, else 1024)" },
-            "format": { "type": "string", "enum": ["png", "jpeg"], "description": "Image format for the side-by-side image (default png)" },
+            "format": { "type": "string", "enum": ["png", "jpeg"], "default": "png", "description": "Image format for the side-by-side image" },
             "quality": { "type": "integer", "description": "JPEG quality 1-100 (default 85)" },
-            "method": { "type": "string", "enum": ["auto", "dxgi", "print_window", "gdi", "wgc"], "description": "Window capture method (default auto)" },
+            "method": { "type": "string", "enum": ["auto", "dxgi", "print_window", "gdi", "wgc"], "default": "auto", "description": "Window capture method" },
             "out_path": { "type": "string", "description": "Optional file path to also save the side-by-side image" }
         }
     ),
@@ -3024,7 +3003,7 @@ mod tests {
             let props = props(tool);
             let full: serde_json::Map<_, _> =
                 props.iter().map(|(k, p)| (k.clone(), sample(p))).collect();
-            (tool.check)(Value::Object(full))
+            tool.check(Value::Object(full))
                 .unwrap_or_else(|e| panic!("{} full args: {e:#}", tool.name));
 
             let minimal: serde_json::Map<_, _> = tool
@@ -3032,7 +3011,7 @@ mod tests {
                 .iter()
                 .map(|k| (k.to_string(), sample(&props[*k])))
                 .collect();
-            (tool.check)(Value::Object(minimal))
+            tool.check(Value::Object(minimal))
                 .unwrap_or_else(|e| panic!("{} minimal args: {e:#}", tool.name));
         }
     }
@@ -3051,7 +3030,7 @@ mod tests {
                     .collect();
                 args.insert(name.clone(), wrong(prop));
                 assert!(
-                    (tool.check)(Value::Object(args)).is_err(),
+                    tool.check(Value::Object(args)).is_err(),
                     "{}: property '{name}' is not read by its args type",
                     tool.name
                 );
@@ -3060,14 +3039,33 @@ mod tests {
     }
 
     #[test]
+    fn descriptions_agree_with_the_defaults() {
+        for tool in TOOLS {
+            for (name, prop) in props(tool) {
+                let Some(default) = prop.get("default") else {
+                    continue;
+                };
+                assert!(!tool.required.contains(&name.as_str()), "{name}");
+                let text = prop["description"].as_str().unwrap_or_default();
+                // "default 5000", but not "default: the profile's".
+                if let Some((_, rest)) = text.split_once("default ")
+                    && rest.starts_with(|c: char| c.is_ascii_digit())
+                {
+                    let said: f64 = rest
+                        .split(|c: char| !c.is_ascii_digit() && c != '.')
+                        .next()
+                        .and_then(|n| n.trim_end_matches('.').parse().ok())
+                        .unwrap();
+                    assert_eq!(default.as_f64(), Some(said), "{}.{name}", tool.name);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn missing_required_fields_are_rejected() {
         for tool in TOOLS.iter().filter(|t| !t.required.is_empty()) {
-            // vink_preview's action has a default; it is required in the
-            // schema only to guide clients.
-            if tool.name == "vink_preview" {
-                continue;
-            }
-            assert!((tool.check)(json!({})).is_err(), "{}", tool.name);
+            assert!(tool.check(json!({})).is_err(), "{}", tool.name);
         }
     }
 
@@ -3091,9 +3089,12 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("vink_screenshot"), "{err}");
-        let a: ClickArgs = parse(json!({ "x": 1, "y": 2, "coord_space": "image" })).unwrap();
+        let click = |args| -> ClickArgs {
+            parse(find("vink_click").unwrap().prepare(args).unwrap()).unwrap()
+        };
+        let a = click(json!({ "x": 1, "y": 2, "coord_space": "image" }));
         assert_eq!(a.coord_space, CoordSpace::Image);
-        let a: ClickArgs = parse(json!({ "x": 1, "y": 2 })).unwrap();
+        let a = click(json!({ "x": 1, "y": 2 }));
         assert_eq!(a.coord_space, CoordSpace::Window);
     }
 
@@ -3105,7 +3106,13 @@ mod tests {
 
     #[test]
     fn null_arguments_are_treated_as_empty() {
-        assert!(check::<WindowsArgs>(Value::Null).is_ok());
+        let windows = find("vink_windows").unwrap();
+        assert!(windows.check(Value::Null).is_ok());
+        assert_eq!(
+            windows.prepare(json!({ "all": null })).unwrap(),
+            json!({ "all": false })
+        );
+        assert!(windows.check(json!([1])).is_err());
     }
 
     #[test]

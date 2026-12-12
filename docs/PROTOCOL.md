@@ -7,13 +7,14 @@ vink can update its CLI and elevated agent separately. A running Child Session a
 | Snapshot | Contents |
 |---|---|
 | [Agent protocol](../tests/contract/protocol.json) | Protocol number, wire magic, feature names, hello and frame envelopes, request ops and arguments, success payloads, error codes, and streamed event types and fields. |
-| [MCP tools](../tests/contract/mcp-tools.json) | Tool names and advertised input schemas, including nested properties, types, required fields, and enum values. |
+| [MCP tools](../tests/contract/mcp-tools.json) | Tool names and advertised input schemas, including nested properties, types, required fields, enum values, and defaults. |
+| [alpha.16](../tests/contract/alpha.16.json) | What the oldest supported version sends, written by its own types: its hello and every request, answer, event and error, with all their fields and with as few as possible. It never changes. |
 
 The protocol snapshot comes from the Serde types used by the agent and client. Schemars is a dev dependency that reads the Serde attributes for both serialization and deserialization. The MCP snapshot comes from the registry that serves `tools/list`.
 
-A trailing `!` means the key must be sent or is always written by the type. A type that includes `null` can represent a null value separately from an omitted key. Names such as `WindowInfo` refer to definitions in the same snapshot. Batch success data and a receipt's saved response carry the shapes of the underlying operation.
+A trailing `!` means the key must be sent or is always written by the type. A type that includes `null` can represent a null value separately from an omitted key. After ` = ` comes the value used when the caller leaves the key out; the MCP server fills in the ones its schemas announce, so they cannot differ from what it does. Names such as `WindowInfo` refer to definitions in the same snapshot. Batch success data and a receipt's saved response carry the shapes of the underlying operation.
 
-The snapshots check shapes. Review defaults, validation rules, behavior, attachment contents, and any values with meanings beyond their JSON types when changing the code. The tool `vink_shadow` is experimental: the snapshot records it, but its name and fields may change before they are frozen. Error messages, tool descriptions, MCP result payloads, CLI output, and the profile format have their own compatibility needs outside this check.
+The snapshots check shapes and fixed defaults. Review defaults that depend on something else, validation rules, behavior, attachment contents, and any values with meanings beyond their JSON types when changing the code. The tool `vink_shadow` is experimental: the snapshot records it, but its name and fields may change before they are frozen. Error messages, tool descriptions, MCP result payloads, CLI output, and the profile format have their own compatibility needs outside this check.
 
 The contract remains open until the stable 0.1.0 release. At the freeze, the checked shapes and names become the baseline for changes within protocol 3.
 
@@ -35,9 +36,9 @@ A framing change, removal or redefinition of an existing op, field, or feature, 
 
 ## Updating the snapshots
 
-An additive change asks you to record it. This makes the new field, feature, or tool part of the baseline so it cannot be dropped unnoticed in a later change. A breaking change reports the path and the incompatibility.
+An additive change asks you to record it. This makes the new field, feature, or tool part of the baseline so it cannot be dropped unnoticed in a later change. A breaking change, such as a removed name or another default, reports the path and the incompatibility.
 
-Run this from the workspace root in PowerShell to regenerate both files.
+Run this from the workspace root in PowerShell to record additions in both files.
 
 ```powershell
 $env:VINK_UPDATE_CONTRACT = "1"
@@ -48,4 +49,4 @@ try {
 }
 ```
 
-Review the generated diff before committing it. The update command accepts a new baseline, including any intentional pre-freeze breaks or a protocol version bump. Rerun the same Cargo test without the variable to check the result.
+With `1`, a breaking change still fails and nothing is written. To record one on purpose, set the variable to `breaking`. A protocol version bump may break anything, and the test lists what it breaks. Review the generated diff before committing it, and rerun the same Cargo test without the variable to check the result.

@@ -28,7 +28,8 @@ use crate::wire::{Hello, HelloError, HelloFrame};
 /// with `breaking`, so none goes in unnoticed.
 const UPDATE_VAR: &str = "VINK_UPDATE_CONTRACT";
 
-/// `path -> type`; a type ending in `!` is always present (or required).
+/// `path -> type`; a type ending in `!` is always present (or required), and
+/// one with ` = value` has that default.
 type Shape = BTreeMap<String, String>;
 
 /// Which end reads the value, since each breaks in its own way.
@@ -127,7 +128,14 @@ fn add_properties(schema: &Value, prefix: &str, shape: &mut Shape) {
         } else {
             ""
         };
-        shape.insert(path.clone(), format!("{}{mark}", join(&alternatives(prop))));
+        let default = prop
+            .get("default")
+            // Those are the same as leaving it out.
+            .filter(|d| !d.is_null() && **d != json!([]) && **d != json!({}))
+            .map(|d| format!("{DEFAULT}{d}"))
+            .unwrap_or_default();
+        let ty = join(&alternatives(prop));
+        shape.insert(path.clone(), format!("{ty}{mark}{default}"));
         add_properties(prop, &format!("{path}."), shape);
         for (keyword, suffix) in [("items", "[]"), ("additionalProperties", "{}")] {
             if let Some(items) = prop.get(keyword) {
@@ -147,6 +155,8 @@ fn shape_of(schema: &Value) -> Shape {
     shape
 }
 
+const DEFAULT: &str = " = ";
+
 type Shapes = BTreeMap<String, Shape>;
 
 /// The schema of `T` as it is read (`Reads::Vink`) or written
@@ -156,7 +166,26 @@ fn schema_of<T: JsonSchema>(reads: Reads) -> Value {
         Reads::Vink => SchemaSettings::draft2020_12().for_deserialize(),
         Reads::Client => SchemaSettings::draft2020_12().for_serialize(),
     };
-    settings.into_generator().into_root_schema_for::<T>().into()
+    let mut schema = settings.into_generator().into_root_schema_for::<T>().into();
+    if reads == Reads::Client {
+        // Only the side that reads fills them in.
+        forget_defaults(&mut schema);
+    }
+    schema
+}
+
+fn forget_defaults(schema: &mut Value) {
+    match schema {
+        Value::Object(map) => {
+            // A field may be called so too.
+            if !map.get("default").is_some_and(|d| d.get("type").is_some()) {
+                map.remove("default");
+            }
+            map.values_mut().for_each(forget_defaults);
+        }
+        Value::Array(list) => list.iter_mut().for_each(forget_defaults),
+        _ => {}
+    }
 }
 
 fn add_definitions(schema: &Value, types: &mut Shapes) {
@@ -370,6 +399,21 @@ fn compare_field(path: &str, old: &str, new: &str, reads: Reads, out: &mut Chang
     if old == new {
         return;
     }
+    let default = |ty: &str| ty.split_once(DEFAULT).map(|(_, d)| d.to_string());
+    match (default(old), default(new)) {
+        (Some(a), Some(b)) if a != b => out
+            .breaking
+            .push(format!("{path}: the default was {a}, now {b}")),
+        (Some(a), None) => out
+            .breaking
+            .push(format!("{path}: the default was {a}, now none")),
+        (None, Some(b)) => out.added.push(format!("{path}: the default is {b}")),
+        _ => {}
+    }
+    let (old, new) = (
+        old.split(DEFAULT).next().unwrap_or(old),
+        new.split(DEFAULT).next().unwrap_or(new),
+    );
     let (old_ty, new_ty) = (old.trim_end_matches('!'), new.trim_end_matches('!'));
     let (was_required, is_required) = (old.ends_with('!'), new.ends_with('!'));
     if !keeps(old_ty, new_ty) || reads == Reads::Client && adds_response_type(old_ty, new_ty) {
@@ -610,6 +654,22 @@ fn required_matters_on_the_side_that_reads() {
     assert!(change("integer", "integer|string", Reads::Client));
     assert!(!change(r#"["a"]"#, r#"["a"|"b"]"#, Reads::Client));
     assert!(!change("string", "null|string", Reads::Vink));
+}
+
+#[test]
+fn a_changed_default_breaks() {
+    let change = |old: &str, new: &str| tool_change(json!({ "a": old }), json!({ "a": new }));
+    assert_eq!(
+        change("integer = 5", "integer = 6").breaking,
+        ["tools.vink_x.a: the default was 5, now 6"]
+    );
+    assert!(!change("integer = 5", "integer").breaking.is_empty());
+    let c = change("integer", "integer = 5");
+    assert!(c.breaking.is_empty() && c.added.len() == 1, "{c:?}");
+    let c = change("integer = 5", "integer|string = 5");
+    assert!(c.breaking.is_empty() && c.added.len() == 1, "{c:?}");
+    // Requiring what had a default is both.
+    assert_eq!(change("integer = 5", "integer!").breaking.len(), 2);
 }
 
 #[test]
