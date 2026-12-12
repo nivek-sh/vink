@@ -679,6 +679,9 @@ pub fn run_update(opts: UpdateOptions) -> Result<serde_json::Value> {
             None
         };
 
+        // Before the files change: a process that keeps running follows its
+        // renamed vink.exe, and is no longer found by this path.
+        let still_running = other_running_instances(&exe);
         step(format_args!("Installing into {}...", install_dir.display()));
         apply_files(&staging, &install_dir, &files)?;
         let seeded = seed_user_profiles(&install_dir);
@@ -704,7 +707,6 @@ pub fn run_update(opts: UpdateOptions) -> Result<serde_json::Value> {
         }
         step(format_args!("Updated {current} -> {target}."));
 
-        let still_running = other_running_instances(&exe);
         let mut notes: Vec<String> = elevated_hint.into_iter().collect();
         if !still_running.is_empty() {
             let note = format!(
