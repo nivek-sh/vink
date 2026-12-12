@@ -569,9 +569,10 @@ vink run --profile mygame --instance b --generation latest   # stop b, give it t
 vink generation use stable --profile mygame --instance a     # the same for a stopped instance, without launching
 vink generation rollback --profile mygame --instance b       # the one b had before
 vink generation alias stable g-9b1f --profile mygame         # stable now names another one
-vink generation list --profile mygame                        # ids, aliases, and which instances have each
-vink generation rm g-9b1f --profile mygame                   # only when no instance or alias uses it
+vink generation list --profile mygame                        # ids, aliases, and which instances and saved states use each
+vink generation rm g-9b1f --profile mygame                   # only when no instance, alias or saved state uses it
 vink generation rm --alias stable --profile mygame           # forget a name; its generation stays
+vink generation clean --profile mygame --dry-run             # what can be deleted, what stays and why (--older-than, --keep)
 ```
 
 The profile needs `[instances] folders` and `[[deploy]]`. Optionally, it can say more about what the build needs:
@@ -580,6 +581,7 @@ The profile needs `[instances] folders` and `[[deploy]]`. Optionally, it can say
 [generations]
 base = ["{app_dir}/data.pak"]     # originals the build needs as they are now; the app's .exe is one too, unless the deploy brings its own
 source = "C:/src/mygame"          # git folder the build comes from: its commit is noted down
+max_mb = 20000                    # space this app's generations may take, in MiB (unset: no limit)
 
 [[deploy]]
 remove = "{app_dir}/mods/old.dll" # a file (or the files of a folder) the instance must not see; the original stays
@@ -591,6 +593,23 @@ remove = "{app_dir}/mods/old.dll" # a file (or the files of a folder) the instan
 - **A file is deployed or it is a save, never both.** While an instance has a generation, `vink state save`, `vink state restore`, `--state` and `--clean-state` refuse a state that includes any of its files. That is always the case without `[state] paths`, because the state is then the whole instance.
 - **The build can be the program itself.** If the deploy brings the app's `.exe`, that is the one the instance runs. It believes it is in the original folder, so it finds its other files there. This needs a 64-bit (x64) program and an agent that accepts any app. The elevated agent only starts the exact files an administrator allowed, so `vink run` refuses instead of testing the original one by mistake.
 - **You are told what may not repeat.** `limits`, in the result of `create`, `use` and `run`, lists what could make the same generation behave differently: a deploy script that changed the original folders or wrote its temporary path in a file, programs that still run from the original folder, or a profile without `[state] paths` or `[generations] base`.
+
+**Space.** A file that another generation already has takes no more space: `create` links to it after checking its content, and reports how much that was (`shared_bytes`). Instances get their own copies, so an app cannot change a generation, and deleting a generation leaves the files that others use.
+
+vink never deletes a generation by itself. `vink generation clean` deletes the ones nothing needs, of one profile's app or of all of them. It keeps:
+
+- the ones an alias names or an instance has, and the one each instance would get with `rollback`;
+- the ones a saved state was made with, `failed-<run>` included: without it, the state would not repeat what it was saved from. States saved by an older vink do not say which one that was, so they keep none;
+- the last one built for each app (`--keep N` for more), and with `--older-than <days>` the ones built since.
+
+`--dry-run` shows the same result without deleting anything: what would go, what would stay and why, and how much space it would free. The [history of runs](#history) does not keep a generation, because every run would. Its records still say which one it was.
+
+| Variable | Default | What it does |
+|---|---|---|
+| `VINK_GENERATIONS_MB` | no limit | Space that the generations of all apps may take, in MiB. |
+| `VINK_GENERATIONS_WARN_MB` | `20480` | `create` warns above this many MiB when there is no limit. `0`: never. |
+
+With a limit, here or in `max_mb`, `create` fails if the new generation does not fit, and says how much it needs. Your generations, aliases and instances stay as they were. The deploy has to run first to know that, so it needs disk space for a whole build meanwhile.
 
 Profiles without generations work as before. MCP clients have `vink_generation`, and `vink_run` takes `generation`.
 
