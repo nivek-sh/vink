@@ -15,13 +15,13 @@ Esta sección fija la secuencia. Los identificadores E0–E8 y 2c.x siguen siend
 | Referencia | Alcance comprobado |
 |---|---|
 | Publicado hasta `v0.1.0-alpha.16` | Plan v1, E0–E5 y bloque A. La última alpha incorpora 2c.1–2c.5, `compare`, menú, espejo y mosaico, entrada por proceso y control desde la vista, E6.1, el inicio del agente estándar por tarea (8.9) y los botones X1/X2 (8.10). Dos FL27 y dos Big Ambitions recibieron órdenes independientes. El control desde la vista se probó con un script. |
-| En `main`, pendiente de publicar | Las generaciones de E6.2a y E6.2b. El replay por condiciones de E6.3a. El historial de ejecuciones de E6.4. Los turnos entre persona y agente de E7.8. El aviso de `vink update` sobre los procesos que siguen con la versión anterior. |
+| En `main`, pendiente de publicar | Las generaciones de E6.2a y E6.2b, y su límite de espacio (E6.2c, falta la prueba en vivo). El replay por condiciones de E6.3a. El historial de ejecuciones de E6.4. Los turnos entre persona y agente de E7.8. El aviso de `vink update` sobre los procesos que siguen con la versión anterior. |
 | Límites comprobados | Sigue habiendo una sola Child Session conectada. Comparte la cuenta y sus permisos. El registro sigue compartido entre copias, y también los ejecutables de 32 bits y todos los que arranca el agente elevado. La protección frente al inicio de otras apps se probó con agente elevado. Faltan las [pruebas de 2c.6](PLAN-SESSION-BACKENDS.md#para-cerrarla-en-este-orden), el uso físico de la vista y E6.1 con un juego y `{instance_dir}`. |
 | Medición de referencia | En [cuatro tareas locales](../benchmarks/baseline.md#e3-bucle-de-agente-2026-12-10), las llamadas MCP bajaron de 24 a 7 y los tokens de imagen estimados de 5259 a 2277. Conservar por tarea los tiempos y las condiciones de espera. En dos tareas la comprobación tardó más. |
 
 ### Orden de trabajo
 
-**Siguiente · bloque B.** El bloque A se cerró el 11-dic-2026 con `alpha.16`. E6.2a, E6.2b, E6.3a, E6.4 y E7.8 están hechas. Sigue E6.3b. En paralelo: E6.2c, E7.7, E7.1a y las decisiones de la [propuesta de 8.8a](../proposals/interface-freeze.md).
+**Siguiente · bloque B.** El bloque A se cerró el 11-dic-2026 con `alpha.16`. E6.2a, E6.2b, E6.3a, E6.4 y E7.8 están hechas. Sigue E6.3b. En paralelo: E7.7, E7.1a, la prueba en vivo de E6.2c y las decisiones de la [propuesta de 8.8a](../proposals/interface-freeze.md).
 
 | Bloque | Orden y dependencias | Criterio de cierre |
 |---|---|---|
@@ -410,6 +410,16 @@ Instalación base comprobada
   - **Sin comprobar.** Un juego real. En vivo, un programa abierto por la app: lo cubre la prueba con procesos de consola.
 - [ ] **6.2c · Limitar el almacenamiento (M).** Reutilizar archivos idénticos por contenido manteniendo las escrituras separadas. Añadir cuota, vista previa de limpieza y protección de generaciones referenciadas por instancias, estados y casos conservados.
   - **Prueba.** Dos generaciones comparten recursos, se elimina una y la otra sigue siendo reproducible. Una cuota insuficiente se informa antes de sustituir datos.
+  - **Hecho; falta la prueba en vivo.** `vink generation create` enlaza los archivos que otra generación ya tiene y dice cuánto ahorra. `vink generation clean` borra las que nada necesita, y con `--dry-run` enseña lo mismo sin borrar: qué se iría, qué se queda y por qué. La cuota es `VINK_GENERATIONS_MB` para todas las apps y `[generations] max_mb` para una. La herramienta MCP `vink_generation` tiene la acción `clean`.
+  - **Decisión: enlaces duros solo entre generaciones.** No hay un almacén aparte ni un contador de usos que una interrupción pueda dejar mal: NTFS conserva el archivo hasta que se borra su último nombre. Cada enlace se lee y se comprueba por hash antes de aceptarlo. Las instancias reciben siempre copias, así que una app no puede cambiar una generación. Si el script de deploy dejó enlaces a la compilación, se copian antes. Los identificadores y las carpetas no cambian, y una versión anterior de vink las sigue leyendo.
+  - **Decisión: sin bloques compartidos de ReFS.** Solo serviría para las copias de las instancias y en discos ReFS. No se pudo comprobar, porque no hay uno a mano.
+  - **Decisión: sin cuota por defecto.** Una cifra fija rechazaría compilaciones grandes que hoy caben. Por defecto solo se avisa a partir de 20 GiB (`VINK_GENERATIONS_WARN_MB`). Una cuota que no es un número es un error. vink nunca borra para hacer sitio.
+  - **Decisión: qué protege una generación.** Un alias, la instancia que la tiene y el estado guardado que se hizo con ella: `rm` y `clean` la conservan. `clean` conserva además la que daría `rollback` y la última de cada app (`--keep`). Si no se puede leer algo que podría necesitarla, no se borra nada de esa app. El estado guarda ahora su generación en `state.json`. Los anteriores no la tienen y no protegen.
+  - **Decisión: el historial no protege.** Cada ejecución añade un registro, así que casi nada se podría borrar en un mes. El registro sigue diciendo qué generación era. Lo que interesa repetir tras un crash es su estado `failed-<run>`, y ese sí protege.
+  - **Para E6.3b.** Los casos se añaden en un solo sitio: `Holders::of`, en `src/generation/storage.rs`. `rm`, `clean` y sus motivos salen de ahí.
+  - **Comprobado el 12-dic-2026**, con pruebas automáticas y archivos reales en NTFS: la prueba de arriba por hash; escribir en una instancia no cambia ninguna generación; un archivo dañado no se comparte; la cuota rechaza sin tocar generaciones, alias ni instancias; dos `create` a la vez no ocupan el mismo hueco; la vista previa y la limpieza dan el mismo resultado; una generación en uso no se borra. Se mató un proceso que creaba y borraba generaciones al menos doce veces por pasada: todas las que quedaron estaban completas. El identificador de un mismo despliegue es el mismo que daba la versión anterior.
+  - **Sin comprobar.** En vivo, con `dx11-spin` y los comandos. Un juego real, con muchos archivos grandes: comparar cada archivo compartido exige leerlo otra vez. Discos sin enlaces duros, donde cada generación debería quedarse con su copia. Un corte de luz.
+  - **Límites.** El deploy escribe una copia entera antes de compartir, así que necesita ese espacio durante un momento. Los archivos compartidos tienen la misma fecha y los mismos atributos. Si el disco daña uno, afecta a todas las generaciones que lo usan. Las generaciones que ya existían no se juntan entre sí, pero las nuevas aprovechan sus archivos.
 
 ### E6.4 · Historial local
 
