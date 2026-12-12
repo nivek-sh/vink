@@ -25,8 +25,8 @@ use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use self::link::{Found, Links, covered_by, is_usable, on_screen, size_miss, title_has};
-pub use self::link::{Kind, Miss};
+use self::link::{Found, Links, covered_by, on_screen, size_miss, title_has};
+pub use self::link::{Kind, Miss, is_usable, plain_title};
 use crate::dispatch::op_name;
 use crate::frames::Shot;
 use crate::imagediff::{self, DiffOptions, Image};
@@ -47,11 +47,11 @@ pub const DEFAULT_SETTLE_MS: u64 = 500;
 /// Pixels a side a window may differ from its recorded size.
 pub const DEFAULT_SIZE_TOLERANCE: u32 = 4;
 
-const POLL: Duration = Duration::from_millis(150);
+pub const POLL: Duration = Duration::from_millis(150);
 /// Reading the screen costs more than listing windows.
-const POLL_SCREEN: Duration = Duration::from_millis(400);
+pub const POLL_SCREEN: Duration = Duration::from_millis(400);
 /// How long after its window closed a run may take to show that it ended.
-const ENDING: Duration = Duration::from_secs(3);
+pub const ENDING: Duration = Duration::from_secs(3);
 /// A shorter pause than this was not for the app to catch up.
 const MIN_SETTLE_MS: u64 = 50;
 
@@ -315,7 +315,7 @@ pub fn holds_now(
         .context("The app has no window to check")?;
     let folder = recording.parent().unwrap_or(Path::new(""));
     Ok(look_for(
-        &mut Live(Instant::now()),
+        &mut Live::new(),
         port,
         window.hwnd,
         &check.on,
@@ -463,7 +463,7 @@ fn old_line_miss(req: &AgentRequest, world: &World) -> Option<Miss> {
 }
 
 /// How long the recording paused before `rec`.
-fn gap_ms(previous: Option<&Recorded>, rec: &Recorded) -> u64 {
+pub fn gap_ms(previous: Option<&Recorded>, rec: &Recorded) -> u64 {
     let end = previous.map_or(0, |p| p.t_ms + p.took_ms.unwrap_or(0));
     rec.t_ms.saturating_sub(end)
 }
@@ -493,7 +493,7 @@ fn limits(recorded: &[Recorded], allow_unlinked: bool) -> Vec<String> {
 }
 
 /// What to try for a deviation.
-fn hint(kind: Kind) -> Option<&'static str> {
+pub fn hint(kind: Kind) -> Option<&'static str> {
     Some(match kind {
         Kind::AmbiguousRun => {
             "Say which run it is with --link RECORDED=RUN_ID (see `vink runs`), or give each copy its own --instance."
@@ -520,12 +520,12 @@ fn hint(kind: Kind) -> Option<&'static str> {
 
 /// A step that went as recorded.
 #[derive(Default)]
-struct Done {
-    sent: bool,
-    result: Value,
-    run_id: Option<String>,
-    hwnd: Option<isize>,
-    note: Option<String>,
+pub struct Done {
+    pub sent: bool,
+    pub result: Value,
+    pub run_id: Option<String>,
+    pub hwnd: Option<isize>,
+    pub note: Option<String>,
 }
 
 impl Done {
@@ -546,7 +546,9 @@ struct At {
     control: bool,
 }
 
-struct Replayer<'a> {
+/// Does the steps of a recording, one at a time. `vink replay` runs them in a
+/// row; `vink shadow` has one of these for each of its two copies.
+pub struct Replayer<'a> {
     s: &'a mut dyn Session,
     recorded: &'a [Recorded],
     opts: &'a ReplayOptions,
@@ -558,11 +560,103 @@ struct Replayer<'a> {
     held: BTreeMap<String, (u16, AgentRequest)>,
     /// The last point used in each window, for a scroll without one.
     last_point: HashMap<isize, (bool, (i32, i32))>,
+    /// When its last step ended. Recorded pauses count from here, also when
+    /// something else took place since.
+    last_end: Duration,
+    /// Waits look once and do not wait.
+    looking: bool,
 }
 
-type Step<T> = Result<T, Miss>;
+pub type Step<T> = Result<T, Miss>;
 
-impl Replayer<'_> {
+impl<'a> Replayer<'a> {
+    /// `folder` has the images of the recording.
+    pub fn new(
+        s: &'a mut dyn Session,
+        recorded: &'a [Recorded],
+        folder: &Path,
+        opts: &'a ReplayOptions,
+    ) -> Self {
+        let last_end = s.now();
+        Self {
+            s,
+            recorded,
+            opts,
+            folder: folder.to_path_buf(),
+            links: HashMap::new(),
+            held: BTreeMap::new(),
+            last_point: HashMap::new(),
+            last_end,
+            looking: false,
+        }
+    }
+
+    /// Makes the recorded run stand for run `now`, whatever its name.
+    pub fn bind(&mut self, port: u16, recorded: &RunRef, now: &str) {
+        self.links(port).launched(recorded, now);
+    }
+
+    /// What it holds down now: keys by name, and gamepads.
+    pub fn holds(&self) -> Vec<String> {
+        self.held.keys().cloned().collect()
+    }
+
+    /// Does one step of a recording that says what it was for, `gap` ms after
+    /// the one before it.
+    pub fn step(&mut self, rec: &Recorded, gap: u64) -> Step<Done> {
+        let outcome = self.linked(rec, gap);
+        self.last_end = self.s.now();
+        outcome
+    }
+
+    /// Looks once whether a step can go ahead: its checks hold, and its window
+    /// and control are there. It sends no input, but may bring the window to
+    /// the front, as the step itself does.
+    pub fn ready(&mut self, rec: &Recorded) -> Step<()> {
+        self.looking = true;
+        let outcome = self.look_ahead(rec);
+        self.looking = false;
+        outcome
+    }
+
+    fn look_ahead(&mut self, rec: &Recorded) -> Step<()> {
+        use AgentRequest as R;
+        let Some(target) = &rec.target else {
+            return Ok(());
+        };
+        let port = self.port(rec);
+        for check in &rec.wait {
+            self.check(port, target, check)?;
+        }
+        match &rec.req {
+            R::Ping => Ok(()),
+            R::WaitWindow { .. } => self.wait_window(port, rec).map(drop),
+            _ if target.window.is_none() => self.run_of(port, target).map(drop),
+            req => {
+                let title = asked_title(req);
+                let (w, _) = self.place(port, target, title.as_deref(), Duration::ZERO, None)?;
+                if matches!(req, R::WaitVisual { .. }) {
+                    return Ok(());
+                }
+                self.aim(port, rec, target, &w).map(drop)
+            }
+        }
+    }
+
+    /// The longest that anything `rec` needs may take.
+    pub fn longest_wait(&self, rec: &Recorded) -> Duration {
+        let own = match &rec.req {
+            AgentRequest::WaitWindow { timeout_ms, .. } => Some(*timeout_ms),
+            _ => None,
+        };
+        let checks = rec.wait.iter().map(|c| c.timeout_ms);
+        checks
+            .chain([own])
+            .map(|ms| self.timeout(ms))
+            .max()
+            .unwrap_or_default()
+    }
+
     fn links(&mut self, port: u16) -> &mut Links {
         let (recorded, opts) = (self.recorded, self.opts);
         self.links
@@ -576,6 +670,9 @@ impl Replayer<'_> {
 
     /// `recorded`: the timeout in the recording, if it has one.
     fn timeout(&self, recorded: Option<u64>) -> Duration {
+        if self.looking {
+            return Duration::ZERO;
+        }
         let ms = self.opts.timeout_ms.or(recorded);
         Duration::from_millis(ms.unwrap_or(DEFAULT_TIMEOUT_MS))
     }
@@ -824,8 +921,11 @@ impl Replayer<'_> {
         let pauses = self.keeps_pauses();
         let speed = self.opts.speed.unwrap_or(1.0);
         if pauses && speed > 0.0 && gap > 0 {
-            let pause = gap as f64 / 1000.0 / speed;
-            self.s.sleep(Duration::from_secs_f64(pause));
+            let pause = Duration::from_secs_f64(gap as f64 / 1000.0 / speed);
+            let left = (self.last_end + pause).saturating_sub(self.s.now());
+            if !left.is_zero() {
+                self.s.sleep(left);
+            }
         }
         if let Some(target) = &rec.target {
             for check in &rec.wait {
@@ -1146,33 +1246,7 @@ impl Replayer<'_> {
         if !matches!(req, R::KeyUp { .. } | R::Focus { .. }) {
             self.settle(port, &w, gap);
         }
-        if let R::Scroll {
-            x, y, client_area, ..
-        } = &mut req
-            && x.zip(*y).is_none()
-        {
-            // It scrolled what was under the cursor, wherever that was.
-            let middle = (true, (w.client_width / 2, w.client_height / 2));
-            let (client, at) = *self.last_point.get(&w.hwnd).unwrap_or(&middle);
-            (*x, *y, *client_area) = (Some(at.0), Some(at.1), client);
-        }
-        let at = match &req {
-            R::UiAct { action, .. } => {
-                let center = self.control(port, target, &req, rec.seen.control.as_ref())?;
-                // These may click the control with the mouse.
-                matches!(action, UiAction::Click | UiAction::Invoke).then(|| At {
-                    client_area: true,
-                    points: vec![center],
-                    control: true,
-                })
-            }
-            _ => points(&req).map(|(client_area, points)| At {
-                client_area,
-                points,
-                control: false,
-            }),
-        };
-        let (w, world) = self.place(port, target, title, timeout, at.as_ref())?;
+        let (req, w, world) = self.aim(port, rec, target, &w)?;
 
         // Keys go to the largest window of the run. When that is another one,
         // a frame says which.
@@ -1202,24 +1276,76 @@ impl Replayer<'_> {
         })
     }
 
+    /// Waits until the points and the control of a step are within reach in
+    /// its window, `w`. Returns the request with its points filled in.
+    fn aim(
+        &mut self,
+        port: u16,
+        rec: &Recorded,
+        target: &Target,
+        w: &WindowInfo,
+    ) -> Step<(AgentRequest, WindowInfo, World)> {
+        use AgentRequest as R;
+        let mut req = rec.req.clone();
+        let title = asked_title(&req);
+        let timeout = self.timeout(None);
+        if let R::Scroll {
+            x, y, client_area, ..
+        } = &mut req
+            && x.zip(*y).is_none()
+        {
+            // It scrolled what was under the cursor, wherever that was.
+            let middle = (true, (w.client_width / 2, w.client_height / 2));
+            let (client, at) = *self.last_point.get(&w.hwnd).unwrap_or(&middle);
+            (*x, *y, *client_area) = (Some(at.0), Some(at.1), client);
+        }
+        let at = match &req {
+            R::UiAct { action, .. } => {
+                let center = self.control(port, target, &req, rec.seen.control.as_ref())?;
+                // These may click the control with the mouse.
+                matches!(action, UiAction::Click | UiAction::Invoke).then(|| At {
+                    client_area: true,
+                    points: vec![center],
+                    control: true,
+                })
+            }
+            _ => points(&req).map(|(client_area, points)| At {
+                client_area,
+                points,
+                control: false,
+            }),
+        };
+        let (w, world) = self.place(port, target, title.as_deref(), timeout, at.as_ref())?;
+        Ok((req, w, world))
+    }
+
+    /// The run a step without a window is for now, waiting for it.
+    fn run_of(&mut self, port: u16, target: &Target) -> Step<String> {
+        let Some(run) = &target.run else {
+            return Err(Miss::new(
+                Kind::Unlinked,
+                "a window",
+                "the recording has none for this step",
+            ));
+        };
+        let timeout = self.timeout(None);
+        self.until(timeout, POLL, &mut |r| match r.world(port) {
+            Ok(world) => r.links(port).run(run, &world),
+            Err(m) => Found::Stop(m),
+        })
+    }
+
     /// A step for an app that had no window: a gamepad, or letting go of keys.
     fn act_on_run(&mut self, port: u16, rec: &Recorded, target: &Target) -> Step<Done> {
         use AgentRequest as R;
-        let run: &RunRef = match &target.run {
-            Some(run) if matches!(rec.req, R::Gamepad { .. } | R::KeyUp { .. }) => run,
-            _ => {
-                return Err(Miss::new(
-                    Kind::Unlinked,
-                    "a window",
-                    "the recording has none for this step",
-                ));
-            }
-        };
-        let timeout = self.timeout(None);
-        let id = self.until(timeout, POLL, &mut |r| match r.world(port) {
-            Ok(world) => r.links(port).run(run, &world),
-            Err(m) => Found::Stop(m),
-        })?;
+        if !matches!(rec.req, R::Gamepad { .. } | R::KeyUp { .. }) {
+            return Err(Miss::new(
+                Kind::Unlinked,
+                "a window",
+                "the recording has none for this step",
+            ));
+        }
+        let id = self.run_of(port, target)?;
         let mut req = rec.req.clone();
         if let R::Gamepad { pid, hwnd, .. } = &mut req {
             (*pid, *hwnd) = (None, None);
@@ -1312,10 +1438,22 @@ impl Replayer<'_> {
         }
     }
 
-    fn let_go(&mut self) {
-        for (_, (port, release)) in std::mem::take(&mut self.held) {
-            let _ = self.send(port, &release);
+    /// Lets go of everything it holds down. Returns what went up, and why the
+    /// rest could not be let go.
+    pub fn let_go(&mut self) -> (Vec<String>, Vec<String>) {
+        let (mut released, mut failed) = (Vec::new(), Vec::new());
+        for (name, (port, release)) in std::mem::take(&mut self.held) {
+            match self.send(port, &release) {
+                Ok(_) => released.push(name),
+                Err(miss) => failed.push(format!("{name}: {}", miss.found)),
+            }
         }
+        (released, failed)
+    }
+
+    /// What was held went with the app that it was held in.
+    pub fn forget_held(&mut self) {
+        self.held.clear();
     }
 
     /// Sends a line of an older vink at its recorded time.
@@ -1428,15 +1566,7 @@ pub fn run(
     folder: &Path,
     opts: &ReplayOptions,
 ) -> Result<Value> {
-    let mut r = Replayer {
-        s,
-        recorded,
-        opts,
-        folder: folder.to_path_buf(),
-        links: HashMap::new(),
-        held: BTreeMap::new(),
-        last_point: HashMap::new(),
-    };
+    let mut r = Replayer::new(s, recorded, folder, opts);
     let started = r.s.now();
     let mut steps = Vec::new();
     let mut first: Option<Value> = None;
@@ -1445,10 +1575,11 @@ pub fn run(
         let began = r.s.now();
         let previous = i.checked_sub(1).map(|p| &recorded[p]);
         let outcome = if rec.v.is_some() {
-            r.linked(rec, gap_ms(previous, rec))
+            r.step(rec, gap_ms(previous, rec))
         } else {
             r.unlinked_line(rec, started)
         };
+        r.last_end = r.s.now();
         let op = match rec.req {
             AgentRequest::Ping => "expect".to_string(),
             _ => op_name(&rec.req),
@@ -1498,7 +1629,7 @@ pub fn run(
         }
     }
     if failed > 0 {
-        r.let_go();
+        let _ = r.let_go();
     }
     let links: BTreeMap<String, String> = r.links.values().flat_map(Links::report).collect();
     let mut out = json!({
@@ -1520,9 +1651,8 @@ pub fn run(
     Ok(out)
 }
 
-pub fn replay(path: &Path, opts: &ReplayOptions) -> Result<Value> {
-    let recorded = crate::recorder::load(path)?;
-    let folder = path.parent().unwrap_or(Path::new(""));
+/// Fails when an image that the recording compares with is missing.
+pub fn check_images(recorded: &[Recorded], folder: &Path) -> Result<()> {
     for (i, rec) in recorded.iter().enumerate() {
         for check in &rec.wait {
             if let Expect::Image { file, .. } = &check.on {
@@ -1537,6 +1667,13 @@ pub fn replay(path: &Path, opts: &ReplayOptions) -> Result<Value> {
             }
         }
     }
+    Ok(())
+}
+
+pub fn replay(path: &Path, opts: &ReplayOptions) -> Result<Value> {
+    let recorded = crate::recorder::load(path)?;
+    let folder = path.parent().unwrap_or(Path::new(""));
+    check_images(&recorded, folder)?;
     let ports: BTreeSet<u16> = recorded
         .iter()
         .filter(|r| r.v.is_some())

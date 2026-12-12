@@ -1420,6 +1420,11 @@ pub enum Commands {
         quality: Option<u8>,
     },
 
+    /// Experimental: do the steps of a recording in two running copies at once, and find the first one after which they differ
+    ///
+    /// Both copies need a keyboard and mouse of their own (`--input shim`). Exits with 0 when they are the same, 1 when they differ and 2 when that cannot be told. Ctrl+C lets go of everything both hold.
+    Shadow(Box<crate::shadow::Options>),
+
     /// Watch app windows of the Child Session live, in a window on your desktop. With --control, your mouse and keyboard drive them
     ///
     /// One target fills the window; several share it in a grid. It ends when you close the window or when every app closed.

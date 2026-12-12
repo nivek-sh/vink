@@ -26,6 +26,8 @@ pub struct Profile {
     pub generations: GenerationsSection,
     #[serde(default, skip_serializing_if = "HistorySection::is_empty")]
     pub history: HistorySection,
+    #[serde(default, skip_serializing_if = "ShadowSection::is_empty")]
+    pub shadow: ShadowSection,
     #[serde(default)]
     pub deploy: Vec<DeployEntry>,
 }
@@ -220,6 +222,39 @@ pub struct HistorySection {
     /// `output`. Empty keeps none. Unset: what the agent keeps by default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub keep: Option<Vec<crate::history::Keep>>,
+}
+
+/// When two copies of the app count as the same (`vink shadow`).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ShadowSection {
+    /// Regions of the window that may differ, such as clocks, counters and
+    /// animations: `x,y,width,height` in its client area.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ignore: Vec<String>,
+    /// Largest difference per color channel (0-255) that still counts as the
+    /// same (default 8).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub threshold: Option<u8>,
+    /// Largest share of changed pixels (0-1) in the same picture (default
+    /// 0.01).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_ratio: Option<f64>,
+    /// How long to wait until both copies are ready for a step, and the same
+    /// after it (default 15000).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_ms: Option<u64>,
+    /// How long both must stay the same before the next step (default 500).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settle_ms: Option<u64>,
+    /// The titles of the windows may differ.
+    #[serde(default)]
+    pub any_title: bool,
+}
+
+impl ShadowSection {
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
 }
 
 impl HistorySection {
@@ -1350,6 +1385,7 @@ files = ["C:\\Games\\sider.log"]
             instances: Default::default(),
             state: Default::default(),
             history: Default::default(),
+            shadow: Default::default(),
             generations: Default::default(),
             deploy: vec![DeployEntry {
                 from: Some(src_dir.display().to_string()),
@@ -1640,6 +1676,7 @@ files = ["C:\\Games\\sider.log"]
             instances: Default::default(),
             state: Default::default(),
             history: Default::default(),
+            shadow: Default::default(),
             generations: Default::default(),
             logs: LogsSection {
                 files: vec![tmp.display().to_string(), r"C:\does\not\exist.log".into()],

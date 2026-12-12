@@ -436,6 +436,25 @@
       "x": "integer",
       "y": "integer"
     },
+    "vink_shadow": {
+      "any_title": "boolean",
+      "burst_ms": "integer",
+      "instances": "[string]",
+      "log_errors": "boolean",
+      "masks": "[string]",
+      "max_ms": "integer",
+      "max_ratio": "number",
+      "no_image": "boolean",
+      "out_dir": "string",
+      "profile": "string",
+      "recording_path": "string!",
+      "run_ids": "[string]",
+      "settle_ms": "integer",
+      "size_tolerance": "integer",
+      "threshold": "integer",
+      "timeout_ms": "integer",
+      "window_frame": "boolean"
+    },
     "vink_shutdown": {
       "keep_session": "boolean"
     },

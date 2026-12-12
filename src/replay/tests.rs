@@ -1,38 +1,6 @@
-use super::fake::{Fake, Got, move_to, run as game, window, world};
+use super::fake::{Fake, Got, PORT, Recording, move_to, req, run as game, window, world};
 use super::*;
-use crate::recorder::{FORMAT, RunState, lines};
-
-const PORT: u16 = 1;
-
-fn req(v: Value) -> AgentRequest {
-    serde_json::from_value(v).unwrap()
-}
-
-/// A recording made on a fake session, written to JSON and read back as a
-/// file would be.
-#[derive(Default)]
-struct Recording(Vec<Recorded>);
-
-impl Recording {
-    /// Sends `r` after a pause of `gap` ms, recording it.
-    fn add(&mut self, on: &mut Fake, gap: u64, r: Value) -> &mut Recorded {
-        let r = req(r);
-        on.sleep(Duration::from_millis(gap));
-        let before = on.world.clone();
-        let t = ms(on.now);
-        let AgentResponse::Ok { data } = on.send(PORT, &r).unwrap() else {
-            panic!("{r:?} failed while recording");
-        };
-        let took = ms(on.now) - t;
-        for l in lines(PORT, &r, &data, before, (t, took), &|_| None, &|| {
-            World::default()
-        }) {
-            let text = serde_json::to_string(&l).unwrap();
-            self.0.push(serde_json::from_str(&text).unwrap());
-        }
-        self.0.last_mut().unwrap()
-    }
-}
+use crate::recorder::{FORMAT, RunState};
 
 fn replay(on: &mut Fake, rec: &Recording, opts: &ReplayOptions) -> Value {
     run(on, &rec.0, Path::new(""), opts).unwrap()

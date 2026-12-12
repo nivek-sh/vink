@@ -65,6 +65,7 @@ mod runs;
 mod scaffold;
 mod scenario;
 mod setup;
+mod shadow;
 mod shim;
 mod state;
 mod steam;
