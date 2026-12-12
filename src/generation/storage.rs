@@ -50,6 +50,7 @@ const MS_PER_DAY: u64 = 86_400_000;
 /// takes their place.
 pub(super) const ASIDE: &str = ".aside";
 
+const DELETE: u32 = 0x0001_0000;
 const FILE_SHARE_ALL: u32 = 7;
 const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
 const ERROR_SHARING_VIOLATION: i32 = 32;
@@ -655,11 +656,13 @@ fn states(app_states: &Path) -> Result<Vec<(String, Holder)>> {
 // ---------------------------------------------------------------------------
 
 /// Whether a vink is putting the generation in `dir` in an instance, or about
-/// to: `open` keeps its manifest open.
+/// to: `open` keeps its manifest open and lets nobody delete it. Asking for
+/// the right to delete tells that apart from whoever only reads the file, and
+/// is in no reader's way.
 fn in_use(dir: &Path) -> bool {
     OpenOptions::new()
-        .read(true)
-        .share_mode(0)
+        .access_mode(DELETE)
+        .share_mode(FILE_SHARE_ALL)
         .open(dir.join(MANIFEST_FILE))
         .is_err_and(|e| e.raw_os_error() == Some(ERROR_SHARING_VIOLATION))
 }
