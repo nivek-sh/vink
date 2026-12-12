@@ -944,6 +944,14 @@ fn a_person_takes_an_app_from_the_agent_in_the_middle_of_a_batch() {
         thread::sleep(Duration::from_millis(400));
 
         let started = Instant::now();
+        // The mouse passes over the app on its way to the click. It neither
+        // waits for the drag nor disturbs it.
+        let hover = live(vec![E::Move { x: 20, y: 20 }], Some(10_000));
+        let reply = send(&person, &hover).unwrap();
+        assert_eq!(
+            (&reply["sent"], &reply["controller"]),
+            (&0.into(), &"agent".into())
+        );
         let reply = send(&person, &live(press(), Some(10_000))).unwrap();
         assert!(started.elapsed() < Duration::from_secs(5), "it waited");
         assert_eq!((&reply["sent"], &reply["held"]), (&2.into(), &1.into()));

@@ -1147,7 +1147,6 @@ impl AgentResponse {
     }
 
     /// The machine-readable reason of an error.
-    #[cfg(test)]
     pub fn code(&self) -> Option<&str> {
         match self {
             Self::Error { code, .. } => code.as_deref(),

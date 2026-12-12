@@ -779,7 +779,7 @@ fn serve(
     conn_id: u64,
     order: &turns::Order,
     env: RequestEnvelope,
-    input: Vec<u8>,
+    mut input: Vec<u8>,
 ) -> (AgentResponse, Option<crate::dispatch::Receipt>, Vec<u8>) {
     match env.req {
         AgentRequest::Receipt { request_id } => (
@@ -804,17 +804,54 @@ fn serve(
             // Before it waits for its lane, so that an order running there
             // stops and makes room.
             take_control(&req, &state.config, conn_id);
-            let (resp, receipt) =
-                state
-                    .dispatcher
-                    .run(env.id, env.deadline_ms, req, app_lane, |r| {
-                        let (resp, bin) = handle_request(r, input, &state.config, conn_id);
-                        attachment = bin;
-                        resp
-                    });
+            let watches = without_hover(&req, conn_id);
+            let mut run = |id, deadline_ms, req| {
+                state.dispatcher.run(id, deadline_ms, req, app_lane, |r| {
+                    let input = std::mem::take(&mut input);
+                    let (resp, bin) = handle_request(r, input, &state.config, conn_id);
+                    attachment = bin;
+                    resp
+                })
+            };
+            let (resp, receipt) = match watches {
+                Some(watches) => match run(None, Some(0), req) {
+                    (resp, _) if resp.code() == Some("expired") => run(None, None, watches),
+                    answer => answer,
+                },
+                None => run(env.id, env.deadline_ms, req),
+            };
             (resp, receipt, attachment)
         }
     }
+}
+
+/// When `req` only moves the mouse of someone who watches over an app, the same
+/// request without moving it. It must not wait for an action of the agent: a
+/// view sends one request at a time, so the click that stops that action would
+/// wait behind it.
+fn without_hover(req: &AgentRequest, conn_id: u64) -> Option<AgentRequest> {
+    let AgentRequest::LiveInput {
+        events,
+        control_lease_ms: Some(_),
+        ..
+    } = req
+    else {
+        return None;
+    };
+    let moves =
+        |e: &crate::protocol::LiveEvent| matches!(e, crate::protocol::LiveEvent::Move { .. });
+    if events.is_empty() || !events.iter().all(moves) {
+        return None;
+    }
+    // Who has control may be dragging.
+    if target_place(req).is_some_and(|place| turns::controller_of(&place, conn_id).1) {
+        return None;
+    }
+    let mut req = req.clone();
+    if let AgentRequest::LiveInput { events, .. } = &mut req {
+        events.clear();
+    }
+    Some(req)
 }
 
 /// Gives the app to a person whose live input acts on it, or keeps it theirs.
