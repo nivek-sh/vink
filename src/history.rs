@@ -644,6 +644,9 @@ impl Store {
     /// Deletes what is over the limits, the oldest first. Runs without a
     /// result stay: an agent may still be looking after them.
     fn prune(&self, limits: Limits, now: u64) -> Result<()> {
+        if limits.days == 0 && limits.bytes == 0 {
+            return Ok(());
+        }
         enum What {
             Run(String, Item),
             File(Item),
@@ -892,7 +895,13 @@ fn start_in(store: Result<Store>, port: u16, settings: Settings) {
         let (tx, rx) = channel();
         let pid = std::process::id();
         let writer = store.clone();
-        std::thread::spawn(move || write_records(&writer, settings.limits, rx));
+        std::thread::spawn(move || {
+            write_records(&writer, &rx, || {
+                if let Err(e) = writer.prune(settings.limits, now_ms()) {
+                    eprintln!("[vink-agent] Could not tidy the history of runs: {e:#}");
+                }
+            });
+        });
         Active {
             store,
             agent: Agent {
@@ -956,26 +965,38 @@ fn recover(active: &Active) -> Result<()> {
 }
 
 /// Writes records one by one, in the order they were handed over, away from
-/// the threads that look after the runs.
-fn write_records(store: &Store, limits: Limits, jobs: Receiver<Job>) {
-    for job in jobs {
-        let ended = match job {
-            Job::Flush(done) => {
-                let _ = done.send(());
-                false
+/// the threads that look after the runs. `prune` reads the whole history, so
+/// it runs once for all the runs that ended, when nothing waits to be written:
+/// an agent that is closing has only a moment for its last records.
+fn write_records(store: &Store, jobs: &Receiver<Job>, mut prune: impl FnMut()) {
+    while let Ok(job) = jobs.recv() {
+        let mut ended = false;
+        let mut next = Some(job);
+        while let Some(job) = next {
+            ended |= carry_out(store, job);
+            next = jobs.try_recv().ok();
+        }
+        if ended {
+            prune();
+        }
+    }
+}
+
+/// Returns whether the history may have grown over its limits.
+fn carry_out(store: &Store, job: Job) -> bool {
+    match job {
+        Job::Flush(done) => {
+            let _ = done.send(());
+            false
+        }
+        Job::Prune => true,
+        Job::Write(record, captured) => {
+            if let Err(e) = write_record(store, &record, captured) {
+                let text = format!("Its history could not be written: {e:#}");
+                eprintln!("[vink-agent] Run {}: {text}", record.run.run_id);
+                crate::runs::warn(&record.run.run_id, text);
             }
-            Job::Prune => true,
-            Job::Write(record, captured) => {
-                if let Err(e) = write_record(store, &record, captured) {
-                    let text = format!("Its history could not be written: {e:#}");
-                    eprintln!("[vink-agent] Run {}: {text}", record.run.run_id);
-                    crate::runs::warn(&record.run.run_id, text);
-                }
-                record.run.result.is_some()
-            }
-        };
-        if ended && let Err(e) = store.prune(limits, now_ms()) {
-            eprintln!("[vink-agent] Could not tidy the history of runs: {e:#}");
+            record.run.result.is_some()
         }
     }
 }

@@ -151,6 +151,25 @@ fn a_run_without_an_end_is_unknown_once_its_agent_is_gone() {
 }
 
 #[test]
+fn what_waits_is_written_before_the_history_is_tidied() {
+    let temp = Temp::new("backlog");
+    let store = temp.store();
+    let (tx, rx) = channel();
+    for n in 0..40 {
+        let record = Box::new(record(&format!("r1-{n}"), 5));
+        tx.send(Job::Write(record, None)).unwrap();
+    }
+    let (done, flushed) = channel();
+    tx.send(Job::Flush(done)).unwrap();
+    drop(tx);
+    let mut tidied = Vec::new();
+    write_records(&store, &rx, || {
+        tidied.push((flushed.try_recv().is_ok(), names(&store.runs).len()));
+    });
+    assert_eq!(tidied, [(true, 40)]);
+}
+
+#[test]
 fn old_runs_go_first_and_open_ones_stay() {
     let temp = Temp::new("age");
     let store = temp.store();
