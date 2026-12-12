@@ -860,7 +860,7 @@ What went wrong:
 - **What is kept.** A new folder in `--out` (default: `vink\repeat` in your temporary folder) has `summary.json`, written again after each attempt, and one `attempt-NNNN.json` with all that `vink case run` says of it.
 - **Exit code.** 0 when every attempt did what `--expect` says: end as the case did (`same`, the default) or go well (`passed`). 1 when some did not, and 2 when some could not be done or the command itself failed.
 
-If the case crashed and the app no longer does, each attempt waits for the crash until `--timeout-ms` is over (15 seconds by default). An app without files of its own (`[instances]`) starts each attempt from what it left before, and `limits` says so.
+If the case ended with a crash or with the app hung, and that no longer happens, each attempt waits for it until `--timeout-ms` is over (15 seconds by default). An app without files of its own (`[instances]`) starts each attempt from what it left before, and `limits` says so.
 
 ### Report what failed
 
