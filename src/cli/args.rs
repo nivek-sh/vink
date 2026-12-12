@@ -147,7 +147,7 @@ pub enum Commands {
         /// Share clipboard between host and Child Session
         #[arg(long)]
         clipboard: bool,
-        /// Also start your startup programs (Task Manager > Startup apps) in the session; skipped by default
+        /// Also start your startup programs (Task Manager > Startup apps) in the session; skipped by default. One that is already open on your desktop may show its window there
         #[arg(long)]
         startup_apps: bool,
         /// Max milliseconds to wait for vink-agent to come online
