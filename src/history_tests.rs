@@ -155,18 +155,34 @@ fn what_waits_is_written_before_the_history_is_tidied() {
     let temp = Temp::new("backlog");
     let store = temp.store();
     let (tx, rx) = channel();
-    for n in 0..40 {
-        let record = Box::new(record(&format!("r1-{n}"), 5));
-        tx.send(Job::Write(record, None)).unwrap();
-    }
+    let send = |n: u32, warning: &str, captured: Option<Captured>| {
+        let mut record = record(&format!("r1-{n}"), 5);
+        record.run.warnings = vec![warning.into()];
+        tx.send(Job::Write(Box::new(record), captured)).unwrap();
+    };
+    (0..10).for_each(|n| send(n, "old", None));
+    (0..9).for_each(|n| send(n, "new", None));
     let (done, flushed) = channel();
     tx.send(Job::Flush(done)).unwrap();
+    send(10, "after", None);
     drop(tx);
     let mut tidied = Vec::new();
     write_records(&store, &rx, || {
-        tidied.push((flushed.try_recv().is_ok(), names(&store.runs).len()));
+        tidied.push((flushed.try_iter().count(), names(&store.runs).len()));
+        assert_eq!(
+            flushed.try_recv(),
+            Err(std::sync::mpsc::TryRecvError::Disconnected)
+        );
     });
-    assert_eq!(tidied, [(true, 40)]);
+    // Once for all, each run was written once, and the last one was after
+    // what the flush waited for.
+    assert_eq!(tidied, [(10, 11)]);
+    let runs = runs_in(&temp.0);
+    let warning = |n: u32| runs[&format!("r1-{n}")].warnings[0].as_str();
+    assert_eq!(
+        [warning(0), warning(9), warning(10)],
+        ["new", "old", "after"]
+    );
 }
 
 #[test]

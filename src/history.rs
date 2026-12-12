@@ -23,7 +23,7 @@
 //! the processes of a run by id **and** start time, and to count what can be
 //! deleted. The agent never follows a path written in one.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Mutex, OnceLock};
@@ -55,7 +55,7 @@ pub const DEFAULT_SHOWN: usize = 50;
 const MS_PER_DAY: u64 = 86_400_000;
 /// How often the agent looks for runs that ended without a job to say so.
 const WATCH_EVERY: Duration = Duration::from_secs(1);
-/// How long the agent waits for the last records when it shuts down.
+/// How long the agent waits for each of the last records when it shuts down.
 const LAST_WRITES: Duration = Duration::from_secs(3);
 /// An antivirus or a reader may have a file open for a moment.
 const WRITE_TRIES: u32 = 10;
@@ -798,6 +798,7 @@ pub type Captured = Box<dyn FnOnce() -> RunOutput + Send>;
 enum Job {
     Write(Box<Record>, Option<Captured>),
     Prune,
+    /// Hears of every record written until the ones before it are.
     Flush(Sender<()>),
 }
 
@@ -964,39 +965,65 @@ fn recover(active: &Active) -> Result<()> {
     Ok(())
 }
 
-/// Writes records one by one, in the order they were handed over, away from
-/// the threads that look after the runs. `prune` reads the whole history, so
-/// it runs once for all the runs that ended, when nothing waits to be written:
-/// an agent that is closing has only a moment for its last records.
-fn write_records(store: &Store, jobs: &Receiver<Job>, mut prune: impl FnMut()) {
-    while let Ok(job) = jobs.recv() {
-        let mut ended = false;
-        let mut next = Some(job);
-        while let Some(job) = next {
-            ended |= carry_out(store, job);
-            next = jobs.try_recv().ok();
+/// What was handed over and is not written yet. Of each run only its newest
+/// record counts, so a slow disk does not write what nobody will read.
+#[derive(Default)]
+struct Waiting {
+    records: VecDeque<(Box<Record>, Option<Captured>)>,
+    /// Who waits for the first records of the line, and for how many.
+    flushes: Vec<(usize, Sender<()>)>,
+    /// The history may have grown over its limits.
+    prune: bool,
+}
+
+impl Waiting {
+    fn add(&mut self, job: Job) {
+        match job {
+            Job::Prune => self.prune = true,
+            Job::Flush(done) => self.flushes.push((self.records.len(), done)),
+            Job::Write(record, captured) => {
+                self.prune |= record.run.result.is_some();
+                let same = |r: &Record| r.run.run_id == record.run.run_id;
+                match self.records.iter_mut().find(|(r, _)| same(r)) {
+                    Some(old) => *old = (record, captured.or_else(|| old.1.take())),
+                    None => self.records.push_back((record, captured)),
+                }
+            }
         }
-        if ended {
-            prune();
+    }
+
+    /// One record less to wait for. Letting go of a sender says it is done.
+    fn written(&mut self) {
+        for (left, done) in &mut self.flushes {
+            *left = left.saturating_sub(1);
+            let _ = done.send(());
         }
     }
 }
 
-/// Returns whether the history may have grown over its limits.
-fn carry_out(store: &Store, job: Job) -> bool {
-    match job {
-        Job::Flush(done) => {
-            let _ = done.send(());
-            false
-        }
-        Job::Prune => true,
-        Job::Write(record, captured) => {
+/// Writes records in the order the runs were handed over, away from the
+/// threads that look after them. `prune` reads the whole history, so it runs
+/// once for all the runs that ended, when nothing waits to be written: an
+/// agent that is closing has only a moment for its last records.
+fn write_records(store: &Store, jobs: &Receiver<Job>, mut prune: impl FnMut()) {
+    let mut waiting = Waiting::default();
+    while let Ok(job) = jobs.recv() {
+        waiting.add(job);
+        loop {
+            jobs.try_iter().for_each(|job| waiting.add(job));
+            waiting.flushes.retain(|(left, _)| *left > 0);
+            let Some((record, captured)) = waiting.records.pop_front() else {
+                break;
+            };
             if let Err(e) = write_record(store, &record, captured) {
                 let text = format!("Its history could not be written: {e:#}");
                 eprintln!("[vink-agent] Run {}: {text}", record.run.run_id);
                 crate::runs::warn(&record.run.run_id, text);
             }
-            record.run.result.is_some()
+            waiting.written();
+        }
+        if std::mem::take(&mut waiting.prune) {
+            prune();
         }
     }
 }
@@ -1045,12 +1072,13 @@ pub fn save(
     active.send(Job::Write(Box::new(record), captured));
 }
 
-/// Waits until everything handed over so far is written, up to `LAST_WRITES`.
+/// Waits until everything handed over so far is written, or nothing has been
+/// for `LAST_WRITES`.
 pub fn flush() {
     if let Some(active) = active() {
         let (tx, rx) = channel();
         active.send(Job::Flush(tx));
-        let _ = rx.recv_timeout(LAST_WRITES);
+        while rx.recv_timeout(LAST_WRITES).is_ok() {}
     }
 }
 
