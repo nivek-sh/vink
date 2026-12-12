@@ -18,10 +18,10 @@
     run it: see "Verify the installer before running it" in the README.
 
     With parameters:
-        & ([scriptblock]::Create((irm https://raw.githubusercontent.com/nivek-sh/vink/main/install.ps1))) -Version v0.1.0-alpha.15
+        & ([scriptblock]::Create((irm https://raw.githubusercontent.com/nivek-sh/vink/main/install.ps1))) -Version v0.1.0-alpha.16
 
 .PARAMETER Version
-    Release tag to install, such as v0.1.0-alpha.15. Defaults to the newest
+    Release tag to install, such as v0.1.0-alpha.16. Defaults to the newest
     stable release, or the newest prerelease if no stable release exists.
     Releases before v0.1.0-alpha.4 are not signed and are refused.
 
