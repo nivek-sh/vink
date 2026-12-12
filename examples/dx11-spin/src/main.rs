@@ -36,8 +36,12 @@
 //! - `--respond-after-ms <N>`: show what an input did that much later.
 //! - `--differ-from-input <N>`: draw a blue block from the N-th input on, as a
 //!   build with a bug would.
+//!
+//! `--form` opens a window with controls and text instead (see `form.rs`).
 
 #![windows_subsystem = "windows"]
+
+mod form;
 
 use std::cell::RefCell;
 use std::collections::HashSet;
@@ -448,6 +452,9 @@ impl Gpu {
 }
 
 fn main() -> Result<()> {
+    if flag("--form") {
+        return form::run();
+    }
     let (w, h) = (arg("--width", 1280), arg("--height", 720));
     let crash_after_ms = opt_u64("--crash-after-ms");
     let crash_after_frames = opt_u64("--crash-after-frames");
