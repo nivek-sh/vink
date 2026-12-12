@@ -6,12 +6,14 @@
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use windows::Win32::Foundation::{CloseHandle, HANDLE, HLOCAL, LocalFree};
+use windows::Win32::Foundation::{
+    CloseHandle, ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION, HANDLE, HLOCAL, LocalFree,
+};
 use windows::Win32::Security::Authorization::{GetNamedSecurityInfoW, SE_FILE_OBJECT};
 use windows::Win32::Security::{
     AccessCheck, DACL_SECURITY_INFORMATION, GENERIC_MAPPING, GROUP_SECURITY_INFORMATION,
@@ -418,8 +420,29 @@ pub fn forget(exe: &Path, name: &str) -> Result<()> {
     forget_dir(&store_dir(exe, name)?)
 }
 
+/// How long to insist: Windows lets go of the files of an app a moment after
+/// it ends, and later if it crashed.
+const FORGET_WAIT: Duration = Duration::from_secs(10);
+
 pub(crate) fn forget_dir(store: &Path) -> Result<()> {
-    remove_store(store)
+    let deadline = Instant::now() + FORGET_WAIT;
+    loop {
+        match remove_store(store) {
+            Err(e) if in_use(&e) && Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            done => return done,
+        }
+    }
+}
+
+/// Whether somebody has a file open, or a program runs from it.
+fn in_use(e: &anyhow::Error) -> bool {
+    let code = e
+        .downcast_ref::<std::io::Error>()
+        .and_then(|e| e.raw_os_error());
+    let codes = [ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION];
+    codes.iter().any(|c| code == Some(c.0 as i32))
 }
 
 /// Values available to `{variable}` placeholders in `[instances]` settings.
@@ -640,7 +663,7 @@ impl Files {
 
     /// Deletes the instance's files: it starts from the originals again.
     pub fn forget(&self) -> Result<()> {
-        remove_store(&self.store)
+        forget_dir(&self.store)
     }
 
     /// Fails unless a standard user can change every separated folder.
@@ -2089,6 +2112,27 @@ mod tests {
         files.forget().unwrap();
         assert!(!store2.exists());
         assert_eq!(std::fs::read(&secret).unwrap(), b"must survive");
+    }
+
+    /// A crashed app has just ended, and Windows still has its files.
+    #[test]
+    fn an_instance_is_forgotten_once_windows_lets_go_of_it() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let tmp = TempRoot::new("busy");
+        let files = [(r"C\Game\mod.dll", &b"mod"[..])];
+        let store = make_store(&tmp.0, "game-cafebabe", "b", &files, None);
+        let held = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(store.join(r"C\Game\mod.dll"))
+            .unwrap();
+        let let_go = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            drop(held);
+        });
+        forget_dir(&store).unwrap();
+        assert!(!store.exists());
+        let_go.join().unwrap();
     }
 
     #[test]
