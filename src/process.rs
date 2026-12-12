@@ -1903,7 +1903,12 @@ mod tests {
         std::fs::copy(&me, own("outer.exe")).unwrap();
         seen.push(run("by name", true));
         seen.push(run("by path", false));
-        std::fs::remove_file(&outer).unwrap();
+        // Windows may hold a program for a moment after it ended.
+        let until = std::time::Instant::now() + Duration::from_secs(10);
+        while let Err(e) = std::fs::remove_file(&outer) {
+            assert!(std::time::Instant::now() < until, "{e}");
+            std::thread::sleep(Duration::from_millis(50));
+        }
         seen.push(run("nothing", true));
         let _ = files.forget();
         let _ = std::fs::remove_dir(files.store.parent().unwrap());

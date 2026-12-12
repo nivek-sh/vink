@@ -1354,6 +1354,12 @@ pub enum Commands {
         action: GenerationCommand,
     },
 
+    /// Share a recorded run as one file that somebody else can do again, and do theirs here
+    Case {
+        #[command(subcommand)]
+        action: CaseCommand,
+    },
+
     /// List or remove per-instance file stores (%LOCALAPPDATA%\vink\instances)
     Instances {
         /// Warn when total store size exceeds this limit in MiB (0 disables)
@@ -1735,6 +1741,118 @@ pub enum StateCommand {
         /// Profile name (e.g. fl27) or path to a .toml profile
         #[arg(short = 'P', long)]
         profile: String,
+    },
+}
+
+/// Parses `NAME=VALUE`.
+fn parse_env(s: &str) -> Result<(String, String), String> {
+    match s.split_once('=') {
+        Some((name, value)) if !name.trim().is_empty() => Ok((name.into(), value.into())),
+        _ => Err(format!("expected NAME=VALUE, got '{s}'")),
+    }
+}
+
+#[derive(Subcommand)]
+pub enum CaseCommand {
+    /// Show everything a case would have, and write it once that is reviewed
+    Export {
+        /// The recording, made with `vink record start` before `vink run`
+        recording: std::path::PathBuf,
+        /// File to write (a ZIP)
+        #[arg(long, value_name = "FILE")]
+        out: std::path::PathBuf,
+        /// Profile of the app (default: the one the run had)
+        #[arg(short = 'P', long)]
+        profile: Option<String>,
+        /// Run to export (default: the last one that the recording starts)
+        #[arg(long, value_name = "RUN_ID")]
+        run: Option<String>,
+        /// Also put in what may be private or large (repeatable)
+        #[arg(long, value_name = "WHAT", value_delimiter = ',')]
+        include: Vec<crate::case::Extra>,
+        /// Leave out the last image before the crash
+        #[arg(long)]
+        no_frame: bool,
+        /// Write it: the id that the same command showed, once you looked at what it has
+        #[arg(long, value_name = "CASE_ID")]
+        reviewed: Option<String>,
+        /// Replace the file if it exists
+        #[arg(long)]
+        force: bool,
+    },
+    /// Show what a case has, without running anything
+    Show {
+        /// The file, or the id of a case that was imported
+        case: String,
+        /// Most the case may unpack to
+        #[arg(long, value_name = "MB", default_value_t = crate::case::DEFAULT_MAX_MB)]
+        max_mb: u64,
+    },
+    /// Check a case and the app installed here, and keep it (%LOCALAPPDATA%\vink\cases). Nothing in it runs
+    Import {
+        file: std::path::PathBuf,
+        /// The app here, when it is not where the case had it
+        #[arg(long, value_name = "PATH")]
+        exe: Option<std::path::PathBuf>,
+        /// Keep it even if the app here is another version
+        #[arg(long)]
+        allow_other_base: bool,
+        /// Most the case may unpack to
+        #[arg(long, value_name = "MB", default_value_t = crate::case::DEFAULT_MAX_MB)]
+        max_mb: u64,
+    },
+    /// Say that you looked at a case and that its steps may be done on this computer
+    Trust {
+        /// Id of the case, or its start
+        case: String,
+        /// Take it back
+        #[arg(long)]
+        revoke: bool,
+    },
+    /// Do a case again, in an instance of its own, and say whether it ended the same; exits with 1 when it did not
+    Run {
+        /// Id of the case, or its start
+        case: String,
+        /// Open the session first if there is none
+        #[arg(long)]
+        up: bool,
+        /// Value for a variable that the case came without (repeatable)
+        #[arg(long = "env", value_name = "NAME=VALUE", value_parser = parse_env)]
+        env: Vec<(String, String)>,
+        /// Use this generation instead of the case's, to try a fix: an id or its start, an alias, or latest
+        #[arg(long, value_name = "GENERATION")]
+        generation: Option<String>,
+        /// Run it even if the app here is another version
+        #[arg(long)]
+        allow_other_base: bool,
+        /// Leave the app open at the end
+        #[arg(long)]
+        keep_open: bool,
+        /// Longest wait for each window, control and check, and for the end (default: the recording's, else 15000)
+        #[arg(long, value_name = "MS")]
+        timeout_ms: Option<u64>,
+        /// Also keep the recorded pauses; 2 plays them twice as fast
+        #[arg(long, value_name = "FACTOR")]
+        speed: Option<f64>,
+        /// How long a window must stay unchanged before the next input; 0 turns it off
+        #[arg(long, value_name = "MS", default_value_t = crate::replay::DEFAULT_SETTLE_MS)]
+        settle_ms: u64,
+        /// Pixels a side a window may differ from its recorded size
+        #[arg(long, value_name = "PX", default_value_t = crate::replay::DEFAULT_SIZE_TOLERANCE)]
+        size_tolerance: u32,
+        /// Accept the app's only window even if its title is not the recorded one
+        #[arg(long)]
+        any_title: bool,
+        /// Also send steps that name no app, exactly as recorded
+        #[arg(long)]
+        allow_unlinked: bool,
+    },
+    /// List the cases kept here
+    List,
+    /// Remove a case, and the saved state that came with it
+    Rm {
+        /// Id of the case, or its start
+        case: String,
     },
 }
 

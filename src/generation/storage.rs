@@ -434,6 +434,8 @@ pub(super) struct Places {
     pub generations: PathBuf,
     pub instances: PathBuf,
     pub states: PathBuf,
+    /// The cases of every app.
+    pub cases: PathBuf,
 }
 
 impl Places {
@@ -442,6 +444,7 @@ impl Places {
             generations: generations_root()?,
             instances: instances::stores_root()?,
             states: state::states_root()?,
+            cases: crate::case::cases_root()?,
         })
     }
 
@@ -451,6 +454,7 @@ impl Places {
             generations: self.generations.join(key),
             instances: self.instances.join(key),
             states: self.states.join(key),
+            cases: self.cases.clone(),
         }
     }
 
@@ -486,6 +490,8 @@ pub(super) enum Holder {
     WayBack(String),
     /// A saved state of an instance that had it.
     State(String),
+    /// A case (E6.3b) that is about it.
+    Case(String),
 }
 
 impl Holder {
@@ -496,6 +502,7 @@ impl Holder {
             Self::Instance(name) => format!("Instance {name} has it"),
             Self::WayBack(name) => format!("Instance {name} goes back to it with rollback"),
             Self::State(name) => format!("Saved state {name} was made with it"),
+            Self::Case(id) => format!("Case {id} is about it"),
         }
     }
 
@@ -513,6 +520,9 @@ impl Holder {
             ),
             Self::State(name) => format!(
                 "Saved state {name} was made with generation {id}: delete the state first with `vink state rm`"
+            ),
+            Self::Case(case) => format!(
+                "Case {case} is about generation {id}: remove the case first with `vink case rm`"
             ),
         }
     }
@@ -532,8 +542,7 @@ impl Holders {
     /// Looks in every place where vink writes down that it needs a
     /// generation.
     ///
-    /// To protect them from somewhere else, such as the cases of E6.3b, add
-    /// a variant to `Holder`, the folder to `Places`, and one more `add`
+    /// To protect them from somewhere else, add a variant to `Holder`, the folder to `Places`, and one more `add`
     /// here with the `(id, holder)` pairs found there. `rm`, `clean` and the
     /// reasons they give follow from that.
     ///
@@ -554,6 +563,7 @@ impl Holders {
             Err(e) => out.add(Err(e)),
         }
         out.add(states(&app.states));
+        out.add(cases(&app.cases));
         out
     }
 
@@ -590,6 +600,13 @@ impl Holders {
     pub fn states(&self, id: &str) -> Vec<String> {
         self.names(id, |h| match h {
             Holder::State(name) => Some(name),
+            _ => None,
+        })
+    }
+
+    pub fn cases(&self, id: &str) -> Vec<String> {
+        self.names(id, |h| match h {
+            Holder::Case(id) => Some(id),
             _ => None,
         })
     }
@@ -648,6 +665,15 @@ fn states(app_states: &Path) -> Result<Vec<(String, Holder)>> {
     Ok(state::generations_of(app_states)?
         .into_iter()
         .map(|(state, id)| (id, Holder::State(state)))
+        .collect())
+}
+
+/// Of any app: an id says what is in a generation, so the same one for
+/// another app is only kept for longer.
+fn cases(root: &Path) -> Result<Vec<(String, Holder)>> {
+    Ok(crate::case::generations_of(root)?
+        .into_iter()
+        .map(|(case, id)| (id, Holder::Case(case)))
         .collect())
 }
 

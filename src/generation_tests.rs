@@ -81,6 +81,7 @@ to = "{{app_dir}}/mods"
             generations: self.shelf(),
             instances: self.root.join("stores"),
             states: self.root.join("states"),
+            cases: self.root.join("cases"),
         }
     }
 

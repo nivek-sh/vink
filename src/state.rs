@@ -558,6 +558,29 @@ fn save_in(
     replace: bool,
     failure: Option<Failure>,
 ) -> Result<SaveReport> {
+    save_with(app_dir, scope, name, replace, failure, |temp| {
+        let mut copied = Copied::default();
+        for part in &scope.parts {
+            copy_tree(
+                &swap::below(&scope.store, &part.rel)?,
+                &temp.join(&part.rel),
+                &mut copied,
+            )?;
+        }
+        Ok(copied)
+    })
+}
+
+/// Saves as `name` what `fill` puts in the folder it gets, laid out as the
+/// store of `scope`.
+fn save_with(
+    app_dir: &Path,
+    scope: &Scope,
+    name: &str,
+    replace: bool,
+    failure: Option<Failure>,
+    fill: impl FnOnce(&Path) -> Result<Copied>,
+) -> Result<SaveReport> {
     check_state_name(name)?;
     std::fs::create_dir_all(app_dir)
         .with_context(|| format!("Could not create {}", app_dir.display()))?;
@@ -573,14 +596,7 @@ fn save_in(
     std::fs::create_dir_all(&temp)
         .with_context(|| format!("Could not create {}", temp.display()))?;
     let written = (|| -> Result<(StateInfo, Copied)> {
-        let mut copied = Copied::default();
-        for part in &scope.parts {
-            copy_tree(
-                &swap::below(&scope.store, &part.rel)?,
-                &temp.join(&part.rel),
-                &mut copied,
-            )?;
-        }
+        let copied = fill(&temp)?;
         let files = serde_json::to_string_pretty(&inventory(&temp, &scope.rels())?)?;
         swap::write_whole(&temp.join(FILES_FILE), &files)?;
         let info = StateInfo {
@@ -972,6 +988,62 @@ fn keep_failure_in(
     Ok(Some(report))
 }
 
+/// The saved states of the profile's app that have a list of files, newest
+/// first, with that list. Their files are not checked.
+pub(crate) fn with_files(prof: &Profile) -> Result<Vec<(StateEntry, Vec<SavedFile>)>> {
+    let key = instances::app_key(Path::new(&prof.app.launch_exe))?;
+    Ok(list_in(&states_root()?, Some(&key))
+        .into_iter()
+        .filter_map(
+            |entry| match Expected::of(Path::new(&entry.dir), &entry.info).ok()? {
+                Expected::Files(files) => Some((entry, files)),
+                Expected::Totals { .. } => None,
+            },
+        )
+        .collect())
+}
+
+/// Keeps a state that came from somewhere else as `name`, for any instance
+/// of the profile. `fill` writes its files and folders, and they must turn
+/// out to be `wanted`, all inside what the profile says is the state.
+pub(crate) fn adopt(
+    prof: &Profile,
+    name: &str,
+    wanted: &[SavedFile],
+    fill: impl FnOnce(&Path) -> Result<()>,
+) -> Result<SaveReport> {
+    let scope = Scope::of_profile(prof, "case")?;
+    adopt_in(&app_states(&scope.exe)?, &scope, name, wanted, fill)
+}
+
+fn adopt_in(
+    app_dir: &Path,
+    scope: &Scope,
+    name: &str,
+    wanted: &[SavedFile],
+    fill: impl FnOnce(&Path) -> Result<()>,
+) -> Result<SaveReport> {
+    for file in wanted {
+        ensure!(
+            scope
+                .parts
+                .iter()
+                .any(|p| inside(Path::new(&file.path), &p.rel).is_some()),
+            "{} is not part of what the profile says is the state",
+            file.path
+        );
+    }
+    save_with(app_dir, scope, name, true, None, |temp| {
+        fill(temp)?;
+        check_files(wanted, &inventory(temp, &scope.rels())?).context("The state is damaged")?;
+        Ok(Copied {
+            files: wanted.len() as u64,
+            bytes: wanted.iter().map(|f| f.bytes).sum(),
+            skipped: Vec::new(),
+        })
+    })
+}
+
 /// Whether `instance` of the profile runs now. Fails when the agent is
 /// there but did not answer, since then nobody knows.
 fn is_running(port: u16, prof: &Profile, instance: &str) -> Result<bool> {
@@ -1130,28 +1202,39 @@ pub struct RemoveReport {
 /// Removes the saved state `name` of a profile's app.
 pub fn remove(spec: &str, name: &str) -> Result<RemoveReport> {
     let (_, prof) = crate::profile::load_profile(spec)?;
+    remove_in(&app_states(Path::new(&prof.app.launch_exe))?, name)?.with_context(|| {
+        format!(
+            "There is no saved state {name} for {}: `vink state list` shows them",
+            prof.app.name
+        )
+    })
+}
+
+/// Removes the saved state `name` of the app `exe`, if it is still there.
+pub(crate) fn remove_of(exe: &Path, name: &str) -> Result<Option<RemoveReport>> {
+    remove_in(&app_states(exe)?, name)
+}
+
+fn remove_in(app_dir: &Path, name: &str) -> Result<Option<RemoveReport>> {
     check_state_name(name)?;
-    let app_dir = app_states(Path::new(&prof.app.launch_exe))?;
     let dir = app_dir.join(name);
     let _lock = if app_dir.is_dir() {
-        let lock = swap::Lock::wait(&app_dir)?;
+        let lock = swap::Lock::wait(app_dir)?;
         // Or a version that was being replaced would come back later.
-        tidy_saved(&app_dir)?;
+        tidy_saved(app_dir)?;
         Some(lock)
     } else {
         None
     };
     // A damaged one can be removed too.
-    ensure!(
-        read_info(&dir).is_some(),
-        "There is no saved state {name} for {}: `vink state list` shows them",
-        prof.app.name
-    );
+    if read_info(&dir).is_none() {
+        return Ok(None);
+    }
     instances::remove_store(&dir)?;
-    Ok(RemoveReport {
+    Ok(Some(RemoveReport {
         removed: name.to_string(),
         dir: dir.display().to_string(),
-    })
+    }))
 }
 
 fn count_files(n: u64) -> String {

@@ -37,6 +37,7 @@ fn roots(app: &App) -> Places {
         // `Places::app` adds the name of the app.
         instances: app.root.join("instances"),
         states: app.root.join("states"),
+        cases: app.root.join("cases"),
     }
 }
 
@@ -522,6 +523,31 @@ fn saved_states_and_interrupted_changes_keep_theirs() {
 }
 
 #[test]
+fn a_case_keeps_the_generation_it_is_about() {
+    let app = app("cases");
+    let one = app.create().unwrap().info.id;
+    build(&app, "build 2");
+    app.create().unwrap();
+    let local = app.root.join(r"cases\c-1234\local.json");
+    write(
+        &local,
+        &format!(r#"{{"exe":"C:\\game.exe","imported_ms":1,"generation":"{one}"}}"#),
+    );
+    let error = format!("{:#}", remove_in(&places(&app), &one).unwrap_err());
+    assert!(error.contains("vink case rm"), "{error}");
+    let report = clean(&app, &Cleaning::default());
+    assert_eq!(report.kept[1].reasons, ["Case c-1234 is about it"]);
+    let listed = entries(&places(&app), &Holders::of(&places(&app)));
+    assert_eq!(listed[1].cases, ["c-1234"]);
+    // One that says nothing may be about any of them.
+    write(&local, "{ half");
+    let error = format!("{:#}", remove_in(&places(&app), &one).unwrap_err());
+    assert!(error.contains("c-1234"), "{error}");
+    std::fs::remove_dir_all(app.root.join("cases")).unwrap();
+    assert_eq!(ids(&clean(&app, &Cleaning::default()).removed), [one]);
+}
+
+#[test]
 fn nothing_is_deleted_while_something_cannot_be_read() {
     let app = app("doubt");
     let one = app.create().unwrap().info.id;
@@ -586,6 +612,7 @@ fn working_process() {
         generations: root.join("generations"),
         instances: root.join("instances"),
         states: root.join("states"),
+        cases: root.join("cases"),
     };
     let shelf = places.generations.join("game");
     let mut n = 0;

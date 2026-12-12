@@ -8,7 +8,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::process::process_name_matches;
 use crate::protocol::WindowInfo;
@@ -16,7 +16,7 @@ use crate::recorder::{Recorded, RunRef, Target, WindowRef, World};
 use crate::runs::RunInfo;
 
 /// What a replay found different from the recording.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Kind {
     MissingRun,
@@ -38,6 +38,22 @@ pub enum Kind {
     OtherResult,
     /// The recording does not say what the step acted on.
     Unlinked,
+}
+
+impl Kind {
+    /// The step could not be tied to its app, or could not reach it. That
+    /// tells nothing about how the app behaves.
+    pub fn is_of_the_setup(self) -> bool {
+        matches!(
+            self,
+            Self::MissingRun
+                | Self::AmbiguousRun
+                | Self::AmbiguousWindow
+                | Self::OtherSize
+                | Self::Covered
+                | Self::Unlinked
+        )
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]

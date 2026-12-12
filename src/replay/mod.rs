@@ -55,6 +55,7 @@ const ENDING: Duration = Duration::from_secs(3);
 /// A shorter pause than this was not for the app to catch up.
 const MIN_SETTLE_MS: u64 = 50;
 
+#[derive(Clone)]
 pub struct ReplayOptions {
     /// With a number, also keep the recorded pauses (2.0: half as long).
     /// 0 sends every step as soon as its conditions hold.
@@ -109,7 +110,13 @@ pub trait Session {
 }
 
 /// The running agent.
-struct Live(Instant);
+pub struct Live(Instant);
+
+impl Live {
+    pub fn new() -> Self {
+        Self(Instant::now())
+    }
+}
 
 fn shot(port: u16, hwnd: isize, client_area: bool) -> Shot {
     Shot {
@@ -1415,7 +1422,7 @@ fn ms(d: Duration) -> u64 {
 }
 
 /// Does the steps of `recorded`, found in `folder`, with `s`.
-fn run(
+pub fn run(
     s: &mut dyn Session,
     recorded: &[Recorded],
     folder: &Path,
@@ -1539,7 +1546,7 @@ pub fn replay(path: &Path, opts: &ReplayOptions) -> Result<Value> {
         // An older agent cannot tell which run a window belongs to.
         crate::client::require(port, "run_target")?;
     }
-    let mut out = run(&mut Live(Instant::now()), &recorded, folder, opts)?;
+    let mut out = run(&mut Live::new(), &recorded, folder, opts)?;
     out["file"] = path.display().to_string().into();
     Ok(out)
 }
