@@ -313,10 +313,7 @@ fn fetch_windows(port: u16) -> Result<Vec<WindowInfo>> {
         },
         Duration::from_secs(3),
     )?;
-    let data = match reply.resp {
-        AgentResponse::Ok { data } => data,
-        AgentResponse::Error { message, .. } => bail!("Agent error: {message}"),
-    };
+    let data = reply.resp.into_data()?;
     serde_json::from_value(data).context("Invalid windows response from agent")
 }
 

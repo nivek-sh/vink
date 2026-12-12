@@ -21,6 +21,7 @@ use serde_json::{Value, json};
 use anyhow::Context;
 
 use super::base64_encode;
+use crate::failure::{Details, Failure};
 pub use crate::frames::Shot;
 use crate::frames::{self, Frame};
 use crate::imagediff::{self, DiffOptions, Image};
@@ -98,7 +99,30 @@ pub struct Reply {
     pub images: Vec<Value>,
     /// Without indentation: every token of it counts.
     pub compact: bool,
+    /// The caller did not get what it asked for, though `data` says how far
+    /// it came.
     pub is_error: bool,
+    pub details: Option<Details>,
+}
+
+/// Where a result has the [`Details`] of its error.
+const META_ERROR: &str = "vink/error";
+
+/// The result of a tool that failed: why, for a person or a model to read,
+/// and the details for a program.
+pub fn error_result(e: &anyhow::Error) -> Value {
+    let mut result = json!({
+        "content": [{ "type": "text", "text": format!("{e:#}") }],
+        "isError": true,
+    });
+    add_details(&mut result, Failure::details(e));
+    result
+}
+
+fn add_details(result: &mut Value, details: Option<&Details>) {
+    if let Some(details) = details {
+        result["_meta"] = json!({ META_ERROR: details });
+    }
 }
 
 impl Reply {
@@ -108,6 +132,7 @@ impl Reply {
             images,
             compact: false,
             is_error: false,
+            details: None,
         }
     }
 
@@ -119,7 +144,9 @@ impl Reply {
         };
         let mut content = vec![json!({ "type": "text", "text": text })];
         content.extend(self.images);
-        json!({ "content": content, "isError": self.is_error })
+        let mut result = json!({ "content": content, "isError": self.is_error });
+        add_details(&mut result, self.details.as_ref());
+        result
     }
 
     /// Adds what `shot` shows now: its image, and under `screenshot` what is

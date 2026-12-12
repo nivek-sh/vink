@@ -8,13 +8,10 @@ use crate::agent::send_request;
 use crate::events::EventType;
 use crate::history;
 use crate::ops::WindowTarget;
-use crate::protocol::{AgentRequest, AgentResponse, ControlAction};
+use crate::protocol::{AgentRequest, ControlAction};
 
 pub(crate) fn send(port: u16, req: AgentRequest) -> Result<()> {
-    match send_request(port, &req)? {
-        AgentResponse::Ok { data } => super::print_json(&data),
-        AgentResponse::Error { message, .. } => bail!("Agent error: {message}"),
-    }
+    super::print_json(&send_request(port, &req)?.into_data()?)
 }
 
 /// Prints events as JSON lines until `count` came or `timeout_ms` passed.
@@ -362,10 +359,7 @@ pub fn run(port: u16, command: Commands) -> Result<()> {
                 threshold,
                 timeout_ms,
             };
-            let data = match send_request(t.port, &req)? {
-                AgentResponse::Ok { data } => data,
-                AgentResponse::Error { message, .. } => bail!("Agent error: {message}"),
-            };
+            let data = send_request(t.port, &req)?.into_data()?;
             super::print_json(&data)?;
             if data["met"].as_bool() != Some(true) {
                 bail!("{}", data["note"].as_str().unwrap_or("The wait timed out"));
@@ -445,10 +439,8 @@ pub fn run(port: u16, command: Commands) -> Result<()> {
                     "Name the app to give back, such as --run or --profile. `vink control` lists the ones that a person controls."
                 );
             }
-            let report: crate::turns::ControlReport = match send_request(t.port, &request)? {
-                AgentResponse::Ok { data } => serde_json::from_value(data)?,
-                AgentResponse::Error { message, .. } => bail!("Agent error: {message}"),
-            };
+            let data = send_request(t.port, &request)?.into_data()?;
+            let report: crate::turns::ControlReport = serde_json::from_value(data)?;
             super::print_json(&report)?;
             if wait > 0 && !report.free {
                 bail!("A person still has control after {wait} ms");

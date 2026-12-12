@@ -18,6 +18,7 @@ use super::observe::{self, Reply, Shot};
 use crate::agent::send_request;
 use crate::copies;
 use crate::events::EventType;
+use crate::failure::Failure;
 use crate::host::{PreviewAction, control_preview};
 use crate::ops::{
     ResolvedTarget, RunOptions, UpOptions, WindowTarget as Target, run_profile, shutdown_session,
@@ -25,7 +26,7 @@ use crate::ops::{
 };
 use crate::profile::{list_profiles, load_profile, run_deploy};
 use crate::protocol::{
-    AgentRequest, AgentResponse, CaptureMethod, ControlAction, ExecShell, ImageFormat, MouseButton,
+    AgentRequest, CaptureMethod, ControlAction, ExecShell, ImageFormat, MouseButton,
 };
 
 /// Per-call context shared by every handler.
@@ -125,15 +126,8 @@ fn text_result(data: Value) -> Value {
     Reply::new(data, Vec::new()).into_result()
 }
 
-fn unwrap_agent(resp: AgentResponse) -> Result<Value> {
-    match resp {
-        AgentResponse::Ok { data } => Ok(data),
-        AgentResponse::Error { message, .. } => bail!("Agent error: {message}"),
-    }
-}
-
 fn agent(port: u16, req: AgentRequest) -> Result<Value> {
-    Ok(text_result(unwrap_agent(send_request(port, &req)?)?))
+    Ok(text_result(send_request(port, &req)?.into_data()?))
 }
 
 // ---------------------------------------------------------------------------
@@ -1068,6 +1062,7 @@ fn act(args: Value, ctx: &Ctx) -> Result<Value> {
         frame_for(&t, c.coord_space, c.frame_id.clone())
     })?;
     let failed = !data["failed_step"].is_null();
+    let details = crate::plan::failure(&data);
     // Only what the caller acts on: what the waits saw, and why a step failed.
     let mut data = data;
     for step in data["steps"].as_array_mut().into_iter().flatten() {
@@ -1080,6 +1075,7 @@ fn act(args: Value, ctx: &Ctx) -> Result<Value> {
     }
     let mut reply = Reply::new(data, Vec::new());
     reply.is_error = failed;
+    reply.details = details;
     if a.screenshot {
         // What the plan left on screen, in the same call.
         let shot = Shot::new(&t, a.max_width, CaptureMethod::Auto);
@@ -1134,7 +1130,7 @@ fn wait_visual(args: Value, ctx: &Ctx) -> Result<Value> {
         threshold: a.threshold,
         timeout_ms: a.timeout_ms,
     };
-    let waited = unwrap_agent(send_request(t.port, &req)?)?;
+    let waited = send_request(t.port, &req)?.into_data()?;
     let mut reply = Reply::new(waited, Vec::new());
     if a.screenshot {
         // The frame the wait ended on, in the same call.
@@ -1166,10 +1162,11 @@ fn wait_event(args: Value, ctx: &Ctx) -> Result<Value> {
     loop {
         let left = deadline.saturating_duration_since(Instant::now());
         if left.is_zero() {
-            bail!(
+            let why = format!(
                 "No matching event within {} ms. The newest event seq is {newest}: pass it as after_seq to keep watching from there.",
                 timeout.as_millis()
             );
+            return Err(Failure::timeout(why).after_seq(newest).into());
         }
         let Some(event) = stream.next(left)? else {
             continue;
@@ -1206,7 +1203,7 @@ fn input(t: ResolvedTarget, obs: &ObserveArgs, req: AgentRequest) -> Result<Valu
     let shot = Shot::new(&t, None, CaptureMethod::Auto);
     let settle = Duration::from_millis(obs.observe_ms);
     let seen = observe::observed(&shot, t.profile.as_ref(), settle, || {
-        unwrap_agent(send_request(t.port, &req)?)
+        send_request(t.port, &req)?.into_data()
     })?;
     Ok(seen.into_result())
 }
@@ -3167,6 +3164,78 @@ mod tests {
         assert_eq!(result["isError"], false);
         let why = data["screenshot"]["error"].as_str().unwrap();
         assert!(why.contains("The window is gone"), "{why}");
+    }
+
+    /// Asking whether something happened answers no; waiting for what the
+    /// next step needs fails, as does a plan. Each says so to a program too.
+    #[test]
+    fn running_out_of_time_is_an_answer_or_an_error() {
+        let not_yet = json!({ "met": false, "note": "Not stable yet" });
+        let met = not_yet.clone();
+        let agent = FakeAgent::new(move |req| match req["op"].as_str().unwrap() {
+            "wait_visual" => Answer::ok(met.clone()),
+            "wait_window" => Answer::error("Timed out", Some("timeout")),
+            "subscribe" => Answer::ok(json!({ "sub": 1, "seq": 7 })),
+            "control" => Answer::ok(json!({ "controller": "person", "free": false })),
+            "batch" => Answer::ok(json!({
+                "completed": 0, "failed_step": 0, "elapsed_ms": 1,
+                "steps": [{ "op": "wait_visual", "ok": false, "ms": 1,
+                    "error": "Not stable yet", "data": met }],
+            })),
+            _ => Answer::ok(json!({})),
+        });
+        let timeout = Some(json!({ "code": "timeout" }));
+        let newest = Some(json!({ "code": "timeout", "after_seq": 7 }));
+        let wait = json!({ "do": "wait", "until": "stable" });
+        for (tool, args, details) in [
+            ("vink_wait_visual", json!({ "condition": "stable" }), None),
+            (
+                "vink_control",
+                json!({ "process": "x", "wait_ms": 1 }),
+                None,
+            ),
+            (
+                "vink_wait_window",
+                json!({ "process": "x" }),
+                timeout.clone(),
+            ),
+            ("vink_wait_event", json!({ "timeout_ms": 1 }), newest),
+            ("vink_act", json!({ "steps": [wait] }), timeout),
+        ] {
+            let result = call(tool, args, agent.port)
+                .unwrap_or_else(|e| super::super::observe::error_result(&e));
+            assert_eq!(result["isError"], details.is_some(), "{tool}: {result}");
+            assert_eq!(
+                result["_meta"].get("vink/error"),
+                details.as_ref(),
+                "{tool}"
+            );
+            if tool == "vink_act" {
+                assert_eq!(read(&result).0["failed_step"], 0);
+            }
+        }
+    }
+
+    #[test]
+    fn the_code_of_the_agent_reaches_the_caller() {
+        let agent = FakeAgent::new(|req| match req["op"].as_str().unwrap() {
+            "click" => Answer::error("The frame is old", Some("stale_frame")),
+            "key" => Answer::error("A person has control", Some("person_in_control")),
+            // Such as every error of most kinds.
+            _ => Answer::error("No such window", None),
+        });
+        let error = |tool, args| {
+            let e = call(tool, args, agent.port).unwrap_err();
+            super::super::observe::error_result(&e)
+        };
+        let click = error("vink_click", json!({ "x": 1, "y": 1, "frame_id": "f1" }));
+        assert_eq!(click["_meta"]["vink/error"]["code"], "stale_frame");
+        let key = error("vink_key", json!({ "keys": ["A"] }));
+        assert_eq!(key["_meta"]["vink/error"]["code"], "person_in_control");
+        let focus = error("vink_focus", json!({ "hwnd": 1 }));
+        assert!(focus.get("_meta").is_none(), "{focus}");
+        let nonsense = error("vink_focus", json!({ "nonsense": 1 }));
+        assert!(nonsense.get("_meta").is_none());
     }
 
     #[test]

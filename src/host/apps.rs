@@ -20,12 +20,10 @@ use std::process::{Command, Stdio};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 
 use crate::agent::send_request_with_timeout;
-use crate::protocol::{
-    AgentRequest, AgentResponse, DEFAULT_PORT, EventFilter, EventKind, WindowInfo,
-};
+use crate::protocol::{AgentRequest, DEFAULT_PORT, EventFilter, EventKind, WindowInfo};
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
@@ -467,16 +465,13 @@ impl AgentSource for LiveAgentSource {
     type Stream = crate::client::EventStream;
 
     fn fetch_windows(&mut self) -> Result<Vec<WindowInfo>> {
-        match send_request_with_timeout(
+        let data = send_request_with_timeout(
             self.port,
             &AgentRequest::Windows { only_visible: true },
             Duration::from_millis(500),
-        )? {
-            AgentResponse::Ok { data } => {
-                serde_json::from_value(data).context("Invalid windows response from agent")
-            }
-            AgentResponse::Error { message, .. } => bail!("Agent error: {message}"),
-        }
+        )?
+        .into_data()?;
+        serde_json::from_value(data).context("Invalid windows response from agent")
     }
 
     fn subscribe(&mut self) -> Result<Self::Stream> {
@@ -660,6 +655,8 @@ impl Drop for AppWatcher {
 
 #[cfg(test)]
 mod tests {
+    use anyhow::bail;
+
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::mpsc;

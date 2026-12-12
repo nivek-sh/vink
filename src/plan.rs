@@ -5,8 +5,9 @@ use anyhow::{Result, bail};
 use serde::{Deserialize, Deserializer};
 use serde_json::Value;
 
+use crate::failure::Details;
 use crate::ops::ResolvedTarget;
-use crate::protocol::{AgentRequest, GamepadStep, MouseButton, VisualCondition};
+use crate::protocol::{AgentRequest, ErrorCode, GamepadStep, MouseButton, VisualCondition};
 use crate::uia::UiAction;
 
 /// Which pixels x/y refer to.
@@ -464,10 +465,7 @@ pub fn run(
         steps,
         stop_on_error,
     };
-    let mut data = match crate::agent::send_request(t.port, &req)? {
-        crate::protocol::AgentResponse::Ok { data } => data,
-        crate::protocol::AgentResponse::Error { message, .. } => bail!("Agent error: {message}"),
-    };
+    let mut data = crate::agent::send_request(t.port, &req)?.into_data()?;
     if let Some(results) = data["steps"].as_array_mut() {
         for (r, i) in results.iter_mut().zip(&origin) {
             r["step"] = (*i).into();
@@ -481,6 +479,24 @@ pub fn run(
         .map(|r| completed_steps(r, &origin))
         .into();
     Ok(data)
+}
+
+/// What a program gets of the first step that failed in what [`run`] gives.
+pub fn failure(data: &serde_json::Value) -> Option<Details> {
+    let failed = data["steps"]
+        .as_array()?
+        .iter()
+        .find(|r| r["ok"] == false)?;
+    let code = match failed["code"].as_str() {
+        Some(code) => code.to_string(),
+        // Its wait ended with an answer: not yet.
+        None if failed["data"]["met"] == false => ErrorCode::Timeout.name(),
+        None => return None,
+    };
+    Some(Details {
+        code,
+        after_seq: None,
+    })
 }
 
 /// Plan steps whose requests all succeeded.

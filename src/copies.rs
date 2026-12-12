@@ -23,14 +23,11 @@ use crate::ops::{
     select_profile_run,
 };
 use crate::profile::{Profile, load_profile};
-use crate::protocol::{AgentRequest, AgentResponse};
+use crate::protocol::AgentRequest;
 use crate::runs::RunInfo;
 
 fn ask(port: u16, req: &AgentRequest) -> Result<Value> {
-    match crate::client::send_request(port, req)? {
-        AgentResponse::Ok { data } => Ok(data),
-        AgentResponse::Error { message, .. } => bail!("Agent error: {message}"),
-    }
+    crate::client::send_request(port, req)?.into_data()
 }
 
 fn profile_and_port(spec: Option<&str>, default_port: u16) -> Result<(Option<Profile>, u16)> {
@@ -129,10 +126,7 @@ pub fn health(default_port: u16, q: &HealthQuery) -> Result<(Value, Vec<u8>)> {
         format: q.format,
     };
     let reply = crate::client::request(port, &req, Duration::from_secs(3))?;
-    match reply.resp {
-        AgentResponse::Ok { data } => Ok((data, reply.attachment)),
-        AgentResponse::Error { message, .. } => bail!("Agent error: {message}"),
-    }
+    Ok((reply.resp.into_data()?, reply.attachment))
 }
 
 /// `vink logs`.

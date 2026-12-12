@@ -14,7 +14,7 @@ The protocol snapshot comes from the Serde types used by the agent and client. S
 
 A trailing `!` means the key must be sent or is always written by the type. A type that includes `null` can represent a null value separately from an omitted key. After ` = ` comes the value used when the caller leaves the key out; the MCP server fills in the ones its schemas announce, so they cannot differ from what it does. Names such as `WindowInfo` refer to definitions in the same snapshot. Batch success data and a receipt's saved response carry the shapes of the underlying operation.
 
-The snapshots check shapes and fixed defaults. Review defaults that depend on something else, validation rules, behavior, attachment contents, and any values with meanings beyond their JSON types when changing the code. The tool `vink_shadow` is experimental: the snapshot records it, but its name and fields may change before they are frozen. Error messages, tool descriptions, MCP result payloads, CLI output, and the profile format have their own compatibility needs outside this check.
+The snapshots check shapes and fixed defaults. Review defaults that depend on something else, validation rules, behavior, attachment contents, and any values with meanings beyond their JSON types when changing the code. The tool `vink_shadow` is experimental: the snapshot records it, but its name and fields may change before they are frozen. Error messages and tool descriptions are for people and models to read, and may change at any time. [What an MCP tool answers](#what-an-mcp-tool-answers) has its own tests. CLI output and the profile format have their own compatibility needs outside this check.
 
 The contract remains open until the stable 0.1.0 release. At the freeze, the checked shapes and names become the baseline for changes within protocol 3.
 
@@ -25,6 +25,25 @@ The client sends `VNK3\n`, followed by a framed `hello` with its protocol number
 On success the agent's hello lists the features both sides offered. The client intersects that list with its own features again. A missing feature list means an empty list. The vink version is diagnostic information. Each feature check is made by the code that needs it. In particular, the agent dispatches recognized ops even if the client omitted their feature names.
 
 MCP has its own revision mechanism. The stdio server expects an MCP protocol revision and client capabilities in `params._meta` on calls. Tool discovery uses `tools/list`. The agent's hello and version do not control that interface.
+
+## What an MCP tool answers
+
+- **One text, which is all of the answer as JSON.** Images come apart, as `image` items. With `screenshot: true`, what is known of the image is in the JSON under `screenshot`, or `{"error": ...}` there if it could not be taken: the rest of the answer does not depend on it.
+- **Keys stay.** There may be new ones in a later version.
+- **The text of an error is for reading.** A program looks at `_meta["vink/error"]`, when there is one: `code` has the agent's error code or `timeout`, and `after_seq` the event to go on from after a `vink_wait_event` without a match. Most errors have no code.
+
+When the time is over, `isError` depends on what was asked:
+
+| Tool | Answer |
+|---|---|
+| `vink_wait_visual`, `vink_diff`, `vink_verify_change`, `vink_control` | They are questions, and the answer is no: `met`, `matches`, `ok` or `free` is `false`, without an error. |
+| `vink_wait_window`, `vink_wait_event`, `vink_up` | The next step needs what they wait for: an error with the code `timeout`. An agent of alpha.16 sends no code for `vink_wait_window`. |
+| `vink_act` | A step that fails or runs out of time makes the plan fail: an error with the code of that step, and the JSON with what each step did. |
+
+Two answers have two forms. The arguments decide which one:
+
+- `vink_process_status` (and the agent's `runs`) gives one run for a `run_id` or an `instance`, and `{"runs": [...]}` without a target.
+- `vink_logs` gives what one run wrote: `run_id`, `label`, `logs` and the captured output. With `history`, or when no run of the profile followed a log file, it gives the end of the profile's log files instead: `profile` and `files`.
 
 ## Making a compatible change
 

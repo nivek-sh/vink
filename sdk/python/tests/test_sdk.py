@@ -61,6 +61,21 @@ def test_an_older_vink_may_add_a_second_text():
     assert vink.call("vink_wait_visual", condition="stable").data == {"met": True}
 
 
+def test_an_error_says_its_code():
+    content = [{"type": "text", "text": "No matching event"}]
+    details = {"code": "timeout", "after_seq": 7}
+    vink, _ = answering(
+        {"content": content, "isError": True, "_meta": {"vink/error": details}},
+        {"content": content, "isError": True},
+    )
+    with pytest.raises(VinkError, match="No matching event") as e:
+        vink.call("vink_wait_event")
+    assert (e.value.code, e.value.details["after_seq"]) == ("timeout", 7)
+    with pytest.raises(VinkError) as e:
+        vink.call("vink_wait_event")
+    assert (e.value.code, e.value.details) == (None, {})
+
+
 def test_click_text_clicks_the_window_it_read():
     found = {"frame_id": "7-1", "matches": [{"center_x": 5, "center_y": 6}]}
     vink, calls = answering(said(found), said({}))

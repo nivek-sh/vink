@@ -18,7 +18,7 @@ use serde_json::{Map, Value, json};
 use crate::case::Outcome;
 use crate::limits::{Judged, Limits, Measurement, PersonHasIt, Plan, Series, median};
 use crate::ops::{RunOptions, run_loaded};
-use crate::protocol::{AgentRequest, AgentResponse, VisualCondition};
+use crate::protocol::{AgentRequest, VisualCondition};
 use crate::replay::Session;
 use crate::runs::RunInfo;
 use crate::turns::Controller;
@@ -137,10 +137,7 @@ pub(crate) fn compute_delta(current: &Value, baseline: &Value) -> Value {
 }
 
 fn agent_ok(s: &mut dyn Session, port: u16, req: &AgentRequest) -> Result<Value> {
-    match s.send(port, req)? {
-        AgentResponse::Ok { data } => Ok(data),
-        AgentResponse::Error { message, .. } => bail!("Agent error: {message}"),
-    }
+    s.send(port, req)?.into_data()
 }
 
 fn run_info(s: &mut dyn Session, port: u16, run_id: &str) -> Result<RunInfo> {

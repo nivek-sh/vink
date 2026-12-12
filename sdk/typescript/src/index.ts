@@ -55,10 +55,16 @@ export interface ToolResult {
 
 export class VinkError extends Error {
   readonly tool: string;
-  constructor(tool: string, message: string) {
+  /** Such as `timeout`, `stale_frame` or `person_in_control`. Most errors have none. */
+  readonly code?: string;
+  /** What vink says of the error for a program, such as `after_seq` of vink_wait_event. */
+  readonly details: { code?: string; after_seq?: number };
+  constructor(tool: string, message: string, details: { code?: string; after_seq?: number } = {}) {
     super(`${tool}: ${message}`);
     this.name = "VinkError";
     this.tool = tool;
+    this.details = details;
+    this.code = details.code;
   }
 }
 
@@ -148,7 +154,7 @@ export class Vink {
     const content: any[] = result.content ?? [];
     const texts: string[] = content.filter((c) => c.type === "text").map((c) => c.text);
     const text = texts.join("\n");
-    if (result.isError) throw new VinkError(tool, text);
+    if (result.isError) throw new VinkError(tool, text, result._meta?.["vink/error"]);
     let data: unknown = undefined;
     try {
       // One text is all there is; vink before 0.1.0-alpha.17 could add another.

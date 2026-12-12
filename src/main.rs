@@ -25,6 +25,7 @@ mod doctor;
 mod early;
 mod elevate;
 mod events;
+mod failure;
 #[cfg(test)]
 mod fake_agent;
 mod frames;

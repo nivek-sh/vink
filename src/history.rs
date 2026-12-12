@@ -34,7 +34,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::instances::{is_reparse_point, now_ms};
-use crate::protocol::{AgentRequest, AgentResponse};
+use crate::protocol::AgentRequest;
 use crate::runs::{RunInfo, RunOutput};
 
 /// Offered by agents that keep a history and can delete from it.
@@ -1213,10 +1213,7 @@ fn ask(port: u16, run_id: Option<&str>, label: Option<&str>) -> Result<Value> {
         run_id: run_id.map(str::to_string),
         label: label.map(str::to_string),
     };
-    match crate::client::send_request(port, &request)? {
-        AgentResponse::Ok { data } => Ok(data),
-        AgentResponse::Error { message, .. } => bail!("Agent error: {message}"),
-    }
+    crate::client::send_request(port, &request)?.into_data()
 }
 
 /// One run: from the agent, or from the history when it does not know it.
@@ -1298,10 +1295,8 @@ pub fn forget(port: u16, what: &Selector) -> Result<Forgotten> {
             },
             all: *what == Selector::All,
         };
-        out = match crate::client::send_request(port, &request)? {
-            AgentResponse::Ok { data } => serde_json::from_value(data)?,
-            AgentResponse::Error { message, .. } => bail!("Agent error: {message}"),
-        };
+        let data = crate::client::send_request(port, &request)?.into_data()?;
+        out = serde_json::from_value(data)?;
     }
     let elevated = crate::setup::is_current_process_elevated();
     for store in known_stores()? {

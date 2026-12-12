@@ -203,6 +203,15 @@ pub enum ErrorCode {
     /// A person controls the app; see `control`.
     PersonInControl,
     StaleFrame,
+    /// What a `wait_window` waited for did not come in time.
+    Timeout,
     UnknownId,
     UnknownSub,
+}
+
+impl ErrorCode {
+    /// As it travels.
+    pub fn name(self) -> String {
+        serde_json::to_value(self).unwrap().as_str().unwrap().into()
+    }
 }

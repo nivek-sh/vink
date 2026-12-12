@@ -146,16 +146,14 @@ pub(crate) fn select_profile_run(
 }
 
 pub(crate) fn fetch_runs(port: u16) -> Result<Vec<crate::runs::RunInfo>> {
-    let data = match send_request(
+    let data = send_request(
         port,
         &AgentRequest::Runs {
             run_id: None,
             label: None,
         },
-    )? {
-        AgentResponse::Ok { data } => data,
-        AgentResponse::Error { message, .. } => bail!("Agent error: {message}"),
-    };
+    )?
+    .into_data()?;
     serde_json::from_value(data["runs"].clone()).context("Invalid runs response from agent")
 }
 
@@ -560,7 +558,7 @@ pub fn run_loaded(
         }),
         keep: prof.history.keep.clone(),
     };
-    let launch = match send_request(
+    let launch = send_request(
         port,
         &AgentRequest::Launch {
             exe: prof.app.launch_exe.clone(),
@@ -582,10 +580,8 @@ pub fn run_loaded(
             handover_ms: opts.handover_ms.or(prof.instances.handover_ms),
             context: Some(Box::new(context)),
         },
-    )? {
-        AgentResponse::Ok { data } => data,
-        AgentResponse::Error { message, .. } => bail!("Agent error: {message}"),
-    };
+    )?
+    .into_data()?;
 
     if let Some(files) = own_files {
         let _ = files.record_metadata(
@@ -1570,10 +1566,7 @@ pub fn clipboard_set(
         png.as_deref().unwrap_or_default(),
         Duration::from_secs(3),
     )?;
-    let mut data = match reply.resp {
-        AgentResponse::Ok { data } => data,
-        AgentResponse::Error { message, .. } => bail!("Agent error: {message}"),
-    };
+    let mut data = reply.resp.into_data()?;
     if paste {
         let key = AgentRequest::Key {
             keys: vec!["Ctrl+V".into()],
@@ -1583,10 +1576,9 @@ pub fn clipboard_set(
             run_id: t.run_id.clone(),
             frame_id: None,
         };
-        data["pasted"] = match send_request(t.port, &key)? {
-            AgentResponse::Ok { data } => data,
-            AgentResponse::Error { message, .. } => bail!("Copied, but pasting failed: {message}"),
-        };
+        data["pasted"] = send_request(t.port, &key)?
+            .into_data()
+            .context("Copied, but pasting failed")?;
     }
     Ok(data)
 }
@@ -1598,10 +1590,7 @@ pub fn clipboard_get(port: u16, image: bool) -> Result<(serde_json::Value, Vec<u
         &AgentRequest::ClipboardGet { image },
         Duration::from_secs(3),
     )?;
-    match reply.resp {
-        AgentResponse::Ok { data } => Ok((data, reply.attachment)),
-        AgentResponse::Error { message, .. } => bail!("Agent error: {message}"),
-    }
+    Ok((reply.resp.into_data()?, reply.attachment))
 }
 
 pub fn ensure_session_up(
@@ -1660,9 +1649,10 @@ pub fn ensure_session_up(
         std::thread::sleep(Duration::from_millis(350));
     }
 
-    bail!(
+    Err(crate::failure::Failure::timeout(format!(
         "Timed out after {timeout_ms}ms waiting for vink-agent (instance {port}). Check `vink auth status` and `vink autostart status`, or inspect the session with `vink preview show`. If a session is open but its agent is gone, `vink up --repair` restarts it."
-    );
+    ))
+    .into())
 }
 
 /// The agent's status if it answers. A version mismatch is an error right

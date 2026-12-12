@@ -60,6 +60,17 @@ test("an older vink may add a second text", async () => {
   assert.deepEqual(result.data, { met: true });
 });
 
+test("an error says its code", async () => {
+  const content = [{ type: "text", text: "No matching event" }];
+  const details = { code: "timeout", after_seq: 7 };
+  const { vink } = answering(
+    { content, isError: true, _meta: { "vink/error": details } },
+    { content, isError: true },
+  );
+  await assert.rejects(vink.call("vink_wait_event"), { code: "timeout", details });
+  await assert.rejects(vink.call("vink_wait_event"), { code: undefined, details: {} });
+});
+
 test("clickText clicks the window it read", async () => {
   const found = { frame_id: "7-1", matches: [{ center_x: 5, center_y: 6 }] };
   const { vink, calls } = answering(said(found), said({}));

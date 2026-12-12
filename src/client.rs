@@ -299,9 +299,9 @@ pub fn subscribe(port: u16, filter: crate::protocol::EventFilter) -> Result<Even
             sub,
             events,
         }),
-        Ok(AgentResponse::Error { message, .. }) => {
+        Ok(refused) => {
             lock(&conn.streams).remove(&sub);
-            bail!("Agent error: {message}")
+            Err(refused.into_data().unwrap_err())
         }
         Err(e) => {
             lock(&conn.streams).remove(&sub);

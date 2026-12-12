@@ -12,9 +12,13 @@ from typing import Any, Dict, List, Optional
 class VinkError(RuntimeError):
     """A vink tool reported an error."""
 
-    def __init__(self, tool: str, message: str) -> None:
+    def __init__(self, tool: str, message: str, details: Optional[Dict[str, Any]] = None) -> None:
         super().__init__(f"{tool}: {message}")
         self.tool = tool
+        self.details = details or {}
+        """What vink says of the error for a program, such as ``after_seq`` of vink_wait_event."""
+        self.code: Optional[str] = self.details.get("code")
+        """Such as ``timeout``, ``stale_frame`` or ``person_in_control``. Most errors have none."""
 
 
 @dataclass
@@ -130,7 +134,7 @@ class Vink:
         texts = [c["text"] for c in content if c.get("type") == "text"]
         text = "\n".join(texts)
         if result.get("isError"):
-            raise VinkError(tool, text)
+            raise VinkError(tool, text, result.get("_meta", {}).get("vink/error"))
         try:
             # One text is all there is; vink before 0.1.0-alpha.17 could add another.
             data = json.loads(texts[0]) if texts else None

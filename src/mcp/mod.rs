@@ -96,13 +96,7 @@ fn call_tool(id: Value, params: &Value, default_port: u16) -> Value {
         .get("arguments")
         .cloned()
         .unwrap_or_else(|| json!({}));
-    let value = match tools::call(name, args, default_port) {
-        Ok(value) => value,
-        Err(e) => json!({
-            "content": [{ "type": "text", "text": format!("{e:#}") }],
-            "isError": true,
-        }),
-    };
+    let value = tools::call(name, args, default_port).unwrap_or_else(|e| observe::error_result(&e));
     result(id, value)
 }
 

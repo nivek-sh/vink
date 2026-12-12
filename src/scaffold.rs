@@ -103,10 +103,8 @@ files = []
 }
 
 fn list_windows(port: u16) -> Result<Vec<WindowInfo>> {
-    match send_request(port, &AgentRequest::Windows { only_visible: true })? {
-        AgentResponse::Ok { data } => Ok(serde_json::from_value(data)?),
-        AgentResponse::Error { message, .. } => bail!("Agent error: {message}"),
-    }
+    let data = send_request(port, &AgentRequest::Windows { only_visible: true })?.into_data()?;
+    Ok(serde_json::from_value(data)?)
 }
 
 /// Processes that own windows but are never the app under test.

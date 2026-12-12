@@ -1192,7 +1192,17 @@ impl AgentResponse {
     pub fn err_code(code: ErrorCode, msg: impl Into<String>) -> Self {
         Self::Error {
             message: msg.into(),
-            code: Some(serde_json::to_value(code).unwrap().as_str().unwrap().into()),
+            code: Some(code.name()),
+        }
+    }
+
+    /// What it answered, or its error with the code.
+    pub fn into_data(self) -> anyhow::Result<serde_json::Value> {
+        match self {
+            Self::Ok { data } => Ok(data),
+            Self::Error { message, code } => {
+                Err(crate::failure::Failure::of_agent(&message, code).into())
+            }
         }
     }
 }

@@ -700,7 +700,7 @@
       "windows": "string!"
     },
     "ErrorCode": {
-      "(value)": "\"busy\"|\"control_changed\"|\"expired\"|\"id_reused\"|\"indeterminate\"|\"person_in_control\"|\"stale_frame\"|\"unknown_id\"|\"unknown_sub\""
+      "(value)": "\"busy\"|\"control_changed\"|\"expired\"|\"id_reused\"|\"indeterminate\"|\"person_in_control\"|\"stale_frame\"|\"timeout\"|\"unknown_id\"|\"unknown_sub\""
     },
     "EventFilter": {
       "after_seq": "integer|null",
