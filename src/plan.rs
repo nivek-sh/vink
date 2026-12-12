@@ -212,7 +212,10 @@ pub fn requests(
         bail!("The plan has no steps");
     }
     let (mut reqs, mut origin) = (Vec::new(), Vec::new());
+    let mut in_front = false;
     for (i, step) in steps.into_iter().enumerate() {
+        check_reach(t, i, &step, in_front)?;
+        in_front |= matches!(step, Step::Focus | Step::Ui { .. } | Step::Click { .. });
         let mut push = |r: AgentRequest| {
             reqs.push(r);
             origin.push(i);
@@ -453,6 +456,41 @@ pub fn requests(
     Ok((reqs, origin))
 }
 
+/// The agent finds the window of a click by process, window or run, and that
+/// of a key by process or run. A step whose target says less would act
+/// somewhere else than on the window the plan names.
+fn check_reach(t: &ResolvedTarget, i: usize, step: &Step, in_front: bool) -> Result<()> {
+    if t.process.is_some() || t.run_id.is_some() || (t.hwnd.is_none() && t.title.is_none()) {
+        return Ok(());
+    }
+    match step {
+        Step::Click { coords, .. }
+        | Step::Move { coords, .. }
+        | Step::Drag { coords, .. }
+        | Step::Scroll { coords, .. }
+            if t.hwnd.is_none()
+                && coords.frame_id.is_none()
+                && !matches!(coords.coord_space, CoordSpace::Image) =>
+        {
+            bail!(
+                "Step {i}: a title does not say where to click, move or scroll. Pass process, hwnd or run_id, or the frame_id of a screenshot."
+            )
+        }
+        Step::Key { .. }
+        | Step::Type { .. }
+        | Step::Paste { .. }
+        | Step::KeyDown { .. }
+        | Step::MouseMoveRelative { .. }
+            if !in_front =>
+        {
+            bail!(
+                "Step {i}: it goes to the window in front, which may be another one. Put a focus step before it, or pass process or run_id."
+            )
+        }
+        _ => Ok(()),
+    }
+}
+
 /// Runs `steps` as one batch and reports each step in the plan's numbering.
 pub fn run(
     t: &ResolvedTarget,
@@ -521,6 +559,48 @@ fn completed_steps(results: &[serde_json::Value], origin: &[usize]) -> usize {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_step_does_not_act_on_another_window_than_the_one_named() {
+        let plan = |title: bool, hwnd: bool, steps: serde_json::Value| {
+            let t = ResolvedTarget {
+                run_id: None,
+                process: None,
+                title: title.then(|| "Notes".to_string()),
+                hwnd: hwnd.then_some(7),
+                ..target()
+            };
+            let steps = serde_json::from_value(steps).unwrap();
+            requests(&t, steps, &|c| Ok(c.frame_id.clone())).is_ok()
+        };
+        let click = json!({ "do": "click", "x": 1, "y": 1 });
+        let on_frame = json!({ "do": "click", "x": 1, "y": 1, "frame_id": "f" });
+        let key = json!({ "do": "key", "keys": ["A"] });
+        let focus = json!({ "do": "focus" });
+        for (title, hwnd, steps, works) in [
+            (true, false, json!([click]), false),
+            (true, false, json!([focus, click]), false),
+            (true, false, json!([on_frame]), true),
+            (false, true, json!([click, key]), true),
+            (true, false, json!([key]), false),
+            (false, true, json!([key]), false),
+            (true, false, json!([focus, key]), true),
+            (
+                true,
+                false,
+                json!([{ "do": "wait", "until": "stable" }]),
+                true,
+            ),
+            // Nothing was named: the screen, and the window in front.
+            (false, false, json!([click, key]), true),
+        ] {
+            assert_eq!(
+                plan(title, hwnd, steps.clone()),
+                works,
+                "{title} {hwnd} {steps}"
+            );
+        }
+    }
 
     fn target() -> ResolvedTarget {
         ResolvedTarget {

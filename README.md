@@ -432,7 +432,7 @@ vink act --profile fl27 @plan.json --continue-on-error
 | `focus`, `ui` | `ui` acts on a control by `name`/`control_type` with `action` and `value` |
 | `wait`, `wait_window` | `until`: `stable`, `changed` or `non_black` (with `quiet_ms`, `threshold`, `timeout_ms`); `gone` |
 
-The answer lists each step with how long it took, `completed` and `failed_step`. MCP clients call `vink_act`, which reports only what the waits saw and why a step failed, and with `screenshot: true` also returns the final frame. A plan that used to take one tool call per action takes one.
+The answer lists each step with how long it took, `completed` and `failed_step`. A step that could reach another window than the one you named is refused: a click with only `--title`, or a key with only `--title` or `--hwnd` and no `focus` step before it. MCP clients call `vink_act`, which reports only what the waits saw and why a step failed, and with `screenshot: true` also returns the final frame. A plan that used to take one tool call per action takes one.
 
 ### Clipboard
 

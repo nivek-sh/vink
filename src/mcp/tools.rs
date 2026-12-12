@@ -2167,7 +2167,7 @@ pub static TOOLS: &[Tool] = &[
             "instance": { "type": "string", "description": "With profile: act on the running copy launched as this instance (e.g. 'b')" },
             "run_id": { "type": "string", "description": "Only consider windows belonging to this run (from vink_launch or vink_run)" },
             "process": { "type": "string", "description": "The window every step acts on, e.g. notepad.exe" },
-            "title": { "type": "string" },
+            "title": { "type": "string", "description": "Finds the window for focus, ui and waits. Clicks also need process, hwnd, run_id or a frame_id, and keys a focus step before them" },
             "hwnd": { "type": "integer" },
             "client_area": { "type": "boolean" },
             "stop_on_error": { "type": "boolean", "default": true, "description": "Stop at the first failed step" },
