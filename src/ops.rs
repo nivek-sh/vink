@@ -356,13 +356,15 @@ pub fn run_loaded(
         &resolved.args,
         &resolved.env,
     )?;
-    // An older agent would drop the variables and start the app without them.
-    if !resolved.env.is_empty() {
-        crate::client::require(port, "launch_env")?;
-    }
-    if !prof.app.input.is_session() {
-        crate::client::require(port, "app_input")?;
-    }
+    let uses = crate::client::LaunchUses {
+        env: !resolved.env.is_empty(),
+        own_input: !prof.app.input.is_session(),
+        gamepad: prof.app.gamepad,
+        crash_monitor: prof.app.crash_monitor,
+        steam: prof.app.steam,
+        instance: opts.instance.is_some(),
+    };
+    crate::client::check_launch(port, &uses)?;
 
     let instance = opts.instance.as_deref().map(|name| prof.instance(name));
     let deploy_instance = match &opts.instance {

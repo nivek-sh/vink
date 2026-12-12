@@ -48,7 +48,7 @@ Two answers have two forms. The arguments decide which one:
 ## Making a compatible change
 
 - Keep existing request ops, tool names, fields, enum values, and features. Add an optional request field with a Serde default or an `Option` so older clients can still omit it. Keep the old behavior when the field is absent.
-- Guard a new request or a field that affects the result with a negotiated feature. Add the name to `FEATURES` and use `client::require` or a feature check with a compatible fallback. An older agent rejects unknown ops and can silently ignore an extra field. For example, `launch_env` lets the client check support before sending environment overrides.
+- Guard a new request or a field that affects the result with a negotiated feature. Add the name to `FEATURES` and use `client::require` or a feature check with a compatible fallback. An older agent rejects unknown ops and can silently ignore an extra field. For example, `launch_env` lets the client check support before sending environment overrides. Some fields of `launch` came without a feature of their own: `LaunchUses` in `src/client.rs` checks them against one that every agent with the field has.
 - Clients should tolerate extra response fields and handle unfamiliar enum values and streamed event types. Preserve every existing response field and the guarantees about when it is present. Keep new required MCP arguments on new tools. An added required argument on an existing tool breaks old calls.
 
 A framing change, removal or redefinition of an existing op, field, or feature, an incompatible type change, or a new required field on an existing request needs protocol 4 if the old behavior cannot be preserved. An agent version bump does not authorize breaking changes to MCP tools.

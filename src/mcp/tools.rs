@@ -919,10 +919,6 @@ fn logs(args: Value, ctx: &Ctx) -> Result<Value> {
 
 fn launch(args: Value, ctx: &Ctx) -> Result<Value> {
     let a: LaunchArgs = parse(args)?;
-    // An older agent would ignore it and use the session's input.
-    if !a.input.is_session() {
-        crate::client::require(ctx.default_port, "app_input")?;
-    }
     if let Some(name) = &a.instance {
         crate::state::recover_instance(std::path::Path::new(&a.exe), name)?;
     }
