@@ -49,6 +49,7 @@ mod input_hooks;
 mod input_shm;
 mod instances;
 mod keys;
+mod known;
 mod limits;
 mod live_input;
 mod mcp;

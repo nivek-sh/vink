@@ -838,9 +838,12 @@ pub fn run(port: u16, command: Commands) -> Result<()> {
                         .with_context(|| format!("Could not read {path}"))?,
                     None => seq,
                 };
-                serde_json::from_str::<Vec<crate::protocol::GamepadStep>>(&text).context(
-                    "Invalid --sequence JSON (expected an array of gamepad step objects)",
-                )?
+                let mut json = serde_json::Deserializer::from_str(&text);
+                crate::protocol::strict_gamepad_steps(&mut json)
+                    .and_then(|steps| json.end().map(|()| steps))
+                    .context(
+                        "Invalid --sequence JSON (expected an array of gamepad step objects)",
+                    )?
             } else {
                 vec![crate::protocol::GamepadStep {
                     buttons,

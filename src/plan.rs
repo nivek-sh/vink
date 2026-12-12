@@ -2,7 +2,8 @@
 //! agent as one `batch` request.
 
 use anyhow::{Result, bail};
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer};
+use serde_json::Value;
 
 use crate::ops::ResolvedTarget;
 use crate::protocol::{AgentRequest, GamepadStep, MouseButton, VisualCondition};
@@ -27,9 +28,74 @@ pub struct Coords {
     pub frame_id: Option<String>,
 }
 
+/// What each kind of step takes, next to `do`.
+const TAKES: &[(&str, &[&str])] = &[
+    (
+        "click",
+        &["x", "y", "button", "double", "coord_space", "frame_id"],
+    ),
+    ("move", &["x", "y", "coord_space", "frame_id"]),
+    (
+        "drag",
+        &["x1", "y1", "x2", "y2", "button", "coord_space", "frame_id"],
+    ),
+    (
+        "scroll",
+        &["delta", "x", "y", "horizontal", "coord_space", "frame_id"],
+    ),
+    ("key", &["keys"]),
+    ("type", &["text"]),
+    ("paste", &["text"]),
+    ("focus", &[]),
+    ("ui", &["name", "control_type", "action", "value", "exact"]),
+    ("wait", &["until", "quiet_ms", "threshold", "timeout_ms"]),
+    ("wait_window", &["gone", "timeout_ms"]),
+    ("key_down", &["keys", "lease_ms"]),
+    ("key_up", &["keys"]),
+    ("mouse_move_relative", &["dx", "dy", "steps", "duration_ms"]),
+    (
+        "gamepad",
+        &[
+            "buttons",
+            "lx",
+            "ly",
+            "rx",
+            "ry",
+            "lt",
+            "rt",
+            "hold_ms",
+            "delay_ms",
+            "slot",
+            "hold",
+            "lease_ms",
+            "reset",
+            "disconnect",
+        ],
+    ),
+];
+
+impl<'de> Deserialize<'de> for Step {
+    /// Refuses what the kind of step does not read: a `hold_ms` that a click
+    /// ignores would not hold anything.
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        use serde::de::Error;
+        let value = Value::deserialize(d)?;
+        let kind = value["do"].as_str().unwrap_or_default();
+        if let Some((_, takes)) = TAKES.iter().find(|(name, _)| *name == kind)
+            && let Some(fields) = value.as_object()
+        {
+            let mut fields = fields.clone();
+            fields.retain(|name, _| name != "do");
+            crate::known::check(&format!("The step {kind}"), &fields, takes)
+                .map_err(D::Error::custom)?;
+        }
+        Step::deserialize(value).map_err(D::Error::custom)
+    }
+}
+
 /// One step of a plan. Every step acts on the plan's target window.
 #[derive(Deserialize, Clone, Debug)]
-#[serde(tag = "do", rename_all = "snake_case")]
+#[serde(tag = "do", rename_all = "snake_case", remote = "Self")]
 pub enum Step {
     Click {
         x: i32,
@@ -511,6 +577,51 @@ mod tests {
             AgentRequest::Gamepad { run_id, .. } => assert_eq!(run_id.as_deref(), Some("r1-2")),
             other => panic!("{other:?}"),
         }
+    }
+
+    #[test]
+    fn a_step_refuses_what_its_kind_does_not_read() {
+        let schema = crate::mcp::tools::find("vink_act").unwrap().definition();
+        let props = &schema["inputSchema"]["properties"]["steps"]["items"]["properties"];
+        let kinds: Vec<&str> = props["do"]["enum"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|k| k.as_str().unwrap())
+            .collect();
+        assert_eq!(kinds, TAKES.iter().map(|(k, _)| *k).collect::<Vec<_>>());
+        let parse = |step: Value| serde_json::from_value::<Step>(step);
+        for (kind, takes) in TAKES {
+            let sample = |name: &str| match &props[name] {
+                p if p["enum"].is_array() => p["enum"][0].clone(),
+                p if p["type"] == "string" => json!("x"),
+                p if p["type"] == "array" => json!(["x"]),
+                p if p["type"] == "boolean" => json!(true),
+                _ => json!(1),
+            };
+            let mut step = json!({ "do": kind });
+            for name in *takes {
+                step[name] = sample(name);
+            }
+            parse(step.clone()).unwrap_or_else(|e| panic!("{kind}: {e}"));
+            for name in props.as_object().unwrap().keys().filter(|n| *n != "do") {
+                let mut step = step.clone();
+                step[name] = json!({ "of": "no type" });
+                let why = parse(step).unwrap_err().to_string();
+                // What it takes, it reads: the wrong type is what fails then.
+                let refused = why.contains(&format!("does not take `{name}`"));
+                assert_eq!(
+                    refused,
+                    !takes.contains(&name.as_str()),
+                    "{kind}.{name}: {why}"
+                );
+            }
+        }
+        let why = parse(json!({ "do": "click", "x": 1, "y": 1, "hold_ms": 500 })).unwrap_err();
+        assert!(
+            why.to_string()
+                .contains("The step click does not take `hold_ms`")
+        );
     }
 
     #[test]

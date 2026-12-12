@@ -47,16 +47,23 @@ impl Tool {
         json!({
             "name": self.name,
             "description": self.description,
-            "inputSchema": {
-                "type": "object",
-                "properties": (self.properties)(),
-                "required": self.required,
-            }
+            "inputSchema": self.schema(),
         })
     }
 
+    fn schema(&self) -> Value {
+        let mut schema = json!({
+            "type": "object",
+            "properties": (self.properties)(),
+            "required": self.required,
+        });
+        crate::known::announce(&mut schema);
+        schema
+    }
+
     /// The arguments as the handler reads them: those of the call, and the
-    /// defaults its schema announces.
+    /// defaults its schema announces. One that the schema does not have fails:
+    /// ignoring it could do something else than what was asked.
     fn prepare(&self, args: Value) -> Result<Value> {
         let mut args = match args {
             Value::Null => serde_json::Map::new(),
@@ -65,15 +72,18 @@ impl Tool {
         };
         // An explicit null is the same as leaving it out.
         args.retain(|_, value| !value.is_null());
-        let schema = (self.properties)();
-        for (name, prop) in schema.as_object().into_iter().flatten() {
+        let schema = self.schema();
+        let mut args = Value::Object(args);
+        crate::known::check_schema(self.name, &args, &schema)
+            .map_err(|e| anyhow::anyhow!("Invalid arguments: {e}"))?;
+        for (name, prop) in schema["properties"].as_object().into_iter().flatten() {
             if let Some(default) = prop.get("default")
-                && !args.contains_key(name)
+                && args.get(name).is_none()
             {
-                args.insert(name.clone(), default.clone());
+                args[name] = default.clone();
             }
         }
-        Ok(Value::Object(args))
+        Ok(args)
     }
 
     #[cfg(test)]
@@ -2903,6 +2913,10 @@ mod tests {
             "integer" => json!(1),
             "boolean" => json!(true),
             "array" => json!([sample(&prop["items"])]),
+            // What a step takes depends on its kind (see `plan.rs`).
+            "object" if prop["properties"]["do"].is_object() => {
+                json!({ "do": "click", "x": 1, "y": 1 })
+            }
             "number" => json!(0.5),
             "object" => Value::Object(
                 prop["properties"]
@@ -2984,6 +2998,55 @@ mod tests {
                     tool.name
                 );
             }
+        }
+    }
+
+    #[test]
+    fn no_tool_ignores_an_argument_it_does_not_know() {
+        for tool in TOOLS {
+            let props = props(tool);
+            let full: serde_json::Map<_, _> =
+                props.iter().map(|(k, p)| (k.clone(), sample(p))).collect();
+            let refuses = |args: Value| {
+                let why = tool.check(args).unwrap_err().to_string();
+                assert!(why.contains("does not take `nonsense`"), "{why}");
+            };
+            let mut args = full.clone();
+            args.insert("nonsense".into(), json!(1));
+            refuses(Value::Object(args));
+            let schema = tool.schema();
+            assert_eq!(schema["additionalProperties"], false);
+            // And neither do the steps inside.
+            for (name, prop) in &props {
+                if prop["items"]["properties"].is_object() {
+                    let mut args = full.clone();
+                    args[name][0]["nonsense"] = json!(1);
+                    refuses(Value::Object(args));
+                    let items = &schema["properties"][name]["items"];
+                    assert_eq!(items["additionalProperties"], false, "{name}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_wrong_name_is_answered_with_the_right_one() {
+        for (tool, args, name) in [
+            ("vink_screenshot", json!({ "process_name": "x" }), "process"),
+            (
+                "vink_click",
+                json!({ "x": 1, "y": 1, "proces": "x" }),
+                "process",
+            ),
+            ("vink_focus", json!({ "title_contains": "x" }), "title"),
+            (
+                "vink_launch",
+                json!({ "exe": "x", "working_dir": "x" }),
+                "cwd",
+            ),
+        ] {
+            let why = call(tool, args, 1).unwrap_err().to_string();
+            assert!(why.contains(&format!("did you mean `{name}`?")), "{why}");
         }
     }
 
