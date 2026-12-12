@@ -362,6 +362,11 @@ fn state_of(place: &Place, person: Option<&Person>, now: Instant) -> ControlStat
 // gamepads. So nothing here may ask for a run while it holds the table.
 
 static TABLE: Mutex<Option<Turns>> = Mutex::new(None);
+
+/// For a test where a person controls the window in front, and for one that
+/// types in it: neither may run during the other.
+#[cfg(test)]
+pub static FRONT: Mutex<()> = Mutex::new(());
 /// Control was given back.
 static FREED: Condvar = Condvar::new();
 

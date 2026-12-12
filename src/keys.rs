@@ -556,6 +556,7 @@ mod tests {
     fn taking_control_of_an_app_releases_what_others_hold_for_it() {
         const AGENT: u64 = 74_001;
         const PERSON: u64 = 74_002;
+        let _front = turns::FRONT.lock();
         let mgr = Manager::new(note_release);
         let order = turns::Order::accept(AGENT);
         let app = |pid| Place {
