@@ -1,6 +1,6 @@
 //! What a case has, for somebody who decides whether to share or run it.
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::package::{Build, Case, Outcome, StateFiles};
@@ -13,16 +13,16 @@ use crate::state::SavedFile;
 /// Files named one by one before only counting them.
 const SHOWN_FILES: usize = 40;
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Step {
     pub step: usize,
     /// The operation and everything it was told, in one line.
     pub does: String,
     /// Title of the window it was for.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub window: Option<String>,
     /// What must hold first.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub checks: Vec<String>,
 }
 
@@ -67,13 +67,16 @@ fn says_nothing(name: &str, value: &Value) -> bool {
         || value.as_array().is_some_and(Vec::is_empty)
 }
 
-/// `text` on one line, with nothing that a terminal would obey: a case is
-/// somebody else's text.
-fn plain(text: &str) -> String {
+/// `text` on one line, with nothing that a terminal would obey or that shows
+/// it in another order: a case is somebody else's text.
+pub fn plain(text: &str) -> String {
     text.chars()
         .flat_map(|c| {
-            let escape =
-                c.is_control() || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}');
+            let reorders = matches!(
+                c,
+                '\u{61c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
+            );
+            let escape = c.is_control() || reorders;
             let shown: Vec<char> = if escape {
                 c.escape_default().collect()
             } else {
@@ -84,6 +87,21 @@ fn plain(text: &str) -> String {
         .collect()
 }
 
+/// What a request does, in one line.
+pub fn request_text(req: &AgentRequest) -> String {
+    let AgentRequest::Launch { .. } = req else {
+        let value = serde_json::to_value(req).unwrap_or_default();
+        let fields = value.as_object().into_iter().flatten();
+        let said: Vec<String> = fields
+            .filter(|(name, value)| !says_nothing(name, value))
+            .map(|(name, value)| format!("{name}={value}"))
+            .collect();
+        let text = format!("{} {}", crate::dispatch::op_name(req), said.join(" "));
+        return text.trim_end().into();
+    };
+    "start the app".into()
+}
+
 fn step(number: usize, rec: &Recorded) -> Step {
     let does = match &rec.req {
         AgentRequest::Ping => match (&rec.note, rec.blocked) {
@@ -91,21 +109,12 @@ fn step(number: usize, rec: &Recorded) -> Step {
             (None, Some(why)) => format!("nothing: {}", why.describe()),
             (None, None) => "check".into(),
         },
-        AgentRequest::Launch { .. } => "start the app".into(),
-        req => {
-            let value = serde_json::to_value(req).unwrap_or_default();
-            let fields = value.as_object().into_iter().flatten();
-            let said: Vec<String> = fields
-                .filter(|(name, value)| !says_nothing(name, value))
-                .map(|(name, value)| format!("{name}={value}"))
-                .collect();
-            format!("{} {}", crate::dispatch::op_name(req), said.join(" "))
-        }
+        req => request_text(req),
     };
     let window = rec.target.as_ref().and_then(|t| t.window.as_ref());
     Step {
         step: number,
-        does: does.trim_end().into(),
+        does,
         window: window.map(|w| w.title.clone()),
         checks: rec.wait.iter().map(|c| c.on.describe()).collect(),
     }
@@ -150,7 +159,7 @@ impl View {
         }
     }
 
-    fn start_text(&self) -> String {
+    pub fn start_text(&self) -> String {
         match self.starts_from.kind {
             StartedFrom::Saved => format!(
                 "the saved state {}",

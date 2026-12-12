@@ -24,7 +24,7 @@ mod look;
 mod pair;
 mod report;
 #[cfg(test)]
-mod tests;
+pub mod tests;
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};

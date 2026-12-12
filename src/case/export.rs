@@ -27,8 +27,12 @@ use crate::recorder::{self, Ended, Expect, Recorded};
 use crate::runs::RunInfo;
 use crate::state;
 
-/// The last image before the crash.
-const FRAME: &str = "last-frame.png";
+/// Names of what the run left, in `evidence/`: the last image before the
+/// crash, the crash dump, what the app printed, and the folder of its logs.
+pub const FRAME: &str = "last-frame.png";
+pub const DUMP: &str = "crash.dmp";
+pub const OUTPUT: &str = "output.json";
+pub const LOGS: &str = "logs/";
 
 /// What is left out of a case unless it is asked for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, serde::Deserialize, clap::ValueEnum)]
@@ -168,7 +172,8 @@ fn run_of(recorded: &[Recorded], asked: Option<&str>) -> Result<String> {
     }
 }
 
-fn this_user() -> Vec<String> {
+/// The names that say whose computer this is.
+pub fn this_user() -> Vec<String> {
     let mut names: Vec<String> = ["USERNAME", "COMPUTERNAME", "USERDOMAIN"]
         .iter()
         .filter_map(|name| std::env::var(name).ok())
@@ -650,13 +655,13 @@ fn evidence(
             "the last image before the crash",
         ),
         (
-            "crash.dmp",
+            DUMP,
             crash.and_then(|c| c.minidump_path.as_ref()),
             wants(Extra::Dump),
             "the crash dump (--include dump)",
         ),
         (
-            "output.json",
+            OUTPUT,
             kept.and_then(|e| e.output.as_ref()),
             wants(Extra::Output),
             "what the app printed (--include output)",
@@ -669,7 +674,10 @@ fn evidence(
             }
             Some(_) => left_out.push(what.into()),
             None if wanted && name != FRAME => {
-                bail!("The run left no {name} to include, or it was deleted")
+                let keep = if name == OUTPUT { "output" } else { "dump" };
+                bail!(
+                    "The run left no {name} to include, or it was deleted. vink only keeps it if [history] keep in the profile has {keep:?} when the run starts"
+                )
             }
             None => {}
         }
@@ -692,7 +700,7 @@ fn evidence(
     );
     for (i, (path, from, to)) in gained.into_iter().enumerate() {
         let file = path.file_name().unwrap_or_default().to_string_lossy();
-        let name = format!("{EVIDENCE}logs/{}-{file}", i + 1);
+        let name = format!("{EVIDENCE}{LOGS}{}-{file}", i + 1);
         contents.add(name, Content::Span(path, from, to));
     }
     Ok(())

@@ -130,6 +130,16 @@ The CLI and MCP server give every action an id, except `live_input`. When a resp
 - **Permission** is in `local.json`, next to the case and not part of it: the file cannot bring its own. Importing the same case again keeps it only for the same app.
 - **Running one** (`run.rs`) is `vink run` with the case's profile in the instance `case-<8 digits>`, and then `vink replay`, with its launches led to that run. The verdict compares how it ended with what the case says.
 
+## Reports
+
+`src/report/` makes one HTML page from a case and from results that other commands saved (E6.6). It runs in the client and asks the agent nothing.
+
+- **One value, two files.** `build.rs` makes a `Report`. `--json` writes it, and `html.rs` makes the page from it and from nothing else, so both say the same. There is no date of when it was made: the same input gives the same bytes.
+- **Everything in it is untrusted.** Only `html.rs` writes markup. Its `raw` takes text that is fixed in the source (`&'static str`), and all the rest goes through `text`, which shows control and direction characters as codes and escapes the markup. The page has no scripts, and its content policy allows only images inside the page and the one style whose hash it names.
+- **Pictures** (`evidence.rs`) are read only from the case, or by their fixed names next to the `report.json` of a comparison, never by a path in a result. The size in the header is checked before decoding, and the picture is encoded again, so nothing else in the file comes along.
+- **Results** (`results.rs`) are told apart by their content. A new kind is a new variant of `Found`.
+- **What a run means.** The verdict `different` covers both a fix and a new failure. So the report looks at how the app ended and where the steps stopped: it says "does not fail" only when every step went as recorded and the app did not end with an error.
+
 ## Shim
 
 `vink_shim.dll` is injected only when requested while the target process is created with `CREATE_SUSPENDED`:

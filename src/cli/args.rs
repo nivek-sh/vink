@@ -1360,6 +1360,30 @@ pub enum Commands {
         action: CaseCommand,
     },
 
+    /// Write a page that anybody can open, offline and without vink: what failed in a case, at which step, and whether other builds still fail
+    Report {
+        /// The file of the case, or the id of one that was imported
+        case: String,
+        /// Also put in this result: the output of `vink case run --output json` saved to a file, the summary.json that `vink repeat` keeps, the report.json of `vink shadow`, or a file of `vink bench --out`. The report calls it by the name of its file, or of the folder of a summary.json or report.json (repeatable)
+        #[arg(long, value_name = "FILE")]
+        with: Vec<std::path::PathBuf>,
+        /// Page to write (HTML)
+        #[arg(long, value_name = "FILE")]
+        out: std::path::PathBuf,
+        /// Also write the same content as JSON
+        #[arg(long, value_name = "FILE")]
+        json: Option<std::path::PathBuf>,
+        /// Leave out every picture
+        #[arg(long)]
+        no_pictures: bool,
+        /// Replace the files if they exist
+        #[arg(long)]
+        force: bool,
+        /// Most the case may unpack to
+        #[arg(long, value_name = "MB", default_value_t = crate::case::DEFAULT_MAX_MB)]
+        max_mb: u64,
+    },
+
     /// List or remove per-instance file stores (%LOCALAPPDATA%\vink\instances)
     Instances {
         /// Warn when total store size exceeds this limit in MiB (0 disables)

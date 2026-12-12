@@ -73,6 +73,11 @@ impl Places {
         self
     }
 
+    /// When nobody knows where the app is.
+    pub fn without_any_app() -> Self {
+        Self::of(Path::new(r"C:\app.exe"), None).without_app()
+    }
+
     /// `text` with the known folders replaced by their names.
     pub fn hide(&self, text: &str) -> String {
         let mut out = String::with_capacity(text.len());
@@ -125,6 +130,15 @@ impl Places {
 
     pub fn hide_all(&self, value: &mut Value) {
         let _ = each_text(value, &mut |text| Ok(self.hide(text)));
+    }
+
+    /// Hides them in texts that are only for reading, and may have been hidden
+    /// before. `show` cannot undo it.
+    pub fn hide_to_read(&self, value: &mut Value) {
+        let literal = format!("{OPEN}{LITERAL}>");
+        let _ = each_text(value, &mut |text| {
+            Ok(self.hide(text).replace(&literal, OPEN))
+        });
     }
 
     pub fn show_all(&self, value: &mut Value) -> Result<()> {

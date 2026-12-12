@@ -406,6 +406,15 @@
       "until_failure": "boolean",
       "up": "boolean"
     },
+    "vink_report": {
+      "case": "string!",
+      "force": "boolean",
+      "json": "string",
+      "max_mb": "integer",
+      "no_pictures": "boolean",
+      "out": "string!",
+      "with": "[string]"
+    },
     "vink_run": {
       "clean_state": "boolean",
       "deploy": "boolean",

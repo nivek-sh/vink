@@ -690,7 +690,7 @@ vink also offers MCP resources, which a client can read or watch instead of poll
 
 A client that opens `subscriptions/listen` with `resourceSubscriptions` gets `notifications/resources/updated` when one changes. Window changes come from the agent's events, a run's logs from new lines in its log files, and the status from runs ending or the session going down. Changes closer together than 250 ms are announced once.
 
-To cut tool calls, `vink_act` runs a plan of input and waits in one call, `vink_wait_visual` replaces fixed sleeps, `vink_clipboard` pastes long text, `vink_verify_change` restarts, deploys, launches and checks an app in one call, `vink_health` summarizes run status, crash forensics, FPS/VRAM, logs and the last frame, `vink_bench` exports and compares JSON performance reports, and `vink_compare` captures and compares two running copies side by side with pixel diff, FPS/VRAM deltas and one-sided log errors. `vink_shadow` (experimental) does a recording's steps in two copies and finds where they part ways (see the sections above).
+To cut tool calls, `vink_act` runs a plan of input and waits in one call, `vink_wait_visual` replaces fixed sleeps, `vink_clipboard` pastes long text, `vink_verify_change` restarts, deploys, launches and checks an app in one call, `vink_health` summarizes run status, crash forensics, FPS/VRAM, logs and the last frame, `vink_bench` exports and compares JSON performance reports, and `vink_compare` captures and compares two running copies side by side with pixel diff, FPS/VRAM deltas and one-sided log errors. `vink_shadow` (experimental) does a recording's steps in two copies and finds where they part ways, and `vink_report` writes a page about a case for somebody without vink (see the sections above).
 
 ## Automated tests
 
@@ -861,6 +861,27 @@ What went wrong:
 - **Exit code.** 0 when every attempt did what `--expect` says: end as the case did (`same`, the default) or go well (`passed`). 1 when some did not, and 2 when some could not be done or the command itself failed.
 
 If the case ended with a crash or with the app hung, and that no longer happens, each attempt waits for it until `--timeout-ms` is over (15 seconds by default). An app without files of its own (`[instances]`) starts each attempt from what it left before, and `limits` says so.
+
+### Report what failed
+
+`vink report` turns a case into one HTML page. Anybody can open it in a browser, without vink and without a network, and see what failed, at which step, and whether a fixed build still fails. Save the result of each run of the case to a file, and name the file as the report should call it:
+
+```powershell
+vink case run c-4f0c --output json > broken.json
+vink case run c-4f0c --generation latest --output json > fixed.json
+vink report c-4f0c --with broken.json --with fixed.json --out report.html
+```
+
+`c-4f0c` can also be the file of a case that you did not import. Without `--with`, the report is about the original run only.
+
+- **What it shows.** The result of each run at the top, then the first difference, the steps side by side, the crash, the pictures, and the output and logs that the case has. At the end it says what is missing. vink never estimates a number that nobody measured.
+- **Other results.** `--with` also takes the `report.json` in the folder that `vink shadow` keeps, with its pictures, the file of `vink bench --out`, and the `summary.json` in the folder of a [`vink repeat`](#repeat-a-case), with how many attempts failed. Two benchmarks are put side by side, with the change. Each kind is recognized by its content. A result of another case is refused.
+- **The same as data.** `--json report.json` writes the same content for a program to read, with a `format` number.
+- **The page is safe to open.** It has no scripts and loads nothing, and the browser is told to block both. Titles, logs and file names are shown as text. Pictures are checked and written again, and anything that is not a PNG is left out.
+
+**Read it before you share it.** The folders that vink knows are written as `<vink:user>` or `<vink:app_dir>`, also in the results and the logs, and the command warns when your account or computer name is still in the text. The crash dump never goes in. Typed text, commands, window titles, logs and pictures go as they are. `--no-pictures` leaves out every picture.
+
+Some limits: each picture may have up to 40 million pixels, only the last 256 KB of each log go in, and `vink case run` keeps no pictures or logs of its own, so those are from the original run. A result of `vink case run` is about one run: a crash that depends on timing may stay away without a fix, so give the report a `vink repeat` too. MCP clients have `vink_report`.
 
 ## Python and TypeScript SDKs
 

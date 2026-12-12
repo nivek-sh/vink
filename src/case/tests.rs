@@ -19,10 +19,10 @@ const PORT: u16 = 1;
 const MB: u64 = 64;
 const IMAGE: &str = "not really a PNG";
 
-struct Temp(PathBuf);
+pub struct Temp(pub PathBuf);
 
 impl Temp {
-    fn new(tag: &str) -> Self {
+    pub fn new(tag: &str) -> Self {
         let dir = std::env::temp_dir().join(format!(
             "vink-case-{tag}-{}-{}",
             std::process::id(),
@@ -45,13 +45,13 @@ fn write(path: &Path, text: &str) {
 }
 
 /// Somebody's computer: the game installed in a folder, and their vink.
-struct Computer {
-    root: PathBuf,
+pub struct Computer {
+    pub root: PathBuf,
     profile: PathBuf,
 }
 
 impl Computer {
-    fn new(temp: &Temp, owner: &str) -> Self {
+    pub fn new(temp: &Temp, owner: &str) -> Self {
         let root = temp.0.join(owner);
         write(&root.join(r"Space\game.exe"), "the game, version 1");
         write(&root.join(r"Space\data\levels.txt"), "levels");
@@ -102,7 +102,7 @@ to = "{{app_dir}}/mods"
         store.join(path.replacen(':', "", 1))
     }
 
-    fn on<T>(&self, work: impl FnOnce() -> T) -> T {
+    pub fn on<T>(&self, work: impl FnOnce() -> T) -> T {
         elsewhere::with(&self.root.join("vink"), work)
     }
 
@@ -110,7 +110,7 @@ to = "{{app_dir}}/mods"
         self.root.join(r"vink\cases")
     }
 
-    fn import(&self, file: &Path) -> Result<ImportReport> {
+    pub fn import(&self, file: &Path) -> Result<ImportReport> {
         self.import_for(file, &self.exe(), false)
     }
 
@@ -125,7 +125,7 @@ to = "{{app_dir}}/mods"
     }
 }
 
-fn step(value: Value) -> Recorded {
+pub fn step(value: Value) -> Recorded {
     serde_json::from_value(value).unwrap()
 }
 
@@ -133,7 +133,7 @@ fn run_ref(id: &str) -> Value {
     json!({ "id": id, "label": "game@b", "instance": "b", "exe": "game.exe" })
 }
 
-fn target(id: &str) -> Value {
+pub fn target(id: &str) -> Value {
     // Each run has a window of its own.
     let pid = if id == "r1-1" { 50 } else { 60 };
     json!({
@@ -157,14 +157,14 @@ fn launch(id: &str, exe: &str, context: Value) -> Recorded {
 }
 
 /// A run that crashed, as it was recorded.
-struct Crash {
-    recorded: Vec<Recorded>,
-    folder: PathBuf,
-    run: RunInfo,
+pub struct Crash {
+    pub recorded: Vec<Recorded>,
+    pub folder: PathBuf,
+    pub run: RunInfo,
 }
 
 impl Crash {
-    fn new(on: &Computer) -> Self {
+    pub fn new(on: &Computer) -> Self {
         let exe = on.exe().display().to_string();
         let store = on.on(|| instances::store_dir(&on.exe(), "b").unwrap());
         let saves = on.own(&store, r"Space\saves");
@@ -229,7 +229,7 @@ impl Crash {
         }
     }
 
-    fn make(&self, on: &Computer, include: &[Extra]) -> Result<Made> {
+    pub fn make(&self, on: &Computer, include: &[Extra]) -> Result<Made> {
         let opts = ExportOptions {
             include: include.to_vec(),
             ..Default::default()
@@ -246,9 +246,9 @@ impl Crash {
     }
 }
 
-type Files = Vec<(String, Vec<u8>)>;
+pub type Files = Vec<(String, Vec<u8>)>;
 
-fn unzip(file: &Path) -> Files {
+pub fn unzip(file: &Path) -> Files {
     let mut zip = zip::ZipArchive::new(std::fs::File::open(file).unwrap()).unwrap();
     (0..zip.len())
         .map(|i| {
@@ -260,7 +260,7 @@ fn unzip(file: &Path) -> Files {
         .collect()
 }
 
-fn rezip(to: &Path, files: &Files) {
+pub fn rezip(to: &Path, files: &Files) {
     let mut zip = zip::ZipWriter::new(std::fs::File::create(to).unwrap());
     for (name, bytes) in files {
         let options = zip::write::SimpleFileOptions::default();

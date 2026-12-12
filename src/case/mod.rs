@@ -29,7 +29,7 @@ mod places;
 mod repeat;
 mod run;
 #[cfg(test)]
-mod tests;
+pub mod tests;
 mod view;
 
 use std::collections::BTreeSet;
@@ -38,15 +38,19 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 
-pub use self::export::{ExportOptions, Extra, export};
-pub use self::package::DEFAULT_MAX_MB;
+pub use self::export::{DUMP, ExportOptions, Extra, FRAME, LOGS, OUTPUT, export, this_user};
 use self::package::{
-    Case, Folder, GENERATION, ID_PREFIX, Package, STATE, Zip, copy_checked, packed,
+    Case, Folder, GENERATION, ID_PREFIX, Package, STATE, Source, Zip, copy_checked, packed,
 };
-use self::places::Places;
-pub use self::repeat::{DEFAULT_SETUP_FAILURES, DEFAULT_TIMES, Expect, RepeatOptions, repeat};
-pub use self::run::{RunOptions, Verdict, run};
-use self::view::View;
+pub use self::package::{DEFAULT_MAX_MB, EVIDENCE, IMAGES, Outcome};
+pub use self::places::Places;
+pub use self::repeat::{
+    Class, DEFAULT_SETUP_FAILURES, DEFAULT_TIMES, Expect, RepeatOptions, RepeatReport, repeat,
+};
+#[cfg(test)]
+pub use self::run::judge;
+pub use self::run::{OTHER_FILES, RunOptions, RunReport, Verdict, run};
+pub use self::view::{Step, View, plain, request_text};
 use crate::history::StartedFrom;
 use crate::instances;
 use crate::profile::{Profile, load_profile};
@@ -258,19 +262,61 @@ fn missing(case: &Case, prof: &Profile) -> Result<Vec<String>> {
     Ok(out)
 }
 
+/// A case that is only read: a file, or one that is kept here.
+pub struct Opened {
+    pub package: Package,
+    from: Box<dyn Source>,
+    /// The app here, when the case is kept here.
+    exe: Option<PathBuf>,
+}
+
+pub fn open(spec: &str, max_mb: u64) -> Result<Opened> {
+    let root = cases_root()?;
+    if !Path::new(spec).is_file() {
+        let named = Path::new(spec);
+        ensure!(
+            named.extension().is_none() && named.components().count() < 2,
+            "There is no file {spec}"
+        );
+        let kept = Kept::open(&find(&root, spec)?)?;
+        return Ok(Opened {
+            from: Box::new(Folder(kept.dir)),
+            exe: Some(kept.local.exe.into()),
+            package: kept.package,
+        });
+    }
+    let (zip, package) = read_whole(Path::new(spec), max_mb)?;
+    let kept = Kept::open(&root.join(&package.id)).ok();
+    Ok(Opened {
+        from: Box::new(zip),
+        exe: kept.map(|k| k.local.exe.into()),
+        package,
+    })
+}
+
+impl Opened {
+    pub fn view(&self) -> View {
+        let p = &self.package;
+        View::of(&p.id, &p.case, &p.profile, &p.recorded)
+    }
+
+    /// Hands one of its files on to `to`. Fails unless it is the packed one.
+    pub fn copy(&mut self, file: &SavedFile, to: &mut dyn std::io::Write) -> Result<()> {
+        copy_checked(self.from.as_mut(), file, to)
+    }
+
+    /// The folders of this computer that what happened here may name.
+    pub fn places(&self) -> Result<Places> {
+        match &self.exe {
+            Some(exe) => places(&self.package, exe),
+            None => Ok(Places::without_any_app()),
+        }
+    }
+}
+
 /// `vink case show`: a file, or a case that is kept here.
 pub fn show(spec: &str, max_mb: u64) -> Result<View> {
-    let package = if Path::new(spec).is_file() {
-        read_whole(Path::new(spec), max_mb)?.1
-    } else {
-        Kept::open(&find(&cases_root()?, spec)?)?.package
-    };
-    Ok(View::of(
-        &package.id,
-        &package.case,
-        &package.profile,
-        &package.recorded,
-    ))
+    Ok(open(spec, max_mb)?.view())
 }
 
 /// Reads a case and all its files.
@@ -463,8 +509,10 @@ fn write_checked(zip: &mut Zip, file: &SavedFile, to: &Path) -> Result<()> {
 /// The app of a case on this computer: `given`, the one of the profile with
 /// the same name, or the one in the same place.
 fn find_app(case: &Case, given: Option<&Path>) -> Result<PathBuf> {
-    let anywhere = Places::of(Path::new(r"C:\app.exe"), None).without_app();
-    let there = anywhere.show(&case.found_at).ok().map(PathBuf::from);
+    let there = Places::without_any_app()
+        .show(&case.found_at)
+        .ok()
+        .map(PathBuf::from);
     let name = Path::new(&case.found_at)
         .file_name()
         .context("The case does not say which app it is about")?;

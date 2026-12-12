@@ -8,7 +8,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::package::{Outcome, Package};
@@ -26,6 +26,9 @@ use crate::runs::RunInfo;
 
 const POLL: Duration = Duration::from_millis(250);
 
+/// How the limit begins that says that the app is not the one of the case.
+pub const OTHER_FILES: &str = "It ran with other files";
+
 #[derive(Default)]
 pub struct RunOptions {
     /// Open the session first if there is none.
@@ -41,7 +44,7 @@ pub struct RunOptions {
 }
 
 /// Whether the case ended here as it had.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Verdict {
     /// Every step went as recorded, or it failed in the same way.
@@ -51,7 +54,7 @@ pub enum Verdict {
     Inconclusive,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct RunReport {
     pub case: String,
     pub verdict: Verdict,
@@ -64,11 +67,11 @@ pub struct RunReport {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub generation: Option<String>,
     /// How this computer differs from the one of the case.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub differences: Vec<String>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub limits: Vec<String>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
     pub still_open: bool,
     pub replay: Value,
@@ -126,7 +129,7 @@ impl Ready {
             check_base(case, exe)?;
         }
         if !wrong.is_empty() {
-            limits.push(format!("It ran with other files: {}", wrong.join("; ")));
+            limits.push(format!("{OTHER_FILES}: {}", wrong.join("; ")));
         }
         let mut needed = missing(case, &prof)?;
         let mut other = None;

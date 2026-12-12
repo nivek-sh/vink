@@ -178,13 +178,16 @@ pub fn rename(from: &Path, to: &Path) -> Result<()> {
 
 /// Writes `text` to `path` so that the file is either there whole or not.
 pub fn write_whole(path: &Path, text: &str) -> Result<()> {
-    let aside = path.with_extension("tmp");
-    let written = File::create(&aside).and_then(|mut file| {
+    // With the whole name: somebody may have a `report.tmp` next to theirs.
+    let mut aside = path.as_os_str().to_owned();
+    aside.push(".tmp");
+    let aside = Path::new(&aside);
+    let written = File::create(aside).and_then(|mut file| {
         file.write_all(text.as_bytes())?;
         file.sync_all()
     });
     written
-        .and_then(|()| std::fs::rename(&aside, path))
+        .and_then(|()| std::fs::rename(aside, path))
         .with_context(|| format!("Could not write {}", path.display()))
 }
 
