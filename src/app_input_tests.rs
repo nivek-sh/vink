@@ -31,7 +31,7 @@ use windows::Win32::UI::Input::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     ClipCursor, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetCursorPos,
-    HWND_MESSAGE, MSG, MsgWaitForMultipleObjects, PM_REMOVE, PeekMessageW, QS_RAWINPUT,
+    HWND_MESSAGE, IsWindow, MSG, MsgWaitForMultipleObjects, PM_REMOVE, PeekMessageW, QS_RAWINPUT,
     RegisterClassW, SendMessageW, SetCursorPos, ShowCursor, TranslateMessage, WINDOW_EX_STYLE,
     WINDOW_STYLE, WM_ACTIVATE, WM_ACTIVATEAPP, WM_CLOSE, WM_KILLFOCUS, WM_SETFOCUS, WNDCLASSW,
     WS_OVERLAPPEDWINDOW,
@@ -632,7 +632,14 @@ fn an_app_keeps_the_focus_it_believes_to_have() {
 fn a_key_that_closes_the_window_worked() {
     let app = App::start(BY_MESSAGE);
     let input = app.input();
-    input.key_sequence(&["Escape".into()], 50, 0).unwrap();
+    let escape = crate::input::parse_key_combo("Escape").unwrap();
+    input.keys_down(&escape).unwrap();
+    let deadline = Instant::now() + APP_LIFETIME;
+    while unsafe { IsWindow(Some(HWND(app.window as *mut _))) }.as_bool() {
+        assert!(Instant::now() < deadline, "the key did not close it");
+        thread::sleep(Duration::from_millis(5));
+    }
+    input.keys_up(&escape).unwrap();
     let after = input.key_sequence(&["A".into()], 0, 0).unwrap_err();
     assert!(format!("{after:#}").contains("closed"), "{after:#}");
 }
@@ -683,8 +690,9 @@ fn a_live_view_holds_keys_and_buttons_and_learns_about_the_cursor() {
     let reply = send(&a, &press);
     assert_eq!((reply.sent, reply.held), (3, 2));
     assert!(reply.own_input && !reply.cursor_hidden && !reply.cursor_confined);
-    // Longer than the lease, which every request renews.
-    for _ in 0..6 {
+    // Longer than the lease, which every request renews, also as seen by an
+    // app that gets little time to look.
+    for _ in 0..10 {
         thread::sleep(Duration::from_millis(100));
         assert_eq!(send(&a, &[]).held, 2);
     }
