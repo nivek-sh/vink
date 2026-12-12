@@ -401,7 +401,15 @@ impl Runner<'_> {
         let (port, default_port) = (self.cx.port, self.cx.opts.port);
         let target = merged(self.target, def.target.as_ref());
         // Only when a step needs it: what `run` starts is not there before.
-        let resolve = || target.clone().resolve(default_port);
+        let started = self.run.clone();
+        let resolve = || {
+            let mut t = target.clone().resolve(default_port)?;
+            // Once it ended, nothing else says which app a profile is.
+            if target.profile.is_some() && !names_an_app(&t) {
+                t.run_id = started.clone();
+            }
+            Ok(t)
+        };
         match &def.step {
             Step::Run {
                 profile,
