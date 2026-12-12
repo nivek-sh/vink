@@ -14,14 +14,14 @@ Esta sección fija la secuencia. Los identificadores E0–E8 y 2c.x siguen siend
 
 | Referencia | Alcance comprobado |
 |---|---|
-| Publicado hasta `v0.1.0-alpha.15` | Plan v1 y E0–E5, incluidas las mediciones de captura, el control de juegos y el diagnóstico. La última alpha incorpora las carpetas por instancia y el puente a Steam. |
-| En `main` hasta `bdbd961` (PR #45), pendiente de publicar | 2c.1–2c.5, `compare`, menú, espejo y mosaico, entrada por proceso, diagnóstico de input, control desde la vista y E6.1. Dos FL27 y dos Big Ambitions recibieron órdenes independientes. El control desde la vista se probó con un script. |
+| Publicado hasta `v0.1.0-alpha.16` | Plan v1, E0–E5 y bloque A. La última alpha incorpora 2c.1–2c.5, `compare`, menú, espejo y mosaico, entrada por proceso y control desde la vista, E6.1, el inicio del agente estándar por tarea (8.9) y los botones X1/X2 (8.10). Dos FL27 y dos Big Ambitions recibieron órdenes independientes. El control desde la vista se probó con un script. |
+| En `main`, pendiente de publicar | El aviso de `vink update` sobre los procesos que siguen con la versión anterior. |
 | Límites comprobados | Sigue habiendo una sola Child Session conectada. Comparte la cuenta y sus permisos. Los ejecutables y el registro siguen compartidos entre copias. La protección frente al inicio de otras apps se probó con agente elevado. Faltan las [pruebas de 2c.6](PLAN-SESSION-BACKENDS.md#para-cerrarla-en-este-orden), el uso físico de la vista y E6.1 con un juego y `{instance_dir}`. |
 | Medición de referencia | En [cuatro tareas locales](../benchmarks/baseline.md#e3-bucle-de-agente-2026-12-10), las llamadas MCP bajaron de 24 a 7 y los tokens de imagen estimados de 5259 a 2277. Conservar por tarea los tiempos y las condiciones de espera. En dos tareas la comprobación tardó más. |
 
 ### Orden de trabajo
 
-**Siguiente · A5.** Publicar `alpha.16` (A1–A4 hechos el 11-dic-2026). En paralelo se pueden preparar la matriz, los pilotos y la solicitud de firma del bloque D.
+**Siguiente · bloque B.** El bloque A se cerró el 11-dic-2026 con `alpha.16`. Empezar por E6.2a con las [identidades](#e62--generaciones-inmutables) ya definidas. En paralelo: E6.3a, E7.8 y la propuesta de 8.8a.
 
 | Bloque | Orden y dependencias | Criterio de cierre |
 |---|---|---|
@@ -108,12 +108,17 @@ Los riesgos A1–A3 se identificaron al revisar el código. Las pruebas deben re
   - *Probado:* en PowerShell 5.1 y 7 con claves de usar y tirar: instalación limpia, actualización, firma ausente, incorrecta o de otra clave, comentario firmado alterado, ZIP alterado y fallo de copia. La `alpha.15` publicada se instaló en una carpeta temporal y la `alpha.2` se rechazó.
   - *Sin probar:* el flujo de publicación completo y `vink update` por la red, que se ensayan en A5.
   - *Límite:* quien controle las publicaciones de GitHub, pero no la clave, aún puede ofrecer una versión antigua firmada como si fuera la última. `vink update` no baja de versión, pero `install.ps1` sí la aceptaría.
-- [ ] **A5 · Publicar `0.1.0-alpha.16` (S, tras A1–A4).** Revisar las notas desde `alpha.15`, las limitaciones y los dos roadmaps. Ejecutar formato, Clippy, pruebas del workspace, del contrato y de extremo a extremo con dx11-spin. Ensayar la actualización y la convivencia de cliente y agente de versiones distintas. Publicar, verificar los artefactos descargados y actualizar la CLI y la copia elevada de prueba. Confirmar versiones con `vink doctor` y registrar el resultado.
+- [x] **A5 · Publicar `0.1.0-alpha.16` (S, tras A1–A4).** Revisar las notas desde `alpha.15`, las limitaciones y los dos roadmaps. Ejecutar formato, Clippy, pruebas del workspace, del contrato y de extremo a extremo con dx11-spin. Ensayar la actualización y la convivencia de cliente y agente de versiones distintas. Publicar, verificar los artefactos descargados y actualizar la CLI y la copia elevada de prueba. Confirmar versiones con `vink doctor` y registrar el resultado.
   - *Preparado (11-dic-2026):* versión, notas y documentos. Pasan formato, Clippy, las pruebas del workspace y del contrato.
     - **Versiones mezcladas, en vivo.** El cliente `alpha.16` pasó los e2e con un agente elevado anterior (dx11-spin con una y dos copias, y Notepad). El cliente `alpha.15` publicado lanzó, escribió, hizo clic, capturó y paró Notepad con un agente `alpha.16`.
     - El actualizador de `alpha.15` lee las sumas por nombre de archivo, así que admite las líneas nuevas del instalador.
-    - *Falta:* publicar, comprobar lo descargado, actualizar de verdad desde `alpha.15`, y renovar la CLI y el agente elevado.
-  - **Mantenimiento local independiente de la publicación.** Revisar las entradas temporales de `spinstate` y la copia `.old` antes de retirarlas.
+  - *Publicado y comprobado (11-dic-2026):*
+    - Lo descargado coincide con `SHA256SUMS.txt`. La procedencia de GitHub valida el ZIP y los dos instaladores.
+    - `vink update` llevó por la red una `alpha.15` publicada a `alpha.16`, con firma y SHA-256 correctos. El instalador publicado funcionó en PowerShell 5.1 y 7, en carpetas temporales.
+    - La CLI y la copia elevada de prueba son los binarios publicados. La lista de apps permitidas no cambió y `vink doctor` no da avisos. Con esa instalación se abrió la sesión, se escribió en Notepad, se capturó y se cerró.
+    - *Encontrado:* `vink update` no avisaba de los `vink mcp` que seguían con la versión anterior. Los buscaba por la ruta de `vink.exe` después de renombrarlo. Corregido en `main`.
+    - *Sin probar:* el inicio del agente elevado tras reiniciar Windows con esta versión.
+  - **Mantenimiento local independiente de la publicación.** Las entradas de `spinstate` se conservan porque las pruebas de E6 las usan. Queda por retirar la copia `.old`.
 
 ## Historial de E0–E5
 
@@ -376,6 +381,19 @@ Instalación base comprobada
   ├─ generación 12 + estado «partido» → instancia A → cambios de A
   └─ generación 13 + estado «partido» → instancia B → cambios de B
 ```
+
+**Identidades (definidas el 11-dic-2026; las comparten 6.2, 6.3b, 6.4, 6.5 y 6.6).** Los nombres y alias son para las personas. Lo que se guarda y se compara son estos identificadores:
+
+| Qué | Identificador | Qué lo determina |
+|---|---|---|
+| Generación | `g-` + SHA-256 del manifiesto canónico (se muestra abreviado) | Rutas relativas, tamaño y SHA-256 de cada archivo desplegado, eliminaciones y base requerida. No entran la fecha, el alias, el perfil ni la revisión de origen: se anotan aparte. |
+| Estado | `s-` + SHA-256 de su lista de archivos (`files_sha256`, que ya existe) | El contenido guardado, no su nombre. Los estados sin esa lista no tienen identificador, y se dice. |
+| Ejecución | `run_id`, único también tras reiniciar el agente | Arranque del agente y contador. Hoy usa el PID del agente y puede repetirse. Para los clientes es texto opaco. |
+
+- Cada ejecución anota la generación, el estado inicial, el SHA-256 del perfil efectivo y la versión de vink.
+- El estado inicial es uno de estos: un estado guardado, vacío (`--clean-state`), heredado de lo que ya tenía la instancia, o desconocido. Solo los dos primeros permiten afirmar que dos ejecuciones partieron de lo mismo.
+- Sin generaciones, la ejecución lo indica y sigue funcionando como hasta ahora.
+- Un identificador abreviado que coincide con varios se rechaza.
 
 - [ ] **6.2a · Crear y elegir una generación (M).** Preparar el despliegue aparte. Publicar el manifiesto y su identificador solo al completar la copia y verificar los SHA-256 de binarios, recursos y configuración declarados. Registrar la base requerida, las eliminaciones, el perfil efectivo y la revisión de origen si existe. Proponer `run --generation` y `rollback` para seleccionar una generación anterior. Mantener el flujo actual de perfiles sin generaciones.
   - **Prueba.** Interrumpir un deploy y verificar que sigue disponible la última generación completa.
