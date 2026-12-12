@@ -4,6 +4,9 @@ mod observe;
 mod resources;
 pub(crate) mod tools;
 
+#[cfg(test)]
+mod names_tests;
+
 use std::io::{self, BufRead, Write};
 
 use anyhow::{Context, Result};

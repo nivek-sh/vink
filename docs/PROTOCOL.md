@@ -16,7 +16,9 @@ A trailing `!` means the key must be sent or is always written by the type. A ty
 
 The snapshots check shapes and fixed defaults. Review defaults that depend on something else, validation rules, behavior, attachment contents, and any values with meanings beyond their JSON types when changing the code. The tool `vink_shadow` is experimental: the snapshot records it, but its name and fields may change before they are frozen. Error messages and tool descriptions are for people and models to read, and may change at any time. [What an MCP tool answers](#what-an-mcp-tool-answers) has its own tests. CLI output and the profile format have their own compatibility needs outside this check.
 
-The contract remains open until the stable 0.1.0 release. At the freeze, the checked shapes and names become the baseline for changes within protocol 3.
+The copies in [`tests/contract/0.1/`](../tests/contract/0.1) are what 0.1 promises to keep, without `vink_shadow`. Every `cargo test` compares the code with them too, and no variable rewrites them: a break recorded in the snapshots above still fails there. Until 0.1.0 is out, a name can still change on purpose by editing those copies by hand, and the release notes have to say so.
+
+From 0.1.0 on, profiles and scenarios of one 0.1 version also work in the next ones, and the keys of the JSON that the command line prints stay. Recordings follow the protocol.
 
 ## Version and feature negotiation
 
@@ -44,6 +46,63 @@ Two answers have two forms. The arguments decide which one:
 
 - `vink_process_status` (and the agent's `runs`) gives one run for a `run_id` or an `instance`, and `{"runs": [...]}` without a target.
 - `vink_logs` gives what one run wrote: `run_id`, `label`, `logs` and the captured output. With `history`, or when no run of the profile followed a log file, it gives the end of the profile's log files instead: `profile` and `files`.
+
+## Names in each layer
+
+MCP and the command line say `process`, `title`, `hwnd` and `run_id` (`--run`) for what an input or a question is about. The agent has several names, which are not synonyms: `process_name` and `title_contains` look for a window, `focus_process` is the app that gets the focus before a key, and the `relative_to_` ones are the window that coordinates are measured from. They stay as they are within protocol 3: an older agent ignores a field it does not know, and would act on the whole screen. New ops use `process_name`, `title_contains`, `hwnd` and `run_id`.
+
+An empty cell means that the tool does not take that name, and refuses it.
+
+| MCP tool | Agent op | `process` | `title` | `hwnd` | `run_id` |
+|---|---|---|---|---|---|
+| `vink_act` | Each step as its own tool sends it | | | | |
+| `vink_click` | `click` | `relative_to_process` |  | `relative_to_hwnd` | `run_id` |
+| `vink_clipboard` | `key` | `focus_process` |  |  | `run_id` |
+| `vink_control` | `control` | `process_name` | `title_contains` | `hwnd` | `run_id` |
+| `vink_drag` | `drag` | `relative_to_process` |  | `relative_to_hwnd` | `run_id` |
+| `vink_focus` | `focus` | `process_name` | `title_contains` | `hwnd` | `run_id` |
+| `vink_gamepad` | `gamepad` | `process_name` | `title_contains` | `hwnd` | `run_id` |
+| `vink_key` | `key` | `focus_process` |  |  | `run_id` |
+| `vink_key_down` | `key_down` | `focus_process` |  |  | `run_id` |
+| `vink_key_up` | `key_up` | `focus_process` |  |  | `run_id` |
+| `vink_kill` | `kill` | `process_name` |  |  | `run_id` |
+| `vink_mouse_move` | `mouse_move` | `relative_to_process` |  | `relative_to_hwnd` | `run_id` |
+| `vink_mouse_move_relative` | `mouse_move_relative` | `focus_process` |  |  | `run_id` |
+| `vink_observe` | `screenshot` | `process_name` | `title_contains` | `hwnd` | `run_id` |
+| `vink_ocr` | `screenshot` | `process_name` | `title_contains` | `hwnd` | `run_id` |
+| `vink_process_status` | `process_status`, `runs` | `process_name` |  |  | `run_id` |
+| `vink_screenshot` | `screenshot` | `process_name` | `title_contains` | `hwnd` | `run_id` |
+| `vink_scroll` | `scroll` | `relative_to_process` |  | `relative_to_hwnd` | `run_id` |
+| `vink_type` | `type_text` | `focus_process` |  |  | `run_id` |
+| `vink_ui_act` | `ui_act` | `process_name` | `title_contains` | `hwnd` | `run_id` |
+| `vink_ui_tree` | `ui_tree` | `process_name` | `title_contains` | `hwnd` | `run_id` |
+| `vink_wait_event` | `subscribe` | `process_name` | `title_contains` |  | `run_id` |
+| `vink_wait_visual` | `wait_visual` | `process_name` | `title_contains` | `hwnd` | `run_id` |
+| `vink_wait_window` | `wait_window` | `process_name` | `title_contains` |  | `run_id` |
+
+Other names that differ:
+
+| MCP | Command line | Agent |
+|---|---|---|
+| `run_id` | `--run` | `run_id` |
+| `cwd` | `--cwd` | `working_dir` |
+| `tail` | `--tail` | `tail_lines` |
+| `frame` (`vink_health`) | `--out` | `include_frame` |
+| `frame_id` | `--frame` | `frame_id` |
+| `out_path` | `--out` | not sent |
+| `log_files` (`vink_launch`) | `--log-file` | `log_files` |
+| `kinds`, `log_paths`, `after_seq` (`vink_wait_event`) | `--kind`, `--log`, `--after` | `kinds`, `log_paths`, `after_seq` |
+| `types` (`vink_wait_event`) | `--type` | not sent: vink picks them from the stream |
+| `wait_ms` (`vink_control`) | `--wait` | `wait_ms` |
+
+vink always sends its own defaults, so those of the agent only count for other clients of the protocol. These differ:
+
+| MCP | Its default | The agent's |
+|---|---|---|
+| `vink_click` `hold_ms` | 60 | 80 |
+| `vink_key` `delay_ms` | 80 | 60 |
+| `vink_launch` `timeout_ms` | 30000 | 0 |
+| `vink_logs` `tail` | 80 | 200 |
 
 ## Making a compatible change
 

@@ -1,6 +1,6 @@
 # Propuesta: congelar la interfaz (8.8a)
 
-> **Estado.** Aprobada el 12-dic-2026 con un cambio: los nombres antiguos se quitan sin alias. Ver [Decisiones tomadas](#decisiones-tomadas). Falta programarla.
+> **Estado.** Aprobada el 12-dic-2026 con un cambio: los nombres antiguos se quitan sin alias. Ver [Decisiones tomadas](#decisiones-tomadas). Programada, con lo comprobado en el [plan](../plans/ROADMAP-V2.md#e88--salida-de-010). La referencia vigente es [PROTOCOL.md](../PROTOCOL.md); aquí quedan los motivos.
 > **Punto del plan.** [E8.8, 8.8a](../plans/ROADMAP-V2.md#e88--salida-de-010).
 > **Base.** Código de `0.1.0-alpha.16` (`d38935f`). Las líneas citadas son de esa versión.
 > **Cómo se comprobó.** Leyendo el código, comparando las etiquetas alpha.11 a alpha.16 y con pruebas locales del parseo. No se probó contra un agente en marcha. Ver [Sin verificar](#sin-verificar).
@@ -418,5 +418,5 @@ Los PR 1, 2 y 3 son independientes. La base fija se graba al final, cuando las i
 - No se ejecutó nada contra un agente o una Child Session. El cierre de otras copias por `bench` y los efectos de la tabla de la decisión 9 salen de seguir el código. Lo comprobado es que esas llamadas se aceptan y qué campos quedan.
 - No se mezclaron binarios de versiones distintas. Las diferencias entre alphas salen de sus etiquetas.
 - No se ejecutaron los SDK. Se leyó cómo unen los textos, y se comprobó que dos JSON seguidos no se pueden leer como uno.
-- Falta confirmar en la revisión `2026-07-28` de MCP las reglas para nombrar claves propias en `_meta`.
+- *Confirmado después.* La revisión `2026-07-28` de MCP admite `vink/error` en `_meta`. Recomienda un prefijo con un dominio propio al revés, y vink no tiene dominio.
 - No se sabe cuántos scripts de terceros envían argumentos de más.

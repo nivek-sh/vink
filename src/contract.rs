@@ -8,6 +8,9 @@
 //!
 //! A breaking change always fails. An addition fails too, asking to record it:
 //! a field that is not in the snapshot could later be removed unnoticed.
+//!
+//! The copies in `tests/contract/0.1/` are the interface that 0.1 promises to
+//! keep. Nothing here writes them.
 
 mod transcript;
 
@@ -591,6 +594,59 @@ fn protocol_keeps_its_contract() {
 #[test]
 fn mcp_tools_keep_their_contract() {
     check("mcp-tools.json", mcp_contract(), compare_mcp);
+}
+
+/// Tools whose names and fields 0.1 does not promise.
+const EXPERIMENTAL: &[&str] = &["vink_shadow"];
+
+/// What `new` breaks of the fixed copy of `file`.
+fn broken_promises(file: &str, new: &Value, compare: fn(&Value, &Value) -> Changes) -> Vec<String> {
+    let mut base = recorded(&format!("0.1/{file}"));
+    if let Some(tools) = base["tools"].as_object_mut() {
+        tools.retain(|name, _| !EXPERIMENTAL.contains(&name.as_str()));
+    }
+    let changes = compare(&base, new);
+    // A new protocol version lists them apart.
+    let by_version = changes
+        .added
+        .into_iter()
+        .filter(|a| a.starts_with("breaks "));
+    changes.breaking.into_iter().chain(by_version).collect()
+}
+
+#[test]
+fn what_0_1_promises_stays() {
+    let mut broken = broken_promises("protocol.json", &protocol_contract(), compare_protocol);
+    broken.extend(broken_promises(
+        "mcp-tools.json",
+        &mcp_contract(),
+        compare_mcp,
+    ));
+    assert!(
+        broken.is_empty(),
+        "This breaks what 0.1 promises, whatever {UPDATE_VAR} says:\n  {}\nSee docs/PROTOCOL.md.",
+        broken.join("\n  ")
+    );
+}
+
+/// Recording a break in the snapshots does not take it out of the promise.
+#[test]
+fn a_recorded_break_still_breaks_the_promise() {
+    let mut new = mcp_contract();
+    let tools = new["tools"].as_object_mut().unwrap();
+    tools.remove("vink_shadow");
+    tools["vink_click"].as_object_mut().unwrap().remove("x");
+    assert_eq!(
+        broken_promises("mcp-tools.json", &new, compare_mcp),
+        ["tools.vink_click.x: removed"]
+    );
+    let mut new = protocol_contract();
+    new["version"] = (PROTOCOL_VERSION + 1).into();
+    new["requests"].as_object_mut().unwrap().remove("click");
+    assert_eq!(
+        broken_promises("protocol.json", &new, compare_protocol),
+        ["breaks requests.click: removed"]
+    );
 }
 
 // ---------------------------------------------------------------------------
