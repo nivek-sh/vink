@@ -29,6 +29,47 @@ test("tool errors become VinkError", async () => {
   }
 });
 
+/** A Vink that gets these answers, and the calls it made. */
+function answering(...results: object[]) {
+  const vink = Object.create(Vink.prototype) as Vink;
+  const calls: any[] = [];
+  (vink as any).request = async (_method: string, params: object) => {
+    // As it travels: what is undefined is not sent.
+    calls.push(JSON.parse(JSON.stringify(params)));
+    return results.shift();
+  };
+  return { vink, calls };
+}
+
+const said = (data: object, ...more: object[]) => ({
+  content: [{ type: "text", text: JSON.stringify(data) }, ...more],
+  isError: false,
+});
+const image = { type: "image", data: "AAEC", mimeType: "image/png" };
+
+test("an answer with an image has data", async () => {
+  const { vink } = answering(said({ met: true, screenshot: { path: "x.png" } }, image));
+  const result = await vink.call("vink_wait_visual", { condition: "stable", screenshot: true });
+  assert.deepEqual(result.data, { met: true, screenshot: { path: "x.png" } });
+  assert.deepEqual([...result.images[0]], [0, 1, 2]);
+});
+
+test("an older vink may add a second text", async () => {
+  const { vink } = answering(said({ met: true }, image, { type: "text", text: "{}" }));
+  const result = await vink.call("vink_wait_visual", { condition: "stable" });
+  assert.deepEqual(result.data, { met: true });
+});
+
+test("clickText clicks the window it read", async () => {
+  const found = { frame_id: "7-1", matches: [{ center_x: 5, center_y: 6 }] };
+  const { vink, calls } = answering(said(found), said({}));
+  await vink.clickText("Save", { title: "Notes", lang: "en-US", button: "right" });
+  assert.deepEqual(calls, [
+    { name: "vink_ocr", arguments: { find: "Save", title: "Notes", lang: "en-US", client_area: true } },
+    { name: "vink_click", arguments: { x: 5, y: 6, frame_id: "7-1", client_area: true, button: "right" } },
+  ]);
+});
+
 test("window-targeting tools expose run_id and instance", async () => {
   const vink = await Vink.start({ exe });
   try {

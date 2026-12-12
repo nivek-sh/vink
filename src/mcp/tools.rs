@@ -14,7 +14,7 @@ use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
-use super::observe::{self, Shot};
+use super::observe::{self, Reply, Shot};
 use crate::agent::send_request;
 use crate::host::{PreviewAction, control_preview};
 use crate::ops::{
@@ -110,13 +110,7 @@ fn reads<T: DeserializeOwned>(args: Value) -> Result<()> {
 }
 
 fn text_result(data: Value) -> Value {
-    json!({
-        "content": [{
-            "type": "text",
-            "text": serde_json::to_string_pretty(&data).unwrap_or_else(|_| data.to_string()),
-        }],
-        "isError": false,
-    })
+    Reply::new(data, Vec::new()).into_result()
 }
 
 fn unwrap_agent(resp: AgentResponse) -> Result<Value> {
@@ -1036,7 +1030,8 @@ fn wait_window(args: Value, ctx: &Ctx) -> Result<Value> {
 fn observe_tool(args: Value, ctx: &Ctx) -> Result<Value> {
     let a: ObserveToolArgs = parse(args)?;
     let t = a.target.resolve(ctx.default_port)?;
-    observe::observe(&t, a.ui, a.ocr, a.lang.as_deref(), a.image, a.max_width)
+    let seen = observe::observe(&t, a.ui, a.ocr, a.lang.as_deref(), a.image, a.max_width)?;
+    Ok(seen.into_result())
 }
 
 fn verify_change(args: Value, ctx: &Ctx) -> Result<Value> {
@@ -1055,28 +1050,12 @@ fn verify_change(args: Value, ctx: &Ctx) -> Result<Value> {
             instance: a.instance,
         },
     )?;
-    let mut result = text_result(report);
+    let mut reply = Reply::new(report, Vec::new());
     if a.screenshot {
         let shot = Shot::new(&t, a.max_width, CaptureMethod::Auto);
-        match observe::screenshot(&shot, None, false, a.format, None) {
-            Ok(frame) => {
-                if let (Some(content), Some(image)) = (
-                    result["content"].as_array_mut(),
-                    frame["content"].as_array(),
-                ) {
-                    content.extend(image.iter().cloned());
-                }
-            }
-            Err(e) => {
-                if let Some(content) = result["content"].as_array_mut() {
-                    content.push(
-                        json!({ "type": "text", "text": format!("Screenshot failed: {e:#}") }),
-                    );
-                }
-            }
-        }
+        reply.add_screenshot(&shot, a.format);
     }
-    Ok(result)
+    Ok(reply.into_result())
 }
 
 fn act(args: Value, ctx: &Ctx) -> Result<Value> {
@@ -1096,20 +1075,14 @@ fn act(args: Value, ctx: &Ctx) -> Result<Value> {
             s.remove("data");
         }
     }
-    let mut result = text_result(data);
-    result["isError"] = failed.into();
+    let mut reply = Reply::new(data, Vec::new());
+    reply.is_error = failed;
     if a.screenshot {
         // What the plan left on screen, in the same call.
         let shot = Shot::new(&t, a.max_width, CaptureMethod::Auto);
-        let frame = observe::screenshot(&shot, None, false, a.format, None)?;
-        if let (Some(content), Some(image)) = (
-            result["content"].as_array_mut(),
-            frame["content"].as_array(),
-        ) {
-            content.extend(image.iter().cloned());
-        }
+        reply.add_screenshot(&shot, a.format);
     }
-    Ok(result)
+    Ok(reply.into_result())
 }
 
 fn clipboard(args: Value, ctx: &Ctx) -> Result<Value> {
@@ -1119,7 +1092,7 @@ fn clipboard(args: Value, ctx: &Ctx) -> Result<Value> {
         ClipboardAction::Get => {
             let want_image = a.image || a.image_path.is_some();
             let (mut data, png) = crate::ops::clipboard_get(t.port, want_image)?;
-            let mut content = Vec::new();
+            let mut images = Vec::new();
             if !png.is_empty() {
                 if let Some(path) = &a.image_path {
                     std::fs::write(path, &png)
@@ -1127,18 +1100,10 @@ fn clipboard(args: Value, ctx: &Ctx) -> Result<Value> {
                     data["image_path"] = path.clone().into();
                 }
                 if a.image {
-                    content.push(json!({
-                        "type": "image",
-                        "data": crate::base64::encode(&png),
-                        "mimeType": "image/png",
-                    }));
+                    images.push(observe::encoded_content(&png, ImageFormat::Png));
                 }
             }
-            let mut result = text_result(data);
-            if let Some(items) = result["content"].as_array_mut() {
-                items.extend(content);
-            }
-            Ok(result)
+            Ok(Reply::new(data, images).into_result())
         }
         ClipboardAction::Set => {
             let png = a
@@ -1167,19 +1132,13 @@ fn wait_visual(args: Value, ctx: &Ctx) -> Result<Value> {
         timeout_ms: a.timeout_ms,
     };
     let waited = unwrap_agent(send_request(t.port, &req)?)?;
-    let mut result = text_result(waited);
+    let mut reply = Reply::new(waited, Vec::new());
     if a.screenshot {
         // The frame the wait ended on, in the same call.
         let shot = Shot::new(&t, a.max_width, CaptureMethod::Auto);
-        let frame = observe::screenshot(&shot, None, false, a.format, None)?;
-        if let (Some(content), Some(image)) = (
-            result["content"].as_array_mut(),
-            frame["content"].as_array(),
-        ) {
-            content.extend(image.iter().cloned());
-        }
+        reply.add_screenshot(&shot, a.format);
     }
-    Ok(result)
+    Ok(reply.into_result())
 }
 
 fn wait_event(args: Value, ctx: &Ctx) -> Result<Value> {
@@ -1268,7 +1227,8 @@ fn screenshot(args: Value, ctx: &Ctx) -> Result<Value> {
     let a: ScreenshotArgs = parse(args)?;
     let t = a.target.resolve(ctx.default_port)?;
     let shot = Shot::new(&t, a.max_width, a.method);
-    observe::screenshot(&shot, a.out_path, a.diff, a.format, a.quality)
+    let taken = observe::screenshot(&shot, a.out_path, a.diff, a.format, a.quality)?;
+    Ok(taken.into_result())
 }
 
 /// Sends an input request; with `observe`, also returns what it changed.
@@ -1278,9 +1238,10 @@ fn input(t: ResolvedTarget, obs: &ObserveArgs, req: AgentRequest) -> Result<Valu
     }
     let shot = Shot::new(&t, None, CaptureMethod::Auto);
     let settle = Duration::from_millis(obs.observe_ms);
-    observe::observed(&shot, t.profile.as_ref(), settle, || {
+    let seen = observe::observed(&shot, t.profile.as_ref(), settle, || {
         unwrap_agent(send_request(t.port, &req)?)
-    })
+    })?;
+    Ok(seen.into_result())
 }
 
 fn key(args: Value, ctx: &Ctx) -> Result<Value> {
@@ -1624,18 +1585,12 @@ fn health(args: Value, ctx: &Ctx) -> Result<Value> {
         Some(a.max_width),
         a.format,
     )?;
-    let mut result = text_result(report);
-    if want_frame
-        && !frame_bytes.is_empty()
-        && let Some(content) = result["content"].as_array_mut()
-    {
-        content.push(json!({
-            "type": "image",
-            "data": crate::base64::encode(&frame_bytes),
-            "mimeType": a.format.mime(),
-        }));
-    }
-    Ok(result)
+    let images = if want_frame && !frame_bytes.is_empty() {
+        vec![observe::encoded_content(&frame_bytes, a.format)]
+    } else {
+        Vec::new()
+    };
+    Ok(Reply::new(report, images).into_result())
 }
 
 fn bench(args: Value, ctx: &Ctx) -> Result<Value> {
@@ -1905,19 +1860,12 @@ fn compare(args: Value, ctx: &Ctx) -> Result<Value> {
             encode_image: want_image,
         },
     )?;
-    let mut result = text_result(serde_json::to_value(&outcome.report)?);
-    if want_image
-        && let Some(bytes) = outcome.image_bytes
-        && !bytes.is_empty()
-        && let Some(content) = result["content"].as_array_mut()
-    {
-        content.push(json!({
-            "type": "image",
-            "data": crate::base64::encode(&bytes),
-            "mimeType": outcome.image_format.mime(),
-        }));
-    }
-    Ok(result)
+    let images = outcome
+        .image_bytes
+        .filter(|bytes| want_image && !bytes.is_empty())
+        .map(|bytes| observe::encoded_content(&bytes, outcome.image_format));
+    let report = serde_json::to_value(&outcome.report)?;
+    Ok(Reply::new(report, images.into_iter().collect()).into_result())
 }
 
 fn report(args: Value, _ctx: &Ctx) -> Result<Value> {
@@ -2560,7 +2508,7 @@ pub static TOOLS: &[Tool] = &[
         "vink_ocr",
         OcrArgs,
         ocr,
-        "Read the text in a window (or a saved PNG) with Windows OCR. Works for any app, including games. With find, returns where that text is: pass center_x/center_y to vink_click with the same target and client_area to click it.",
+        "Read the text in a window (or a saved PNG) with Windows OCR. Works for any app, including games. With find, returns where that text is: pass center_x/center_y and the returned frame_id to vink_click to click it.",
         [],
         {
             "profile": { "type": "string" },
@@ -2943,6 +2891,7 @@ pub static TOOLS: &[Tool] = &[
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fake_agent::{Answer, FakeAgent, alpha_16};
 
     /// A value of the schema's declared type (first enum entry when present).
     fn sample(prop: &Value) -> Value {
@@ -3096,6 +3045,96 @@ mod tests {
         assert_eq!(a.coord_space, CoordSpace::Image);
         let a = click(json!({ "x": 1, "y": 2 }));
         assert_eq!(a.coord_space, CoordSpace::Window);
+    }
+
+    /// Answers each request as alpha.16 would, with a small picture.
+    fn agent_with_a_picture() -> FakeAgent {
+        FakeAgent::new(|req| {
+            let op = req["op"].as_str().unwrap();
+            let data = match op {
+                "batch" => {
+                    json!({ "completed": 1, "failed_step": null, "elapsed_ms": 1, "steps": [] })
+                }
+                "wait_visual" => json!({ "met": true }),
+                "clipboard_get" => json!({ "sequence": 1, "image": [1, 1] }),
+                "screenshot" | "key" => alpha_16()["replies"][op][0]["data"].clone(),
+                other => panic!("unexpected {other}"),
+            };
+            let picture = crate::imagediff::encode_png(&crate::imagediff::Image {
+                width: 1,
+                height: 1,
+                rgba: vec![9, 9, 9, 255],
+            });
+            match op {
+                "screenshot" | "clipboard_get" => {
+                    Answer::ok(data).with_attachment(&picture.unwrap())
+                }
+                _ => Answer::ok(data),
+            }
+        })
+    }
+
+    /// The only text of an answer, read as JSON, and how many images it has.
+    fn read(result: &Value) -> (Value, usize) {
+        let of = |kind: &str| -> Vec<&Value> {
+            let content = result["content"].as_array().unwrap();
+            content.iter().filter(|c| c["type"] == kind).collect()
+        };
+        let texts = of("text");
+        assert_eq!(texts.len(), 1, "{result}");
+        let data = serde_json::from_str(texts[0]["text"].as_str().unwrap()).unwrap();
+        (data, of("image").len())
+    }
+
+    #[test]
+    fn an_answer_with_an_image_has_one_text_and_it_is_json() {
+        let agent = agent_with_a_picture();
+        let calls = [
+            ("vink_screenshot", json!({ "hwnd": 1 })),
+            ("vink_screenshot", json!({ "hwnd": 1, "diff": true })),
+            (
+                "vink_key",
+                json!({ "keys": ["A"], "observe": true, "observe_ms": 0 }),
+            ),
+            ("vink_clipboard", json!({ "action": "get", "image": true })),
+            (
+                "vink_wait_visual",
+                json!({ "condition": "stable", "screenshot": true }),
+            ),
+            (
+                "vink_act",
+                json!({ "steps": [{ "do": "focus" }], "screenshot": true }),
+            ),
+        ];
+        for (tool, args) in calls {
+            let result = call(tool, args.clone(), agent.port).unwrap();
+            let (data, images) = read(&result);
+            assert_eq!(result["isError"], false);
+            match tool {
+                // Nothing changed between two equal pictures.
+                "vink_key" => assert_eq!(data["observed"]["change"], "none"),
+                _ if args["diff"] == true => assert_eq!(data["diff"]["change"], "none"),
+                _ => assert_eq!(images, 1, "{tool}"),
+            }
+            if args["screenshot"] == true {
+                assert!(data["screenshot"]["capture"].is_object(), "{tool}: {data}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_failed_screenshot_keeps_the_rest_of_the_answer() {
+        let agent = FakeAgent::new(|req| match req["op"].as_str() {
+            Some("wait_visual") => Answer::ok(json!({ "met": true })),
+            _ => Answer::error("The window is gone", None),
+        });
+        let args = json!({ "condition": "stable", "screenshot": true });
+        let result = call("vink_wait_visual", args, agent.port).unwrap();
+        let (data, images) = read(&result);
+        assert_eq!((data["met"].as_bool(), images), (Some(true), 0));
+        assert_eq!(result["isError"], false);
+        let why = data["screenshot"]["error"].as_str().unwrap();
+        assert!(why.contains("The window is gone"), "{why}");
     }
 
     #[test]
