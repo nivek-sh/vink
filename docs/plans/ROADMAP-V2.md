@@ -495,6 +495,18 @@ Conservar la numeración de E7. Antes de cada iniciativa comprobar qué se puede
 
 - [ ] **7.1a · Grabar desde `vink view` (M, tras E7.8).** Capturar solo con consentimiento visible las acciones dirigidas a la app elegida. Permitir pausar, ocultar texto sensible y marcar resultados esperados.
   - **Prueba.** Un recorrido manual produce una traza revisable sin atajos ni pulsaciones del escritorio principal.
+  - **Estado.** Código, pruebas automáticas y documentación hechos el 12-dic-2026. Falta la prueba en vivo.
+  - **Hecho.** `vink view --control --record FICHERO` prepara la grabación. Se empieza, se pausa y se para desde el menú de la vista. Mientras graba hay una barra roja, `[RECORDING]` en el título y, en el mosaico, un borde rojo en la app grabada. El mismo menú marca resultados esperados: imagen, texto, control o app en marcha. El fichero usa el formato de `vink record` y lo reproduce `vink replay`.
+  - **Decisiones.**
+    - Ni un comando ni MCP pueden empezar una grabación, ni saber que existe. Solo el menú de la vista. Así un agente no graba a una persona sin que lo sepa.
+    - Solo se guarda lo que la vista envió a una app y el agente aceptó. No hay hooks globales. Los atajos que se queda la vista, las otras apps y el portapapeles quedan fuera.
+    - Lo que se escribe se oculta por defecto. No hay forma fiable de detectar un campo de contraseña en navegadores, juegos o controles propios, y un detector a medias daría una falsa seguridad. `--record-typing text|keys`, o el menú, lo guarda.
+    - El texto oculto no llega al disco, ni cuántos caracteres tenía. El replay se para en ese paso y explica qué hacer.
+    - Los gestos sin una orden equivalente se marcan y paran el replay, en vez de perderse en silencio.
+    - No cambian el agente, el protocolo ni MCP. El formato sigue en la versión 2 y las grabaciones anteriores se leen igual. Una versión anterior de vink se para en los pasos marcados.
+  - **Comprobado con pruebas automáticas.** La conversión de eventos en pasos, los atajos excluidos, los cambios de foco, la pausa, el texto oculto ausente de los bytes del fichero, los resultados esperados, los motivos de cierre y la ida y vuelta por el replay con un agente simulado. El menú y la barra, con una ventana que nunca se muestra.
+  - **Sin comprobar.** Todo lo que necesita una app de verdad: el ratón y el teclado físicos, el aspecto de la barra, el ratón capturado en un juego, teclas muertas y otros métodos de escritura, marcar texto y controles, cortar la conexión y reproducir la traza contra un agente real.
+  - **Límites.** La traza no arranca la app. Un arrastre se reproduce en línea recta. No se guarda pasar el cursor sin pulsar. No se detecta un PIN pulsado en un teclado en pantalla ni lo privado que se vea en una imagen. No funciona con `--window-frame`.
 - [ ] **7.1b · `vink compile-trace` (M, tras E6.3a y E7.1a).** Generar un escenario editable con anclas UIA, OCR o visuales y aserciones. Ejecutarlo con `vink test` sin modelo.
   - **Prueba.** Repetir con otra posición de ventana y fallar en el paso esperado si cambia la interfaz. Una futura reparación asistida (`--heal`) propondrá cambios para revisión sin modificar silenciosamente la expectativa.
 
