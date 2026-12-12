@@ -307,7 +307,7 @@ pub enum Commands {
         /// Profile name (e.g. fl27) or path to a .toml profile
         #[arg(short = 'P', long)]
         profile: Option<String>,
-        /// Run id returned by launch (e.g. r1234-1)
+        /// Run id returned by launch (e.g. rmlq2z8f1-1)
         #[arg(long = "run", value_name = "RUN_ID")]
         run: Option<String>,
         /// Stop only this instance of the profile (e.g. b), not its other copies
@@ -345,7 +345,7 @@ pub enum Commands {
         /// Profile name (e.g. fl27) or path to a .toml profile
         #[arg(short = 'P', long)]
         profile: Option<String>,
-        /// Run id returned by launch (e.g. r1234-1)
+        /// Run id returned by launch (e.g. rmlq2z8f1-1)
         #[arg(long = "run", value_name = "RUN_ID")]
         run: Option<String>,
         /// Number of trailing lines to read per log file or stream
@@ -413,14 +413,23 @@ pub enum Commands {
         crash_monitor: bool,
     },
 
-    /// List the runs the agent launched, or show one: state, exit code and process tree
+    /// List the runs the agent launched, or show one: state, result, exit code and process tree. With --history, also the ones of earlier agents
+    #[command(args_conflicts_with_subcommands = true)]
     Runs {
-        /// Show only this run
-        #[arg(long = "run", value_name = "RUN_ID")]
+        #[command(subcommand)]
+        action: Option<RunsCommand>,
+        /// Show only this run, from the agent or from the history
+        #[arg(long = "run", value_name = "RUN_ID", conflicts_with_all = ["label", "history"])]
         run: Option<String>,
         /// Show only runs with this label
         #[arg(long)]
         label: Option<String>,
+        /// Add the runs the agent no longer has, newest last. It works without an agent
+        #[arg(long)]
+        history: bool,
+        /// With --history: show only this many, the newest ones
+        #[arg(long, value_name = "N", requires = "history", default_value_t = crate::history::DEFAULT_SHOWN)]
+        limit: usize,
     },
 
     /// Terminate a process, or every process of a run, inside the Child Session
@@ -1645,6 +1654,23 @@ pub enum RecordCommand {
 }
 
 #[derive(Subcommand)]
+pub enum RunsCommand {
+    /// Delete runs from the history, with the dumps, images and output kept of them. Runs that have not ended stay
+    #[command(group(clap::ArgGroup::new("runs_rm_what").required(true).args(["runs", "older_than", "all"])))]
+    Rm {
+        /// The runs to delete
+        #[arg(value_name = "RUN_ID")]
+        runs: Vec<String>,
+        /// Delete the runs that ended at least this many days ago
+        #[arg(long, value_name = "DAYS")]
+        older_than: Option<u64>,
+        /// Delete every run
+        #[arg(long)]
+        all: bool,
+    },
+}
+
+#[derive(Subcommand, Debug)]
 pub enum InstancesCommand {
     /// List all per-instance file stores (default when no subcommand is given)
     List,
@@ -1778,6 +1804,35 @@ mod tests {
     use clap::{CommandFactory, Parser};
 
     use super::Cli;
+
+    #[test]
+    fn runs_shows_or_deletes_but_not_both() {
+        let parse = |args: &[&str]| {
+            let all = ["vink", "runs"].iter().chain(args);
+            Cli::try_parse_from(all).is_ok()
+        };
+        for good in [
+            &[][..],
+            &["--label", "game"],
+            &["--run", "r1-1"],
+            &["--history"],
+            &["--history", "--limit", "5", "--label", "game@b"],
+            &["rm", "r1-1", "r1-2"],
+            &["rm", "--older-than", "0"],
+            &["rm", "--all"],
+        ] {
+            assert!(parse(good), "{good:?}");
+        }
+        for bad in [
+            &["--limit", "5"][..],
+            &["--run", "r1-1", "--history"],
+            &["rm"],
+            &["rm", "r1-1", "--all"],
+            &["--history", "rm", "--all"],
+        ] {
+            assert!(!parse(bad), "{bad:?}");
+        }
+    }
 
     #[test]
     fn the_cli_definition_is_consistent() {

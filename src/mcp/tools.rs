@@ -595,6 +595,24 @@ enum InstancesAction {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "snake_case")]
+enum HistoryAction {
+    List,
+    Remove,
+}
+
+#[derive(Deserialize)]
+struct HistoryArgs {
+    action: HistoryAction,
+    label: Option<String>,
+    limit: Option<usize>,
+    #[serde(default)]
+    run_ids: Vec<String>,
+    older_than_days: Option<u64>,
+    all: Option<bool>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
 enum StateAction {
     Save,
     Restore,
@@ -1099,11 +1117,14 @@ fn process_status(args: Value, ctx: &Ctx) -> Result<Value> {
         && a.target.process.is_none()
         && a.target.title.is_none()
         && a.target.hwnd.is_none();
-    if a.target.run_id.is_some() || no_target {
+    if let Some(run_id) = &a.target.run_id {
+        return Ok(text_result(crate::history::show(ctx.default_port, run_id)?));
+    }
+    if no_target {
         return agent(
             ctx.default_port,
             AgentRequest::Runs {
-                run_id: a.target.run_id,
+                run_id: None,
                 label: a.label,
             },
         );
@@ -1549,6 +1570,22 @@ fn instances(args: Value, ctx: &Ctx) -> Result<Value> {
             Ok(text_result(serde_json::to_value(report)?))
         }
     }
+}
+
+fn history(args: Value, ctx: &Ctx) -> Result<Value> {
+    use crate::history as h;
+    let a: HistoryArgs = parse(args)?;
+    Ok(text_result(match a.action {
+        HistoryAction::List => h::list(
+            ctx.default_port,
+            a.label.as_deref(),
+            a.limit.unwrap_or(h::DEFAULT_SHOWN),
+        )?,
+        HistoryAction::Remove => {
+            let what = h::Selector::new(a.run_ids, a.older_than_days, a.all.unwrap_or(false))?;
+            serde_json::to_value(h::forget(ctx.default_port, &what)?)?
+        }
+    }))
 }
 
 fn state(args: Value, ctx: &Ctx) -> Result<Value> {
@@ -2060,7 +2097,7 @@ pub static TOOLS: &[Tool] = &[
         "vink_process_status",
         ProcessStatusArgs,
         process_status,
-        "Check if a process is still running inside the Child Session or retrieve its exit_code if it exited/crashed. With run_id (or profile + instance), report that run: state, real exit code and process tree. With no arguments (or only label), list the runs.",
+        "Check if a process is still running inside the Child Session or retrieve its exit_code if it exited/crashed. With run_id (or profile + instance), report that run: state, result (exited, crashed, stopped, killed or unknown), real exit code and process tree; a run_id of an earlier agent is read from the history (from_history). With no arguments (or only label), list the runs this agent has.",
         [],
         {
             "profile": { "type": "string" },
@@ -2476,6 +2513,21 @@ pub static TOOLS: &[Tool] = &[
             "older_than_days": { "type": "integer", "description": "remove: remove stopped stores not used for at least this many days" },
             "dry_run": { "type": "boolean", "description": "remove: report what would be removed and how many bytes would be freed without deleting anything" },
             "warn_mb": { "type": "integer", "description": "list: override the total size warning limit in MiB (0 disables; default from VINK_INSTANCES_WARN_MB or 5120)" }
+        }
+    ),
+    tool!(
+        "vink_history",
+        HistoryArgs,
+        history,
+        "List or remove past runs, also those of agents that are gone; it works without a session. list returns the newest runs, newest last, each with its result (exited, crashed, stopped, killed, or unknown when nobody saw it end), what it was made of (origin: profile and its SHA-256, generation, initial_state, vink version) and where its evidence is (crash dump and last image, log files, failed_state). Two runs started from the same state only when both initial_state say empty, or both say saved with the same id. remove deletes runs that ended, with their dumps, images and output: by run_ids, older_than_days, or all: true.",
+        ["action"],
+        {
+            "action": { "type": "string", "enum": ["list", "remove"], "description": "list past runs or delete them" },
+            "label": { "type": "string", "description": "list: only runs with this label (profile name, or profile@instance)" },
+            "limit": { "type": "integer", "description": "list: how many runs at most (default 50)" },
+            "run_ids": { "type": "array", "items": { "type": "string" }, "description": "remove: the runs to delete" },
+            "older_than_days": { "type": "integer", "description": "remove: delete the runs that ended at least this many days ago" },
+            "all": { "type": "boolean", "description": "remove: delete every run that ended" }
         }
     ),
     tool!(
