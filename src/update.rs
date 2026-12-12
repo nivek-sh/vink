@@ -252,8 +252,65 @@ fn expected_hash(checksums: &str, file_name: &str) -> Option<String> {
         let mut parts = line.split_whitespace();
         let hash = parts.next()?;
         let name = parts.next()?.trim_start_matches('*');
-        (name == file_name && hash.len() == 64).then(|| hash.to_ascii_lowercase())
+        if parts.next().is_some() {
+            return None;
+        }
+        (name == file_name && hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()))
+            .then(|| hash.to_ascii_lowercase())
     })
+}
+
+/// Why a release without a signature is refused. install.ps1 says the same.
+fn unsigned_release(tag: &str) -> String {
+    format!(
+        "Release {tag} has no {CHECKSUMS_SIGNATURE_ASSET}; refusing to install an unsigned release. Releases before v0.1.0-alpha.4 are not signed."
+    )
+}
+
+/// Verifies `SHA256SUMS.txt` against its minisign signature (when a release
+/// public key is configured) and returns `(expected_sha256, signature_verified)`.
+fn verify_checksums_and_lookup(
+    sums_bytes: &[u8],
+    signature: Option<&str>,
+    public_key_b64: Option<&str>,
+    archive_name: &str,
+    tag: &str,
+) -> Result<(String, bool)> {
+    let signature_verified = match public_key_b64 {
+        Some(key) => {
+            let sig = signature.with_context(|| unsigned_release(tag))?;
+            step("Verifying the release signature...");
+            verify_checksums_signature(sums_bytes, sig, key)?;
+            step("  Signature OK.");
+            true
+        }
+        None => {
+            step("This build has no release key; checking the SHA-256 checksum only.");
+            false
+        }
+    };
+    let sums = std::str::from_utf8(sums_bytes)
+        .with_context(|| format!("{CHECKSUMS_ASSET} is not valid UTF-8"))?;
+    let expected = expected_hash(sums, archive_name)
+        .with_context(|| format!("{CHECKSUMS_ASSET} has no entry for {archive_name}"))?;
+    Ok((expected, signature_verified))
+}
+
+/// Verifies the archive SHA-256 against `expected_sha256` and extracts it to `staging`.
+fn verify_archive_and_stage(
+    archive_path: &Path,
+    archive_name: &str,
+    expected_sha256: &str,
+    staging: &Path,
+) -> Result<Vec<PathBuf>> {
+    let actual = sha256_hex(archive_path)?;
+    if actual != expected_sha256 {
+        bail!("Checksum mismatch for {archive_name}: expected {expected_sha256}, got {actual}.");
+    }
+    step("  SHA-256 checksum OK.");
+    let files = extract_archive(archive_path, staging)?;
+    step(format_args!("Extracted {} files.", files.len()));
+    Ok(files)
 }
 
 /// Converts a ZIP entry name into a safe relative path. Accepts both `/` and
@@ -561,6 +618,14 @@ pub fn run_update(opts: UpdateOptions) -> Result<serde_json::Value> {
             release.tag_name
         )
     })?;
+    let sig_asset = if RELEASE_PUBLIC_KEY.is_some() {
+        Some(
+            find_asset(release, CHECKSUMS_SIGNATURE_ASSET)
+                .with_context(|| unsigned_release(&release.tag_name))?,
+        )
+    } else {
+        None
+    };
 
     let work_dir = std::env::temp_dir().join(format!("vink-update-{}", std::process::id()));
     let _ = fs::remove_dir_all(&work_dir);
@@ -575,6 +640,25 @@ pub fn run_update(opts: UpdateOptions) -> Result<serde_json::Value> {
             &sums_path,
             false,
         )?;
+        let sig_text = if let Some(sig_asset) = sig_asset {
+            let sig_path = work_dir.join(CHECKSUMS_SIGNATURE_ASSET);
+            step(format_args!("Downloading {CHECKSUMS_SIGNATURE_ASSET}..."));
+            download_to(&agent, &sig_asset.browser_download_url, &sig_path, false)?;
+            Some(fs::read_to_string(&sig_path)?)
+        } else {
+            None
+        };
+
+        // Verify the signed checksums before downloading the archive or touching the install.
+        let sums_bytes = fs::read(&sums_path)?;
+        let (expected, signature_verified) = verify_checksums_and_lookup(
+            &sums_bytes,
+            sig_text.as_deref(),
+            RELEASE_PUBLIC_KEY,
+            &archive_name,
+            &release.tag_name,
+        )?;
+
         step(format_args!("Downloading {archive_name}..."));
         download_to(
             &agent,
@@ -583,38 +667,8 @@ pub fn run_update(opts: UpdateOptions) -> Result<serde_json::Value> {
             true,
         )?;
 
-        let sums = fs::read_to_string(&sums_path)?;
-        let signature_verified = match RELEASE_PUBLIC_KEY {
-            Some(key) => {
-                let sig_asset = find_asset(release, CHECKSUMS_SIGNATURE_ASSET).with_context(|| {
-                    format!(
-                        "Release {} has no {CHECKSUMS_SIGNATURE_ASSET}; refusing to install an unsigned release. Releases published before signing started can still be installed with install.ps1 -Version.",
-                        release.tag_name
-                    )
-                })?;
-                let sig_path = work_dir.join(CHECKSUMS_SIGNATURE_ASSET);
-                download_to(&agent, &sig_asset.browser_download_url, &sig_path, false)?;
-                step("Verifying the release signature...");
-                verify_checksums_signature(sums.as_bytes(), &fs::read_to_string(&sig_path)?, key)?;
-                step("  Signature OK.");
-                true
-            }
-            None => {
-                step("This build has no release key; checking the SHA-256 checksum only.");
-                false
-            }
-        };
-        let expected = expected_hash(&sums, &archive_name)
-            .with_context(|| format!("{CHECKSUMS_ASSET} has no entry for {archive_name}"))?;
-        let actual = sha256_hex(&archive_path)?;
-        if actual != expected {
-            bail!("Checksum mismatch for {archive_name}: expected {expected}, got {actual}.");
-        }
-        step("  SHA-256 checksum OK.");
-
         let staging = work_dir.join("staging");
-        let files = extract_archive(&archive_path, &staging)?;
-        step(format_args!("Extracted {} files.", files.len()));
+        let files = verify_archive_and_stage(&archive_path, &archive_name, &expected, &staging)?;
 
         let shutdown = if was_running {
             step("Stopping the session (this closes the apps running in it)...");
@@ -816,12 +870,23 @@ mod tests {
     #[test]
     fn parses_checksum_lines() {
         let hash = "a".repeat(64);
+        let installer_hash = "c".repeat(64);
         let sums = format!(
-            "{hash}  vink-v1-windows-x64.zip\n{}  other.zip\n",
+            "{hash}  vink-v1-windows-x64.zip\n{installer_hash}  vink-v1-install.ps1\n{installer_hash}  install.ps1\n{}  other.zip\n",
             "b".repeat(64)
         );
         assert_eq!(expected_hash(&sums, "vink-v1-windows-x64.zip"), Some(hash));
+        assert_eq!(
+            expected_hash(&sums, "vink-v1-install.ps1"),
+            Some(installer_hash.clone())
+        );
+        assert_eq!(expected_hash(&sums, "install.ps1"), Some(installer_hash));
         assert_eq!(expected_hash(&sums, "missing.zip"), None);
+        // Rejects non-hex hashes and extra trailing tokens.
+        let bad_hex = format!("{}  vink-v1-windows-x64.zip\n", "z".repeat(64));
+        assert_eq!(expected_hash(&bad_hex, "vink-v1-windows-x64.zip"), None);
+        let extra = format!("{}  vink-v1-windows-x64.zip extra\n", "a".repeat(64));
+        assert_eq!(expected_hash(&extra, "vink-v1-windows-x64.zip"), None);
     }
 
     #[test]
@@ -843,6 +908,67 @@ mod tests {
 #[cfg(test)]
 mod signature_tests {
     use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TEST_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    fn temp_dir(label: &str) -> PathBuf {
+        let id = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir =
+            std::env::temp_dir().join(format!("vink-update-{label}-{}-{id}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn write_release_zip(path: &Path, files: &[(&str, &[u8])]) {
+        let file = fs::File::create(path).unwrap();
+        let mut zip = zip::ZipWriter::new(file);
+        let options = zip::write::SimpleFileOptions::default();
+        for (name, bytes) in files {
+            zip.start_file(*name, options).unwrap();
+            zip.write_all(bytes).unwrap();
+        }
+        zip.finish().unwrap();
+    }
+
+    fn seed_previous_install(install_dir: &Path) {
+        fs::create_dir_all(install_dir).unwrap();
+        fs::write(install_dir.join("vink.exe"), b"old-vink-exe").unwrap();
+        fs::write(install_dir.join("vink_shim.dll"), b"old-shim-dll").unwrap();
+        fs::write(install_dir.join("keep.txt"), b"keep-me").unwrap();
+    }
+
+    fn assert_previous_install_unchanged(install_dir: &Path) {
+        assert_eq!(
+            fs::read(install_dir.join("vink.exe")).unwrap(),
+            b"old-vink-exe"
+        );
+        assert_eq!(
+            fs::read(install_dir.join("vink_shim.dll")).unwrap(),
+            b"old-shim-dll"
+        );
+        assert_eq!(fs::read(install_dir.join("keep.txt")).unwrap(), b"keep-me");
+        assert!(!old_path_for(&install_dir.join("vink.exe")).exists());
+        assert!(!old_path_for(&install_dir.join("vink_shim.dll")).exists());
+    }
+
+    fn run_local_update_pipeline(
+        sums_bytes: &[u8],
+        sig: Option<&str>,
+        public_key_b64: Option<&str>,
+        tag: &str,
+        archive_path: &Path,
+        staging: &Path,
+        install_dir: &Path,
+    ) -> Result<(Vec<PathBuf>, bool)> {
+        let name = archive_name(tag);
+        let (expected, sig_ok) =
+            verify_checksums_and_lookup(sums_bytes, sig, public_key_b64, &name, tag)?;
+        let files = verify_archive_and_stage(archive_path, &name, &expected, staging)?;
+        apply_files(staging, install_dir, &files)?;
+        Ok((files, sig_ok))
+    }
 
     #[test]
     fn verifies_signed_checksums_and_rejects_tampering() {
@@ -856,6 +982,194 @@ mod signature_tests {
         verify_checksums_signature(sums, &sig, &key).unwrap();
         let err = verify_checksums_signature(b"evil  vink.zip\n", &sig, &key).unwrap_err();
         assert!(err.to_string().contains("does not match"), "{err:#}");
+    }
+
+    #[test]
+    fn embedded_public_key_matches_repo_key_file() {
+        let pk_file = Path::new(env!("CARGO_MANIFEST_DIR")).join("keys/minisign.pub");
+        let content = fs::read_to_string(&pk_file).unwrap();
+        let expected = content
+            .lines()
+            .map(str::trim)
+            .find(|l| !l.is_empty() && !l.starts_with("untrusted comment:"))
+            .unwrap();
+        assert_eq!(RELEASE_PUBLIC_KEY, Some(expected));
+    }
+
+    #[test]
+    fn verified_update_replaces_files_and_keeps_backups() {
+        let root = temp_dir("valid");
+        let install = root.join("install");
+        let staging = root.join("staging");
+        seed_previous_install(&install);
+
+        let tag = "v0.1.0-test.1";
+        let archive = root.join(archive_name(tag));
+        write_release_zip(
+            &archive,
+            &[
+                ("vink.exe", b"new-vink-exe"),
+                ("vink_shim.dll", b"new-shim-dll"),
+                ("profiles/sample.toml", b"name = 'sample'\n"),
+            ],
+        );
+        let zip_hash = sha256_hex(&archive).unwrap();
+        let sums = format!(
+            "{zip_hash}  {}\n{}  vink-{tag}-install.ps1\n{}  install.ps1\n",
+            archive_name(tag),
+            "1".repeat(64),
+            "1".repeat(64),
+        );
+        let kp = minisign::KeyPair::generate_unencrypted_keypair().unwrap();
+        let sig = minisign::sign(
+            None,
+            &kp.sk,
+            sums.as_bytes(),
+            Some("file:SHA256SUMS.txt"),
+            None,
+        )
+        .unwrap()
+        .into_string();
+
+        let (files, sig_ok) = run_local_update_pipeline(
+            sums.as_bytes(),
+            Some(&sig),
+            Some(&kp.pk.to_base64()),
+            tag,
+            &archive,
+            &staging,
+            &install,
+        )
+        .unwrap();
+        assert!(sig_ok);
+        assert_eq!(files.len(), 3);
+        assert_eq!(fs::read(install.join("vink.exe")).unwrap(), b"new-vink-exe");
+        assert_eq!(
+            fs::read(old_path_for(&install.join("vink.exe"))).unwrap(),
+            b"old-vink-exe"
+        );
+        assert_eq!(
+            fs::read(install.join("vink_shim.dll")).unwrap(),
+            b"new-shim-dll"
+        );
+        assert_eq!(fs::read(install.join("keep.txt")).unwrap(), b"keep-me");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn failed_verifications_leave_existing_install_untouched() {
+        let root = temp_dir("failures");
+        let tag = "v0.1.0-test.1";
+        let archive = root.join(archive_name(tag));
+        write_release_zip(
+            &archive,
+            &[
+                ("vink.exe", b"new-vink-exe"),
+                ("vink_shim.dll", b"new-shim"),
+            ],
+        );
+        let zip_hash = sha256_hex(&archive).unwrap();
+        let sums = format!("{zip_hash}  {}\n", archive_name(tag));
+        let kp = minisign::KeyPair::generate_unencrypted_keypair().unwrap();
+        let other_kp = minisign::KeyPair::generate_unencrypted_keypair().unwrap();
+        let good_sig = minisign::sign(
+            None,
+            &kp.sk,
+            sums.as_bytes(),
+            Some("file:SHA256SUMS.txt"),
+            None,
+        )
+        .unwrap()
+        .into_string();
+        let wrong_key_sig = minisign::sign(
+            None,
+            &other_kp.sk,
+            sums.as_bytes(),
+            Some("file:SHA256SUMS.txt"),
+            None,
+        )
+        .unwrap()
+        .into_string();
+        let key_b64 = kp.pk.to_base64();
+
+        // 1. Missing signature.
+        let install = root.join("install-missing-sig");
+        seed_previous_install(&install);
+        let err = run_local_update_pipeline(
+            sums.as_bytes(),
+            None,
+            Some(&key_b64),
+            tag,
+            &archive,
+            &root.join("staging-missing-sig"),
+            &install,
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("refusing to install an unsigned release"),
+            "{err:#}"
+        );
+        assert_previous_install_unchanged(&install);
+
+        // 2. Wrong signature (different key).
+        let install = root.join("install-wrong-sig");
+        seed_previous_install(&install);
+        let err = run_local_update_pipeline(
+            sums.as_bytes(),
+            Some(&wrong_key_sig),
+            Some(&key_b64),
+            tag,
+            &archive,
+            &root.join("staging-wrong-sig"),
+            &install,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("does not match"), "{err:#}");
+        assert_previous_install_unchanged(&install);
+
+        // 3. Altered sums file (with original signature).
+        let install = root.join("install-altered-sums");
+        seed_previous_install(&install);
+        let altered_archive = root.join("altered-for-sums.zip");
+        write_release_zip(&altered_archive, &[("vink.exe", b"attacker-vink")]);
+        let altered_sums = format!(
+            "{}  {}\n",
+            sha256_hex(&altered_archive).unwrap(),
+            archive_name(tag)
+        );
+        let err = run_local_update_pipeline(
+            altered_sums.as_bytes(),
+            Some(&good_sig),
+            Some(&key_b64),
+            tag,
+            &altered_archive,
+            &root.join("staging-altered-sums"),
+            &install,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("does not match"), "{err:#}");
+        assert_previous_install_unchanged(&install);
+
+        // 4. Altered ZIP (valid signed sums, modified ZIP).
+        let install = root.join("install-altered-zip");
+        seed_previous_install(&install);
+        let tampered_zip = root.join("tampered.zip");
+        write_release_zip(&tampered_zip, &[("vink.exe", b"tampered-vink")]);
+        let err = run_local_update_pipeline(
+            sums.as_bytes(),
+            Some(&good_sig),
+            Some(&key_b64),
+            tag,
+            &tampered_zip,
+            &root.join("staging-altered-zip"),
+            &install,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("Checksum mismatch"), "{err:#}");
+        assert_previous_install_unchanged(&install);
+
+        let _ = fs::remove_dir_all(&root);
     }
 }
 

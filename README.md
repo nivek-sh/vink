@@ -31,7 +31,9 @@ Microsoft documents the APIs and graphics support vink uses. [Windows Child Sess
    irm https://raw.githubusercontent.com/nivek-sh/vink/main/install.ps1 | iex
    ```
 
-   The script downloads the latest release, verifies its SHA-256 checksum, installs it to `%LOCALAPPDATA%\Programs\vink`, and adds that folder to your user `PATH`. It also copies the example profiles to `%APPDATA%\vink\profiles` without overwriting existing ones. Open a new terminal afterwards so `vink` works from any folder.
+   The script downloads the latest release, checks the signature of its checksums against the release key it carries ([`keys/minisign.pub`](keys/minisign.pub)), checks the archive's SHA-256, and only then installs it to `%LOCALAPPDATA%\Programs\vink`, and adds that folder to your user `PATH`. It also copies the example profiles to `%APPDATA%\vink\profiles` without overwriting existing ones. Open a new terminal afterwards so `vink` works from any folder.
+
+   This checks what the script downloads, not the script itself: you run whatever `main` contains at that moment, trusting GitHub and this repository. To check the installer first, see [Verify the installer before running it](#verify-the-installer-before-running-it).
 
 2. In a new regular PowerShell window, run the setup. Windows asks once for administrator approval.
 
@@ -66,7 +68,7 @@ The agent listens on a named pipe, `\\.\pipe\vink\<your SID>\<port>`, that only 
 ### Microsoft Defender blocks vink
 
 1. **Check what was blocked.** Open **Windows Security** > **Virus & threat protection** > **Protection history**. The entry should name a file in one of vink's own folders, listed below. If it names something else, do not allow it.
-2. **Check where your copy came from.** Use only [this repository's releases](https://github.com/nivek-sh/vink/releases). `install.ps1` and `vink update` verify the SHA-256 checksum of what they download.
+2. **Check where your copy came from.** Use only [this repository's releases](https://github.com/nivek-sh/vink/releases). `install.ps1` and `vink update` verify the release signature and the SHA-256 checksum of what they download. That is not the Windows signature (Authenticode) that Defender looks at.
 3. **Decide whether to exclude vink's folders.** Defender stops scanning an excluded folder, so anything that gets into it later goes unnoticed too. If you accept that, run this in an administrator PowerShell window:
 
    ```powershell
@@ -79,12 +81,51 @@ The agent listens on a named pipe, `\\.\pipe\vink\<your SID>\<port>`, that only 
 
 If you would rather not add exclusions, do not use vink until signed releases are available. You can report the file to Microsoft as a [false positive](https://www.microsoft.com/wdsi/filesubmission). To remove the exclusions later, run the same commands with `Remove-MpPreference`.
 
-### Installer options
+### Verify the installer before running it
 
-To pass options, run the script as a script block:
+From `v0.1.0-alpha.16` on, each release includes its installer as `vink-<tag>-install.ps1`, and as `install.ps1` with the same contents. Download it without running it:
 
 ```powershell
-& ([scriptblock]::Create((irm https://raw.githubusercontent.com/nivek-sh/vink/main/install.ps1))) -Version v0.1.0-alpha.2
+$tag = 'v0.1.0-alpha.16'   # the release you want
+$base = "https://github.com/nivek-sh/vink/releases/download/$tag"
+Invoke-WebRequest "$base/vink-$tag-install.ps1" -OutFile "vink-$tag-install.ps1"
+```
+
+Then check it in one of these two ways.
+
+**With the GitHub attestation.** [GitHub CLI](https://cli.github.com/) checks that this repository's release workflow produced the file from that tag. It needs `gh auth login` once.
+
+```powershell
+gh attestation verify "vink-$tag-install.ps1" --repo nivek-sh/vink --signer-workflow nivek-sh/vink/.github/workflows/release.yml --source-ref "refs/tags/$tag"
+```
+
+**With the release key.** [minisign](https://jedisct1.github.io/minisign/) checks that the holder of the vink release key signed the checksums, which list the installer. `minisign` must report that the signature is verified, and the last command must print `True`.
+
+```powershell
+Invoke-WebRequest "$base/SHA256SUMS.txt" -OutFile SHA256SUMS.txt
+Invoke-WebRequest "$base/SHA256SUMS.txt.minisig" -OutFile SHA256SUMS.txt.minisig
+minisign -Vm SHA256SUMS.txt -P RWRTnT8YzLHrlBDklZZvz2kjChIZdGUStrzfJUeBfvLbSItduRManaw4
+(Select-String "vink-$tag-install.ps1" SHA256SUMS.txt -SimpleMatch).Line.Split(' ')[0] -eq (Get-FileHash "vink-$tag-install.ps1").Hash
+```
+
+This key is only independent of GitHub if you did not get it from GitHub just now: compare it with a copy you saved earlier, or with the one in a vink source checkout you already trust.
+
+If the check passes, run the installer. Stop if it fails.
+
+```powershell
+powershell -ExecutionPolicy Bypass -File "vink-$tag-install.ps1" -Version $tag
+```
+
+`-ExecutionPolicy Bypass` applies to this run only; Windows does not run downloaded scripts by default. Both checks tell you who published the file and that nobody changed it since. They do not tell you that the code is safe, and they do not replace the Authenticode signature that Windows looks for, which vink does not have yet.
+
+`install.ps1` and `vink update` follow the same rules: they check the signature of `SHA256SUMS.txt`, then the archive's SHA-256, before they replace any file, and they never fall back to the checksum alone. (A `vink.exe` you build without `keys/minisign.pub` has no key to check against, and says so.) Releases `v0.1.0-alpha.1` to `v0.1.0-alpha.3` were published before signing started, so both refuse them. If you need one, download its archive from [GitHub Releases](https://github.com/nivek-sh/vink/releases) and extract it yourself; nothing checks its signature.
+
+### Installer options
+
+To pass options with the one-liner, run the script as a script block:
+
+```powershell
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/nivek-sh/vink/main/install.ps1))) -Version v0.1.0-alpha.15
 ```
 
 | Option | Effect |
@@ -93,6 +134,8 @@ To pass options, run the script as a script block:
 | `-Prerelease` | Installs the newest release even if it is a prerelease. |
 | `-InstallDir <path>` | Installs to another folder. |
 | `-NoPath` | Leaves your `PATH` unchanged. |
+| `-SourceDir <path>` | Installs from a folder that contains `vink-<tag>-windows-x64.zip`, `SHA256SUMS.txt` and `SHA256SUMS.txt.minisig`, without downloading anything. The same checks run. |
+| `-PublicKey <key>` | Trusts another minisign key instead of the vink release key, for forks that sign their own releases. |
 | `-Uninstall` | Stops vink, removes its autostart entries and `PATH` entry, and deletes the installation folder. Your profiles in `%APPDATA%\vink` are kept. If you registered elevated autostart, run it from an administrator PowerShell window. |
 
 You can also download `vink-<tag>-windows-x64.zip` from [GitHub Releases](https://github.com/nivek-sh/vink/releases) and extract it to a permanent folder yourself. Keep `vink_shim.dll` and the `profiles` folder alongside `vink.exe`.
@@ -105,9 +148,9 @@ vink update             # installs it
 vink update --restart   # stops a running session, updates, and starts it again
 ```
 
-While you run an alpha or beta, `vink update` follows prereleases. Stable versions only update to stable releases unless you pass `--prerelease`. Use `--version <tag>` to install a specific release, including an older one.
+While you run an alpha or beta, `vink update` follows prereleases. Stable versions only update to stable releases unless you pass `--prerelease`. Use `--version <tag>` to install a specific signed release, including an older one (`v0.1.0-alpha.4` or later).
 
-`vink update` verifies the release checksum and replaces the files in place, so autostart keeps pointing at the same `vink.exe`. It refuses to update while a session is running unless you pass `--restart`. Other vink processes, such as an MCP client running `vink mcp`, keep the previous version until you restart them. Each step (download, signature and checksum, stopping the session, installing, starting it again) is printed to stderr as it happens; with `--output json` (or when stdout is piped) a JSON summary goes to stdout. If you use elevated autostart and did not run the update as administrator, the elevated agent keeps the old version: `vink update` prints the exact `vink autostart install --elevated ...` command to run (it asks Windows for administrator approval), with your instance, `--allow-*` options and allowed apps (by profile name when a profile launches them), and warns about allowed apps that changed since they were allowed. `vink doctor` and `vink autostart status` show the same command.
+`vink update` checks the signature of the release checksums and the archive's SHA-256 before it stops the session or replaces any file, and refuses unsigned releases, like `install.ps1`. It replaces the files in place, so autostart keeps pointing at the same `vink.exe`. It refuses to update while a session is running unless you pass `--restart`. Other vink processes, such as an MCP client running `vink mcp`, keep the previous version until you restart them. Each step (download, signature and checksum, stopping the session, installing, starting it again) is printed to stderr as it happens; with `--output json` (or when stdout is piped) a JSON summary goes to stdout. If you use elevated autostart and did not run the update as administrator, the elevated agent keeps the old version: `vink update` prints the exact `vink autostart install --elevated ...` command to run (it asks Windows for administrator approval), with your instance, `--allow-*` options and allowed apps (by profile name when a profile launches them), and warns about allowed apps that changed since they were allowed. `vink doctor` and `vink autostart status` show the same command.
 
 ## Quick start
 
@@ -457,9 +500,11 @@ vink state list --profile mygame                            # newest first
 vink state rm level3 --profile mygame
 ```
 
-Without `[state] paths`, the state is all of the instance's own files, so `--clean-state` does what `--fresh` does. A saved state holds only what the instance changed, created or deleted, never the game, and lives in `%LOCALAPPDATA%\vink\states`. `--state` runs after `--fresh` and before `--deploy`. Saving a running instance works, but files it is writing may be cut short, and locked ones are listed as skipped.
+Without `[state] paths`, the state is all of the instance's own files, so `--clean-state` does what `--fresh` does. A saved state holds only what the instance changed, created or deleted, never the game, and lives in `%LOCALAPPDATA%\vink\states`. `--state` runs after `--fresh` and before `--deploy`. Saving a running instance works, but files it is writing may be cut short.
 
-When a run of an instance crashes, what it left stays in the instance until something touches it again. So before `vink run` or `vink state restore` change the instance, vink keeps that state as `failed-<run>`, and `vink state list` shows the crash next to it. It only knows about crashes the running agent saw, so not after the agent restarted. MCP clients have `vink_state` (`action: "save"`, `"restore"`, `"list"` or `"remove"`), and `vink_run` takes `state` and `clean_state`. Registry keys are not part of the state yet.
+A state is saved whole or not at all: if a file cannot be read, because the app has it locked for example, the save fails, and with `--force` the state it was going to replace stays. Links are the exception: they are never followed, and the save lists them as skipped. Each state keeps a list of its files with their SHA-256, and vink checks it before it stops or deletes anything, so a damaged state is never restored. Restoring and `--clean-state` change all the parts or none. If vink is killed halfway, the next `vink run`, `vink launch` or `vink state save|restore` with that instance puts back what it had. States saved by earlier versions still work, and are checked by their number of files and bytes.
+
+When a run of an instance crashes, what it left stays in the instance until something touches it again. So before `vink run` or `vink state restore` change the instance, vink keeps that state as `failed-<run>`, and `vink state list` shows the crash next to it. If it cannot keep it, because a file is locked for example, or cannot ask the agent about the crash, it stops there and leaves the instance as it is: run the same command again once that is solved, or set `keep_failures = 0` to go on without keeping it. It only knows about crashes the running agent saw, so not after the agent restarted, nor when the app was stopped before Windows finished closing it. MCP clients have `vink_state` (`action: "save"`, `"restore"`, `"list"` or `"remove"`), and `vink_run` takes `state` and `clean_state`. Registry keys are not part of the state yet.
 
 Some limits:
 
@@ -558,6 +603,8 @@ vink records nothing by default. `vink metrics enable` starts writing one line p
 ## Documentation
 
 - [Troubleshooting](docs/TROUBLESHOOTING.md): common errors, their fixes, and known limitations. Run `vink doctor` first.
+- [Comparison](docs/COMPARISON.md): how vink compares with other tools, and when to choose them instead.
+- [Pilot guide](docs/PILOTS.md): try vink on a real bug of yours, step by step, and measure whether it helps.
 - [Compatibility](COMPATIBILITY.md): Windows setups and apps that have been tried. Share yours with `vink doctor --report`.
 - [Architecture](docs/ARCHITECTURE.md): how the host, agent, CLI, MCP server and shim fit together.
 - [Security](SECURITY.md): what vink protects, what it does not, and how to report a vulnerability.

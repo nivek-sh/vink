@@ -760,6 +760,9 @@ fn launch(args: Value, ctx: &Ctx) -> Result<Value> {
     if !a.input.is_session() {
         crate::client::require(ctx.default_port, "app_input")?;
     }
+    if let Some(name) = &a.instance {
+        crate::state::recover_instance(std::path::Path::new(&a.exe), name)?;
+    }
     agent(
         ctx.default_port,
         AgentRequest::Launch {

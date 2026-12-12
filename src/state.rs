@@ -12,20 +12,36 @@
 //! restore` touch it, the state of a crashed run is kept as
 //! `failed-<run>`.
 //!
+//! A saved state is complete or it is not saved: a file that cannot be read
+//! fails the save. `files.json` lists its files with their SHA-256, and a
+//! state that no longer matches is not restored. `swap.rs` puts the parts in
+//! place all at once, so a restore that fails or is interrupted leaves the
+//! instance as it was.
+//!
 //! All of this runs in the client, with the user's own rights. The elevated
 //! agent never copies inside folders the user controls, where a link could
 //! make it read or write as an administrator. Copies never follow links.
 
-use std::path::{Component, Path, PathBuf};
+use std::io::Read;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use crate::instances::{self, Files, InstanceVars, TemplateVars};
 use crate::profile::Profile;
+use crate::swap;
 
 /// Description of a saved state, at its root.
 pub const STATE_FILE: &str = "state.json";
+/// The files of a saved state and their SHA-256, next to `STATE_FILE`.
+const FILES_FILE: &str = "files.json";
+/// A state being written, and one being replaced: not states yet, or anymore.
+const PARTIAL: &str = ".partial-";
+const REPLACED: &str = ".replaced-";
+/// Differences named when a state does not match its list of files.
+const SHOWN_DIFFERENCES: usize = 5;
 /// Names of the states kept after a crash start with this.
 pub const FAILED_PREFIX: &str = "failed-";
 /// States left by crashes kept per app when `[state] keep_failures` is unset.
@@ -86,6 +102,13 @@ pub struct StateInfo {
     pub paths: Vec<String>,
     pub files: u64,
     pub bytes: u64,
+    /// Links in the instance, which are not part of the state.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skipped: Vec<String>,
+    /// SHA-256 of `files.json`. States saved before it existed have none,
+    /// and are checked by their number of files and bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub files_sha256: Option<String>,
     /// Set when it was kept because a run crashed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failure: Option<Failure>,
@@ -235,13 +258,14 @@ impl Scope {
 pub struct Copied {
     pub files: u64,
     pub bytes: u64,
-    /// Files it could not copy (locked, or links), with why.
+    /// Links, which are never followed or copied.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub skipped: Vec<String>,
 }
 
-/// Copies `src` to `dst`, never following links or junctions. A missing
-/// `src` copies nothing: that part is as the originals are.
+/// Copies `src` to `dst`, never following links or junctions, and fails if
+/// a file cannot be copied. A missing `src` copies nothing: that part is as
+/// the originals are.
 fn copy_tree(src: &Path, dst: &Path, out: &mut Copied) -> Result<()> {
     let meta = match std::fs::symlink_metadata(src) {
         Ok(m) => m,
@@ -268,24 +292,187 @@ fn copy_tree(src: &Path, dst: &Path, out: &mut Copied) -> Result<()> {
         std::fs::create_dir_all(parent)
             .with_context(|| format!("Could not create {}", parent.display()))?;
     }
-    match std::fs::copy(src, dst) {
-        Ok(bytes) => {
-            out.files += 1;
-            out.bytes += bytes;
-        }
-        Err(e) => out.skipped.push(format!("{}: {e}", src.display())),
-    }
+    out.bytes +=
+        std::fs::copy(src, dst).with_context(|| format!("Could not copy {}", src.display()))?;
+    out.files += 1;
     Ok(())
 }
 
-/// A part from `state.json`, checked to stay inside the folder it is joined to.
-fn relative(part: &str) -> Result<PathBuf> {
-    let path = PathBuf::from(part);
-    ensure!(
-        !part.is_empty() && path.components().all(|c| matches!(c, Component::Normal(_))),
-        "{part:?} in {STATE_FILE} is not a part of an instance"
-    );
-    Ok(path)
+/// One file of a saved state.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct SavedFile {
+    /// Relative to the state, like `C\Users\me\Documents\My Game\slot1.sav`.
+    path: String,
+    bytes: u64,
+    sha256: String,
+}
+
+fn hex(hash: impl AsRef<[u8]>) -> String {
+    hash.as_ref().iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// The files of `parts` under `root`, sorted by path.
+fn inventory(root: &Path, parts: &[PathBuf]) -> Result<Vec<SavedFile>> {
+    fn add(root: &Path, path: &Path, out: &mut Vec<SavedFile>) -> Result<()> {
+        let failed = || format!("Could not read {}", path.display());
+        let meta = match std::fs::symlink_metadata(path) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e).with_context(failed),
+        };
+        ensure!(
+            !instances::is_reparse_point(&meta),
+            "{} is a link, and saved states have none",
+            path.display()
+        );
+        if meta.is_dir() {
+            for entry in std::fs::read_dir(path).with_context(failed)? {
+                add(root, &entry.with_context(failed)?.path(), out)?;
+            }
+            return Ok(());
+        }
+        let mut file = std::fs::File::open(path).with_context(failed)?;
+        let (mut hash, mut bytes) = (Sha256::new(), 0);
+        let mut buffer = vec![0; 64 * 1024];
+        loop {
+            let n = file.read(&mut buffer).with_context(failed)?;
+            if n == 0 {
+                break;
+            }
+            hash.update(&buffer[..n]);
+            bytes += n as u64;
+        }
+        out.push(SavedFile {
+            path: path.strip_prefix(root)?.display().to_string(),
+            bytes,
+            sha256: hex(hash.finalize()),
+        });
+        Ok(())
+    }
+    let mut out = Vec::new();
+    for part in parts {
+        add(root, &root.join(part), &mut out)?;
+    }
+    out.sort_by(|a, b| a.path.cmp(&b.path));
+    Ok(out)
+}
+
+/// What a saved state must hold.
+enum Expected {
+    Files(Vec<SavedFile>),
+    /// From before `files.json`.
+    Totals {
+        files: u64,
+        bytes: u64,
+    },
+}
+
+impl Expected {
+    fn of(dir: &Path, info: &StateInfo) -> Result<Self> {
+        let Some(wanted) = &info.files_sha256 else {
+            return Ok(Self::Totals {
+                files: info.files,
+                bytes: info.bytes,
+            });
+        };
+        let text = std::fs::read(dir.join(FILES_FILE))
+            .with_context(|| format!("Could not read its {FILES_FILE}"))?;
+        ensure!(
+            hex(Sha256::digest(&text)) == *wanted,
+            "its {FILES_FILE} was changed"
+        );
+        Ok(Self::Files(serde_json::from_slice(&text)?))
+    }
+
+    /// Fails unless `found` is exactly what was saved.
+    fn check(&self, found: &[SavedFile]) -> Result<()> {
+        let wanted = match self {
+            Self::Files(wanted) => wanted,
+            Self::Totals { files, bytes } => {
+                let total: u64 = found.iter().map(|f| f.bytes).sum();
+                ensure!(
+                    (found.len() as u64, total) == (*files, *bytes),
+                    "it has {} files and {total} bytes, and {files} files and {bytes} bytes were saved",
+                    found.len()
+                );
+                return Ok(());
+            }
+        };
+        let by_path = |list: &[SavedFile]| -> std::collections::BTreeMap<String, SavedFile> {
+            list.iter().map(|f| (f.path.clone(), f.clone())).collect()
+        };
+        let (wanted, found) = (by_path(wanted), by_path(found));
+        let mut wrong: Vec<String> = wanted
+            .values()
+            .filter_map(|f| match found.get(&f.path) {
+                None => Some(format!("{} is missing", f.path)),
+                Some(other) if other != f => Some(format!("{} was changed", f.path)),
+                Some(_) => None,
+            })
+            .collect();
+        wrong.extend(
+            found
+                .keys()
+                .filter(|p| !wanted.contains_key(*p))
+                .map(|p| format!("{p} was added")),
+        );
+        if wrong.is_empty() {
+            return Ok(());
+        }
+        let more = wrong.len().saturating_sub(SHOWN_DIFFERENCES);
+        wrong.truncate(SHOWN_DIFFERENCES);
+        if more > 0 {
+            wrong.push(format!("and {more} more"));
+        }
+        bail!("{}", wrong.join(", "))
+    }
+}
+
+/// A saved state, ready to be restored.
+struct Saved {
+    info: StateInfo,
+    parts: Vec<PathBuf>,
+    expected: Expected,
+}
+
+/// Reads the state in `dir`, without looking at its files yet.
+fn open_saved(dir: &Path) -> Result<Saved> {
+    let name = dir.file_name().unwrap_or_default().to_string_lossy();
+    let info = read_info(dir).with_context(|| {
+        format!("There is no saved state {name} for this app: `vink state list` shows them")
+    })?;
+    let parts = info
+        .parts
+        .iter()
+        .map(|p| swap::part(p))
+        .collect::<Result<Vec<_>>>()?;
+    let expected =
+        Expected::of(dir, &info).with_context(|| format!("Saved state {name} is damaged"))?;
+    Ok(Saved {
+        info,
+        parts,
+        expected,
+    })
+}
+
+/// Puts right what an interrupted `vink state save` left in `app_dir`: a
+/// state that was being replaced comes back if the new one never arrived.
+/// The caller holds the folder's lock.
+fn tidy_saved(app_dir: &Path) -> Result<()> {
+    for entry in std::fs::read_dir(app_dir).into_iter().flatten().flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with(PARTIAL) {
+            instances::remove_store(&entry.path())?;
+        } else if let Some(state) = name.strip_prefix(REPLACED) {
+            let dir = app_dir.join(state);
+            if read_info(&dir).is_some() {
+                instances::remove_store(&entry.path())?;
+            } else {
+                swap::rename(&entry.path(), &dir)?;
+            }
+        }
+    }
+    Ok(())
 }
 
 fn read_info(dir: &Path) -> Option<StateInfo> {
@@ -321,24 +508,31 @@ fn save_in(
     failure: Option<Failure>,
 ) -> Result<SaveReport> {
     check_state_name(name)?;
+    std::fs::create_dir_all(app_dir)
+        .with_context(|| format!("Could not create {}", app_dir.display()))?;
+    let _lock = swap::Lock::wait(app_dir)?;
+    tidy_saved(app_dir)?;
     let dir = app_dir.join(name);
     ensure!(
         replace || std::fs::symlink_metadata(&dir).is_err(),
         "State {name} already exists: replace it with --force (force: true), or pick another name"
     );
     // Written aside first: a failed copy leaves no half state behind.
-    let temp = app_dir.join(format!(".partial-{name}-{}", instances::now_ms()));
+    let temp = app_dir.join(format!("{PARTIAL}{name}"));
     std::fs::create_dir_all(&temp)
         .with_context(|| format!("Could not create {}", temp.display()))?;
     let written = (|| -> Result<(StateInfo, Copied)> {
         let mut copied = Copied::default();
         for part in &scope.parts {
             copy_tree(
-                &scope.store.join(&part.rel),
+                &swap::below(&scope.store, &part.rel)?,
                 &temp.join(&part.rel),
                 &mut copied,
             )?;
         }
+        let rels: Vec<PathBuf> = scope.parts.iter().map(|p| p.rel.clone()).collect();
+        let files = serde_json::to_string_pretty(&inventory(&temp, &rels)?)?;
+        swap::write_whole(&temp.join(FILES_FILE), &files)?;
         let info = StateInfo {
             name: name.to_string(),
             exe: instances::plain(&scope.exe)?.display().to_string(),
@@ -357,26 +551,36 @@ fn save_in(
                 .collect(),
             files: copied.files,
             bytes: copied.bytes,
+            skipped: copied.skipped.clone(),
+            files_sha256: Some(hex(Sha256::digest(files.as_bytes()))),
             failure,
         };
-        std::fs::write(temp.join(STATE_FILE), serde_json::to_string_pretty(&info)?)
-            .context("Could not write the state's description")?;
+        swap::write_whole(
+            &temp.join(STATE_FILE),
+            &serde_json::to_string_pretty(&info)?,
+        )?;
         Ok((info, copied))
     })();
     let (info, copied) = match written {
         Ok(done) => done,
         Err(e) => {
             let _ = instances::remove_store(&temp);
-            return Err(e);
+            return Err(e.context(format!("State {name} was not saved")));
         }
     };
-    if replace {
-        instances::remove_store(&dir)?;
+    // The one it replaces goes away last. Until then `tidy_saved` can tell
+    // which of the two is the state.
+    let replaced = app_dir.join(format!("{REPLACED}{name}"));
+    let moved = if std::fs::symlink_metadata(&dir).is_ok() {
+        swap::rename(&dir, &replaced)
+    } else {
+        Ok(())
     }
-    if let Err(e) = std::fs::rename(&temp, &dir) {
-        let _ = instances::remove_store(&temp);
-        return Err(e).with_context(|| format!("Could not move the state to {}", dir.display()));
-    }
+    .and_then(|()| swap::rename(&temp, &dir));
+    let tidied = tidy_saved(app_dir);
+    moved.with_context(|| format!("State {name} was not saved"))?;
+    // The new state is in place: an old copy that stays is only space.
+    let _ = tidied;
     Ok(SaveReport {
         name: info.name,
         instance: info.instance,
@@ -401,28 +605,30 @@ pub struct RestoreReport {
 }
 
 /// Puts the state saved in `dir` back into the instance kept in `store`.
+///
+/// What goes in is checked after it is copied, so it is what was saved. If
+/// anything fails, the instance keeps what it had.
 fn restore_in(dir: &Path, store: &Path, instance: &str) -> Result<RestoreReport> {
-    let name = dir
-        .file_name()
-        .unwrap_or_default()
-        .to_string_lossy()
-        .into_owned();
-    let info = read_info(dir).with_context(|| {
-        format!("There is no saved state {name} for this app: `vink state list` shows them")
-    })?;
-    let parts = info
-        .parts
-        .iter()
-        .map(|p| relative(p))
-        .collect::<Result<Vec<_>>>()?;
-    let mut copied = Copied::default();
-    for part in &parts {
-        let target = store.join(part);
-        instances::remove_store(&target)?;
-        copy_tree(&dir.join(part), &target, &mut copied)?;
-    }
+    let Saved {
+        info,
+        parts,
+        expected,
+    } = open_saved(dir)?;
+    let mut copied = swap::replace(store, &parts, |new| {
+        let mut copied = Copied::default();
+        for part in &parts {
+            copy_tree(&swap::below(dir, part)?, &new.join(part), &mut copied)?;
+        }
+        expected
+            .check(&inventory(new, &parts)?)
+            .with_context(|| format!("Saved state {} is damaged", info.name))?;
+        Ok(copied)
+    })
+    .with_context(|| format!("State {} was not restored", info.name))?;
+    // Links the instance had when it was saved, and that are not back.
+    copied.skipped = info.skipped;
     Ok(RestoreReport {
-        name,
+        name: info.name,
         instance: instance.to_string(),
         saved_from: info.instance,
         paths: info.paths,
@@ -431,9 +637,12 @@ fn restore_in(dir: &Path, store: &Path, instance: &str) -> Result<RestoreReport>
 }
 
 /// Deletes the state of `scope`: those parts start from the originals again.
+/// All of them, or none when one cannot be deleted.
 fn clean_scope(scope: &Scope) -> Result<Vec<String>> {
-    for part in &scope.parts {
-        instances::remove_store(&scope.store.join(&part.rel))?;
+    let parts: Vec<PathBuf> = scope.parts.iter().map(|p| p.rel.clone()).collect();
+    if scope.store.exists() {
+        swap::replace(&scope.store, &parts, |_| Ok(()))
+            .context("The instance's state was not cleaned")?;
     }
     Ok(scope
         .parts
@@ -460,6 +669,10 @@ fn list_in(root: &Path, app_key: Option<&str>) -> Vec<StateEntry> {
         let key = app.file_name().to_string_lossy().into_owned();
         if app_key.is_some_and(|k| !k.eq_ignore_ascii_case(&key)) {
             continue;
+        }
+        // Not while another vink is saving: it has its own way to finish.
+        if let Ok(Some(_lock)) = swap::Lock::now(&app.path()) {
+            let _ = tidy_saved(&app.path());
         }
         let states = std::fs::read_dir(app.path())
             .into_iter()
@@ -498,10 +711,10 @@ fn prune_failures_in(app_dir: &Path, keep: usize) -> Vec<String> {
         .collect()
 }
 
-/// The name for the state a crashed run left, unless it is already kept.
-fn failure_name(app_dir: &Path, failure: &Failure) -> Option<String> {
-    let root = app_dir.parent()?;
-    let key = app_dir.file_name()?.to_string_lossy().into_owned();
+/// The name for the state `failure` left, or `None` when it is kept already.
+fn failure_name(app_dir: &Path, failure: &Failure) -> Result<Option<String>> {
+    let root = app_dir.parent().context("No states folder")?;
+    let key = app_dir.file_name().unwrap_or_default().to_string_lossy();
     let kept = list_in(root, Some(&key));
     if kept.iter().any(|s| {
         s.info
@@ -509,42 +722,93 @@ fn failure_name(app_dir: &Path, failure: &Failure) -> Option<String> {
             .as_ref()
             .is_some_and(|f| f.run_id == failure.run_id && f.started_ms == failure.started_ms)
     }) {
-        return None;
+        return Ok(None);
     }
     let plain = format!("{FAILED_PREFIX}{}", failure.run_id);
-    let name = if kept.iter().any(|s| s.info.name == plain) {
+    // Another agent's run with the same id, or one that cannot be read.
+    let name = if std::fs::symlink_metadata(app_dir.join(&plain)).is_ok() {
         format!("{plain}-{}", failure.started_ms)
     } else {
         plain
     };
-    check_state_name(&name).ok().map(|_| name)
+    check_state_name(&name)?;
+    Ok(Some(name))
 }
 
-/// The last run of `instance` of the profile, if it ended in a crash.
-fn last_failure(port: u16, prof: &Profile, instance: &str) -> Option<Failure> {
-    let label = format!("{}@{instance}", prof.app.name);
+/// What this needs to know of a run, so that an agent of another version can
+/// still tell.
+#[derive(Deserialize)]
+struct PastRun {
+    run_id: String,
+    #[serde(default)]
+    label: Option<String>,
+    #[serde(default)]
+    instance: Option<String>,
+    #[serde(default)]
+    exe: String,
+    started_ms: u64,
+    running: bool,
+    #[serde(default)]
+    crash: Option<PastCrash>,
+}
+
+#[derive(Deserialize)]
+struct PastCrash {
+    #[serde(default)]
+    summary: Option<String>,
+}
+
+/// The crash that ended the last run of `instance`, or `None` when it did not
+/// crash or no agent is there to know. Not being able to tell is an error.
+fn last_failure(port: u16, prof: &Profile, instance: &str) -> Result<Option<Failure>> {
     let request = crate::protocol::AgentRequest::Runs {
         run_id: None,
         label: None,
     };
     let reply =
-        crate::agent::send_request_with_timeout(port, &request, std::time::Duration::from_secs(3))
-            .ok()?;
-    let crate::protocol::AgentResponse::Ok { data } = reply else {
-        return None;
-    };
-    let runs: Vec<crate::runs::RunInfo> = serde_json::from_value(data["runs"].clone()).ok()?;
-    crashed_last(runs, &label)
+        crate::agent::send_request_with_timeout(port, &request, std::time::Duration::from_secs(3));
+    let key = instances::app_key(Path::new(&prof.app.launch_exe))?;
+    failure_in(reply, &prof.app.name, &key, instance)
+        .context("Could not tell whether its last run crashed")
 }
 
-/// The failure of the newest run labelled `label`, if it ended in a crash.
-fn crashed_last(runs: Vec<crate::runs::RunInfo>, label: &str) -> Option<Failure> {
+fn failure_in(
+    reply: Result<crate::protocol::AgentResponse>,
+    profile: &str,
+    app_key: &str,
+    instance: &str,
+) -> Result<Option<Failure>> {
+    let data = match reply {
+        Ok(crate::protocol::AgentResponse::Ok { data }) => data,
+        Ok(crate::protocol::AgentResponse::Error { message, .. }) => {
+            bail!("the agent said: {message}")
+        }
+        Err(e) if instances::no_agent(&e) => return Ok(None),
+        Err(e) => return Err(e).context("the agent did not answer"),
+    };
+    let runs: Vec<PastRun> =
+        serde_json::from_value(data["runs"].clone()).context("the agent's list is not valid")?;
+    Ok(crashed_last(runs, profile, app_key, instance))
+}
+
+/// The crash of the newest run of `instance`, started by the profile or by
+/// `vink launch`, when it ended with one.
+fn crashed_last(
+    runs: Vec<PastRun>,
+    profile: &str,
+    app_key: &str,
+    instance: &str,
+) -> Option<Failure> {
+    let label = format!("{profile}@{instance}");
     let last = runs
         .into_iter()
         .filter(|r| {
-            r.label
-                .as_deref()
-                .is_some_and(|l| l.eq_ignore_ascii_case(label))
+            let same = |a: &Option<String>, b: &str| {
+                a.as_deref().is_some_and(|a| a.eq_ignore_ascii_case(b))
+            };
+            same(&r.label, &label)
+                || same(&r.instance, instance)
+                    && instances::app_key(Path::new(&r.exe)).is_ok_and(|k| k == app_key)
         })
         .max_by_key(|r| r.started_ms)?;
     if last.running {
@@ -554,27 +818,44 @@ fn crashed_last(runs: Vec<crate::runs::RunInfo>, label: &str) -> Option<Failure>
     Some(Failure {
         run_id: last.run_id,
         started_ms: last.started_ms,
-        summary: Some(crash.summary),
+        summary: crash.summary,
     })
 }
 
-/// Keeps the state the last run of `instance` left if it crashed, before
-/// anything changes it. `None` when there is nothing to keep.
+/// Keeps what the last run of `instance` left, if it crashed and that is not
+/// kept already. Call it before anything changes the instance, and change
+/// nothing if it fails: that would be the only copy.
 pub fn keep_failure(port: u16, prof: &Profile, instance: &str) -> Result<Option<SaveReport>> {
     let keep = prof.state.keep_failures.unwrap_or(DEFAULT_KEEP_FAILURES);
     if keep == 0 {
         return Ok(None);
     }
-    let Some(failure) = last_failure(port, prof, instance) else {
+    let kept = || {
+        let Some(failure) = last_failure(port, prof, instance)? else {
+            return Ok(None);
+        };
+        let scope = Scope::of_profile(prof, instance)?;
+        keep_failure_in(&app_states(&scope.exe)?, &scope, failure, keep)
+    };
+    kept().with_context(|| {
+        format!(
+            "Instance {instance} of {} was left as it is, because what a crash may have left in it could not be kept. Run the same command again once the cause below is solved. To go on without keeping it, set `keep_failures = 0` under [state] in the profile",
+            prof.app.name
+        )
+    })
+}
+
+fn keep_failure_in(
+    app_dir: &Path,
+    scope: &Scope,
+    failure: Failure,
+    keep: usize,
+) -> Result<Option<SaveReport>> {
+    let Some(name) = failure_name(app_dir, &failure)? else {
         return Ok(None);
     };
-    let scope = Scope::of_profile(prof, instance)?;
-    let app_dir = app_states(&scope.exe)?;
-    let Some(name) = failure_name(&app_dir, &failure) else {
-        return Ok(None);
-    };
-    let report = save_in(&app_dir, &scope, &name, false, Some(failure))?;
-    prune_failures_in(&app_dir, keep);
+    let report = save_in(app_dir, scope, &name, false, Some(failure))?;
+    prune_failures_in(app_dir, keep);
     Ok(Some(report))
 }
 
@@ -589,6 +870,17 @@ fn is_running(port: u16, prof: &Profile, instance: &str) -> Result<bool> {
     }
     let key = instances::app_key(Path::new(&prof.app.launch_exe))?;
     Ok(state.is_running(Some(&prof.app.name), &key, instance))
+}
+
+/// Fails when a run of `instance` is left after the profile's own were
+/// stopped: `vink launch` starts copies without the profile's label.
+pub fn ensure_no_other_run(port: u16, prof: &Profile, instance: &str) -> Result<()> {
+    ensure!(
+        !is_running(port, prof, instance)?,
+        "Another run that this profile did not start uses instance {instance} of {}, so its files were not changed. `vink runs` shows it: stop it with `vink stop --run <run_id>`",
+        prof.app.name
+    );
+    Ok(())
 }
 
 fn ensure_stopped(port: u16, prof: &Profile, spec: &str, instance: &str) -> Result<()> {
@@ -611,11 +903,11 @@ pub fn save(
     let (_, prof) = crate::profile::load_profile(spec)?;
     let scope = Scope::of_profile(&prof, instance)?;
     let running = is_running(port, &prof, instance).unwrap_or(false);
+    swap::recover(&scope.store)?;
     let mut report = save_in(&app_states(&scope.exe)?, &scope, name, replace, None)?;
     if running {
-        report.warning = Some(
-            "The instance was running: files it was writing may be cut short, and locked ones are listed as skipped".into(),
-        );
+        report.warning =
+            Some("The instance was running: files it was writing may be cut short".into());
     }
     Ok(report)
 }
@@ -633,6 +925,9 @@ pub struct RestoreOutcome {
 pub fn restore(port: u16, spec: &str, instance: &str, name: &str) -> Result<RestoreOutcome> {
     let (_, prof) = crate::profile::load_profile(spec)?;
     ensure_stopped(port, &prof, spec, instance)?;
+    // Before the crash's state: keeping it may push out an old one.
+    check_saved(&prof, name)?;
+    recover_instance(Path::new(&prof.app.launch_exe), instance)?;
     let failure_state = keep_failure(port, &prof, instance)?;
     let restored = restore_profile(&prof, instance, name)?;
     Ok(RestoreOutcome {
@@ -649,16 +944,33 @@ pub fn restore_profile(prof: &Profile, instance: &str, name: &str) -> Result<Res
     restore_in(&app_states(&scope.exe)?.join(name), &scope.store, instance)
 }
 
-/// Fails unless the profile's app has a saved state `name`.
+/// Fails unless the profile's app has a saved state `name` with all its
+/// files as they were saved, so nothing is given up for one that is damaged.
 pub fn check_saved(prof: &Profile, name: &str) -> Result<()> {
     check_state_name(name)?;
-    let dir = app_states(Path::new(&prof.app.launch_exe))?.join(name);
-    ensure!(
-        read_info(&dir).is_some(),
-        "There is no saved state {name} for {}: `vink state list` shows them",
-        prof.app.name
-    );
-    Ok(())
+    let app_dir = app_states(Path::new(&prof.app.launch_exe))?;
+    if app_dir.is_dir() {
+        let _lock = swap::Lock::wait(&app_dir)?;
+        tidy_saved(&app_dir)?;
+    }
+    check_saved_in(&app_dir.join(name))
+}
+
+fn check_saved_in(dir: &Path) -> Result<()> {
+    let Saved {
+        info,
+        parts,
+        expected,
+    } = open_saved(dir)?;
+    expected
+        .check(&inventory(dir, &parts)?)
+        .with_context(|| format!("Saved state {} is damaged", info.name))
+}
+
+/// Undoes a restore of `instance` that was interrupted. True when there was
+/// one. Everything that uses an instance's files calls it first.
+pub fn recover_instance(exe: &Path, instance: &str) -> Result<bool> {
+    swap::recover(&instances::store_dir(exe, instance)?)
 }
 
 /// `vink run --clean-state`: the instance's state starts from the originals.
@@ -699,8 +1011,23 @@ pub struct RemoveReport {
 /// Removes the saved state `name` of a profile's app.
 pub fn remove(spec: &str, name: &str) -> Result<RemoveReport> {
     let (_, prof) = crate::profile::load_profile(spec)?;
-    check_saved(&prof, name)?;
-    let dir = app_states(Path::new(&prof.app.launch_exe))?.join(name);
+    check_state_name(name)?;
+    let app_dir = app_states(Path::new(&prof.app.launch_exe))?;
+    let dir = app_dir.join(name);
+    let _lock = if app_dir.is_dir() {
+        let lock = swap::Lock::wait(&app_dir)?;
+        // Or a version that was being replaced would come back later.
+        tidy_saved(&app_dir)?;
+        Some(lock)
+    } else {
+        None
+    };
+    // A damaged one can be removed too.
+    ensure!(
+        read_info(&dir).is_some(),
+        "There is no saved state {name} for {}: `vink state list` shows them",
+        prof.app.name
+    );
     instances::remove_store(&dir)?;
     Ok(RemoveReport {
         removed: name.to_string(),
@@ -991,13 +1318,13 @@ mod tests {
         };
 
         let first = failure("r1-1", 10);
-        let name = failure_name(&app, &first).unwrap();
+        let name = failure_name(&app, &first).unwrap().unwrap();
         assert_eq!(name, "failed-r1-1");
         save_in(&app, &scope, &name, false, Some(first.clone())).unwrap();
-        assert_eq!(failure_name(&app, &first), None);
+        assert_eq!(failure_name(&app, &first).unwrap(), None);
         // The same run id from an agent that restarted is another run.
         assert_eq!(
-            failure_name(&app, &failure("r1-1", 99)).as_deref(),
+            failure_name(&app, &failure("r1-1", 99)).unwrap().as_deref(),
             Some("failed-r1-1-99")
         );
 
@@ -1008,7 +1335,7 @@ mod tests {
             save_in(
                 &app,
                 &scope,
-                &failure_name(&app, &f).unwrap(),
+                &failure_name(&app, &f).unwrap().unwrap(),
                 false,
                 Some(f),
             )
@@ -1047,7 +1374,7 @@ mod tests {
             }
             run
         };
-        let runs = |list: Vec<serde_json::Value>| -> Vec<crate::runs::RunInfo> {
+        let runs = |list: Vec<serde_json::Value>| -> Vec<PastRun> {
             serde_json::from_value(serde_json::Value::Array(list)).unwrap()
         };
         let crashed = runs(vec![
@@ -1056,7 +1383,7 @@ mod tests {
             run("r1-3", "game@a", 30, false, false),
         ]);
         assert_eq!(
-            crashed_last(crashed, "Game@B"),
+            crashed_last(crashed, "Game", "other-1", "B"),
             Some(Failure {
                 run_id: "r1-2".into(),
                 started_ms: 20,
@@ -1068,11 +1395,236 @@ mod tests {
             run("r1-2", "game@b", 20, false, true),
             run("r1-4", "game@b", 40, false, false),
         ]);
-        assert_eq!(crashed_last(later, "game@b"), None);
+        assert_eq!(crashed_last(later, "game", "other-1", "b"), None);
         let live = runs(vec![run("r1-5", "game@b", 50, true, true)]);
-        assert_eq!(crashed_last(live, "game@b"), None);
+        assert_eq!(crashed_last(live, "game", "other-1", "b"), None);
         let other = runs(vec![run("r1-6", "game@a", 60, false, true)]);
-        assert_eq!(crashed_last(other, "game@b"), None);
+        assert_eq!(crashed_last(other, "game", "other-1", "b"), None);
+    }
+
+    /// A store with one save and one of its states, `good`.
+    fn saved(temp: &Temp) -> (PathBuf, PathBuf, Scope) {
+        let store = temp.0.join("store");
+        let app = temp.0.join("states").join("game-1234");
+        write(&store.join(r"C\Saves\slot1.sav"), "level 3");
+        write(&store.join(r"C\Saves\deep\slot2.sav"), "level 4");
+        let scope = scope(&store, &[r"C:\Saves"], false).unwrap();
+        save_in(&app, &scope, "good", false, None).unwrap();
+        (store, app, scope)
+    }
+
+    fn names(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// Opens a file the way a game that shares nothing does.
+    fn hold(path: &Path) -> std::fs::File {
+        use std::os::windows::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(path)
+            .unwrap()
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_read_fails_the_save_and_keeps_the_old_state() {
+        let temp = Temp::new("locked");
+        let (store, app, scope) = saved(&temp);
+        write(&store.join(r"C\Saves\slot1.sav"), "level 9");
+        let held = hold(&store.join(r"C\Saves\deep\slot2.sav"));
+        let failed = save_in(&app, &scope, "good", true, None).unwrap_err();
+        assert!(format!("{failed:#}").contains("slot2.sav"), "{failed:#}");
+        assert!(save_in(&app, &scope, "other", false, None).is_err());
+        assert_eq!(names(&app), ["good"]);
+        assert_eq!(
+            read(&app.join(r"good\C\Saves\slot1.sav")).as_deref(),
+            Some("level 3")
+        );
+        check_saved_in(&app.join("good")).unwrap();
+        drop(held);
+        save_in(&app, &scope, "good", true, None).unwrap();
+        assert_eq!(names(&app), ["good"]);
+        assert_eq!(
+            read(&app.join(r"good\C\Saves\slot1.sav")).as_deref(),
+            Some("level 9")
+        );
+    }
+
+    #[test]
+    fn a_damaged_state_is_not_restored() {
+        let temp = Temp::new("damaged");
+        let (store, app, _) = saved(&temp);
+        let (dir, slot) = (app.join("good"), app.join(r"good\C\Saves\slot1.sav"));
+        write(&store.join(r"C\Saves\slot1.sav"), "played");
+        let refused = |why: &str| {
+            for failed in [
+                check_saved_in(&dir).unwrap_err(),
+                restore_in(&dir, &store, "b").map(|_| ()).unwrap_err(),
+            ] {
+                let failed = format!("{failed:#}");
+                assert!(failed.contains("damaged"), "{failed}");
+                assert!(failed.contains(why), "{failed}");
+            }
+            assert_eq!(
+                read(&store.join(r"C\Saves\slot1.sav")).as_deref(),
+                Some("played")
+            );
+            assert_eq!(names(&store), ["C"]);
+        };
+
+        // The same size, so only its hash tells.
+        write(&slot, "level 8");
+        refused("slot1.sav was changed");
+        std::fs::remove_file(&slot).unwrap();
+        refused("slot1.sav is missing");
+        write(&slot, "level 3");
+        write(&dir.join(r"C\Saves\extra.sav"), "");
+        refused("extra.sav was added");
+        std::fs::remove_file(dir.join(r"C\Saves\extra.sav")).unwrap();
+        check_saved_in(&dir).unwrap();
+        let list = read(&dir.join(FILES_FILE)).unwrap();
+        write(&dir.join(FILES_FILE), &list.replace("slot1", "slot7"));
+        refused("files.json was changed");
+        write(&dir.join(FILES_FILE), &list);
+        restore_in(&dir, &store, "b").unwrap();
+        assert_eq!(
+            read(&store.join(r"C\Saves\slot1.sav")).as_deref(),
+            Some("level 3")
+        );
+    }
+
+    #[test]
+    fn a_state_from_before_the_list_of_files_is_checked_by_its_totals() {
+        let temp = Temp::new("old");
+        let (store, app, _) = saved(&temp);
+        let dir = app.join("good");
+        std::fs::remove_file(dir.join(FILES_FILE)).unwrap();
+        let mut info: serde_json::Value =
+            serde_json::from_str(&read(&dir.join(STATE_FILE)).unwrap()).unwrap();
+        info.as_object_mut().unwrap().remove("files_sha256");
+        write(&dir.join(STATE_FILE), &info.to_string());
+        check_saved_in(&dir).unwrap();
+        restore_in(&dir, &store, "b").unwrap();
+        std::fs::remove_file(dir.join(r"C\Saves\slot1.sav")).unwrap();
+        assert!(check_saved_in(&dir).is_err());
+    }
+
+    #[test]
+    fn a_file_in_use_leaves_the_instance_as_it_was() {
+        let temp = Temp::new("in-use");
+        let (store, app, scope) = saved(&temp);
+        write(&store.join(r"C\Saves\slot1.sav"), "played");
+        let held = hold(&store.join(r"C\Saves\slot1.sav"));
+        assert!(restore_in(&app.join("good"), &store, "b").is_err());
+        assert!(clean_scope(&scope).is_err());
+        drop(held);
+        assert_eq!(
+            read(&store.join(r"C\Saves\slot1.sav")).as_deref(),
+            Some("played")
+        );
+        assert!(store.join(r"C\Saves\deep\slot2.sav").exists());
+        assert_eq!(names(&store), ["C"]);
+    }
+
+    #[test]
+    fn an_interrupted_save_leaves_the_old_state_or_the_new_one() {
+        let temp = Temp::new("cut");
+        let (_, app, _) = saved(&temp);
+        let good = app.join("good");
+        let (replaced, partial) = (app.join(".replaced-good"), app.join(".partial-good"));
+        // Cut between the two renames: the old one comes back.
+        std::fs::rename(&good, &replaced).unwrap();
+        write(&partial.join(r"C\Saves\slot1.sav"), "half");
+        let listed = list_in(app.parent().unwrap(), None);
+        assert_eq!(listed.len(), 1);
+        assert_eq!(names(&app), ["good"]);
+        check_saved_in(&good).unwrap();
+        // Cut after them: the new one stays.
+        write(&replaced.join(STATE_FILE), "{}");
+        tidy_saved(&app).unwrap();
+        assert_eq!(names(&app), ["good"]);
+        check_saved_in(&good).unwrap();
+    }
+
+    #[test]
+    fn a_crash_that_could_not_be_kept_is_kept_once_on_the_next_try() {
+        let temp = Temp::new("retry");
+        let store = temp.0.join("store");
+        let app = temp.0.join("states").join("game-1234");
+        write(&store.join(r"C\Saves\slot1.sav"), "broken");
+        write(&store.join(r"data\cache.bin"), "cache");
+        let scope = scope(&store, &[], true).unwrap();
+        let failure = |run: &str, started_ms| Failure {
+            run_id: run.into(),
+            started_ms,
+            summary: None,
+        };
+        keep_failure_in(&app, &scope, failure("r1-1", 10), 1).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+
+        // In the instance's folders and in {instance_dir}.
+        for locked in [r"C\Saves\slot1.sav", r"data\cache.bin"] {
+            let held = hold(&store.join(locked));
+            let failed = keep_failure_in(&app, &scope, failure("r1-2", 20), 1).unwrap_err();
+            assert!(format!("{failed:#}").contains(locked), "{failed:#}");
+            // Nor does it push out the crash it already had.
+            assert_eq!(names(&app), ["failed-r1-1"]);
+            drop(held);
+        }
+        let kept = keep_failure_in(&app, &scope, failure("r1-2", 20), 1).unwrap();
+        assert_eq!(kept.unwrap().copied.files, 2);
+        let again = keep_failure_in(&app, &scope, failure("r1-2", 20), 1).unwrap();
+        assert!(again.is_none());
+        assert_eq!(names(&app), ["failed-r1-2"]);
+        let kept = app.join("failed-r1-2");
+        check_saved_in(&kept).unwrap();
+        assert_eq!(
+            read(&kept.join(r"data\cache.bin")).as_deref(),
+            Some("cache")
+        );
+
+        // One that cannot be read anymore does not stand in the way.
+        write(&kept.join(STATE_FILE), "not json");
+        let other = failure_name(&app, &failure("r1-2", 20)).unwrap();
+        assert_eq!(other.as_deref(), Some("failed-r1-2-20"));
+    }
+
+    #[test]
+    fn not_knowing_about_a_crash_is_not_the_same_as_no_crash() {
+        use crate::protocol::AgentResponse;
+        let exe = r"C:\Game\game.exe";
+        let key = instances::app_key(Path::new(exe)).unwrap();
+        let ask = |reply| failure_in(reply, "game", &key, "b");
+        let ok = |runs: serde_json::Value| {
+            Ok(AgentResponse::Ok {
+                data: serde_json::json!({ "runs": runs }),
+            })
+        };
+        assert_eq!(ask(ok(serde_json::json!([]))).unwrap(), None);
+        // Started by `vink launch`, so without the profile's label.
+        let launched = serde_json::json!([{
+            "run_id": "r1-1", "instance": "b", "exe": exe, "started_ms": 1,
+            "running": false, "crash": { "summary": "exception" },
+        }]);
+        assert_eq!(ask(ok(launched)).unwrap().unwrap().run_id, "r1-1");
+
+        assert!(ask(Err(anyhow::anyhow!("timed out"))).is_err());
+        assert!(ask(ok(serde_json::json!("?"))).is_err());
+        let refused = AgentResponse::Error {
+            message: "busy".into(),
+            code: None,
+        };
+        assert!(ask(Ok(refused)).is_err());
+        let nobody = windows::core::Error::from_hresult(
+            windows::Win32::Foundation::ERROR_FILE_NOT_FOUND.to_hresult(),
+        );
+        assert_eq!(ask(Err(nobody.into())).unwrap(), None);
     }
 
     #[test]
@@ -1098,9 +1650,9 @@ mod tests {
         assert!(!temp.0.join(r"copy\Saves\escape").exists());
 
         for bad in ["", r"..\x", r"C:\x", r"\x", r"a\..\..\x"] {
-            assert!(relative(bad).is_err(), "{bad:?}");
+            assert!(swap::part(bad).is_err(), "{bad:?}");
         }
-        assert!(relative(r"C\Saves").is_ok());
+        assert!(swap::part(r"C\Saves").is_ok());
         assert!(check_state_name("failed-r1-2").is_ok());
         for bad in ["", ".hidden", "a/b", r"a\b", "..", &"x".repeat(65)] {
             assert!(check_state_name(bad).is_err(), "{bad:?}");

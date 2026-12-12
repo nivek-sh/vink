@@ -21,7 +21,7 @@ Esta sección fija la secuencia. Los identificadores E0–E8 y 2c.x siguen siend
 
 ### Orden de trabajo
 
-**Siguiente PR · A2.** Restaurar sin perder datos (A1 hecho el 11-dic-2026). En paralelo se pueden preparar la matriz, los pilotos y la solicitud de firma del bloque D.
+**Siguiente · A5.** Publicar `alpha.16` (A1–A4 hechos el 11-dic-2026). En paralelo se pueden preparar la matriz, los pilotos y la solicitud de firma del bloque D.
 
 | Bloque | Orden y dependencias | Criterio de cierre |
 |---|---|---|
@@ -63,12 +63,51 @@ Los riesgos A1–A3 se identificaron al revisar el código. Las pruebas deben re
       - `run --instance y --fresh --deploy` tardó 535 ms. `x` siguió en marcha y las huellas SHA-256 de sus archivos no cambiaron.
       - Con un pipe falso que acepta la conexión y nunca responde, `run --instance x --fresh` falló a los 6 s con «Could not tell whether spinstate@x is running», y los archivos de `x` siguieron iguales. `vink stop` falló igual.
   - *Sin probar en vivo:* una parada rechazada por el agente y una app que tarda en salir más que el plazo. Solo se probaron en las pruebas unitarias, porque dx11-spin sale enseguida y el agente real no rechaza.
-- [ ] **A2 · Restaurar sin perder datos (M, tras A1).** En [`state.rs`](../../src/state.rs), validar el inventario y preparar todas las rutas en una zona temporal. Conservar la versión anterior y registrar cómo recuperar una sustitución interrumpida, incluido `save --force`. Distinguir borrados intencionales, archivos omitidos y errores de copia. Mantener la copia en el cliente sin seguir enlaces.
+- [x] **A2 · Restaurar sin perder datos (M, tras A1).** En [`state.rs`](../../src/state.rs), validar el inventario y preparar todas las rutas en una zona temporal. Conservar la versión anterior y registrar cómo recuperar una sustitución interrumpida, incluido `save --force`. Distinguir borrados intencionales, archivos omitidos y errores de copia. Mantener la copia en el cliente sin seguir enlaces.
   - **Prueba.** Simular archivos bloqueados o ausentes, espacio agotado, fallo a mitad del reemplazo y reinicio. Debe recuperarse la versión completa anterior o la nueva, incluso con varias rutas. Un estado incompleto nunca se presenta como restaurado.
-- [ ] **A3 · Proteger la evidencia del crash (S, tras A2).** Si está activa la conservación de fallos, distinguir «sin crash» de «no se pudo consultar o guardar». Ante un fallo de protección, conservar la instancia y explicar cómo reintentar. Respetar `keep_failures = 0`.
+  - *Hecho (11-dic-2026):*
+    - **Guardar es todo o nada.** Un archivo que no se puede copiar es un error, y con `--force` queda el estado anterior. Solo los enlaces se omiten, y se listan. Los borrados siguen como marcas `.vink-deleted`.
+    - **Inventario.** Cada estado lleva `files.json` con tamaño y SHA-256 de sus archivos, y `state.json` guarda la huella de esa lista. Se comprueba antes de parar o borrar nada, y otra vez en lo ya copiado. Los estados anteriores se comprueban por número de archivos y bytes.
+    - **Sustitución (`src/swap.rs`).** `--state`, `state restore` y `--clean-state` preparan todas las rutas en `.vink-swap` dentro de la instancia, escriben un diario y solo renombran. Si algo falla, se deshace en el momento. Si vink muere, lo deshace la siguiente orden que use la instancia.
+    - **`save --force`** conserva el estado anterior hasta que el nuevo está en su sitio.
+    - Un bloqueo evita que dos vink cambien a la vez la misma instancia o los mismos estados. El agente se niega a lanzar una instancia a medias, y no mueve nada él mismo.
+    - Encontrado al probar: `run --fresh`, `--clean-state` y `--state` solo paraban los runs del perfil. Si `vink launch` había abierto otra copia con la misma instancia, le cambiaban los archivos en marcha. Ahora se niegan.
+  - *Probado:*
+    - **Pruebas unitarias:**
+      - un fallo y un corte en cada paso de una sustitución con varias rutas;
+      - un archivo en uso al guardar, al restaurar y al limpiar;
+      - un estado con un archivo cambiado, ausente o añadido, o con la lista cambiada;
+      - un estado sin inventario;
+      - un corte al reemplazar un estado;
+      - enlaces, rutas solapadas y el bloqueo.
+    - **En vivo** (agente elevado, dx11-spin `x` con carpetas propias):
+      - Con 1501 archivos, se mató `state restore` en 40 momentos distintos y `state save --force` en 30. La instancia quedó siempre con la versión anterior completa o la nueva, y el estado siempre se pudo restaurar.
+      - Un cambio a medias preparado a mano se deshizo con `vink run` y con `vink launch`.
+      - `--fresh --state` con un estado dañado falló sin parar la app ni cambiar sus archivos.
+      - Guardar con un archivo bloqueado falló y dejó el estado anterior.
+  - *Sin probar en vivo:* el disco lleno (sigue el mismo camino que cualquier error de copia), un corte de luz, y la negativa del agente a lanzar una instancia a medias (solo en las pruebas unitarias, porque el agente instalado es anterior).
+- [x] **A3 · Proteger la evidencia del crash (S, tras A2).** Si está activa la conservación de fallos, distinguir «sin crash» de «no se pudo consultar o guardar». Ante un fallo de protección, conservar la instancia y explicar cómo reintentar. Respetar `keep_failures = 0`.
   - **Prueba.** Provocar el fallo de copia, reintentar y obtener un único `failed-<run>` íntegro antes de limpiar. Verificar retención y repetir con `{instance_dir}`. La persistencia tras reiniciar el agente corresponde a E6.4.
-- [ ] **A4 · Instalación verificable (M).** Alinear [el instalador](../../install.ps1), [el actualizador](../../src/update.rs) y [la publicación](../../.github/workflows/release.yml). Distribuir un instalador versionado y documentar cómo comprobarlo desde una referencia de confianza independiente antes de ejecutarlo. Verificar la firma minisign de las sumas y el SHA-256 del ZIP antes de sustituir archivos. Conservar las atestaciones y revisar las instrucciones de Defender con E8.7.
+  - *Hecho (11-dic-2026):*
+    - Si no se puede guardar lo que dejó el crash, o el agente no contesta a la pregunta, `vink run` y `state restore` se detienen sin cambiar ni lanzar nada. El error dice la causa, que se repita la orden y cómo seguir sin guardarlo (`keep_failures = 0`). Que no haya agente sigue contando como «sin crash».
+    - Una copia que falla no borra ningún `failed-<run>` anterior.
+    - También cuentan los crashes de copias abiertas con `vink launch --instance`, que no llevan el nombre del perfil.
+    - Un `failed-<run>` dañado ya no ocupa el nombre del siguiente.
+  - *Probado:*
+    - **Pruebas unitarias:** un archivo bloqueado en las carpetas de la instancia y en `{instance_dir}`, el reintento con un único estado íntegro, la retención, y un agente que no contesta, que responde con error o que da una lista inválida.
+    - **En vivo** (agente elevado, dx11-spin con un crash real, `0xC0000005`): con un archivo bloqueado, `--clean-state`, `--fresh` y `--restart` fallaron sin lanzar nada ni cambiar el archivo. Al liberarlo, `--clean-state` guardó un único `failed-<run>` y después limpió. Con `keep_failures = 0` no se guardó nada.
+  - *Sin probar en vivo:* `{instance_dir}`, porque el agente elevado no acepta perfiles con `env`, y un agente que no contesta.
+  - *Límite:* Windows tardó unos 6 s en cerrar la app después del fallo. Si se para en ese intervalo, el agente la ve como parada y no como crash, y no se guarda nada. Se tratará en E6.4.
+- [x] **A4 · Instalación verificable (M).** Alinear [el instalador](../../install.ps1), [el actualizador](../../src/update.rs) y [la publicación](../../.github/workflows/release.yml). Distribuir un instalador versionado y documentar cómo comprobarlo desde una referencia de confianza independiente antes de ejecutarlo. Verificar la firma minisign de las sumas y el SHA-256 del ZIP antes de sustituir archivos. Conservar las atestaciones y revisar las instrucciones de Defender con E8.7.
   - **Prueba.** Completar una instalación limpia y una actualización válida. Rechazar una firma ausente o incorrecta y un archivo alterado sin modificar la instalación anterior.
+  - *Hecho (11-dic-2026):*
+    - `install.ps1` comprueba la firma minisign de las sumas antes de descargar el ZIP, y el SHA-256 del ZIP antes de tocar la instalación. Si la copia falla a medias, vuelven los archivos anteriores. `vink update` sigue el mismo orden.
+    - El verificador va dentro del script (Ed25519 y BLAKE2b en C#), porque .NET no los trae y bajar una herramienta obligaría a confiar en ella sin comprobarla.
+    - Cada versión publica también `vink-<tag>-install.ps1`, con su línea en las sumas firmadas y su atestación. El README explica cómo comprobarlo antes de ejecutarlo.
+    - Se rechazan las versiones sin firma (hasta `alpha.3`).
+  - *Probado:* en PowerShell 5.1 y 7 con claves de usar y tirar: instalación limpia, actualización, firma ausente, incorrecta o de otra clave, comentario firmado alterado, ZIP alterado y fallo de copia. La `alpha.15` publicada se instaló en una carpeta temporal y la `alpha.2` se rechazó.
+  - *Sin probar:* el flujo de publicación completo y `vink update` por la red, que se ensayan en A5.
+  - *Límite:* quien controle las publicaciones de GitHub, pero no la clave, aún puede ofrecer una versión antigua firmada como si fuera la última. `vink update` no baja de versión, pero `install.ps1` sí la aceptaría.
 - [ ] **A5 · Publicar `0.1.0-alpha.16` (S, tras A1–A4).** Revisar las notas desde `alpha.15`, las limitaciones y los dos roadmaps. Ejecutar formato, Clippy, pruebas del workspace, del contrato y de extremo a extremo con dx11-spin. Ensayar la actualización y la convivencia de cliente y agente de versiones distintas. Publicar, verificar los artefactos descargados y actualizar la CLI y la copia elevada de prueba. Confirmar versiones con `vink doctor` y registrar el resultado.
   - **Mantenimiento local independiente de la publicación.** Revisar las entradas temporales de `spinstate` y la copia `.old` antes de retirarlas.
 
@@ -343,7 +382,7 @@ Instalación base comprobada
 
 ### E6.4 · Historial local
 
-- [ ] **6.4 · Conservar ejecuciones al reiniciar (M).** Separar el registro de procesos vivos del historial persistente. Guardar un identificador estable, generación, estado inicial, resultado, entorno y referencias a la evidencia. Registrar el cierre inesperado sin depender de que un cliente siga conectado. Limitar por edad y espacio, permitir borrar y decidir qué imágenes o logs conservar.
+- [ ] **6.4 · Conservar ejecuciones al reiniciar (M).** Separar el registro de procesos vivos del historial persistente. Guardar un identificador estable, generación, estado inicial, resultado, entorno y referencias a la evidencia. Registrar el cierre inesperado sin depender de que un cliente siga conectado. Distinguir también una app que ya había fallado cuando se la paró (límite de A3). Limitar por edad y espacio, permitir borrar y decidir qué imágenes o logs conservar.
   - **Prueba.** Superar las 64 ejecuciones en memoria, reiniciar el agente y recuperar un crash sin confundirlo con una ejecución nueva ni duplicar el snapshot. Una ejecución interrumpida sin diagnóstico queda como desconocida.
 
 ### E6.3 · Caso reproducible
@@ -393,6 +432,7 @@ Conservar la numeración de E7. Antes de cada iniciativa comprobar qué se puede
 
 - [ ] **8.4 · Compatibilidad (M).** Ampliar [COMPATIBILITY.md](../../COMPATIBILITY.md) hasta 20 apps verificadas en más de un equipo. Revisar los resultados del [estudio inicial](../research/instance-spike.md) con la versión actual. Registrar Windows, GPU, controlador, versión de vink, permisos, perfil, arranque, dos copias, aislamiento de datos, input y reproducción. Diferenciar «funciona», «parcial», «incompatible» y «sin probar». Completar [2c.6](PLAN-SESSION-BACKENDS.md#para-cerrarla-en-este-orden) y validar E6.1 con una partida de prueba de un juego real.
 - [ ] **8.5 · Dos pilotos (M).** Preparar un caso para un estudio indie/AA y otro para un equipo de aplicación nativa. Medir con y sin vink el tiempo de instalación, la reproducción, el diagnóstico y la verificación. Anotar intentos fallidos, intervenciones manuales y si pudieron repetirlo sin ayuda. Cerrar con resultados de ambos equipos y decisiones sobre sus bloqueos.
+  - *Preparado (11-dic-2026):* [PILOTS.md](../PILOTS.md) tiene los dos casos, la medición con y sin vink y la desinstalación completa. Nadie de fuera lo ha seguido todavía: faltan los dos equipos y sus resultados.
 - [ ] **8.9 · Inicio con agente estándar (M).** Por defecto, arrancar solo el agente y los programas autorizados en la Child Session. Evitar que una segunda copia de Docker Desktop vuelva a abrir su ventana en el escritorio principal. Validar el arranque normal y `--startup-apps` con entradas en `Run` y en la carpeta Inicio, en ambos modos de agente. Comprobar que Explorer sigue disponible y que el inicio de sesión normal no cambia.
   - ✅ **Hecho con el agente elevado (11-dic-2026).** Explorer apunta por sesión que ya lanzó esos programas (`SessionInfo\<id>\RunStuffHasBeenRun` y `StartupHasBeenRun`, claves volátiles). El host crea esas marcas en cuanto la sesión tiene número, casi un segundo antes de que arranque su Explorer. No toca la configuración del usuario. Se desactiva con `vink up --startup-apps` o `[session] startup_apps = true`.
   - Probado en vivo: en cuatro sesiones nuevas (la primera, con un script de prueba) no arrancó ninguno de los programas de `Run` (Docker Desktop, Logitech G HUB, Realtek, Seguridad de Windows), y los 5 tests e2e pasan (`notepad_round_trip` usaba una opción que ya no existe; corregido).
@@ -406,14 +446,18 @@ Conservar la numeración de E7. Antes de cada iniciativa comprobar qué se puede
 La autenticidad de la descarga (A4), el editor verificado por Windows y las detecciones de Defender se comprueban por separado. El presupuesto actual es cero. La admisión en un proveedor y la compra de un certificado quedan fuera de los requisitos de `0.1.0`.
 
 - [ ] **8.7a · Detecciones (S).** Documentar y enviar a [Microsoft](https://learn.microsoft.com/defender-xdr/submission-guide) los dos posibles falsos positivos registrados hasta el 11-dic-2026, con versión, hash y pasos. Uno apareció al usar el shim con Steam (`Trojan:Win32/Bearfoos.A!ml`) y otro tras instalar el inicio elevado (`Behavior:Win32/Persistence.A!ml`). Registrar la respuesta y repetir en una instalación limpia sin exclusiones de carpetas. La firma por sí sola no garantiza el resultado.
+  - *Preparado:* hay un borrador para cada detección, fuera del repositorio. Faltan la versión, el hash y la versión de Defender de los archivos marcados, que no se anotaron entonces.
 - [ ] **8.7b · Evaluar proveedores (S).** Actualizar la investigación del [PR #39](https://github.com/nivek-sh/vink/pull/39) y solicitar la admisión en [SignPath Foundation](https://signpath.org/terms) con el uso del shim, permisos, input, licencia y controles de publicación. Registrar la decisión y sus condiciones. Revisar [OSSign](https://ossign.org/) desde junio de 2027 si reabre solicitudes y se acredita la antigüedad requerida. [Necessary](https://sign.necessary.nu/) excluye herramientas de videojuegos.
-  - Si se habilita presupuesto, confirmar primero país, identidad, licencia y coste vigente de [Certum Open Source](https://certum.store/open-source-code-signing-on-simplysign.html?___store=certum_en_usd) (referencia de diciembre de 2026, US$58). Revisar [Azure](https://learn.microsoft.com/en-us/azure/artifact-signing/quickstart) si admite a particulares en Chile y [SSL.com](https://www.ssl.com/guide/esigner-pricing-for-code-signing/) si se justifica automatizar la firma. La firma de un MSIX en la Store dejaría pendiente la descarga directa.
+  - *Preparado (11-dic-2026):* hay un borrador para SignPath, fuera del repositorio. Sus condiciones chocan con vink en cuatro puntos: no admite licencias comerciales aparte, y el README ofrece una; `--hide-rdp` puede leerse como saltarse una protección; pide una reputación verificable; y cada archivo firmado debe llevar los datos del producto, que hoy faltan. Conviene solicitarlo después de los pilotos.
+  - Si se habilita presupuesto, confirmar primero los requisitos de admisión, la licencia y el coste vigente de [Certum Open Source](https://certum.store/open-source-code-signing-on-simplysign.html?___store=certum_en_usd) (referencia de diciembre de 2026, US$58). Revisar [Azure](https://learn.microsoft.com/en-us/azure/artifact-signing/quickstart) si cambian sus condiciones para particulares y [SSL.com](https://www.ssl.com/guide/esigner-pricing-for-code-signing/) si se justifica automatizar la firma. La firma de un MSIX en la Store dejaría pendiente la descarga directa.
 - [ ] **8.7c · Authenticode (M, condicionado a 8.7b).** Firmar ambos EXE, la DLL y el instalador con sello de tiempo antes de empaquetar o calcular sumas. Verificar editor y firma de los archivos finales en CI y probar UAC, SmartScreen y Defender en un equipo limpio. Declarar expresamente qué archivos quedan sin firmar.
 
 ### Presentación y comunidad
 
 - [ ] **8.1 · Demo de 60 segundos (S, tras B y C).** Mostrar el escritorio en uso, dos builds con las mismas acciones, divergencia, diagnóstico y verificación del arreglo. Publicar junto a la grabación el escenario reproducible y el informe, con datos de prueba.
-- [ ] **8.2 · Comparación pública (S).** Contrastar Anode y Power Automate PiP, Nucleus Co-op y Mod Organizer 2, GameDriver, GamePilot, Obvra y modl.ai. Incluir UiPath PiP, HCU, Agent Workspace y Cua al comparar escritorios. Citar versiones y fuentes, distinguir pruebas propias de afirmaciones del proveedor y comparar el recorrido completo, permisos e integración requerida.
+- [x] **8.2 · Comparación pública (S).** Contrastar Anode y Power Automate PiP, Nucleus Co-op y Mod Organizer 2, GameDriver, GamePilot, Obvra y modl.ai. Incluir UiPath PiP, HCU, Agent Workspace y Cua al comparar escritorios. Citar versiones y fuentes, distinguir pruebas propias de afirmaciones del proveedor y comparar el recorrido completo, permisos e integración requerida.
+  - *Hecho (11-dic-2026):* [COMPARISON.md](../COMPARISON.md), con fuentes y versiones de cada herramienta. Ninguna alternativa se probó, y el documento lo dice. Añade BgDesk, que también usa una Child Session y admite varios agentes a la vez.
+  - *Conclusión:* ni las sesiones en segundo plano, ni Steam, ni el gamepad, ni varias copias son exclusivos de vink. Lo que no se encontró en otra herramienta es la combinación: dos copias de una app sin modificar, con archivos e input propios, comparadas por imagen, logs, crashes, FPS y VRAM.
 - [ ] **8.6 · Perfiles de la comunidad (S).** Publicar en la galería al menos un perfil de mod y uno de app nativa con pasos, limitaciones y casos revisados sin datos personales. E7.3 podrá ampliarlos.
 
 ### E8.8 · Salida de 0.1.0

@@ -114,6 +114,9 @@ pub fn run(port: u16, command: Commands) -> Result<()> {
             if !input.is_session() {
                 crate::client::require(port, "app_input")?;
             }
+            if let Some(name) = &instance {
+                crate::state::recover_instance(std::path::Path::new(&exe), name)?;
+            }
             send(
                 port,
                 AgentRequest::Launch {

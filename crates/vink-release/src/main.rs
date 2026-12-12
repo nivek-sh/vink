@@ -106,9 +106,30 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         keygen(&dir).unwrap();
         let file = dir.join("SHA256SUMS.txt");
-        fs::write(&file, "abc  vink.zip\n").unwrap();
-        sign(&dir.join("minisign.key"), &file).unwrap();
+        fs::write(
+            &file,
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa  vink-v1-windows-x64.zip\n\
+             bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb  vink-v1-install.ps1\n\
+             bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb  install.ps1\n",
+        )
+        .unwrap();
+        let sig_path = sign(&dir.join("minisign.key"), &file).unwrap();
+        let sig_text = fs::read_to_string(&sig_path).unwrap();
+        let lines: Vec<&str> = sig_text.lines().collect();
+        assert_eq!(lines.len(), 4);
+        // "RU..." is the base64 prefix of the "ED" (0x45, 0x44) prehashed BLAKE2b-512 variant.
+        assert!(
+            lines[1].starts_with("RU"),
+            "expected prehashed ED minisign signature, got {}",
+            lines[1]
+        );
+        assert_eq!(lines[2], "trusted comment: file:SHA256SUMS.txt");
         verify(&dir.join("minisign.pub"), &file).unwrap();
+
+        // A signature from another key must not verify.
+        let other = dir.join("other");
+        keygen(&other).unwrap();
+        assert!(verify(&other.join("minisign.pub"), &file).is_err());
 
         fs::write(&file, "tampered  vink.zip\n").unwrap();
         assert!(verify(&dir.join("minisign.pub"), &file).is_err());

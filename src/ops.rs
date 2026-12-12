@@ -452,17 +452,26 @@ pub fn run_profile(default_port: u16, spec: &str, opts: &RunOptions) -> Result<s
         None
     };
 
+    if let Some(name) = opts.instance.as_deref()
+        && (opts.fresh || touches_state)
+    {
+        crate::state::ensure_no_other_run(port, &prof, name)?;
+    }
+
     check_vram_before_launch(port, &prof, opts.vram, &mut warnings)?;
+
+    if let Some(name) = opts.instance.as_deref()
+        && crate::state::recover_instance(std::path::Path::new(&prof.app.launch_exe), name)?
+    {
+        warnings.push(format!(
+            "A change to the files of instance {name} was interrupted. They are back as they were before it"
+        ));
+    }
 
     // What a crash left in the instance, kept before anything changes it.
     let failure_state = match opts.instance.as_deref() {
         Some(name) if own_files.is_some() || resolved.instance_dir.is_some() => {
-            crate::state::keep_failure(port, &prof, name).unwrap_or_else(|e| {
-                warnings.push(format!(
-                    "Could not keep the state the last crash left: {e:#}"
-                ));
-                None
-            })
+            crate::state::keep_failure(port, &prof, name)?
         }
         _ => None,
     };
