@@ -1454,6 +1454,11 @@ pub enum Commands {
     /// Each attempt is a `vink case run`. One that could not be done here, for example because there is no session, is reported apart and is in no rate. Exits with 0 when every attempt did what --expect says, 1 when some did not, and 2 when some could not be done or the command itself failed.
     Repeat(Box<RepeatArgs>),
 
+    /// Find the first generation of an app that fails: it does a case with one after another, and halves what is left each time
+    ///
+    /// Each attempt is a `vink case run` with another generation. One that fails makes a generation bad; a good one has to go well as many times as it takes for the failure to show. Both ends are tried first, and the last good one and the first bad one are tried again at the end. Exits with 0 when it was found, 1 when the attempts do not say which one it is, and 2 when they could not be done or the command itself failed.
+    Bisect(Box<BisectArgs>),
+
     /// Experimental: do the steps of a recording in two running copies at once, and find the first one after which they differ
     ///
     /// Both copies need a keyboard and mouse of their own (`--input shim`). Exits with 0 when they are the same, 1 when they differ and 2 when that cannot be told. Ctrl+C lets go of everything both hold.
@@ -1868,6 +1873,47 @@ pub struct RepeatArgs {
     /// Folder for the results (default: vink\repeat in the temporary folder). Each time gets a new one in it
     #[arg(long, value_name = "DIR")]
     pub out: Option<std::path::PathBuf>,
+    /// Use this generation instead of the case's, to try a fix: an id or its start, an alias, or latest
+    #[arg(long, value_name = "GENERATION")]
+    pub generation: Option<String>,
+    #[command(flatten)]
+    pub how: CaseHow,
+}
+
+#[derive(clap::Args)]
+pub struct BisectArgs {
+    /// Id of an imported case, or its start
+    pub case: String,
+    /// A generation that does not fail: an id or its start, an alias, or latest
+    #[arg(long, value_name = "GENERATION")]
+    pub good: String,
+    /// A later one that does (default: the one of the case)
+    #[arg(long, value_name = "GENERATION")]
+    pub bad: Option<String>,
+    /// The ones between them, the oldest first (repeatable, or with commas; default: all that were made after the good one and before the bad one)
+    #[arg(long, value_name = "GENERATION", value_delimiter = ',')]
+    pub among: Vec<String>,
+    /// How many times a generation has to go well, at least, to be good. It is more when the failure does not always come
+    #[arg(short = 'n', long, value_name = "N", default_value_t = crate::case::DEFAULT_BISECT_TIMES, value_parser = clap::value_parser!(u32).range(1..))]
+    pub times: u32,
+    /// Give up when that would be more than this, or when the bad one did not fail in this many
+    #[arg(long, value_name = "N", default_value_t = crate::case::DEFAULT_MAX_TIMES, value_parser = clap::value_parser!(u32).range(1..))]
+    pub max_times: u32,
+    /// Any failure makes a generation bad, not only the one of the case
+    #[arg(long)]
+    pub any_failure: bool,
+    /// Try every generation, to see if the failure came more than once
+    #[arg(long)]
+    pub all: bool,
+    /// Leave a generation after this many attempts in a row that could not be done here
+    #[arg(long, value_name = "N", default_value_t = crate::case::DEFAULT_SETUP_FAILURES, value_parser = clap::value_parser!(u32).range(1..))]
+    pub max_setup_failures: u32,
+    /// Start no more attempts after this long; 0 sets no limit
+    #[arg(long, value_name = "MS", default_value_t = 0)]
+    pub max_ms: u64,
+    /// Folder for the results (default: vink\bisect in the temporary folder). Each time gets a new one in it
+    #[arg(long, value_name = "DIR")]
+    pub out: Option<std::path::PathBuf>,
     #[command(flatten)]
     pub how: CaseHow,
 }
@@ -1881,9 +1927,6 @@ pub struct CaseHow {
     /// Value for a variable that the case came without (repeatable)
     #[arg(long = "env", value_name = "NAME=VALUE", value_parser = parse_env)]
     pub env: Vec<(String, String)>,
-    /// Use this generation instead of the case's, to try a fix: an id or its start, an alias, or latest
-    #[arg(long, value_name = "GENERATION")]
-    pub generation: Option<String>,
     /// Run it even if the app here is another version
     #[arg(long)]
     pub allow_other_base: bool,
@@ -1971,6 +2014,9 @@ pub enum CaseCommand {
         /// Leave the app open at the end
         #[arg(long)]
         keep_open: bool,
+        /// Use this generation instead of the case's, to try a fix: an id or its start, an alias, or latest
+        #[arg(long, value_name = "GENERATION")]
+        generation: Option<String>,
         #[command(flatten)]
         how: CaseHow,
     },

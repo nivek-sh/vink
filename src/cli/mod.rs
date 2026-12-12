@@ -777,6 +777,14 @@ fn dispatch(cli: Cli) -> Result<()> {
             });
             std::process::exit(code);
         }
+        C::Bisect(args) => {
+            let code = case::bisect(port, *args).unwrap_or_else(|e| {
+                // 1 says that the attempts did not tell.
+                eprintln!("Error: {e:#}");
+                2
+            });
+            std::process::exit(code);
+        }
         C::Shadow(opts) => {
             crate::shadow::stop_on_ctrl_c();
             let code = match crate::shadow::run(port, &opts) {

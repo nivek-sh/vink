@@ -69,6 +69,25 @@
       "times": "integer",
       "warmup": "integer"
     },
+    "vink_bisect": {
+      "all": "boolean",
+      "allow_other_base": "boolean",
+      "allow_unlinked": "boolean",
+      "among": "[string]",
+      "any_failure": "boolean",
+      "any_title": "boolean",
+      "bad": "string",
+      "case": "string!",
+      "env": "map[string]",
+      "good": "string!",
+      "max_ms": "integer",
+      "max_setup_failures": "integer",
+      "max_times": "integer",
+      "out_dir": "string",
+      "timeout_ms": "integer",
+      "times": "integer",
+      "up": "boolean"
+    },
     "vink_case": {
       "action": "\"export\"|\"import\"|\"list\"|\"remove\"|\"run\"|\"show\"!",
       "allow_other_base": "boolean",

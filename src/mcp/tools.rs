@@ -693,8 +693,8 @@ struct CaseArgs {
     allow_unlinked: Option<bool>,
 }
 
-/// Nobody can stop a call from here, so this one has a limit of its own.
-const REPEAT_MAX_MS: u64 = 600_000;
+/// Nobody can stop a call from here, so the long ones have a limit.
+const ATTEMPTS_MAX_MS: u64 = 600_000;
 
 #[derive(Deserialize)]
 struct RepeatArgs {
@@ -705,14 +705,57 @@ struct RepeatArgs {
     max_setup_failures: Option<u32>,
     max_ms: Option<u64>,
     out_dir: Option<PathBuf>,
+    generation: Option<String>,
+    #[serde(flatten)]
+    how: CaseHow,
+}
+
+#[derive(Deserialize)]
+struct BisectArgs {
+    case: String,
+    good: String,
+    bad: Option<String>,
+    #[serde(default)]
+    among: Vec<String>,
+    times: Option<u32>,
+    max_times: Option<u32>,
+    any_failure: Option<bool>,
+    all: Option<bool>,
+    max_setup_failures: Option<u32>,
+    max_ms: Option<u64>,
+    out_dir: Option<PathBuf>,
+    #[serde(flatten)]
+    how: CaseHow,
+}
+
+/// How a case is done several times.
+#[derive(Deserialize)]
+struct CaseHow {
     up: Option<bool>,
     #[serde(default)]
     env: BTreeMap<String, String>,
-    generation: Option<String>,
     allow_other_base: Option<bool>,
     timeout_ms: Option<u64>,
     any_title: Option<bool>,
     allow_unlinked: Option<bool>,
+}
+
+impl From<CaseHow> for crate::case::RunOptions {
+    fn from(how: CaseHow) -> Self {
+        Self {
+            up: how.up.unwrap_or(false),
+            env: how.env.into_iter().collect(),
+            generation: None,
+            allow_other_base: how.allow_other_base.unwrap_or(false),
+            keep_open: false,
+            replay: crate::replay::ReplayOptions {
+                timeout_ms: how.timeout_ms,
+                any_title: how.any_title.unwrap_or(false),
+                allow_unlinked: how.allow_unlinked.unwrap_or(false),
+                ..Default::default()
+            },
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -1813,23 +1856,35 @@ fn repeat(args: Value, ctx: &Ctx) -> Result<Value> {
         expect: a.expect.unwrap_or_default(),
         until_failure: a.until_failure.unwrap_or(false),
         max_setup_failures: a.max_setup_failures.unwrap_or(default.max_setup_failures),
-        max_ms: a.max_ms.unwrap_or(REPEAT_MAX_MS),
+        max_ms: a.max_ms.unwrap_or(ATTEMPTS_MAX_MS),
         out_dir: a.out_dir,
         run: c::RunOptions {
-            up: a.up.unwrap_or(false),
-            env: a.env.into_iter().collect(),
             generation: a.generation,
-            allow_other_base: a.allow_other_base.unwrap_or(false),
-            keep_open: false,
-            replay: crate::replay::ReplayOptions {
-                timeout_ms: a.timeout_ms,
-                any_title: a.any_title.unwrap_or(false),
-                allow_unlinked: a.allow_unlinked.unwrap_or(false),
-                ..Default::default()
-            },
+            ..a.how.into()
         },
     };
     let report = c::repeat(ctx.default_port, &a.case, &opts, &mut |_| {})?;
+    Ok(text_result(serde_json::to_value(report)?))
+}
+
+fn bisect(args: Value, ctx: &Ctx) -> Result<Value> {
+    use crate::case as c;
+    let a: BisectArgs = parse(args)?;
+    let default = c::BisectOptions::default();
+    let opts = c::BisectOptions {
+        good: a.good,
+        bad: a.bad,
+        among: a.among,
+        times: a.times.unwrap_or(default.times),
+        max_times: a.max_times.unwrap_or(default.max_times),
+        any_failure: a.any_failure.unwrap_or(false),
+        all: a.all.unwrap_or(false),
+        max_setup_failures: a.max_setup_failures.unwrap_or(default.max_setup_failures),
+        max_ms: a.max_ms.unwrap_or(ATTEMPTS_MAX_MS),
+        out_dir: a.out_dir,
+        run: a.how.into(),
+    };
+    let report = c::bisect(ctx.default_port, &a.case, &opts, &mut |_| {})?;
     Ok(text_result(serde_json::to_value(report)?))
 }
 
@@ -2796,7 +2851,7 @@ pub static TOOLS: &[Tool] = &[
         ["case", "out"],
         {
             "case": { "type": "string", "description": "File of the case (a ZIP), or the id of an imported one, or its start (c-...)" },
-            "with": { "type": "array", "items": { "type": "string" }, "description": "Files with results, named as the report should call them (broken.json, fixed.json): what vink_case run returned, the summary.json in the folder vink_repeat kept, the report.json in the one of vink_shadow, or what vink_bench wrote to out_path" },
+            "with": { "type": "array", "items": { "type": "string" }, "description": "Files with results, named as the report should call them (broken.json, fixed.json): what vink_case run returned, the summary.json in the folder vink_repeat or vink_bisect kept, the report.json in the one of vink_shadow, or what vink_bench wrote to out_path" },
             "out": { "type": "string", "description": "HTML file to write" },
             "json": { "type": "string", "description": "Also write the same content as JSON to this file" },
             "no_pictures": { "type": "boolean", "description": "Leave out every picture" },
@@ -2821,6 +2876,32 @@ pub static TOOLS: &[Tool] = &[
             "up": { "type": "boolean", "description": "Open the session first if there is none" },
             "env": { "type": "object", "additionalProperties": { "type": "string" }, "description": "Values for the variables that the case came without" },
             "generation": { "type": "string", "description": "Use this generation instead of the case's, to try a fix" },
+            "allow_other_base": { "type": "boolean", "description": "Go on even if the app here is another version" },
+            "timeout_ms": { "type": "integer", "description": "Longest wait for each window, control and check, and for the end (default: the recording's, else 15000)" },
+            "any_title": { "type": "boolean", "description": "Accept the app's only window whatever its title" },
+            "allow_unlinked": { "type": "boolean", "description": "Also send steps that name no app, exactly as recorded" }
+        }
+    ),
+    tool!(
+        "vink_bisect",
+        BisectArgs,
+        bisect,
+        "Find the first build of an app that fails: does an imported case (vink_case) with one generation after another, halving what is left each time. Give good, a generation that does not fail, and bad, a later one that does. One attempt that shows the failure makes a generation bad; a good one has to go well as many times as it takes for the failure to show (good_after), so one that comes now and then does not blame the wrong build. Returns outcome: found, with first_bad, last_good and the files that changed between them; or not_between, came_and_went, too_rare, unsure, not_done or out_of_time, with why and the candidates that are left. Found says that the failure comes with that build, not which of its changes is the cause. The call returns when the attempts end (see max_ms); dir keeps bisect.json and, for each generation, the folder that vink_repeat would. A person must have allowed the case with `vink case trust`.",
+        ["case", "good"],
+        {
+            "case": { "type": "string", "description": "Id of an imported case, or its start (c-...)" },
+            "good": { "type": "string", "description": "A generation that does not fail: an id or its start, an alias, or 'latest'" },
+            "bad": { "type": "string", "description": "A later one that does (default: the one of the case)" },
+            "among": { "type": "array", "items": { "type": "string" }, "description": "The ones between them, the oldest first (default: all that were made after the good one and before the bad one)" },
+            "times": { "type": "integer", "description": "How many times a generation has to go well, at least, to be good (default 3)" },
+            "max_times": { "type": "integer", "description": "Give up when that would be more than this, or when the bad one did not fail in this many (default 20)" },
+            "any_failure": { "type": "boolean", "description": "Any failure makes a generation bad, not only the one of the case" },
+            "all": { "type": "boolean", "description": "Try every generation, to see if the failure came more than once" },
+            "max_setup_failures": { "type": "integer", "description": "Leave a generation after this many attempts in a row that could not be done here (default 3)" },
+            "max_ms": { "type": "integer", "description": "Start no more attempts after this long (default 600000; 0 sets no limit). `outcome` says out_of_time" },
+            "out_dir": { "type": "string", "description": "Folder for the results (default: vink\\bisect in the temporary folder). Each call gets a new one in it" },
+            "up": { "type": "boolean", "description": "Open the session first if there is none" },
+            "env": { "type": "object", "additionalProperties": { "type": "string" }, "description": "Values for the variables that the case came without" },
             "allow_other_base": { "type": "boolean", "description": "Go on even if the app here is another version" },
             "timeout_ms": { "type": "integer", "description": "Longest wait for each window, control and check, and for the end (default: the recording's, else 15000)" },
             "any_title": { "type": "boolean", "description": "Accept the app's only window whatever its title" },

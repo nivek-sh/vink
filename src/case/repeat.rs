@@ -301,7 +301,7 @@ impl Tally {
 }
 
 /// What the attempts need from the outside.
-trait Stage {
+pub(super) trait Stage {
     /// Does the case once. An error: it could not be done here.
     fn attempt(&mut self, nth: u32) -> Result<RunReport>;
     /// How long it has been since the start.
@@ -311,14 +311,14 @@ trait Stage {
     fn keep(&mut self, out: &RepeatReport, last: Option<&RunReport>) -> Result<()>;
 }
 
-/// Does the attempts and fills in `out` with them.
-fn attempts(stage: &mut dyn Stage, opts: &RepeatOptions, out: &mut RepeatReport) {
+/// Does attempts until `out` has as many as asked for.
+pub(super) fn attempts(stage: &mut dyn Stage, opts: &RepeatOptions, out: &mut RepeatReport) {
     let mut tally = Tally {
-        attempts: Vec::new(),
+        attempts: std::mem::take(&mut out.attempts),
         case_failure: out.case_failure.clone(),
     };
     let mut not_done = 0;
-    let mut nth = 0;
+    let mut nth = tally.attempts.len() as u32;
     let ended = loop {
         if nth >= opts.times {
             break Ended::AllDone;
@@ -381,7 +381,7 @@ fn attempts(stage: &mut dyn Stage, opts: &RepeatOptions, out: &mut RepeatReport)
 }
 
 /// Adds the lines that are not there yet.
-fn note(to: &mut Vec<String>, lines: &[String]) {
+pub(super) fn note(to: &mut Vec<String>, lines: &[String]) {
     for line in lines {
         if !to.contains(line) {
             to.push(line.clone());
@@ -390,13 +390,13 @@ fn note(to: &mut Vec<String>, lines: &[String]) {
 }
 
 /// The running agent, and a folder for the results.
-struct Live<'a> {
-    port: u16,
-    ready: &'a Ready,
-    run: &'a RunOptions,
-    started: std::time::Instant,
-    dir: &'a Path,
-    progress: &'a mut dyn FnMut(&RepeatReport),
+pub(super) struct Live<'a> {
+    pub port: u16,
+    pub ready: &'a Ready,
+    pub run: &'a RunOptions,
+    pub started: std::time::Instant,
+    pub dir: &'a Path,
+    pub progress: &'a mut dyn FnMut(&RepeatReport),
 }
 
 impl Stage for Live<'_> {
@@ -424,7 +424,7 @@ impl Stage for Live<'_> {
 }
 
 /// Whole or not at all: somebody may read it meanwhile.
-fn write(path: &Path, what: &impl Serialize) -> Result<()> {
+pub(super) fn write(path: &Path, what: &impl Serialize) -> Result<()> {
     let text = serde_json::to_string_pretty(what)? + "\n";
     crate::swap::write_whole(path, &text)
         .with_context(|| format!("Could not write {}", path.display()))
@@ -449,28 +449,7 @@ pub fn repeat(
         None => std::env::temp_dir().join("vink").join("repeat"),
     };
     let dir = crate::shadow::evidence::new_folder(&root, "repeat")?;
-    let package = ready.package();
-    let mut out = RepeatReport {
-        case: package.id.clone(),
-        generation: ready.generation().map(str::to_string),
-        expect: opts.expect,
-        as_expected: false,
-        case_failure: package.case.outcome.failure(),
-        asked: opts.times,
-        done: 0,
-        counted: 0,
-        ended: None,
-        same: 0,
-        same_rate: None,
-        classes: BTreeMap::new(),
-        app_failure_rate: None,
-        failures: Vec::new(),
-        attempts: Vec::new(),
-        differences: Vec::new(),
-        limits: ready.limits().to_vec(),
-        warnings: Vec::new(),
-        dir: dir.display().to_string(),
-    };
+    let mut out = RepeatReport::new(&ready, opts, &dir);
     if !ready.starts_anew()? {
         out.limits.push("The app has no files of its own to put back, so each attempt started from what the one before left".into());
     }
@@ -491,6 +470,32 @@ fn percent(rate: Option<f64>) -> String {
 }
 
 impl RepeatReport {
+    /// Before the first attempt.
+    pub(super) fn new(ready: &Ready, opts: &RepeatOptions, dir: &Path) -> Self {
+        let package = ready.package();
+        Self {
+            case: package.id.clone(),
+            generation: ready.generation().map(str::to_string),
+            expect: opts.expect,
+            as_expected: false,
+            case_failure: package.case.outcome.failure(),
+            asked: opts.times,
+            done: 0,
+            counted: 0,
+            ended: None,
+            same: 0,
+            same_rate: None,
+            classes: BTreeMap::new(),
+            app_failure_rate: None,
+            failures: Vec::new(),
+            attempts: Vec::new(),
+            differences: Vec::new(),
+            limits: ready.limits().to_vec(),
+            warnings: Vec::new(),
+            dir: dir.display().to_string(),
+        }
+    }
+
     /// How many of those that count did not do what was expected.
     fn unexpected(&self) -> usize {
         self.counted
