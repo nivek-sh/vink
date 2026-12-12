@@ -753,8 +753,14 @@ fn only_the_chosen_app_and_only_between_start_and_stop() {
     assert!(r.mark(1, Seen::default()).is_none(), "another app");
     assert!(r.open(PORT, 1).is_err(), "one at a time");
     let bar = r.status().bar("game").unwrap();
-    assert!(bar.starts_with("RECORDING game to demo.jsonl"), "{bar}");
-    assert!(bar.contains("what you type is written down"), "{bar}");
+    let wanted = "RECORDING game - what you type is written down - 0 steps in demo.jsonl";
+    assert_eq!(bar, wanted);
+    r.say("Not added");
+    let bar = r.status().bar("game").unwrap();
+    assert!(
+        bar.starts_with("RECORDING game - Not added - what you"),
+        "{bar}"
+    );
     click(&state, 0);
     click(&state, 1);
     r.pause(true);

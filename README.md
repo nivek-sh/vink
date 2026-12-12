@@ -768,7 +768,7 @@ vink does not notice other private things: a PIN that you click on an on-screen 
 
 **Say what you expect.** With the same menu, the recording notes what must be true at that point: the app looks as it does now, it shows a text or a control (click it), or it is running. These are the checks of `vink record expect`, and the replay waits for them. Change their tolerances or time limits in the file.
 
-**If something goes wrong**, every step up to then is already in the file. Its last line says why it ended: you stopped it, the view closed, the app ended, the connection was lost, or the input failed. If the view itself was killed there is no such line, and the replay says that too.
+**If something goes wrong**, every step up to about a second before is already in the file. Its last line says why it ended: you stopped it, the view closed, the app ended, the connection was lost, or the input failed. If the view itself was killed there is no such line, and the replay says that too.
 
 **What such a recording cannot do:**
 

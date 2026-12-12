@@ -508,11 +508,15 @@ impl Status {
             1 => "1 step".into(),
             n => format!("{n} steps"),
         };
-        let mut bar = format!("{state} {app} to {} - {steps} - {typing}", self.file);
-        if !self.said.is_empty() {
-            bar = format!("{bar} - {}", self.said);
-        }
-        Some(bar)
+        // A small window cuts the end.
+        let said = match &self.said[..] {
+            "" => String::new(),
+            said => format!("{said} - "),
+        };
+        Some(format!(
+            "{state} {app} - {said}{typing} - {steps} in {}",
+            self.file
+        ))
     }
 }
 
