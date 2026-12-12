@@ -1,0 +1,253 @@
+{
+ "hello": {"hello": {"protocol": 3, "vink_version": "0.1.0-alpha.16", "features": ["receipts", "lanes", "attachments", "events", "game_input", "oracles", "run_target", "launch_env", "gpu_memory", "app_input", "live_input", "mouse_x_buttons"]}},
+ "requests": [
+  {"seq": 1, "op": "ping"},
+  {"seq": 2, "op": "status"},
+  {"seq": 3, "op": "windows", "only_visible": false},
+  {"seq": 4, "id": "c1-1-1", "deadline_ms": 15000, "op": "windows", "only_visible": true},
+  {"seq": 5, "op": "launch", "exe": "x", "args": [], "working_dir": null, "wait_process": null, "timeout_ms": 0, "run_as_invoker": false, "hide_rdp": false},
+  {"seq": 6, "id": "c1-1-1", "deadline_ms": 15000, "op": "launch", "exe": "x", "args": ["x"], "env": {"KEY": "x"}, "working_dir": "x", "wait_process": "x", "timeout_ms": 1, "run_as_invoker": true, "hide_rdp": true, "gamepad": true, "steam": true, "instance": {"name": "x", "objects": ["x"], "folders": ["x"]}, "capture_output": true, "label": "x", "log_files": ["x"], "crash_monitor": true, "handover_ms": 1},
+  {"seq": 7, "op": "exec", "command": "x", "shell": "auto", "working_dir": null, "timeout_ms": 30000},
+  {"seq": 8, "id": "c1-1-1", "deadline_ms": 15000, "op": "exec", "command": "x", "shell": "pwsh", "working_dir": "x", "timeout_ms": 1},
+  {"seq": 9, "op": "focus", "hwnd": null, "process_name": null, "title_contains": null},
+  {"seq": 10, "id": "c1-1-1", "deadline_ms": 15000, "op": "focus", "hwnd": 1, "process_name": "x", "title_contains": "x", "run_id": "x"},
+  {"seq": 11, "op": "wait_window", "process_name": null, "title_contains": null, "gone": false, "timeout_ms": 15000},
+  {"seq": 12, "id": "c1-1-1", "deadline_ms": 15000, "op": "wait_window", "process_name": "x", "title_contains": "x", "run_id": "x", "gone": true, "timeout_ms": 1},
+  {"seq": 13, "op": "wait_visual", "hwnd": null, "process_name": null, "title_contains": null, "condition": "stable", "quiet_ms": 500, "timeout_ms": 15000},
+  {"seq": 14, "id": "c1-1-1", "deadline_ms": 15000, "op": "wait_visual", "hwnd": 1, "process_name": "x", "title_contains": "x", "run_id": "x", "condition": "stable", "quiet_ms": 1, "threshold": 0.5, "timeout_ms": 1},
+  {"seq": 15, "op": "process_status", "pid": null, "process_name": null},
+  {"seq": 16, "id": "c1-1-1", "deadline_ms": 15000, "op": "process_status", "pid": 1, "process_name": "x"},
+  {"seq": 17, "op": "screenshot", "hwnd": null, "process_name": null, "title_contains": null, "client_area": false, "max_width": null, "method": "auto", "format": "png"},
+  {"seq": 18, "id": "c1-1-1", "deadline_ms": 15000, "op": "screenshot", "hwnd": 1, "process_name": "x", "title_contains": "x", "run_id": "x", "client_area": true, "max_width": 1, "method": "auto", "format": "png", "quality": 1, "since_frame": "x", "transient": true},
+  {"seq": 19, "op": "batch", "steps": [], "stop_on_error": true},
+  {"seq": 20, "id": "c1-1-1", "deadline_ms": 15000, "op": "batch", "steps": [{"op": "ping"}], "stop_on_error": true},
+  {"seq": 21, "op": "clipboard_get"},
+  {"seq": 22, "id": "c1-1-1", "deadline_ms": 15000, "op": "clipboard_get", "image": true},
+  {"seq": 23, "op": "clipboard_set"},
+  {"seq": 24, "id": "c1-1-1", "deadline_ms": 15000, "op": "clipboard_set", "text": "x", "image": true},
+  {"seq": 25, "op": "key", "keys": [], "hold_ms": 80, "delay_ms": 60, "focus_process": null},
+  {"seq": 26, "id": "c1-1-1", "deadline_ms": 15000, "op": "key", "keys": ["x"], "hold_ms": 1, "delay_ms": 1, "focus_process": "x", "run_id": "x", "frame_id": "x"},
+  {"seq": 27, "op": "type_text", "text": "x", "hold_ms": 20, "delay_ms": 25, "focus_process": null},
+  {"seq": 28, "id": "c1-1-1", "deadline_ms": 15000, "op": "type_text", "text": "x", "hold_ms": 1, "delay_ms": 1, "focus_process": "x", "run_id": "x", "frame_id": "x"},
+  {"seq": 29, "op": "mouse_move", "x": 1, "y": 1, "relative_to_process": null, "relative_to_hwnd": null, "client_area": false},
+  {"seq": 30, "id": "c1-1-1", "deadline_ms": 15000, "op": "mouse_move", "x": 1, "y": 1, "relative_to_process": "x", "relative_to_hwnd": 1, "run_id": "x", "client_area": true, "frame_id": "x"},
+  {"seq": 31, "op": "click", "x": 1, "y": 1, "button": "left", "double": false, "relative_to_process": null, "relative_to_hwnd": null, "client_area": false, "hold_ms": 80},
+  {"seq": 32, "id": "c1-1-1", "deadline_ms": 15000, "op": "click", "x": 1, "y": 1, "button": "left", "double": true, "relative_to_process": "x", "relative_to_hwnd": 1, "run_id": "x", "client_area": true, "hold_ms": 1, "frame_id": "x"},
+  {"seq": 33, "op": "drag", "x1": 1, "y1": 1, "x2": 1, "y2": 1, "button": "left", "steps": 15, "duration_ms": 250, "relative_to_process": null, "relative_to_hwnd": null, "client_area": false},
+  {"seq": 34, "id": "c1-1-1", "deadline_ms": 15000, "op": "drag", "x1": 1, "y1": 1, "x2": 1, "y2": 1, "button": "left", "steps": 1, "duration_ms": 1, "relative_to_process": "x", "relative_to_hwnd": 1, "run_id": "x", "client_area": true, "frame_id": "x"},
+  {"seq": 35, "op": "scroll", "delta": 1, "horizontal": false, "x": null, "y": null, "relative_to_process": null, "relative_to_hwnd": null, "client_area": false},
+  {"seq": 36, "id": "c1-1-1", "deadline_ms": 15000, "op": "scroll", "delta": 1, "horizontal": true, "x": 1, "y": 1, "relative_to_process": "x", "relative_to_hwnd": 1, "run_id": "x", "client_area": true, "frame_id": "x"},
+  {"seq": 37, "op": "kill", "pid": null, "process_name": null},
+  {"seq": 38, "id": "c1-1-1", "deadline_ms": 15000, "op": "kill", "pid": 1, "process_name": "x", "run_id": "x"},
+  {"seq": 39, "op": "stop", "run_id": null, "label": null, "grace_ms": 3000},
+  {"seq": 40, "id": "c1-1-1", "deadline_ms": 15000, "op": "stop", "run_id": "x", "label": "x", "grace_ms": 1},
+  {"seq": 41, "op": "runs", "run_id": null, "label": null},
+  {"seq": 42, "id": "c1-1-1", "deadline_ms": 15000, "op": "runs", "run_id": "x", "label": "x"},
+  {"seq": 43, "op": "run_output", "run_id": "x", "tail_lines": 200},
+  {"seq": 44, "id": "c1-1-1", "deadline_ms": 15000, "op": "run_output", "run_id": "x", "tail_lines": 1},
+  {"seq": 45, "op": "ui_tree", "hwnd": null, "process_name": null, "title_contains": null, "name": null, "control_type": null, "max_depth": 12, "max_nodes": 300},
+  {"seq": 46, "id": "c1-1-1", "deadline_ms": 15000, "op": "ui_tree", "hwnd": 1, "process_name": "x", "title_contains": "x", "run_id": "x", "name": "x", "control_type": "x", "max_depth": 1, "max_nodes": 1},
+  {"seq": 47, "op": "ui_act", "hwnd": null, "process_name": null, "title_contains": null, "name": null, "control_type": null, "exact": false, "action": "invoke", "value": null},
+  {"seq": 48, "id": "c1-1-1", "deadline_ms": 15000, "op": "ui_act", "hwnd": 1, "process_name": "x", "title_contains": "x", "run_id": "x", "name": "x", "control_type": "x", "exact": true, "action": "invoke", "value": "x"},
+  {"seq": 49, "op": "receipt", "request_id": "x"},
+  {"seq": 50, "op": "shutdown"},
+  {"seq": 51, "op": "subscribe"},
+  {"seq": 52, "id": "c1-1-1", "deadline_ms": 15000, "op": "subscribe", "kinds": ["window"], "process_name": "x", "title_contains": "x", "run_id": "x", "log_paths": ["x"], "contains": "x", "quiet_ms": 1, "after_seq": 1},
+  {"seq": 53, "op": "unsubscribe", "sub": 1},
+  {"seq": 54, "op": "key_down", "keys": [], "lease_ms": 5000, "focus_process": null},
+  {"seq": 55, "id": "c1-1-1", "deadline_ms": 15000, "op": "key_down", "keys": ["x"], "lease_ms": 1, "focus_process": "x", "run_id": "x", "frame_id": "x", "release_on_disconnect": true},
+  {"seq": 56, "op": "key_up", "keys": []},
+  {"seq": 57, "id": "c1-1-1", "deadline_ms": 15000, "op": "key_up", "keys": ["x"], "focus_process": "x", "run_id": "x"},
+  {"seq": 58, "op": "mouse_move_relative", "dx": 1, "dy": 1, "steps": 1, "duration_ms": 0, "focus_process": null},
+  {"seq": 59, "id": "c1-1-1", "deadline_ms": 15000, "op": "mouse_move_relative", "dx": 1, "dy": 1, "steps": 1, "duration_ms": 1, "focus_process": "x", "run_id": "x", "frame_id": "x"},
+  {"seq": 60, "op": "gamepad", "slot": 0, "lease_ms": 5000},
+  {"seq": 61, "id": "c1-1-1", "deadline_ms": 15000, "op": "gamepad", "pid": 1, "process_name": "x", "title_contains": "x", "hwnd": 1, "run_id": "x", "slot": 1, "steps": [{"buttons": ["x"], "lx": 0.5, "ly": 0.5, "rx": 0.5, "ry": 0.5, "lt": 0.5, "rt": 0.5, "hold_ms": 1, "delay_ms": 1}], "hold": true, "lease_ms": 1, "reset": true, "disconnect": true, "release_on_disconnect": true},
+  {"seq": 62, "op": "run_perf"},
+  {"seq": 63, "id": "c1-1-1", "deadline_ms": 15000, "op": "run_perf", "run_id": "x", "label": "x", "window_ms": 1, "reset": true},
+  {"seq": 64, "op": "run_health", "tail_lines": 20, "format": "png"},
+  {"seq": 65, "id": "c1-1-1", "deadline_ms": 15000, "op": "run_health", "run_id": "x", "label": "x", "tail_lines": 1, "include_frame": true, "max_width": 1, "format": "png"},
+  {"seq": 66, "op": "gpu_memory"},
+  {"seq": 67, "op": "live_input", "hwnd": 1, "area": "client", "lease_ms": 3000},
+  {"seq": 68, "id": "c1-1-1", "deadline_ms": 15000, "op": "live_input", "hwnd": 1, "run_id": "x", "area": "client", "events": [{"type": "move", "x": 1, "y": 1}, {"type": "move_by", "dx": 1, "dy": 1}, {"type": "button", "button": "left", "down": true, "double": true}, {"type": "wheel", "units": 1, "horizontal": true}, {"type": "key", "scancode": 1, "extended": true, "down": true}, {"type": "text", "text": "x"}], "lease_ms": 1}
+ ],
+ "errors": [
+  {"seq": 1, "status": "error", "message": "x", "code": "stale_frame"},
+  {"seq": 1, "status": "error", "message": "x"}
+ ],
+ "events": [
+  {"sub": 1, "event": {"hwnd": 1, "pid": 1, "process_name": "x", "title": "x", "run_id": "x", "run_label": "x", "type": "window_shown", "seq": 1, "at_ms": 1765000000000}},
+  {"sub": 1, "event": {"hwnd": 1, "pid": 1, "process_name": "x", "title": "x", "type": "window_shown", "seq": 2, "at_ms": 1765000000000}},
+  {"sub": 1, "event": {"hwnd": 1, "pid": 1, "process_name": "x", "title": "x", "run_id": "x", "run_label": "x", "type": "window_closed", "seq": 3, "at_ms": 1765000000000}},
+  {"sub": 1, "event": {"hwnd": 1, "pid": 1, "process_name": "x", "title": "x", "type": "window_closed", "seq": 4, "at_ms": 1765000000000}},
+  {"sub": 1, "event": {"hwnd": 1, "pid": 1, "process_name": "x", "title": "x", "run_id": "x", "run_label": "x", "type": "foreground", "seq": 5, "at_ms": 1765000000000}},
+  {"sub": 1, "event": {"hwnd": 1, "pid": 1, "process_name": "x", "title": "x", "type": "foreground", "seq": 6, "at_ms": 1765000000000}},
+  {"sub": 1, "event": {"type": "process_exited", "run_id": "x", "label": "x", "pid": 1, "process_name": "x", "exit_code": 1, "seq": 7, "at_ms": 1765000000000}},
+  {"sub": 1, "event": {"type": "process_exited", "run_id": "x", "label": null, "pid": 1, "process_name": "x", "exit_code": null, "seq": 8, "at_ms": 1765000000000}},
+  {"sub": 1, "event": {"type": "process_crashed", "run_id": "x", "label": "x", "pid": 1, "process_name": "x", "exception_code": "x", "exception_name": "x", "location": "x", "minidump_path": "x", "last_frame_path": "x", "summary": "x", "seq": 9, "at_ms": 1765000000000}},
+  {"sub": 1, "event": {"type": "process_crashed", "run_id": "x", "label": null, "pid": 1, "process_name": "x", "exception_code": "x", "exception_name": null, "location": null, "minidump_path": null, "last_frame_path": null, "summary": "x", "seq": 10, "at_ms": 1765000000000}},
+  {"sub": 1, "event": {"type": "run_ended", "run_id": "x", "label": "x", "process_name": "x", "exit_code": 1, "seq": 11, "at_ms": 1765000000000}},
+  {"sub": 1, "event": {"type": "run_ended", "run_id": "x", "label": null, "process_name": null, "exit_code": null, "seq": 12, "at_ms": 1765000000000}},
+  {"sub": 1, "event": {"type": "log_line", "path": "x", "line": "x", "seq": 13, "at_ms": 1765000000000}},
+  {"sub": 1, "event": {"type": "log_line", "path": "x", "line": "x", "seq": 14, "at_ms": 1765000000000}},
+  {"sub": 1, "event": {"type": "screen_stable", "hwnd": 1, "quiet_ms": 1, "seq": 15, "at_ms": 1765000000000}},
+  {"sub": 1, "event": {"type": "screen_stable", "hwnd": null, "quiet_ms": 1, "seq": 16, "at_ms": 1765000000000}},
+  {"sub": 1, "event": {"type": "screen_changed", "hwnd": 1, "quiet_ms": 1, "seq": 17, "at_ms": 1765000000000}},
+  {"sub": 1, "event": {"type": "screen_changed", "hwnd": null, "quiet_ms": 1, "seq": 18, "at_ms": 1765000000000}}
+ ],
+ "replies": {
+  "batch": [
+   {"seq": 1, "status": "ok", "data": {"completed": 1, "failed_step": 1, "elapsed_ms": 1, "steps": [{"op": "x", "ok": true, "ms": 1, "data": {"any": 1}}, {"op": "x", "ok": true, "ms": 1, "data": {"any": 1}, "error": "x"}, {"op": "x", "ok": true, "ms": 1, "error": "x", "code": "x"}]}},
+   {"seq": 1, "status": "ok", "data": {"completed": 1, "failed_step": null, "elapsed_ms": 1, "steps": []}}
+  ],
+  "clipboard_get": [
+   {"seq": 1, "status": "ok", "data": {"text": "x", "image": [1, 1], "sequence": 1}},
+   {"seq": 1, "status": "ok", "data": {"sequence": 1}}
+  ],
+  "clipboard_set": [
+   {"seq": 1, "status": "ok", "data": {"text_chars": 1, "image": [1, 1], "sequence": 1}},
+   {"seq": 1, "status": "ok", "data": {"text_chars": null, "image": null, "sequence": 1}}
+  ],
+  "drag": [
+   {"seq": 1, "status": "ok", "data": {"from": [1, 1], "to": [1, 1], "frame_id": "x", "client_area": true, "window_points": [[1, 1]]}},
+   {"seq": 1, "status": "ok", "data": {"from": [1, 1], "to": [1, 1]}}
+  ],
+  "exec": [
+   {"seq": 1, "status": "ok", "data": {"shell_used": "x", "exit_code": 1, "stdout": "x", "stderr": "x", "timed_out": true, "stdout_truncated": true, "stderr_truncated": true}},
+   {"seq": 1, "status": "ok", "data": {"shell_used": "x", "stdout": "x", "stderr": "x", "timed_out": true}}
+  ],
+  "focus": [
+   {"seq": 1, "status": "ok", "data": {"hwnd": 1, "pid": 1, "process_name": "x", "title": "x", "visible": true, "left": 1, "top": 1, "width": 1, "height": 1, "client_left": 1, "client_top": 1, "client_width": 1, "client_height": 1, "run_id": "x", "run_label": "x"}},
+   {"seq": 1, "status": "ok", "data": {"hwnd": 1, "pid": 1, "process_name": "x", "title": "x", "visible": true, "left": 1, "top": 1, "width": 1, "height": 1, "client_left": 1, "client_top": 1, "client_width": 1, "client_height": 1}}
+  ],
+  "gamepad_disconnected": [
+   {"seq": 1, "status": "ok", "data": {"pid": 1, "slot": 1, "connected": true, "shim_attached": true}}
+  ],
+  "gamepad_reset": [
+   {"seq": 1, "status": "ok", "data": {"pid": 1, "slot": 1, "connected": true, "reset": true, "shim_attached": true}}
+  ],
+  "gamepad_steps": [
+   {"seq": 1, "status": "ok", "data": {"pid": 1, "slot": 1, "connected": true, "steps_executed": 1, "holding": true, "lease_ms": 1, "shim_attached": true}},
+   {"seq": 1, "status": "ok", "data": {"pid": 1, "slot": 1, "connected": true, "steps_executed": 1, "holding": true, "lease_ms": null, "shim_attached": true}}
+  ],
+  "gpu_memory": [
+   {"seq": 1, "status": "ok", "data": {"adapter": "x", "source": "x", "total_mb": 0.5, "used_mb": 0.5, "free_mb": 0.5, "runs": [{"run_id": "x", "label": "x", "dedicated_mb": 0.5}], "note": "x"}},
+   {"seq": 1, "status": "ok", "data": {"source": "x"}}
+  ],
+  "key": [
+   {"seq": 1, "status": "ok", "data": {"sent": ["x"]}},
+   {"seq": 1, "status": "ok", "data": {"sent": []}}
+  ],
+  "key_down": [
+   {"seq": 1, "status": "ok", "data": {"held": ["x"], "lease_ms": 1, "held_count": 1}},
+   {"seq": 1, "status": "ok", "data": {"held": [], "lease_ms": 1, "held_count": 1}}
+  ],
+  "key_up": [
+   {"seq": 1, "status": "ok", "data": {"released": ["x"], "released_count": 1, "remaining_held": 1}},
+   {"seq": 1, "status": "ok", "data": {"released": [], "released_count": 1, "remaining_held": 1}}
+  ],
+  "kill": [
+   {"seq": 1, "status": "ok", "data": {"killed_pids": [1]}},
+   {"seq": 1, "status": "ok", "data": {"killed_pids": []}}
+  ],
+  "kill_run": [
+   {"seq": 1, "status": "ok", "data": {"run_id": "x", "closed": [1], "terminated": [1], "warnings": ["x"]}},
+   {"seq": 1, "status": "ok", "data": {"run_id": "x", "closed": [], "terminated": []}}
+  ],
+  "launch": [
+   {"seq": 1, "status": "ok", "data": {"launched_pid": 1, "target_pid": 1, "target_hwnd": 1, "shim_injected": true, "shim_note": "x", "run_id": "x", "target_ownership": "job", "args": ["x"], "env": {"KEY": "x"}, "instance_files": "x", "warnings": ["x"]}},
+   {"seq": 1, "status": "ok", "data": {"launched_pid": 1, "target_pid": null, "target_hwnd": null, "shim_injected": true}}
+  ],
+  "live_input": [
+   {"seq": 1, "status": "ok", "data": {"sent": 1, "held": 1, "own_input": true, "cursor_hidden": true, "cursor_confined": true}}
+  ],
+  "mouse_move_or_click": [
+   {"seq": 1, "status": "ok", "data": {"screen_x": 1, "screen_y": 1, "frame_id": "x", "client_area": true, "window_points": [[1, 1]]}},
+   {"seq": 1, "status": "ok", "data": {"screen_x": 1, "screen_y": 1}}
+  ],
+  "mouse_move_relative": [
+   {"seq": 1, "status": "ok", "data": {"dx": 1, "dy": 1, "steps": 1}}
+  ],
+  "ping": [
+   {"seq": 1, "status": "ok", "data": {"pong": true}}
+  ],
+  "process_status": [
+   {"seq": 1, "status": "ok", "data": {"running": true, "pids": [1], "exit_code": 1}},
+   {"seq": 1, "status": "ok", "data": {"running": true, "pids": []}}
+  ],
+  "receipt": [
+   {"seq": 1, "status": "ok", "data": {"receipt": {"id": "x", "op": "x", "lane": "input", "state": "queued", "queued_ms": 1, "run_ms": 1, "replayed": true}, "response": {"status": "ok", "data": {"pong": true}}}},
+   {"seq": 1, "status": "ok", "data": {"receipt": {"id": "x", "op": "x", "lane": "input", "state": "queued", "queued_ms": 1}, "response": null}}
+  ],
+  "run_health": [
+   {"seq": 1, "status": "ok", "data": {"run_id": "x", "label": "x", "exe": "x", "started_ms": 1, "uptime_ms": 1, "state": "x", "alive": true, "hung": true, "crashed": true, "exit_code": 1, "crash": {"pid": 1, "process_name": "x", "thread_id": 1, "exception_code": "x", "exception_name": "x", "exception_address": "x", "faulting_module": "x", "faulting_offset": "x", "location": "x", "access_violation": "x", "minidump_path": "x", "minidump_size_bytes": 1, "minidump_error": "x", "last_frame_path": "x", "summary": "x", "source": "x", "at_ms": 1}, "hung_windows": [{"hwnd": 1, "pid": 1, "process_name": "x", "title": "x"}], "covered_by": [{"hwnd": 1, "pid": 1, "process_name": "x", "title": "x", "covered_pct": 1}], "own_input": [{"pid": 1, "read_through": ["x"], "warning": "x"}], "performance": {"timing_source": "x", "etw_note": "x", "sample_frames": 1, "fps_avg": 0.5, "fps_1pct_low": 0.5, "frametime_ms": {"avg": 0.5, "p50": 0.5, "p95": 0.5, "p99": 0.5, "max": 0.5}, "stalls": {"count": 1, "threshold_ms": 0.5, "longest_ms": 0.5}, "gpu": {"vram_dedicated_mb": 0.5, "vram_shared_mb": 0.5, "gpu_util_pct": 0.5, "pdh_note": "x", "adapter_vram_total_mb": 0.5, "adapter_vram_free_mb": 0.5}, "present_vs_capture": {"diagnosis": "x", "capture_active": true, "capture_hwnd": 1, "capture_error": "x", "last_present_ago_ms": 1, "last_capture_frame_ago_ms": 1, "last_capture_read_ago_ms": 1, "last_input_ago_ms": 1, "dwm_refresh_hz": 0.5}}, "processes": [{"pid": 1, "name": "x", "running": true, "exit_code": 1, "ownership": "job", "memory_mb": 0.5, "cpu_ms": 1}], "crash_monitor_pids": [1], "last_lines": {"run_id": "x", "output_captured": true, "stdout": ["x"], "stderr": ["x"], "debug_output": ["x"], "truncated": true, "logs": [{"path": "x", "exists": true, "rewritten": true, "overwritten": true, "truncated": true, "lines": ["x"]}]}, "frame": {"available": true, "source": "x", "width": 1, "height": 1, "mime_type": "x", "saved_path": "x"}}},
+   {"seq": 1, "status": "ok", "data": {"run_id": "x", "exe": "x", "started_ms": 1, "uptime_ms": 1, "state": "x", "alive": true, "hung": true, "crashed": true, "performance": {"timing_source": "x", "sample_frames": 1, "gpu": {}, "present_vs_capture": {"diagnosis": "x", "capture_active": true}}, "processes": [], "crash_monitor_pids": [], "last_lines": {"run_id": "x", "output_captured": true}, "frame": {"available": true}}}
+  ],
+  "run_output": [
+   {"seq": 1, "status": "ok", "data": {"run_id": "x", "output_captured": true, "stdout": ["x"], "stderr": ["x"], "debug_output": ["x"], "truncated": true, "logs": [{"path": "x", "exists": true, "rewritten": true, "overwritten": true, "truncated": true, "lines": ["x"]}]}},
+   {"seq": 1, "status": "ok", "data": {"run_id": "x", "output_captured": true}}
+  ],
+  "run_perf": [
+   {"seq": 1, "status": "ok", "data": {"run_id": "x", "label": "x", "running": true, "hung": true, "crashed": true, "perf": {"timing_source": "x", "etw_note": "x", "sample_frames": 1, "fps_avg": 0.5, "fps_1pct_low": 0.5, "frametime_ms": {"avg": 0.5, "p50": 0.5, "p95": 0.5, "p99": 0.5, "max": 0.5}, "stalls": {"count": 1, "threshold_ms": 0.5, "longest_ms": 0.5}, "gpu": {"vram_dedicated_mb": 0.5, "vram_shared_mb": 0.5, "gpu_util_pct": 0.5, "pdh_note": "x", "adapter_vram_total_mb": 0.5, "adapter_vram_free_mb": 0.5}, "present_vs_capture": {"diagnosis": "x", "capture_active": true, "capture_hwnd": 1, "capture_error": "x", "last_present_ago_ms": 1, "last_capture_frame_ago_ms": 1, "last_capture_read_ago_ms": 1, "last_input_ago_ms": 1, "dwm_refresh_hz": 0.5}}}},
+   {"seq": 1, "status": "ok", "data": {"run_id": "x", "label": null, "running": true, "hung": true, "crashed": true, "perf": {"timing_source": "x", "sample_frames": 1, "gpu": {}, "present_vs_capture": {"diagnosis": "x", "capture_active": true}}}}
+  ],
+  "runs": [
+   {"seq": 1, "status": "ok", "data": {"runs": [{"run_id": "x", "label": "x", "instance": "x", "exe": "x", "args": ["x"], "env": {"KEY": "x"}, "started_ms": 1, "ended_ms": 1, "running": true, "exit_code": 1, "processes": [{"pid": 1, "name": "x", "running": true, "exit_code": 1, "ownership": "job", "memory_mb": 0.5, "cpu_ms": 1}], "output_captured": true, "log_files": ["x"], "warnings": ["x"], "crash": {"pid": 1, "process_name": "x", "thread_id": 1, "exception_code": "x", "exception_name": "x", "exception_address": "x", "faulting_module": "x", "faulting_offset": "x", "location": "x", "access_violation": "x", "minidump_path": "x", "minidump_size_bytes": 1, "minidump_error": "x", "last_frame_path": "x", "summary": "x", "source": "x", "at_ms": 1}, "hung": true, "hung_windows": [{"hwnd": 1, "pid": 1, "process_name": "x", "title": "x"}], "covered_by": [{"hwnd": 1, "pid": 1, "process_name": "x", "title": "x", "covered_pct": 1}], "own_input": [{"pid": 1, "read_through": ["x"], "warning": "x"}]}]}},
+   {"seq": 1, "status": "ok", "data": {"runs": []}}
+  ],
+  "runs_one": [
+   {"seq": 1, "status": "ok", "data": {"run_id": "x", "label": "x", "instance": "x", "exe": "x", "args": ["x"], "env": {"KEY": "x"}, "started_ms": 1, "ended_ms": 1, "running": true, "exit_code": 1, "processes": [{"pid": 1, "name": "x", "running": true, "exit_code": 1, "ownership": "job", "memory_mb": 0.5, "cpu_ms": 1}], "output_captured": true, "log_files": ["x"], "warnings": ["x"], "crash": {"pid": 1, "process_name": "x", "thread_id": 1, "exception_code": "x", "exception_name": "x", "exception_address": "x", "faulting_module": "x", "faulting_offset": "x", "location": "x", "access_violation": "x", "minidump_path": "x", "minidump_size_bytes": 1, "minidump_error": "x", "last_frame_path": "x", "summary": "x", "source": "x", "at_ms": 1}, "hung": true, "hung_windows": [{"hwnd": 1, "pid": 1, "process_name": "x", "title": "x"}], "covered_by": [{"hwnd": 1, "pid": 1, "process_name": "x", "title": "x", "covered_pct": 1}], "own_input": [{"pid": 1, "read_through": ["x"], "warning": "x"}]}},
+   {"seq": 1, "status": "ok", "data": {"run_id": "x", "exe": "x", "started_ms": 1, "running": true, "processes": [], "output_captured": true}}
+  ],
+  "screenshot": [
+   {"seq": 1, "status": "ok", "data": {"width": 1, "height": 1, "orig_width": 1, "orig_height": 1, "method_used": "x", "non_black_ratio": 0.5, "blank": true, "frame": {"id": "x", "hwnd": 1, "pid": 1, "generation": 1, "session_id": 1, "client_area": true, "origin": [1, 1], "scale": [0.5, 0.5], "qpc": 1, "content_seq": 1}, "unchanged": true, "changed_region": {"x": 1, "y": 1, "width": 1, "height": 1}}},
+   {"seq": 1, "status": "ok", "data": {"width": 1, "height": 1, "orig_width": 1, "orig_height": 1, "method_used": "x", "non_black_ratio": 0.5, "blank": true}}
+  ],
+  "scroll": [
+   {"seq": 1, "status": "ok", "data": {"delta": 1, "horizontal": true, "at": [1, 1], "frame_id": "x", "client_area": true, "window_points": [[1, 1]]}},
+   {"seq": 1, "status": "ok", "data": {"delta": 1, "horizontal": true, "at": null}}
+  ],
+  "shutdown": [
+   {"seq": 1, "status": "ok", "data": {"shutting_down": true}}
+  ],
+  "status": [
+   {"seq": 1, "status": "ok", "data": {"pid": 1, "session_id": 1, "console_session_id": 1, "child_session_id": 1, "is_isolated_session": true, "elevated": true, "gpu_adapters": ["x"], "screen_width": 1, "screen_height": 1, "vink_version": "x", "protocol_version": 1, "exec_enabled": true, "launch_restricted": true, "lanes": {"input": {"size": 1, "busy": 1, "waiting": 1}, "exec": {"size": 1, "busy": 1, "waiting": 1}}, "event_seq": 1}},
+   {"seq": 1, "status": "ok", "data": {"pid": 1, "session_id": 1, "console_session_id": 1, "child_session_id": null, "is_isolated_session": true, "elevated": true, "gpu_adapters": [], "screen_width": 1, "screen_height": 1, "vink_version": "x", "protocol_version": 1, "exec_enabled": true, "launch_restricted": true, "lanes": {"input": {"size": 1, "busy": 1, "waiting": 1}, "exec": {"size": 1, "busy": 1, "waiting": 1}}, "event_seq": 1}}
+  ],
+  "stop": [
+   {"seq": 1, "status": "ok", "data": {"stopped": [{"run_id": "x", "closed": [1], "terminated": [1], "warnings": ["x"]}]}},
+   {"seq": 1, "status": "ok", "data": {"stopped": []}}
+  ],
+  "subscribe": [
+   {"seq": 1, "status": "ok", "data": {"sub": 1, "seq": 1}}
+  ],
+  "type_text": [
+   {"seq": 1, "status": "ok", "data": {"typed_chars": 1}}
+  ],
+  "ui_act": [
+   {"seq": 1, "status": "ok", "data": {"action": "focus", "control": {"depth": 1, "name": "x", "type": "x", "automation_id": "x", "class_name": "x", "x": 1, "y": 1, "width": 1, "height": 1, "center_x": 1, "center_y": 1, "enabled": true}}},
+   {"seq": 1, "status": "ok", "data": {"action": "focus", "control": {"depth": 1, "name": "x", "type": "x", "x": 1, "y": 1, "width": 1, "height": 1, "center_x": 1, "center_y": 1, "enabled": true}}}
+  ],
+  "ui_tree": [
+   {"seq": 1, "status": "ok", "data": {"coordinates": "x", "truncated": true, "nodes": [{"depth": 1, "name": "x", "type": "x", "automation_id": "x", "class_name": "x", "x": 1, "y": 1, "width": 1, "height": 1, "center_x": 1, "center_y": 1, "enabled": true}]}},
+   {"seq": 1, "status": "ok", "data": {"coordinates": "x", "truncated": true, "nodes": []}}
+  ],
+  "unsubscribe": [
+   {"seq": 1, "status": "ok", "data": {"unsubscribed": 1}}
+  ],
+  "wait_visual": [
+   {"seq": 1, "status": "ok", "data": {"condition": "stable", "met": true, "elapsed_ms": 1, "checks": 1, "hwnd": 1, "change": 0.5, "region": {"x": 1, "y": 1, "width": 1, "height": 1}, "quiet_for_ms": 1, "content": 0.5, "note": "x"}},
+   {"seq": 1, "status": "ok", "data": {"condition": "stable", "met": true, "elapsed_ms": 1, "checks": 1}}
+  ],
+  "wait_window_found": [
+   {"seq": 1, "status": "ok", "data": {"found": true, "window": {"hwnd": 1, "pid": 1, "process_name": "x", "title": "x", "visible": true, "left": 1, "top": 1, "width": 1, "height": 1, "client_left": 1, "client_top": 1, "client_width": 1, "client_height": 1, "run_id": "x", "run_label": "x"}}},
+   {"seq": 1, "status": "ok", "data": {"found": true, "window": {"hwnd": 1, "pid": 1, "process_name": "x", "title": "x", "visible": true, "left": 1, "top": 1, "width": 1, "height": 1, "client_left": 1, "client_top": 1, "client_width": 1, "client_height": 1}}}
+  ],
+  "wait_window_gone": [
+   {"seq": 1, "status": "ok", "data": {"gone": true}}
+  ],
+  "windows": [
+   {"seq": 1, "status": "ok", "data": [{"hwnd": 1, "pid": 1, "process_name": "x", "title": "x", "visible": true, "left": 1, "top": 1, "width": 1, "height": 1, "client_left": 1, "client_top": 1, "client_width": 1, "client_height": 1, "run_id": "x", "run_label": "x"}]},
+   {"seq": 1, "status": "ok", "data": []}
+  ]
+ }
+}

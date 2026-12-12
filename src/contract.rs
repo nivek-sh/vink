@@ -9,6 +9,8 @@
 //! A breaking change always fails. An addition fails too, asking to record it:
 //! a field that is not in the snapshot could later be removed unnoticed.
 
+mod transcript;
+
 use std::collections::{BTreeMap, BTreeSet};
 
 use schemars::JsonSchema;
@@ -22,7 +24,8 @@ use crate::protocol::{
 };
 use crate::wire::{Hello, HelloError, HelloFrame};
 
-/// Set to `1` to write the snapshots instead of checking them.
+/// Set to `1` to record additions in the snapshots. It records a break only
+/// with `breaking`, so none goes in unnoticed.
 const UPDATE_VAR: &str = "VINK_UPDATE_CONTRACT";
 
 /// `path -> type`; a type ending in `!` is always present (or required).
@@ -456,14 +459,9 @@ fn compare_names(group: &str, old: &Value, new: &Value, out: &mut Changes) {
 
 fn compare_protocol(old: &Value, new: &Value) -> Changes {
     let mut out = Changes::default();
-    if new["version"].as_u64() > old["version"].as_u64() {
-        // A new version is the one way to break the protocol on purpose.
-        out.added
-            .push(format!("version: {} -> {}", old["version"], new["version"]));
-        return out;
-    }
+    let newer = new["version"].as_u64() > old["version"].as_u64();
     for field in ["version", "magic"] {
-        if old[field] != new[field] {
+        if old[field] != new[field] && !(newer && field == "version") {
             out.breaking
                 .push(format!("{field}: was {}, now {}", old[field], new[field]));
         }
@@ -479,6 +477,15 @@ fn compare_protocol(old: &Value, new: &Value) -> Changes {
     ] {
         compare_shapes(group, &old[group], &new[group], reads, &mut out);
     }
+    if newer {
+        // A new version is the one way to break the protocol on purpose, and
+        // it has to say what breaks.
+        let broken = std::mem::take(&mut out.breaking);
+        out.added
+            .push(format!("version: {} -> {}", old["version"], new["version"]));
+        out.added
+            .extend(broken.into_iter().map(|b| format!("breaks {b}")));
+    }
     out
 }
 
@@ -488,31 +495,48 @@ fn compare_mcp(old: &Value, new: &Value) -> Changes {
     out
 }
 
-fn check(file: &str, new: Value, compare: fn(&Value, &Value) -> Changes) {
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+fn contract_file(file: &str) -> std::path::PathBuf {
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests/contract")
-        .join(file);
-    if std::env::var_os(UPDATE_VAR).is_some_and(|v| v == "1") {
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        let text = serde_json::to_string_pretty(&new).unwrap() + "\n";
-        std::fs::write(&path, text).unwrap();
-        return;
-    }
-    let text = std::fs::read_to_string(&path)
-        .unwrap_or_else(|e| panic!("{}: {e}. Write it with {UPDATE_VAR}=1", path.display()));
-    let old: Value = serde_json::from_str(&text).unwrap();
-    let changes = compare(&old, &new);
+        .join(file)
+}
+
+fn recorded(file: &str) -> Value {
+    let path = contract_file(file);
+    let text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+    serde_json::from_str(&text).unwrap()
+}
+
+/// Whether to write the new snapshot, given what [`UPDATE_VAR`] says. `Err`
+/// tells what is wrong.
+fn verdict(file: &str, changes: &Changes, update: Option<&str>) -> Result<bool, String> {
     let list = |items: &[String]| items.join("\n  ");
-    assert!(
-        changes.breaking.is_empty(),
-        "This change breaks clients or agents in use ({file}):\n  {}\nKeep the old form, or see docs/PROTOCOL.md.",
-        list(&changes.breaking)
-    );
-    assert!(
-        changes.added.is_empty(),
-        "This change adds to the contract ({file}):\n  {}\nRecord it: run `cargo test contract` with {UPDATE_VAR}=1 and commit tests/contract.",
-        list(&changes.added)
-    );
+    if !changes.breaking.is_empty() && update != Some("breaking") {
+        return Err(format!(
+            "This change breaks clients or agents in use ({file}):\n  {}\nKeep the old form, or see docs/PROTOCOL.md.",
+            list(&changes.breaking)
+        ));
+    }
+    if !changes.added.is_empty() && update.is_none() {
+        return Err(format!(
+            "This change adds to the contract ({file}):\n  {}\nRecord it: run `cargo test contract` with {UPDATE_VAR}=1 and commit tests/contract.",
+            list(&changes.added)
+        ));
+    }
+    Ok(update.is_some())
+}
+
+fn check(file: &str, new: Value, compare: fn(&Value, &Value) -> Changes) {
+    let update = std::env::var(UPDATE_VAR).ok();
+    let changes = compare(&recorded(file), &new);
+    match verdict(file, &changes, update.as_deref()) {
+        Ok(true) => {
+            let text = serde_json::to_string_pretty(&new).unwrap() + "\n";
+            std::fs::write(contract_file(file), text).unwrap();
+        }
+        Ok(false) => {}
+        Err(why) => panic!("{why}"),
+    }
 }
 
 #[test]
@@ -614,7 +638,10 @@ fn a_new_protocol_version_may_change_everything() {
     let new = json!({ "version": 4, "features": [] });
     let c = compare_protocol(&old, &new);
     assert!(c.breaking.is_empty());
-    assert_eq!(c.added, ["version: 3 -> 4"]);
+    assert_eq!(
+        c.added,
+        ["version: 3 -> 4", "breaks features.lanes: removed"]
+    );
     assert!(
         compare_protocol(&new, &old)
             .breaking
@@ -624,6 +651,24 @@ fn a_new_protocol_version_may_change_everything() {
     let v3 = json!({ "version": 3, "magic": "VNK3\n" });
     let changed_magic = json!({ "version": 3, "magic": "VINK\n" });
     assert_eq!(compare_protocol(&v3, &changed_magic).breaking.len(), 1);
+}
+
+#[test]
+fn recording_a_break_has_to_be_asked_for() {
+    let change = |breaking: &[&str], added: &[&str]| Changes {
+        breaking: breaking.iter().map(|s| s.to_string()).collect(),
+        added: added.iter().map(|s| s.to_string()).collect(),
+    };
+    let adds = change(&[], &["tools.vink_x"]);
+    assert!(verdict("f", &adds, None).is_err());
+    assert_eq!(verdict("f", &adds, Some("1")), Ok(true));
+    let breaks = change(&["tools.vink_x.a: removed"], &["tools.vink_x.b: string"]);
+    for update in [None, Some("1"), Some("true")] {
+        let why = verdict("f", &breaks, update).unwrap_err();
+        assert!(why.contains("vink_x.a: removed"), "{why}");
+    }
+    assert_eq!(verdict("f", &breaks, Some("breaking")), Ok(true));
+    assert_eq!(verdict("f", &change(&[], &[]), None), Ok(false));
 }
 
 #[test]

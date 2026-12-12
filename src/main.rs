@@ -24,6 +24,8 @@ mod doctor;
 mod early;
 mod elevate;
 mod events;
+#[cfg(test)]
+mod fake_agent;
 mod frames;
 mod gamepad;
 mod generation;
