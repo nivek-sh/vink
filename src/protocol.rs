@@ -899,6 +899,16 @@ pub enum MouseButton {
     Left,
     Right,
     Middle,
+    X1,
+    X2,
+}
+
+impl MouseButton {
+    /// Side buttons (back / forward); agents before `mouse_x_buttons` do not
+    /// know them.
+    pub fn is_x(self) -> bool {
+        matches!(self, Self::X1 | Self::X2)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1396,6 +1406,16 @@ mod tests {
                         down: true,
                         double: true,
                     },
+                    LiveEvent::Button {
+                        button: MouseButton::X1,
+                        down: true,
+                        double: false,
+                    },
+                    LiveEvent::Button {
+                        button: MouseButton::X2,
+                        down: false,
+                        double: false,
+                    },
                     LiveEvent::Wheel {
                         units: -30,
                         horizontal: true,
@@ -1552,6 +1572,29 @@ mod tests {
                 assert!(hold_ms > 0);
             }
             other => panic!("unexpected {other:?}"),
+        }
+
+        for (name, expected) in [("x1", MouseButton::X1), ("x2", MouseButton::X2)] {
+            let env: RequestEnvelope =
+                serde_json::from_value(json!({"op": "click", "x": 1, "y": 2, "button": name}))
+                    .unwrap();
+            assert!(matches!(
+                env.req,
+                AgentRequest::Click { button, .. } if button == expected
+            ));
+            let env: RequestEnvelope = serde_json::from_value(json!({
+                "op": "drag",
+                "x1": 1,
+                "y1": 2,
+                "x2": 3,
+                "y2": 4,
+                "button": name
+            }))
+            .unwrap();
+            assert!(matches!(
+                env.req,
+                AgentRequest::Drag { button, .. } if button == expected
+            ));
         }
 
         let env: RequestEnvelope =

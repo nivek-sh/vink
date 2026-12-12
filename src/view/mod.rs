@@ -886,7 +886,7 @@ fn pull_target_loop(
 
 /// Sends the mouse and keyboard of one cell to its app until the view ends.
 fn send_input_loop(port: u16, run_id: Option<String>, index: usize, state: &Arc<ViewState>) {
-    let send = |events: Vec<LiveEvent>| -> Result<LiveInputReply> {
+    let send = |mut events: Vec<LiveEvent>| -> Result<LiveInputReply> {
         let (status, shows) = {
             let cell = state.cells[index].lock();
             (cell.status, cell.shows)
@@ -898,6 +898,16 @@ fn send_input_loop(port: u16, run_id: Option<String>, index: usize, state: &Arc<
         if status != CellStatus::Live && events.is_empty() {
             return Ok(LiveInputReply::default());
         }
+        // An older agent refuses the whole request over a side button. The rest
+        // still has to arrive: a button that goes up would stay down.
+        let refused = if control::has_side_buttons(&events) {
+            crate::client::require(port, "mouse_x_buttons").err()
+        } else {
+            None
+        };
+        if refused.is_some() {
+            control::drop_side_buttons(&mut events);
+        }
         let request = AgentRequest::LiveInput {
             hwnd,
             run_id: run_id.clone(),
@@ -905,12 +915,13 @@ fn send_input_loop(port: u16, run_id: Option<String>, index: usize, state: &Arc<
             events,
             lease_ms: crate::live_input::DEFAULT_LEASE_MS,
         };
-        match crate::client::send_request(port, &request)? {
+        let reply = match crate::client::send_request(port, &request)? {
             AgentResponse::Ok { data } => {
-                serde_json::from_value(data).context("Invalid live_input response from agent")
+                serde_json::from_value(data).context("Invalid live_input response from agent")?
             }
             AgentResponse::Error { message, .. } => bail!("{message}"),
-        }
+        };
+        refused.map_or(Ok(reply), Err)
     };
     state.lanes[index].run(send, || window::notify_input(state));
 }

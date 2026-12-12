@@ -444,6 +444,9 @@ Conservar la numeración de E7. Antes de cada iniciativa comprobar qué se puede
     - Con `--startup-apps`, Docker Desktop mostró su ventana en el escritorio principal, porque ya estaba abierto allí. Es lo que esa opción pide, y la ayuda ahora avisa. No se repite esa prueba en un PC en uso.
     - *Sin probar:* un inicio de sesión normal, una cuenta sin derechos de administrador (la del PC los tiene, aunque se usó sin elevar) y la reacción de Defender fuera de las carpetas excluidas.
 - [ ] **8.10 · Vista y recuperación (M).** Probar teclado y ratón físicos, captura y liberación en un juego, DPI mixto, puntero absoluto por RDP y reinicio del agente. Añadir y probar X1/X2. Verificar que un proceso compartido o una desconexión no desvían órdenes al escritorio principal. Documentar los límites de los modos de input en la matriz.
+  - ✅ **X1/X2 hechos (11-dic-2026).** Funcionan en clics, arrastres, planes, escenarios, input en vivo y la vista, con el input de la sesión y con el propio de cada app. Los protege la función de protocolo `mouse_x_buttons`: con un agente anterior, la orden dice que hay que actualizarlo, y la vista solo descarta esos botones. Además, un paso `drag` de un plan ahora respeta su `button`, que antes se ignoraba.
+    - Probado en vivo con un agente estándar: clic, doble clic, arrastre y plan llegaron a una ventana de prueba con el botón correcto, con el input de la sesión y con el propio de la app. En el Explorador, X1 volvió atrás y X2 adelante. El agente elevado, más antiguo, rechazó la orden con el aviso de actualizar.
+    - *Sin probar en vivo:* los botones físicos en `vink view --control`, DirectInput y apps de 32 bits.
 
 ### E8.7 · Confianza y firma
 

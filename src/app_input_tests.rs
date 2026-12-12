@@ -21,7 +21,8 @@ use windows::Win32::Devices::HumanInterfaceDevice::{
 use windows::Win32::Foundation::LRESULT;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, GetFocus, GetKeyState, VK_LEFT, VK_RIGHT,
+    GetAsyncKeyState, GetFocus, GetKeyState, GetKeyboardState, VK_LEFT, VK_RIGHT, VK_XBUTTON1,
+    VK_XBUTTON2,
 };
 use windows::Win32::UI::Input::{
     GetRawInputBuffer, GetRawInputData, HRAWINPUT, RAWINPUT, RAWINPUTDEVICE, RAWINPUTHEADER,
@@ -62,6 +63,12 @@ struct Seen {
     shifted_keys: Vec<u16>,
     clicks: Vec<(i32, i32)>,
     double_clicks: u32,
+    /// `(message, low_wparam (MK_*), high_wparam (XBUTTON1/2))` for `WM_XBUTTON*`.
+    x_messages: Vec<(u32, u16, u16)>,
+    /// `MK_*` flags seen on `WM_MOUSEMOVE` when either X button is down.
+    x_move_flags: Vec<u16>,
+    both_x_key_state: bool,
+    both_x_keyboard_state: bool,
     wheel: i32,
     raw: (i32, i32),
     raw_buttons: Vec<u16>,
@@ -139,6 +146,17 @@ unsafe extern "system" fn window_proc(
             .push(char::from_u32(wparam.0 as u32).unwrap_or('?')),
         WM_LBUTTONDOWN => seen.clicks.push(point_of(lparam)),
         WM_LBUTTONDBLCLK => seen.double_clicks += 1,
+        WM_MOUSEMOVE => {
+            let mk = (wparam.0 & 0xFFFF) as u16;
+            if mk & 0x0060 != 0 {
+                seen.x_move_flags.push(mk);
+            }
+        }
+        WM_XBUTTONDOWN | WM_XBUTTONUP | WM_XBUTTONDBLCLK => {
+            let mk = (wparam.0 & 0xFFFF) as u16;
+            let xb = ((wparam.0 >> 16) & 0xFFFF) as u16;
+            seen.x_messages.push((message, mk, xb));
+        }
         WM_MOUSEWHEEL => seen.wheel += point_of(LPARAM(wparam.0 as isize)).1,
         WM_INPUT => {
             let input = HRAWINPUT(lparam.0 as *mut _);
@@ -166,6 +184,9 @@ unsafe extern "system" fn window_proc(
     });
     if message == WM_CLOSE {
         return LRESULT(0);
+    }
+    if matches!(message, WM_XBUTTONDOWN | WM_XBUTTONUP | WM_XBUTTONDBLCLK) {
+        return LRESULT(1);
     }
     unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
 }
@@ -390,11 +411,21 @@ fn app_process() {
                 if let Some(direct) = &direct {
                     direct.poll(seen);
                 }
-                for vk in [VK_LEFT.0, VK_RIGHT.0] {
+                for vk in [VK_LEFT.0, VK_RIGHT.0, VK_XBUTTON1.0, VK_XBUTTON2.0] {
                     if GetAsyncKeyState(vk.into()) < 0 {
                         let now = now_ms();
                         seen.polled.entry(vk).or_insert((now, now)).1 = now;
                     }
+                }
+                if GetKeyState(VK_XBUTTON1.0.into()) < 0 && GetKeyState(VK_XBUTTON2.0.into()) < 0 {
+                    seen.both_x_key_state = true;
+                }
+                let mut kb = [0u8; 256];
+                if GetKeyboardState(&mut kb).is_ok()
+                    && kb[usize::from(VK_XBUTTON1.0)] & 0x80 != 0
+                    && kb[usize::from(VK_XBUTTON2.0)] & 0x80 != 0
+                {
+                    seen.both_x_keyboard_state = true;
                 }
                 let mut p = POINT::default();
                 GetCursorPos(&mut p).unwrap();
@@ -668,4 +699,164 @@ fn a_live_view_holds_keys_and_buttons_and_learns_about_the_cursor() {
     assert_eq!(a.raw_buttons, [1, 2, 1, 0x400, 2]);
     assert_eq!((b.raw, b.raw_keys.len()), ((25, -4), 1));
     assert_eq!(b.clicks, []);
+}
+
+#[test]
+fn x_buttons_work_for_clicks_double_clicks_both_held_and_releases() {
+    use crate::live_input::run;
+    use crate::protocol::LiveEvent as E;
+    use crate::provenance::Area;
+
+    const MK_X1: u16 = 0x0020;
+    const MK_X2: u16 = 0x0040;
+    const RI_X1_DOWN: u16 = 0x0040;
+    const RI_X1_UP: u16 = 0x0080;
+    const RI_X2_DOWN: u16 = 0x0100;
+    const RI_X2_UP: u16 = 0x0200;
+
+    // 1. Click, double click, and drag with X1 and X2 (message + raw buffer).
+    let (a, b) = (App::start(BY_MESSAGE), App::start(BY_THREAD));
+    let ia = a.input();
+    let ib = b.input();
+    ia.click((200, 200), MouseButton::X1, true, 30).unwrap();
+    ia.drag((200, 200), (240, 220), MouseButton::X2, 3, 30)
+        .unwrap();
+    ib.click((210, 210), MouseButton::X2, true, 30).unwrap();
+    thread::sleep(Duration::from_millis(80));
+
+    let (seen_a, seen_b) = (a.close(), b.close());
+    assert_eq!(
+        seen_a.x_messages,
+        [
+            (WM_XBUTTONDOWN, MK_X1, XBUTTON1),
+            (WM_XBUTTONUP, 0, XBUTTON1),
+            (WM_XBUTTONDBLCLK, MK_X1, XBUTTON1),
+            (WM_XBUTTONUP, 0, XBUTTON1),
+            (WM_XBUTTONDOWN, MK_X2, XBUTTON2),
+            (WM_XBUTTONUP, 0, XBUTTON2),
+        ]
+    );
+    assert!(
+        !seen_a.x_move_flags.is_empty() && seen_a.x_move_flags.iter().all(|&f| f == MK_X2),
+        "{:?}",
+        seen_a.x_move_flags
+    );
+    assert_eq!(
+        seen_a.raw_buttons,
+        [
+            RI_X1_DOWN, RI_X1_UP, RI_X1_DOWN, RI_X1_UP, RI_X2_DOWN, RI_X2_UP
+        ]
+    );
+    assert_eq!(
+        seen_b.x_messages,
+        [
+            (WM_XBUTTONDOWN, MK_X2, XBUTTON2),
+            (WM_XBUTTONUP, 0, XBUTTON2),
+            (WM_XBUTTONDBLCLK, MK_X2, XBUTTON2),
+            (WM_XBUTTONUP, 0, XBUTTON2),
+        ]
+    );
+    assert_eq!(
+        seen_b.raw_buttons,
+        [RI_X2_DOWN, RI_X2_UP, RI_X2_DOWN, RI_X2_UP]
+    );
+
+    // 2. Both X1 and X2 held at once via live_input: key state, MK_XBUTTON1|2,
+    //    and automatic release when the lease expires.
+    const CONN_LEASE: u64 = 9_000_002;
+    let lease_app = App::start(BY_MESSAGE);
+    let btn = |button, down, double| E::Button {
+        button,
+        down,
+        double,
+    };
+    let reply = run(
+        lease_app.window,
+        Area::Client,
+        &[
+            E::Move { x: 40, y: 40 },
+            btn(MouseButton::X1, true, false),
+            btn(MouseButton::X2, true, false),
+            E::Move { x: 50, y: 50 },
+        ],
+        250,
+        CONN_LEASE,
+    )
+    .unwrap();
+    assert_eq!(reply.held, 2);
+    // Long enough for the 2 ms polling loop to observe both down together.
+    thread::sleep(Duration::from_millis(80));
+    // Wait past the 250 ms lease so the watchdog releases both buttons.
+    thread::sleep(Duration::from_millis(450));
+    assert_eq!(crate::keys::held_by(CONN_LEASE), 0);
+    thread::sleep(Duration::from_millis(50));
+
+    let seen_lease = lease_app.close();
+    assert!(seen_lease.both_x_key_state, "GetKeyState saw both X1 & X2");
+    assert!(
+        seen_lease.both_x_keyboard_state,
+        "GetKeyboardState saw both X1 & X2"
+    );
+    assert!(seen_lease.polled.contains_key(&VK_XBUTTON1.0));
+    assert!(seen_lease.polled.contains_key(&VK_XBUTTON2.0));
+    assert!(
+        seen_lease.x_move_flags.contains(&(MK_X1 | MK_X2)),
+        "{:?}",
+        seen_lease.x_move_flags
+    );
+    // First two messages are X1 down then X2 down with both MK bits set.
+    assert_eq!(
+        seen_lease.x_messages[..2],
+        [
+            (WM_XBUTTONDOWN, MK_X1, XBUTTON1),
+            (WM_XBUTTONDOWN, MK_X1 | MK_X2, XBUTTON2),
+        ]
+    );
+    // Watchdog released both (HashMap order is unspecified, so check as sets).
+    let ups: BTreeSet<u16> = seen_lease.x_messages[2..]
+        .iter()
+        .map(|&(msg, _, xb)| {
+            assert_eq!(msg, WM_XBUTTONUP);
+            xb
+        })
+        .collect();
+    assert_eq!(ups, BTreeSet::from([XBUTTON1, XBUTTON2]));
+    assert_eq!(seen_lease.x_messages.last().unwrap().1, 0);
+    assert_eq!(seen_lease.raw_buttons[..2], [RI_X1_DOWN, RI_X2_DOWN]);
+    let raw_ups: BTreeSet<u16> = seen_lease.raw_buttons[2..].iter().copied().collect();
+    assert_eq!(raw_ups, BTreeSet::from([RI_X1_UP, RI_X2_UP]));
+
+    // 3. Both X1 and X2 held at once, released when the connection closes.
+    const CONN_CLOSE: u64 = 9_000_003;
+    let close_app = App::start(BY_MESSAGE);
+    let reply = run(
+        close_app.window,
+        Area::Client,
+        &[
+            E::Move { x: 40, y: 40 },
+            btn(MouseButton::X1, true, false),
+            btn(MouseButton::X2, true, false),
+        ],
+        5_000,
+        CONN_CLOSE,
+    )
+    .unwrap();
+    assert_eq!(reply.held, 2);
+    thread::sleep(Duration::from_millis(60));
+    assert_eq!(crate::keys::release_for_connection(CONN_CLOSE), 2);
+    assert_eq!(crate::keys::held_by(CONN_CLOSE), 0);
+    thread::sleep(Duration::from_millis(60));
+
+    let seen_close = close_app.close();
+    let ups: BTreeSet<u16> = seen_close.x_messages[2..]
+        .iter()
+        .map(|&(msg, _, xb)| {
+            assert_eq!(msg, WM_XBUTTONUP);
+            xb
+        })
+        .collect();
+    assert_eq!(ups, BTreeSet::from([XBUTTON1, XBUTTON2]));
+    assert_eq!(seen_close.x_messages.last().unwrap().1, 0);
+    let raw_ups: BTreeSet<u16> = seen_close.raw_buttons[2..].iter().copied().collect();
+    assert_eq!(raw_ups, BTreeSet::from([RI_X1_UP, RI_X2_UP]));
 }

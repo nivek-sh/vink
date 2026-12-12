@@ -41,6 +41,7 @@ pub const FEATURES: &[&str] = &[
     "gpu_memory",
     "app_input",
     "live_input",
+    "mouse_x_buttons",
 ];
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

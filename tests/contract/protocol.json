@@ -12,7 +12,8 @@
     "launch_env",
     "gpu_memory",
     "app_input",
-    "live_input"
+    "live_input",
+    "mouse_x_buttons"
   ],
   "requests": {
     "batch": {
@@ -342,7 +343,7 @@
       "wheel.units": "integer!"
     },
     "MouseButton": {
-      "(value)": "\"left\"|\"middle\"|\"right\""
+      "(value)": "\"left\"|\"middle\"|\"right\"|\"x1\"|\"x2\""
     },
     "RequestEnvelope": {
       "deadline_ms": "integer|null",
@@ -803,7 +804,7 @@
       "truncated": "boolean"
     },
     "MouseButton": {
-      "(value)": "\"left\"|\"middle\"|\"right\""
+      "(value)": "\"left\"|\"middle\"|\"right\"|\"x1\"|\"x2\""
     },
     "OwnInput": {
       "pid": "integer!",

@@ -224,6 +224,20 @@ impl Queue {
     }
 }
 
+fn is_side_button(event: &LiveEvent) -> bool {
+    matches!(event, LiveEvent::Button { button, .. } if button.is_x())
+}
+
+/// Whether the events need an agent that knows `mouse_x_buttons`.
+pub fn has_side_buttons(events: &[LiveEvent]) -> bool {
+    events.iter().any(is_side_button)
+}
+
+/// Leaves what an agent without `mouse_x_buttons` takes.
+pub fn drop_side_buttons(events: &mut Vec<LiveEvent>) {
+    events.retain(|e| !is_side_button(e));
+}
+
 /// What the last answers for a target said.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Answer {
@@ -548,6 +562,35 @@ mod tests {
         assert_eq!(hands.press(w, true, false), None);
         assert_eq!(hands.release(w), None);
         assert!(!hands.holds_button());
+
+        // Both side buttons can be down at once, and go up with the target.
+        let x1 = Pressed::Button(MouseButton::X1);
+        let x2 = Pressed::Button(MouseButton::X2);
+        assert_eq!(hands.press(x1, false, false), Some(x1.event(true, false)));
+        assert_eq!(hands.press(x2, false, true), Some(x2.event(true, true)));
+        assert!(hands.holds_button());
+        assert_eq!(hands.release(x1), Some(x1.event(false, false)));
+        assert!(hands.holds_button(), "x2 is still held");
+        assert_eq!(
+            hands.give_to(Some(0)),
+            Some((1, vec![x2.event(false, false)]))
+        );
+        assert!(!hands.holds_button());
+    }
+
+    #[test]
+    fn an_older_agent_still_gets_what_is_not_a_side_button() {
+        let left_up = Pressed::Button(MouseButton::Left).event(false, false);
+        let x1 = Pressed::Button(MouseButton::X1);
+        let mut events = vec![
+            x1.event(true, false),
+            left_up.clone(),
+            x1.event(false, false),
+        ];
+        assert!(has_side_buttons(&events));
+        drop_side_buttons(&mut events);
+        assert_eq!(events, [left_up]);
+        assert!(!has_side_buttons(&events));
     }
 
     #[test]

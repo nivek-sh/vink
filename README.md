@@ -330,8 +330,8 @@ vink act --profile fl27 @plan.json --continue-on-error
 
 | Step | Fields |
 |---|---|
-| `click`, `move` | `x`, `y` (window pixels, or pixels of `frame_id`), `button`, `double` |
-| `drag` | `x1`, `y1`, `x2`, `y2` |
+| `click`, `move` | `x`, `y` (window pixels, or pixels of `frame_id`), `button` (`left`, `right`, `middle`, `x1`, `x2`), `double` |
+| `drag` | `x1`, `y1`, `x2`, `y2`, `button` |
 | `scroll` | `delta`, optional `x`, `y`, `horizontal` |
 | `key`, `key_down`, `key_up`, `type`, `paste` | `keys` (names, numpad, punctuation, `0x1C`/`0xE048`); `lease_ms` (`key_down`); `text` (`paste` copies it and presses Ctrl+V) |
 | `mouse_move_relative` | `dx`, `dy`, optional `steps`, `duration_ms` (relative `MOUSEEVENTF_MOVE` for 3D cameras) |
@@ -464,7 +464,7 @@ vink view --run r1234-1 --control
 vink view --profile mygame --instance a --instance b --control --pointer free
 ```
 
-Your mouse and keyboard then go to the app while the view is in front. With several apps, they go to the one you click, which gets a blue border. Alt+Tab, Alt+F4, the Windows key and media keys stay on your desktop. Letters depend on the session's keyboard layout, not on your desktop's.
+Your mouse, with its side buttons, and keyboard then go to the app while the view is in front. With several apps, they go to the one you click, which gets a blue border. Alt+Tab, Alt+F4, the Windows key and media keys stay on your desktop. Letters depend on the session's keyboard layout, not on your desktop's.
 
 Games with a camera want the mouse's movement instead of its position. When the app hides the cursor and keeps it in place, the view keeps your mouse once you click the app (`--pointer auto`). Ctrl+Alt+Shift+M gives it back; the title bar says so, and `--release-key` changes it. The same keys capture the mouse when the view does not notice that the app wants it. `--pointer capture` keeps it from every click on the app, and `--pointer free` never does by itself.
 
