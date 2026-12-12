@@ -27,6 +27,11 @@ use crate::turns::Controller;
 pub(crate) const PATIENCE_MS: u64 = 20_000;
 /// How long the agent may take to say how a run ended.
 const SETTLES: Duration = Duration::from_secs(3);
+/// How long to look at an app that no longer draws. Windows says that a window
+/// hangs after five seconds.
+const HANGS: Duration = Duration::from_secs(7);
+/// Nobody calls this a pause between two frames.
+const PAUSE_MS: f64 = 200.0;
 
 #[derive(Debug, Clone)]
 pub struct BenchOptions {
@@ -270,9 +275,26 @@ pub(crate) fn measure(
         ended_early = snap["running"] == false;
     }
     let took = s.now() - began;
-    let final_perf = perf(s, Some(took.as_millis() as u64 + 500), false)?;
-    let p = &final_perf["perf"];
+    let window_ms = Some(took.as_millis() as u64 + 500);
+    let mut final_perf = perf(s, window_ms, false)?;
+    let p = &mut final_perf["perf"];
     let mut run = settled(s, port, run_id)?;
+    // If it crashed or hung a moment ago, nobody has noticed yet. It only
+    // looks as if it had stopped drawing.
+    let usual_ms = p["frametime_ms"]["p99"].as_f64().unwrap_or(0.0);
+    let still = last_frame_ago(p).is_some_and(|ago| ago > PAUSE_MS.max(3.0 * usual_ms));
+    let since = s.now();
+    while still && run.running && !run.hung && s.now() - since < HANGS {
+        s.sleep(Duration::from_millis(250));
+        let later = &perf(s, window_ms, false)?["perf"];
+        let waited = (s.now() - since).as_millis() as f64;
+        if last_frame_ago(later).is_none_or(|ago| ago < waited) {
+            break;
+        }
+        p["present_vs_capture"] = later["present_vs_capture"].clone();
+        run = settled(s, port, run_id)?;
+    }
+    let p = &final_perf["perf"];
     if person {
         return Err(PersonHasIt.into());
     }
@@ -280,8 +302,7 @@ pub(crate) fn measure(
     let running = run.running;
     if close && running {
         stop(s, port, run_id)?;
-        // Windows takes seconds to close an app that crashed. Meanwhile it
-        // only looks as if it had stopped drawing.
+        // Windows may take longer than that to close an app that crashed.
         let drawing = p["present_vs_capture"]["diagnosis"].as_str();
         if drawing.is_some_and(|d| d.starts_with("app_stopped_presenting")) {
             let closed = settled(s, port, run_id)?;
@@ -327,6 +348,15 @@ pub(crate) fn measure(
     }));
     report.extend(app.start.clone());
     Measurement::of(&Outcome::of(&run), run.running, report)
+}
+
+/// How long ago the app drew for the last time, in ms.
+fn last_frame_ago(perf: &Value) -> Option<f64> {
+    let seen = &perf["present_vs_capture"];
+    ["last_present_ago_ms", "last_capture_frame_ago_ms"]
+        .iter()
+        .filter_map(|at| seen[at].as_f64())
+        .reduce(f64::min)
 }
 
 /// How a run failed before it could be measured, or `None` if it did not.

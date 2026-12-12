@@ -160,6 +160,53 @@ fn an_app_that_was_crashing_at_the_end_is_a_crash() {
 }
 
 #[test]
+fn an_app_that_failed_in_the_last_moment_is_noticed() {
+    // It draws until `last_ms`, and from `back_ms` on.
+    let stopping = |last_ms: u64, back_ms: u64| {
+        let (mut s, started) = app(drawing(60.0));
+        s.perf = Some(Rc::new(move |s: &Fake, _| {
+            let now = s.now.as_millis() as u64;
+            let ago = if now >= back_ms {
+                0
+            } else {
+                now - last_ms.min(now)
+            };
+            let mut perf = drawing(60.0);
+            let seen = &mut perf["present_vs_capture"];
+            seen["last_present_ago_ms"] = ago.into();
+            if ago > 1_500 {
+                seen["diagnosis"] = "app_stopped_presenting".into();
+            }
+            perf
+        }));
+        (s, started)
+    };
+    // Windows ends it three seconds later.
+    let (mut s, started) = stopping(11_500, u64::MAX);
+    end(&mut s, 14_500, crash());
+    let m = measure(&mut s, PORT, &started, PLAN, true).unwrap();
+    assert_eq!(m.went, Went::AppFailed);
+    assert_eq!(m.numbers["ended_early"], false);
+
+    let (mut s, started) = stopping(9_000, u64::MAX);
+    s.after(14_000, |s| s.world.runs[0].hung = true);
+    let m = measure(&mut s, PORT, &started, PLAN, true).unwrap();
+    assert_eq!(m.went, Went::AppFailed);
+    assert_eq!(m.numbers["hung"], true);
+
+    // One that only waits for something is no failure, and draws again.
+    let (mut s, started) = stopping(11_500, 13_000);
+    let m = measure(&mut s, PORT, &started, PLAN, true).unwrap();
+    assert_eq!(m.went, Went::Measured);
+    assert_eq!(m.numbers["present_vs_capture"]["diagnosis"], "presenting");
+    let (mut s, started) = stopping(11_500, u64::MAX);
+    let m = measure(&mut s, PORT, &started, PLAN, true).unwrap();
+    assert_eq!(m.went, Went::Measured);
+    let seen = &m.numbers["present_vs_capture"]["diagnosis"];
+    assert_eq!(seen, "app_stopped_presenting");
+}
+
+#[test]
 fn the_start_lasts_until_the_first_picture() {
     let start = |s: &mut Fake, limit_ms| {
         let started = started(s, PORT, "r1".into(), None, 60_000, limit_ms).unwrap();

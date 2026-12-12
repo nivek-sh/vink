@@ -92,7 +92,7 @@ The CLI and MCP server keep the connection for the life of the process and open 
 - **One after the other.** A `Series` says which measurement comes next. Each one starts the app, waits for the warmup, measures and closes the run it started, because two copies would share the GPU.
 - **The start** is from `started_ms` of the run, which the agent writes down, until `wait_visual` sees a picture. Both use the clock of the same computer. An app that is already open cannot be measured like that.
 - **The verdict** needs more than half of the measurements that were asked for, not of those that worked. So what is missing can never turn it around. `Limits::read` and `Limits::trust` are the only places that decide that a number does not count, and both give a reason.
-- **Crashing looks like not drawing.** Windows takes seconds to end an app that crashed. If the app had stopped drawing at the end, `measure` asks again how the run ended after it closes it, because the agent sees then that Windows was reporting a failure.
+- **Crashing looks like not drawing.** Windows takes seconds to end an app that crashed, and five to say that one hangs. If the app is not drawing at the end, `measure` waits until it draws again, fails, or 7 seconds pass. Then it closes it and asks again how the run ended, because the agent sees then that Windows was reporting a failure.
 
 ### Turns between a person and the agent
 

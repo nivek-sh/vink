@@ -202,6 +202,14 @@ fn what_cannot_be_measured_or_compared_is_inconclusive() {
     // The same source, with a limit that it can see.
     let slow = measured(wgc(json!({ "fps_avg": 30.0 })));
     assert_eq!(verdict("min_fps = 55", vec![slow]), Over);
+    // It sees enough to tell that this one is nowhere near.
+    let slow = || {
+        measured(wgc(
+            json!({ "fps_avg": 13.0, "frametime_ms": { "p99": 80.0 } }),
+        ))
+    };
+    assert_eq!(verdict("min_fps = 120", vec![slow()]), Over);
+    assert_eq!(verdict("max_frametime_p99_ms = 10", vec![slow()]), Over);
     // A limit that the app breaks says more than one that nobody can tell.
     let both = "min_fps = 70\nmax_vram_mb = 500";
     let one = measured(json!({ "vram_mb": { "dedicated_peak": 0.0 } }));
@@ -310,7 +318,7 @@ fn what_could_not_be_done_is_tried_again_and_blamed_on_nobody() {
     assert!(
         judged.checks[1]
             .why
-            .contains("1 could not be done: no agent")
+            .contains("measurements. 3 could not be done: no agent")
     );
     assert_eq!(judged.verdict, Inconclusive);
 

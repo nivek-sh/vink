@@ -540,14 +540,15 @@ impl Limits {
                 "{frames} frames are too few for the slowest 1% (it takes {ENOUGH_FRAMES}): measure for more seconds"
             ));
         }
-        // This source sees what gets to the screen, so never more than that.
+        // This source sees what gets to the screen, so never more than that,
+        // and it may miss one now and then. Half as many is the app's doing.
         let refresh = m.number("/present_vs_capture/dwm_refresh_hz");
         if source == TimingSource::WgcFrameTiming.name()
             && let Some(hz) = refresh.filter(|hz| *hz > 0.0)
         {
             let hidden = match metric.least {
-                true => limit >= hz && number < limit,
-                false => limit <= 1000.0 / hz && number > limit,
+                true => limit >= hz && number < limit && number >= hz / 2.0,
+                false => limit <= 1000.0 / hz && number > limit && number <= 2000.0 / hz,
             };
             if hidden {
                 return Err(format!(
@@ -571,17 +572,20 @@ impl Limits {
             _ => Verdict::Within,
         };
         let mut why = format!("It failed in {failed} of {done} measurements");
-        let mut reasons = Vec::new();
-        for m in &series.measurements {
-            if matches!(m.went, Went::AppFailed | Went::NotDone) {
-                note(&mut reasons, m.why.clone().unwrap_or_default());
+        let reasons = |went: Went| {
+            let mut all = Vec::new();
+            for m in series.measurements.iter().filter(|m| m.went == went) {
+                note(&mut all, m.why.clone().unwrap_or_default());
             }
+            all.join("; ")
+        };
+        if failed > 0 {
+            why.push_str(&format!(": {}", reasons(Went::AppFailed)));
         }
-        if missing > 0 {
-            why.push_str(&format!(", and {missing} could not be done"));
-        }
-        if !reasons.is_empty() {
-            why.push_str(&format!(": {}", reasons.join("; ")));
+        let not_done = series.count(Went::NotDone);
+        if not_done > 0 {
+            let what = reasons(Went::NotDone);
+            why.push_str(&format!(". {not_done} could not be done: {what}"));
         }
         let failed = |m: &Measurement| match m.went {
             Went::NotDone => None,
