@@ -496,7 +496,13 @@ fn step_limits(steps: &[Recorded], limits: &mut Vec<String>) {
         let all: Vec<String> = found.map(|(i, _)| (i + 1).to_string()).collect();
         all.join(", ")
     };
-    let unlinked = numbers(&|r| r.unlinked.is_some());
+    let blocked = numbers(&|r| r.blocked.is_some());
+    if !blocked.is_empty() {
+        limits.push(format!(
+            "The replay stops at these steps, because the recording does not have what the person typed or did: {blocked}"
+        ));
+    }
+    let unlinked = numbers(&|r| r.unlinked.is_some() && r.blocked.is_none());
     if !unlinked.is_empty() {
         limits.push(format!(
             "These steps name no app, so the replay stops at them unless it is told to send them anyway (--allow-unlinked): {unlinked}"

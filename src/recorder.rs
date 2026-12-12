@@ -105,6 +105,16 @@ impl Recorded {
         }
     }
 
+    /// What the line is, for a report: a request, or what `ping` stands for.
+    pub fn op(&self) -> String {
+        match self.req {
+            AgentRequest::Ping if self.note.is_some() => "note".into(),
+            AgentRequest::Ping if self.blocked.is_some() => "gesture".into(),
+            AgentRequest::Ping => "expect".into(),
+            _ => crate::dispatch::op_name(&self.req),
+        }
+    }
+
     /// A step that waits for `check`. A vink that does not know checks only
     /// pings the agent.
     pub fn expecting(t_ms: u64, port: u16, target: Target, check: Check) -> Self {

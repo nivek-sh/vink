@@ -1628,15 +1628,9 @@ pub fn run(
             r.unlinked_line(rec, started)
         };
         r.last_end = r.s.now();
-        let op = match rec.req {
-            AgentRequest::Ping if rec.note.is_some() => "note".to_string(),
-            AgentRequest::Ping if rec.blocked.is_some() => "gesture".to_string(),
-            AgentRequest::Ping => "expect".to_string(),
-            _ => op_name(&rec.req),
-        };
         let mut step = json!({
             "step": i + 1,
-            "op": op,
+            "op": rec.op(),
             "ok": outcome.is_ok(),
             "recorded_ms": rec.t_ms,
             "at_ms": ms(began - started),
@@ -1665,7 +1659,7 @@ pub fn run(
                 if first.is_none() {
                     let mut d = serde_json::to_value(&miss)?;
                     d["step"] = (i + 1).into();
-                    d["op"] = op.into();
+                    d["op"] = rec.op().into();
                     d["recorded_ms"] = rec.t_ms.into();
                     if let Some(hint) = hint(miss.kind) {
                         d["hint"] = hint.into();

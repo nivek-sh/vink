@@ -10,7 +10,7 @@ use super::*;
 use crate::history::{LaunchContext, RunResult};
 use crate::instances::elsewhere;
 use crate::protocol::{AgentRequest, AgentResponse};
-use crate::recorder::Recorded;
+use crate::recorder::{Blocked, Note, Recorded};
 use crate::replay::{self, ReplayOptions, Session as _, fake};
 use crate::runs::RunInfo;
 
@@ -583,6 +583,30 @@ fn a_case_stops_nothing_that_it_did_not_start() {
         let said = said(package::check_steps(&steps, &made.case.files));
         assert!(said.contains("does not start"), "{said}");
     }
+}
+
+#[test]
+fn a_case_says_what_a_person_did_not_record() {
+    let temp = Temp::new("marks");
+    let ann = Computer::new(&temp, "ann");
+    let mut crash = Crash::new(&ann);
+    let mut mark = |change: &dyn Fn(&mut Recorded)| {
+        let mut rec = Recorded::new(3000, 47291, AgentRequest::Ping);
+        change(&mut rec);
+        crash.recorded.push(rec);
+    };
+    mark(&|r| r.note = Some(Note::Paused { ms: 1500 }));
+    mark(&|r| {
+        r.blocked = Some(Blocked::HiddenText);
+        r.unlinked = Some("left out".into());
+    });
+    let view = crash.make(&ann, &[]).unwrap().view();
+    let limits = view.limits.join("\n");
+    assert!(limits.contains("typed or did: 5"), "{limits}");
+    assert!(!limits.contains("name no app"), "{limits}");
+    let text = view.text();
+    assert!(text.contains("paused for 1.5 s"), "{text}");
+    assert!(text.contains("nothing: what was typed here"), "{text}");
 }
 
 #[test]

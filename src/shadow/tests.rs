@@ -7,7 +7,7 @@ use super::pair::{Difference, Reason, Trace, compare};
 use super::*;
 use crate::imagediff::{Image, load_png};
 use crate::protocol::WindowInfo;
-use crate::recorder::World;
+use crate::recorder::{Blocked, Note, World};
 use crate::replay::fake::{Fake, PORT, Recording, move_to, run, window, world};
 
 const A: u32 = 11;
@@ -948,6 +948,20 @@ fn steps_that_would_reach_both_are_refused() {
     two[2].target.as_mut().unwrap().run.as_mut().unwrap().id = "r1-2".into();
     refused(two, "steps for 2 runs");
     refused(vec![], "no step for an app");
+    // What a person recorded at a view.
+    let mut typed = lines();
+    typed[1].blocked = Some(Blocked::HiddenText);
+    refused(typed, "step 2 (click): what was typed here was left out");
+    let mut marked = lines();
+    let mut note = Recorded::new(0, 1, AgentRequest::Ping);
+    note.note = Some(Note::Started);
+    marked.insert(0, note);
+    let marked = plan(marked).unwrap();
+    assert_eq!(marked.actions.len(), 4);
+    assert_eq!(
+        (&marked.skipped[0]["step"], &marked.skipped[0]["op"]),
+        (&json!(1), &json!("note"))
+    );
     let mut all = lines();
     all.iter_mut().for_each(|r| r.v = None);
     all.extend(all.clone());
