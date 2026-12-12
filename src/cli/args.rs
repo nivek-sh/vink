@@ -1006,7 +1006,7 @@ pub enum Commands {
         find: Option<String>,
     },
 
-    /// Run scenario files (TOML) against the Child Session; exits with 1 if any fails
+    /// Run scenario files (TOML) against the Child Session; exits with 1 if any fails, and with 2 if the [limits] of one could not be checked
     Test {
         /// Scenario files or folders of *.toml scenarios
         #[arg(required = true)]

@@ -141,7 +141,7 @@ impl Folder {
             artifacts: self.0.join("artifacts"),
             env: &|_| secret.map(str::to_string),
         };
-        let (steps, passed) = run_steps(s, scenario, &cx);
+        let (steps, passed, _) = run_steps(s, scenario, &cx);
         assert_eq!(passed, steps.last().is_none_or(|s| s.ok));
         steps
     }

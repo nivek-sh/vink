@@ -160,7 +160,7 @@ fn dispatch(cli: Cli) -> Result<()> {
                 let report = crate::scenario::run_file(&file, &opts)?;
                 eprintln!(
                     "[{}] {} ({} ms)",
-                    if report.passed { "PASS" } else { "FAIL" },
+                    report.outcome(),
                     report.name,
                     report.duration_ms
                 );
@@ -169,17 +169,20 @@ fn dispatch(cli: Cli) -> Result<()> {
             if let Some(path) = junit {
                 std::fs::write(&path, crate::scenario::junit(&reports))?;
             }
-            let failed = reports.iter().filter(|r| !r.passed).count();
+            let inconclusive = reports.iter().filter(|r| r.inconclusive()).count();
+            let failed = reports.iter().filter(|r| !r.passed).count() - inconclusive;
             print_json(&serde_json::json!({
-                "passed": failed == 0,
+                "passed": failed + inconclusive == 0,
                 "scenarios": reports.len(),
                 "failed": failed,
+                "inconclusive": inconclusive,
                 "reports": reports,
             }))?;
-            if failed > 0 {
-                std::process::exit(1);
+            match (failed, inconclusive) {
+                (0, 0) => Ok(()),
+                (0, _) => std::process::exit(2),
+                _ => std::process::exit(1),
             }
-            Ok(())
         }
         C::Record { action } => print_json(&match action {
             RecordCommand::Start { file, force } => crate::recorder::start(&file, force)?,

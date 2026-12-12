@@ -52,6 +52,7 @@ use serde::{Deserialize, Deserializer};
 
 pub use self::report::{TestOptions, junit};
 pub use self::run::run_file;
+use crate::limits::Limits;
 use crate::ops::WindowTarget;
 use crate::protocol::{ExecShell, GamepadStep, MouseButton, VisualCondition};
 use crate::recorder::{Expect, RunState};
@@ -65,6 +66,9 @@ pub struct Scenario {
     pub target: WindowTarget,
     #[serde(default)]
     pub options: ScenarioOptions,
+    /// Do the steps several times and, after the last one, measure the app
+    /// that they started.
+    pub limits: Option<Limits>,
     pub steps: Vec<StepDef>,
 }
 
@@ -510,6 +514,15 @@ fn parse(text: &str, name: &str) -> Result<Scenario> {
     for (i, def) in scenario.steps.iter().enumerate() {
         let at = || format!("{name}: step {} ({})", i + 1, def.step.kind());
         def.step.check().with_context(at)?;
+    }
+    if let Some(limits) = &scenario.limits {
+        limits.check().with_context(|| name.to_string())?;
+        let starts = |d: &StepDef| matches!(d.step, Step::Run { .. } | Step::Launch { .. });
+        if !scenario.steps.iter().any(starts) {
+            bail!(
+                "{name}: [limits] needs a `run` or `launch` step: each measurement starts the app again"
+            );
+        }
     }
     Ok(scenario)
 }

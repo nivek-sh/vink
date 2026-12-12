@@ -12,8 +12,10 @@ use super::learn::shows;
 use super::report::{StepReport, TestOptions};
 use super::run::shot;
 use super::{Place, Scenario, ScenarioOptions, Step, StepDef};
+use crate::bench::{self, PATIENCE_MS, Started};
 use crate::frames::capture;
 use crate::imagediff::{self, DiffOptions, Image, Rect};
+use crate::limits::Limits;
 use crate::ops::{ResolvedTarget, RunOptions, WindowTarget};
 use crate::protocol::{AgentRequest, AgentResponse, WindowInfo, default_grace_ms};
 use crate::recorder::{Expect, WindowRef, World};
@@ -107,6 +109,9 @@ struct Runner<'a> {
     /// The run of the last window that a step was for. Its health can still
     /// be asked when it has no window any more.
     run: Option<String>,
+    /// The last app that a step started, when it has limits to keep.
+    started: Option<Started>,
+    limits: Option<&'a Limits>,
     /// What came from environment variables, to keep it out of the report.
     secrets: Vec<String>,
 }
@@ -118,6 +123,26 @@ impl Runner<'_> {
         } else {
             self.cx.folder.join(p)
         }
+    }
+
+    /// Notes down the app of a `run` or `launch` step and, if its start has a
+    /// limit, waits until it shows something.
+    fn note_start(&mut self, run_id: Option<&str>, process: Option<String>) -> Result<()> {
+        self.run = run_id.map(str::to_string);
+        let (Some(limits), Some(run_id)) = (self.limits, self.run.clone()) else {
+            return Ok(());
+        };
+        self.started = Some(match limits.max_start_ms {
+            Some(_) => {
+                let (s, port) = (self.r.session(), self.cx.port);
+                bench::started(s, port, run_id, process, PATIENCE_MS, limits.max_start_ms)?
+            }
+            None => Started {
+                run_id,
+                start: Default::default(),
+            },
+        });
+        Ok(())
     }
 
     fn send(&mut self, req: AgentRequest) -> Result<Value> {
@@ -426,7 +451,11 @@ impl Runner<'_> {
                     ..Default::default()
                 };
                 let out = crate::ops::run_profile(default_port, &spec, &opts)?;
-                self.run = out["launch"]["run_id"].as_str().map(str::to_string);
+                let process = match self.limits {
+                    Some(_) => crate::profile::load_profile(&spec)?.1.app.target_process,
+                    None => None,
+                };
+                self.note_start(out["launch"]["run_id"].as_str(), process)?;
             }
             Step::Launch {
                 exe,
@@ -454,7 +483,7 @@ impl Runner<'_> {
                     handover_ms: None,
                     context: None,
                 })?;
-                self.run = out["run_id"].as_str().map(str::to_string);
+                self.note_start(out["run_id"].as_str(), wait_process.clone())?;
             }
             Step::WaitWindow { gone, timeout_ms } => {
                 let found = resolve();
@@ -867,12 +896,13 @@ impl Runner<'_> {
 }
 
 /// Does the steps with `s` until one fails. Returns the steps done, the one
-/// that failed included, and whether all passed.
+/// that failed included, whether all passed, and the app to measure if the
+/// scenario has limits.
 pub fn run_steps(
     s: &mut dyn Session,
     scenario: &Scenario,
     cx: &Context,
-) -> (Vec<StepReport>, bool) {
+) -> (Vec<StepReport>, bool, Option<Started>) {
     let replay = ReplayOptions {
         settle_ms: scenario.options.settle_ms,
         ..Default::default()
@@ -883,6 +913,8 @@ pub fn run_steps(
         options: &scenario.options,
         r: Replayer::new(s, &[], &cx.folder, &replay),
         run: None,
+        started: None,
+        limits: scenario.limits.as_ref(),
         secrets: Vec::new(),
     };
     let mut steps = Vec::new();
@@ -907,5 +939,5 @@ pub fn run_steps(
         }
     }
     let _ = runner.r.let_go();
-    (steps, passed)
+    (steps, passed, runner.started)
 }
