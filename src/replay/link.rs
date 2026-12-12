@@ -34,6 +34,10 @@ pub enum Kind {
     Condition,
     /// The request failed.
     Failed,
+    /// Nobody answered: the agent or its session is gone.
+    NoAgent,
+    /// A person has control of the app, or took it meanwhile.
+    OtherControl,
     /// The request worked, with another result.
     OtherResult,
     /// The recording does not say what the step acted on.
@@ -56,6 +60,10 @@ impl Kind {
                 | Self::OtherSize
                 | Self::Covered
                 | Self::Unlinked
+                | Self::NoAgent
+                | Self::OtherControl
+                | Self::HiddenText
+                | Self::Gesture
         )
     }
 }

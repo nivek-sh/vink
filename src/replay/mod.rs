@@ -718,15 +718,21 @@ impl<'a> Replayer<'a> {
     fn world(&mut self, port: u16) -> Step<World> {
         self.s
             .world(port)
-            .map_err(|e| Miss::new(Kind::Failed, "the agent to answer", format!("{e:#}")))
+            .map_err(|e| Miss::new(Kind::NoAgent, "the agent to answer", format!("{e:#}")))
     }
 
     fn send(&mut self, port: u16, req: &AgentRequest) -> Step<Value> {
-        let failed = |found| Miss::new(Kind::Failed, format!("{} to work", op_name(req)), found);
+        let failed = |kind, found| Miss::new(kind, format!("{} to work", op_name(req)), found);
         match self.s.send(port, req) {
             Ok(AgentResponse::Ok { data }) => Ok(data),
-            Ok(AgentResponse::Error { message, .. }) => Err(failed(message)),
-            Err(e) => Err(failed(format!("{e:#}"))),
+            Ok(AgentResponse::Error { message, code, .. }) => {
+                let kind = match code.as_deref() {
+                    Some("person_in_control" | "control_changed") => Kind::OtherControl,
+                    _ => Kind::Failed,
+                };
+                Err(failed(kind, message))
+            }
+            Err(e) => Err(failed(Kind::Failed, format!("{e:#}"))),
         }
     }
 
@@ -1052,8 +1058,10 @@ impl<'a> Replayer<'a> {
         }
         let end = self.s.now() + ENDING;
         loop {
-            let Ok(world) = self.world(port) else {
-                return miss;
+            let world = match self.world(port) {
+                Ok(world) => world,
+                // It is why the request failed.
+                Err(gone) => return gone,
             };
             let links = self.links(port);
             if let Some(ended) = links.ended(target, &world) {
