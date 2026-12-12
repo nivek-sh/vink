@@ -14,6 +14,7 @@
 #[cfg(test)]
 pub mod fake;
 mod link;
+pub mod spot;
 #[cfg(test)]
 mod tests;
 
@@ -22,14 +23,14 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
-use serde::Deserialize;
 use serde_json::{Value, json};
 
-use self::link::{Found, Links, covered_by, on_screen, size_miss, title_has};
-pub use self::link::{Kind, Miss, is_usable, plain_title};
+pub use self::link::{Found, Kind, Miss, is_usable, on_screen, plain_title, size_miss};
+use self::link::{Links, covered_by, title_has};
+use self::spot::{control_text, controls, look_for, same_control};
 use crate::dispatch::op_name;
 use crate::frames::Shot;
-use crate::imagediff::{self, DiffOptions, Image};
+use crate::imagediff::Image;
 use crate::ocr::OcrOutput;
 use crate::process::process_name_matches;
 use crate::protocol::{
@@ -170,125 +171,8 @@ impl Session for Live {
     }
 }
 
-/// A control in a `ui_tree` answer.
-#[derive(Debug, Clone, Deserialize)]
-struct Node {
-    depth: u32,
-    #[serde(flatten)]
-    control: Control,
-    center_x: i32,
-    center_y: i32,
-    enabled: bool,
-}
-
-/// The controls of a window that a name and type match, in the order in which
-/// `ui_act` looks for them.
-fn controls(
-    s: &mut dyn Session,
-    port: u16,
-    hwnd: isize,
-    name: Option<&str>,
-    control_type: Option<&str>,
-    exact: bool,
-) -> Result<Vec<Node>, String> {
-    let req = AgentRequest::UiTree {
-        hwnd: Some(hwnd),
-        process_name: None,
-        title_contains: None,
-        run_id: None,
-        name: name.map(str::to_string),
-        control_type: control_type.map(str::to_string),
-        max_depth: 64,
-        max_nodes: 200,
-    };
-    let data = match s.send(port, &req) {
-        Ok(AgentResponse::Ok { data }) => data,
-        Ok(AgentResponse::Error { message, .. }) => return Err(message),
-        Err(e) => return Err(format!("{e:#}")),
-    };
-    let nodes: Vec<Node> = serde_json::from_value(data["nodes"].clone())
-        .map_err(|e| format!("an answer vink cannot read: {e}"))?;
-    Ok(nodes
-        .into_iter()
-        // The window itself is not one of its controls.
-        .filter(|n| n.depth > 0)
-        .filter(|n| !exact || name.is_none_or(|w| n.control.name.eq_ignore_ascii_case(w)))
-        .collect())
-}
-
-/// Whether `now` is the recorded control. An automation id settles it;
-/// without one, the names must match.
-fn same_control(was: &Control, now: &Control) -> bool {
-    was.control_type == now.control_type
-        && if was.automation_id.is_empty() {
-            was.name == now.name
-        } else {
-            was.automation_id == now.automation_id
-        }
-}
-
-fn control_text(c: &Control) -> String {
-    format!("the {} {:?}", c.control_type, c.name)
-}
-
-/// Looks once whether `on` holds for a window; `Err` says what is there.
-fn look_for(
-    s: &mut dyn Session,
-    port: u16,
-    hwnd: isize,
-    on: &Expect,
-    folder: &Path,
-) -> Result<(), String> {
-    let text = |e: anyhow::Error| format!("{e:#}");
-    match on {
-        Expect::Ui {
-            name,
-            control_type,
-            exact,
-        } => {
-            let found = controls(
-                s,
-                port,
-                hwnd,
-                name.as_deref(),
-                control_type.as_deref(),
-                *exact,
-            )?;
-            match found.first() {
-                Some(_) => Ok(()),
-                None => Err("no such control".into()),
-            }
-        }
-        Expect::Text { text: want, lang } => {
-            let out = s.text(port, hwnd, lang.as_deref()).map_err(text)?;
-            crate::ocr::missing(&out, want).map_or(Ok(()), |seen| Err(format!("the text {seen:?}")))
-        }
-        Expect::Image {
-            file,
-            client_area,
-            threshold,
-            max_ratio,
-            masks,
-        } => {
-            let expected = imagediff::load_png(&folder.join(file)).map_err(text)?;
-            let now = s.image(port, hwnd, *client_area).map_err(text)?;
-            let opts = DiffOptions {
-                threshold: *threshold,
-                masks: masks.clone(),
-            };
-            let d = imagediff::diff(&expected, &now, &opts).map_err(text)?;
-            if d.changed_ratio <= *max_ratio {
-                Ok(())
-            } else {
-                Err(format!("{:.2}% of it different", d.changed_ratio * 100.0))
-            }
-        }
-        Expect::Health { .. } => Ok(()),
-    }
-}
-
 /// Whether run `id` is in the state `on` asks for; `Err` says how it is.
-fn check_health(on: &Expect, id: Option<&str>, world: &World) -> Result<(), String> {
+pub fn check_health(on: &Expect, id: Option<&str>, world: &World) -> Result<(), String> {
     let Expect::Health { state } = on else {
         return Ok(());
     };
@@ -326,7 +210,7 @@ pub fn holds_now(
 
 /// The points a pointer request acts on, and whether they are relative to the
 /// client area. `None` for other requests.
-fn points(req: &AgentRequest) -> Option<(bool, Vec<(i32, i32)>)> {
+pub fn points(req: &AgentRequest) -> Option<(bool, Vec<(i32, i32)>)> {
     use AgentRequest as R;
     Some(match req {
         R::MouseMove {
@@ -584,8 +468,13 @@ struct At {
     control: bool,
 }
 
+/// Gets the number of a step, its window and its request right before the
+/// request is sent, to look at what the step acts on.
+pub type Watch<'a> = &'a mut dyn FnMut(&mut dyn Session, usize, &WindowInfo, &AgentRequest);
+
 /// Does the steps of a recording, one at a time. `vink replay` runs them in a
-/// row; `vink shadow` has one of these for each of its two copies.
+/// row; `vink shadow` has one of these for each of its two copies, and `vink
+/// test` sends its input with one.
 pub struct Replayer<'a> {
     s: &'a mut dyn Session,
     recorded: &'a [Recorded],
@@ -603,6 +492,9 @@ pub struct Replayer<'a> {
     last_end: Duration,
     /// Waits look once and do not wait.
     looking: bool,
+    /// The number of the step that is being done, from 0.
+    doing: usize,
+    watch: Option<Watch<'a>>,
 }
 
 pub type Step<T> = Result<T, Miss>;
@@ -626,7 +518,13 @@ impl<'a> Replayer<'a> {
             last_point: HashMap::new(),
             last_end,
             looking: false,
+            doing: 0,
+            watch: None,
         }
+    }
+
+    pub fn session(&mut self) -> &mut dyn Session {
+        self.s
     }
 
     /// Makes the recorded run stand for run `now`, whatever its name.
@@ -645,6 +543,24 @@ impl<'a> Replayer<'a> {
         let outcome = self.linked(rec, gap);
         self.last_end = self.s.now();
         outcome
+    }
+
+    /// Does `req` in window `w`, which is open now: no recording is needed to
+    /// say which one it is.
+    pub fn act_in(
+        &mut self,
+        port: u16,
+        req: AgentRequest,
+        w: &WindowInfo,
+        world: &World,
+    ) -> Step<Done> {
+        let target = world.target(w);
+        self.links(port).take(&target, w);
+        let rec = Recorded {
+            target: Some(target),
+            ..Recorded::new(0, port, req)
+        };
+        self.step(&rec, 0)
     }
 
     /// Looks once whether a step can go ahead: its checks hold, and its window
@@ -715,7 +631,7 @@ impl<'a> Replayer<'a> {
         Duration::from_millis(ms.unwrap_or(DEFAULT_TIMEOUT_MS))
     }
 
-    fn world(&mut self, port: u16) -> Step<World> {
+    pub fn world(&mut self, port: u16) -> Step<World> {
         self.s
             .world(port)
             .map_err(|e| Miss::new(Kind::NoAgent, "the agent to answer", format!("{e:#}")))
@@ -738,7 +654,7 @@ impl<'a> Replayer<'a> {
 
     /// Probes until the answer is yes, waiting does not help, or the time is
     /// over.
-    fn until<T>(
+    pub fn until<T>(
         &mut self,
         timeout: Duration,
         every: Duration,
@@ -937,7 +853,7 @@ impl<'a> Replayer<'a> {
 
     /// Lets the app catch up before the next input: until the window stops
     /// changing, for at most as long as the recording paused.
-    fn settle(&mut self, port: u16, w: &WindowInfo, gap: u64) {
+    pub fn settle(&mut self, port: u16, w: &WindowInfo, gap: u64) {
         let longest = gap.min(ms(self.timeout(None)));
         if self.opts.settle_ms == 0 || longest < MIN_SETTLE_MS {
             return;
@@ -1303,6 +1219,9 @@ impl<'a> Replayer<'a> {
             self.settle(port, &w, gap);
         }
         let (req, w, world) = self.aim(port, rec, target, &w)?;
+        if let Some(watch) = &mut self.watch {
+            watch(self.s, self.doing, &w, &req);
+        }
 
         // Keys go to the largest window of the run. When that is another one,
         // a frame says which.
@@ -1622,7 +1541,19 @@ pub fn run(
     folder: &Path,
     opts: &ReplayOptions,
 ) -> Result<Value> {
+    run_watched(s, recorded, folder, opts, None)
+}
+
+/// The same, with someone who looks on.
+pub fn run_watched<'a>(
+    s: &'a mut dyn Session,
+    recorded: &'a [Recorded],
+    folder: &Path,
+    opts: &'a ReplayOptions,
+    watch: Option<Watch<'a>>,
+) -> Result<Value> {
     let mut r = Replayer::new(s, recorded, folder, opts);
+    r.watch = watch;
     let started = r.s.now();
     let mut steps = Vec::new();
     let mut first: Option<Value> = None;
@@ -1630,6 +1561,7 @@ pub fn run(
     for (i, rec) in recorded.iter().enumerate() {
         let began = r.s.now();
         let previous = i.checked_sub(1).map(|p| &recorded[p]);
+        r.doing = i;
         let outcome = if rec.v.is_some() {
             r.step(rec, gap_ms(previous, rec))
         } else {
@@ -1722,19 +1654,25 @@ pub fn check_images(recorded: &[Recorded], folder: &Path) -> Result<()> {
     Ok(())
 }
 
-pub fn replay(path: &Path, opts: &ReplayOptions) -> Result<Value> {
-    let recorded = crate::recorder::load(path)?;
-    let folder = path.parent().unwrap_or(Path::new(""));
-    check_images(&recorded, folder)?;
+/// Fails when the agent that a recording goes to cannot tell which run a
+/// window belongs to, as an older one.
+pub fn check_agents(recorded: &[Recorded], opts: &ReplayOptions) -> Result<()> {
     let ports: BTreeSet<u16> = recorded
         .iter()
         .filter(|r| r.v.is_some())
         .map(|r| opts.port.unwrap_or(r.port))
         .collect();
     for port in ports {
-        // An older agent cannot tell which run a window belongs to.
         crate::client::require(port, "run_target")?;
     }
+    Ok(())
+}
+
+pub fn replay(path: &Path, opts: &ReplayOptions) -> Result<Value> {
+    let recorded = crate::recorder::load(path)?;
+    let folder = path.parent().unwrap_or(Path::new(""));
+    check_images(&recorded, folder)?;
+    check_agents(&recorded, opts)?;
     let mut out = run(&mut Live::new(), &recorded, folder, opts)?;
     out["file"] = path.display().to_string().into();
     Ok(out)

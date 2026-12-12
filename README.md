@@ -694,7 +694,32 @@ To cut tool calls, `vink_act` runs a plan of input and waits in one call, `vink_
 
 ## Automated tests
 
-`vink test` runs scenario files: a TOML file with a target and a list of steps. Steps can run a profile, launch an app, wait for a window, send keys, type, click, act on a control by name (`ui`), run a command, check that OCR finds a text (`expect_text`), compare the window with a baseline image (`expect_screenshot`, with masks and a tolerance), or replay a recording (`replay`, which fails at its first difference). See [examples/scenarios/notepad.toml](examples/scenarios/notepad.toml).
+`vink test` runs scenario files: a TOML file with a target and a list of steps. It needs no AI model. You can write one by hand, or [make it from a recording](#make-a-test-from-a-recording). See [examples/scenarios/notepad.toml](examples/scenarios/notepad.toml).
+
+| Steps | What they do |
+|---|---|
+| `run`, `launch`, `stop`, `kill`, `exec` | Start the app of a profile or an executable, end it, run a command |
+| `click`, `drag`, `move`, `scroll` | Use the mouse on a place of the window |
+| `key`, `key_down`, `key_up`, `type`, `clipboard` | Use the keyboard. `text_env` in `type` takes the text from an environment variable |
+| `mouse_move_relative`, `gamepad` | Use the input of a game |
+| `ui` | Act on a control with UI Automation |
+| `wait_window`, `wait`, `sleep` | Wait for a window to open or close, for the picture to settle or change, or for a time |
+| `expect_text`, `expect_ui`, `expect_screenshot`, `expect_health`, `expect_process` | Check a text (OCR), a control, the whole window against a baseline image, or the state of the app. All but the last wait until it holds |
+| `replay` | Play a recording, up to its first difference |
+| `todo` | Always fails: a step that somebody still has to write |
+
+`on` says where to use the mouse. vink waits for it, and it has to be the only one in the window:
+
+```toml
+on = { name = "Save", type = "button" }              # a control (add exact = true for the whole name)
+on = { text = "Play level" }                         # a text that OCR reads
+on = { image = "play.png" }                          # a PNG of that part of the window
+on = { x = 120, y = 80, window = [800, 600] }        # a position, for a window of that size only
+```
+
+`at = [x, y]` picks another point than the center, counted from the top left corner of what was found. A step is for the window of `[target]` unless it has its own: `target = { title = "Options" }` is another window of the same app.
+
+With `settle_ms` in `[options]`, vink waits before each input until the window has not changed for that long, for at most `settle_timeout_ms` (3000). Leave it out for an app that never stops moving.
 
 ```powershell
 vink test examples/scenarios --junit vink-junit.xml
@@ -777,6 +802,52 @@ vink does not notice other private things: a PIN that you click on an on-screen 
 - A drag goes straight from where it started to where it ended, so drawings and curves are lost. Moving the cursor over something without clicking is not recorded.
 - Turning the camera, the wheel, a key or a second button while a mouse button is down has no step that does the same. The recording marks the place and the replay stops there.
 - It does not work with `--window-frame`.
+
+To keep what you did as a test, see [Make a test from a recording](#make-a-test-from-a-recording).
+
+### Make a test from a recording
+
+A replay is tied to how the app looked that day. `vink record to-scenario` writes the same steps as a scenario for `vink test`, which you can read, change and keep next to your code:
+
+```powershell
+# go back to where the recording began, then:
+vink record to-scenario demo.jsonl --learn --profile mygame
+vink test demo.toml
+```
+
+It works with recordings of `vink record` and of `vink view`. The result looks like this:
+
+```toml
+[[steps]]
+label = "click \"Save\""
+do = "click"
+on = { name = "Save", type = "button", exact = true }
+
+[[steps]]
+label = "expect the text \"Saved\""
+do = "expect_text"
+text = "Saved"
+```
+
+**Use `--learn`.** A recording only says where each click was. With `--learn`, vink does the steps again in the running session, as `vink replay` does, and looks at what is under each click right before it. It takes the first of these that is the only one in the window: a control with a name, a text that OCR reads, or the picture around the point (saved as a PNG next to the scenario). Such a click still works when the window or the control moves. Without `--learn`, or when nothing there will do, the click is by position and a comment says so. It then needs a window of the same size.
+
+**The checks of the recording become steps.** When the app changes, the test fails at the step that no longer works and says what it expected and what it found. Add as many checks as you need while you record: clicks alone prove little.
+
+**What the recording does not have is marked where it happened**, and fails until you write it. `to_fill_in` in the result lists those steps:
+
+- Hidden text becomes a `type` step that takes it from an environment variable, such as `DEMO_TEXT_1` for `demo.toml`. Set it before `--learn` and before `vink test`. For example: `$env:DEMO_TEXT_1 = Read-Host -MaskInput`. It is not written to the file or to the test's report. The screenshots of a failed test do show what the app showed.
+- A gesture that vink cannot do, a pause of the recording and a step without an app become `todo` steps.
+
+**Hidden text does not come back through what is around it.** From the last click before the hidden text on, clicks are only found by a control's name, and only if that name shows nothing of what was typed. There are no texts and no pictures from there, and the title of a window that opened later is left for you to write. Pass `--include-private` to write all of it. Checks that you added yourself are always kept, with their pictures. vink cannot know about private things that you did not type, so look through the file and its pictures before you share them.
+
+**Start from a known state.** With `--profile`, or if you recorded the launch with `vink run`, the test starts the app again each time. Otherwise open it first. The same recording always gives the same file, and an existing one is only overwritten with `--force`.
+
+**Limits:**
+
+- Two copies of an app need a profile and an instance name each.
+- Custom-drawn lists and sliders whose picture changes with their value are found by position.
+- A picture stops matching when the theme, the scaling or the font changes.
+- Files that the app had when you recorded (saved states, generations) are not part of the scenario.
 
 ### Share a run as a case
 

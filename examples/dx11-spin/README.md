@@ -24,6 +24,12 @@ Oracle test switches (for verifying crash forensics, hang detection, `OutputDebu
 - `--differ-from-input <N>`: draws a blue block from the `N`-th input on, as a build with a bug would. With the two above, it tests `vink shadow`.
 - `--fail-on-starts <LIST>` (`--starts-file <PATH>`): the crash or hang above happens only in these starts, such as `2,5`, to test `vink repeat`. The file counts the starts. Keep it out of the folders that an instance has of its own, or each one counts for itself.
 
+`--form` opens a plain window with controls instead of the animation, to test what finds things in an app (`vink record to-scenario --learn`). It has a field named "Name", a button, the painted text "Play level" and a drawing, and a line at the bottom says what it did last. The button writes what the field has in that line.
+
+- `--form-button <TEXT>`: what the button says (default "Save").
+- `--form-offset <PX>`: moves everything in the window right and down.
+- `--left <PX>` and `--top <PX>`: where the window opens.
+
 ```powershell
 cargo build --release --manifest-path examples/dx11-spin/Cargo.toml --target-dir target
 vink launch target\release\dx11-spin.exe

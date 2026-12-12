@@ -114,6 +114,38 @@ impl Recording {
     }
 }
 
+/// A line as OCR reads it: letters of 8 by 12 pixels, one space of 4 between
+/// words and more with more spaces.
+fn line(text: &str, x: i32, y: i32) -> Line {
+    let mut words = Vec::new();
+    let mut left = x;
+    for part in text.split(' ') {
+        let width = 8 * part.chars().count() as i32;
+        if width > 0 {
+            words.push(Word {
+                text: part.into(),
+                bounds: Bounds {
+                    x: left,
+                    y,
+                    width,
+                    height: 12,
+                },
+            });
+        }
+        left += width + 4;
+    }
+    Line {
+        text: words.iter().map(|w| &*w.text).collect::<Vec<_>>().join(" "),
+        bounds: Bounds {
+            x,
+            y,
+            width: left - x,
+            height: 12,
+        },
+        words,
+    }
+}
+
 type Change = Box<dyn FnOnce(&mut Fake)>;
 /// What a window shows.
 type Paint = Rc<dyn Fn(&Fake, isize) -> Result<Image>>;
@@ -138,6 +170,8 @@ pub struct Fake {
     pub sent: Vec<AgentRequest>,
     /// What OCR reads and which controls there are, by window.
     pub texts: HashMap<isize, String>,
+    /// Lines of text with their place in the client area, instead of `texts`.
+    pub lines: HashMap<isize, Vec<(&'static str, i32, i32)>>,
     pub controls: HashMap<isize, Vec<Value>>,
     pub exit_code: i64,
     /// The next click finds the windows of this run gone, and the run ends
@@ -353,9 +387,21 @@ impl Fake {
                 "output_captured": true,
                 "stderr": self.stderr.get(run_id).cloned().unwrap_or_default(),
             }),
-            R::UiTree { hwnd, .. } => {
+            R::UiTree {
+                hwnd,
+                name,
+                control_type,
+                ..
+            } => {
                 let nodes = self.controls.get(&hwnd.unwrap_or(0));
-                json!({ "nodes": nodes.cloned().unwrap_or_default() })
+                let mut nodes = nodes.cloned().unwrap_or_default();
+                nodes.retain(|n| {
+                    let has = n["name"].as_str().unwrap_or_default().to_lowercase();
+                    name.as_ref()
+                        .is_none_or(|w| has.contains(&w.to_lowercase()))
+                        && control_type.as_ref().is_none_or(|t| n["type"] == **t)
+                });
+                json!({ "nodes": nodes })
             }
             R::Focus {
                 hwnd,
@@ -444,30 +490,19 @@ impl Session for Fake {
     }
 
     fn text(&mut self, _port: u16, hwnd: isize, _lang: Option<&str>) -> Result<OcrOutput> {
-        let text = self.texts.get(&hwnd).cloned().unwrap_or_default();
-        let bounds = Bounds {
-            x: 0,
-            y: 0,
-            width: 10,
-            height: 10,
+        let whole = self.texts.get(&hwnd).cloned().unwrap_or_default();
+        let placed = match self.lines.get(&hwnd) {
+            Some(lines) => lines.clone(),
+            None => vec![(&*whole, 0, 0)],
         };
-        let words: Vec<Word> = text
-            .split_whitespace()
-            .map(|w| Word {
-                text: w.into(),
-                bounds: bounds.clone(),
-            })
-            .collect();
+        let lines: Vec<Line> = placed.iter().map(|&(t, x, y)| line(t, x, y)).collect();
+        let text = lines.iter().map(|l| l.text.as_str()).collect::<Vec<_>>();
         Ok(OcrOutput {
             language: "en".into(),
             width: 4,
             height: 4,
-            lines: vec![Line {
-                text: text.clone(),
-                bounds,
-                words,
-            }],
-            text,
+            text: text.join(" "),
+            lines,
         })
     }
 

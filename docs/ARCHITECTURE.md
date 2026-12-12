@@ -76,6 +76,15 @@ The CLI and MCP server keep the connection for the life of the process and open 
 - **Blocked steps** carry `unlinked` too. An older `vink replay`, which does not know `blocked`, stops at them for that reason, so the format is still 2.
 - **The file** is created when the recording starts and each step is written whole, in one write. The last line is a `note` with the reason it ended. Pauses are notes as well, and their time is taken out of the clock.
 
+### From a recording to a scenario
+
+`vink record to-scenario` (`src/scenario/compile.rs`) and `vink test` (`src/scenario/steps.rs`) are clients of the replay: one `Replayer` sends all the input of a scenario, so the window, what covers it, held keys and their release work as in `vink replay`. `src/replay/spot.rs` has the only code that looks for a control, a text or a picture, for checks and for clicks.
+
+- **Where the anchors come from.** A recording has points, not what was under them. Looking while it is made would be too late for a view, which tells the recorder about a click after the agent accepted it, and would delay the input of `vink record` by a UI Automation and OCR pass for each request. It would also read the screen of somebody who only asked to record input. So `learn.rs` does the steps again and looks right before each pointer request is sent (`replay::run_watched`), when the window is as the person saw it. The format of recordings does not change, old ones of format 2 work too, and it shows that the recording still plays.
+- **One match or none.** An anchor has to be the only one of its kind in the window, both when it is learned and when it is used. With two, vink does not choose.
+- **Hidden text.** `Privacy` in `learn.rs` decides what may be written from the last click before a hidden text on: no OCR text, no picture, and no window title that was not there before. The names of controls are compared with the hidden texts, which the user gives in environment variables to learn, and so is what OCR reads in the windows before that: the app may still show the text from when it was recorded. Nothing found is told from nothing looked at: the comment is the same.
+- **The file.** `cast.rs` names apps and windows as briefly as the recording allows, and fails when two copies cannot be told apart. `compile.rs` writes the steps in order, without dates or ids, so the same recording gives the same bytes. It reads its own result back with the strict parser before it writes anything.
+
 ### Turns between a person and the agent
 
 The agent process decides who controls each app (`src/turns.rs`, feature `control_turns`). An app is a run with all its processes, or a process that no run owns. It is the agent's, which means everyone's, until a `live_input` with `control_lease_ms` presses, types, turns the wheel or moves a captured mouse. From then on the app belongs to that connection.
@@ -170,7 +179,7 @@ The CLI and MCP server give every action an id, except `live_input`. When a resp
 
 `vink shadow` (`src/shadow/`, experimental) is a client: it needs nothing new from the agent. It reuses `vink replay` for everything a step does, `vink compare` to choose the two copies and to find error lines, and `src/imagediff.rs` for the pictures. A second engine would have to solve again how a recorded step finds its window.
 
-- **Why a recording.** Its lines already say the run and window of each step, with points relative to that window and the checks to wait for. Scenarios (`src/scenario.rs`) name their target once and run against the live agent only, so they cannot be played on two copies in turn, or tested without an agent.
+- **Why a recording.** Its lines already say the run and window of each step, with points relative to that window and the checks to wait for. Scenarios (`src/scenario/`) name their target once, for a person to read, and do not say which run and window each step was recorded on, so they cannot be played on two copies in turn.
 - **Two replayers.** `src/shadow/pair.rs` has one `Replayer` per copy, tied to its run (`Replayer::bind`). For each step it asks both whether they are `ready`, which looks once and sends no input, until both are or the deadline passes. Then each does its `step`.
 - **The guard.** Each replayer talks to the agent through a `Side` (`src/shadow/guard.rs`). It refuses a request that does not name its own run, a window of another run, and keyboard or mouse input for a process without its own input. It also ends everything at once when a person takes control, the time is over, vink is interrupted, the agent does not answer or the other copy closed. From then on only releases pass.
 - **Releases.** Key presses and gamepad holds are sent with `release_on_disconnect`, so the agent lets go of them if vink is killed. A copy without windows gets no `key_up`: the agent could not tell which app it is for and would release that key in all of them.

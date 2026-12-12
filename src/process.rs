@@ -24,9 +24,9 @@ use windows::Win32::System::RemoteDesktop::{
     WTSFreeMemory,
 };
 use windows::Win32::System::Threading::{
-    AttachThreadInput, CREATE_SUSPENDED, CreateProcessW, DEBUG_PROCESS,
-    DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT, GetCurrentThreadId,
-    GetExitCodeProcess, InitializeProcThreadAttributeList, IsWow64Process,
+    AttachThreadInput, CREATE_NEW_PROCESS_GROUP, CREATE_SUSPENDED, CreateProcessW, DEBUG_PROCESS,
+    DETACHED_PROCESS, DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT,
+    GetCurrentThreadId, GetExitCodeProcess, InitializeProcThreadAttributeList, IsWow64Process,
     LPPROC_THREAD_ATTRIBUTE_LIST, OpenProcess, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
     PROCESS_CREATION_FLAGS, PROCESS_INFORMATION, PROCESS_NAME_WIN32,
     PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE, QueryFullProcessImageNameW, ResumeThread,
@@ -575,6 +575,43 @@ struct Spawned {
     run_id: String,
     shim_injected: bool,
     shim_note: Option<String>,
+}
+
+/// Starts a process that outlives this one and gets none of our handles.
+/// `std::process` always hands over the inheritable ones, which are not only
+/// our output: a program that starts vink may leave a pipe of its own in it.
+/// The new process would keep it open, and whoever reads it (`vink up | tee`,
+/// CI, the SDKs) would wait until that process exits.
+pub fn spawn_detached(exe: &Path, args: &[&str]) -> Result<u32> {
+    let exe = exe.to_string_lossy();
+    let line = std::iter::once(exe.as_ref()).chain(args.iter().copied());
+    let line = line.map(quote_win_arg).collect::<Vec<_>>().join(" ");
+    let wide = |s: &str| -> Vec<u16> { s.encode_utf16().chain(std::iter::once(0)).collect() };
+    let (exe, mut line) = (wide(&exe), wide(&line));
+    let si = STARTUPINFOW {
+        cb: std::mem::size_of::<STARTUPINFOW>() as u32,
+        // With no output at all. Windows would otherwise copy ours.
+        dwFlags: STARTF_USESTDHANDLES,
+        ..Default::default()
+    };
+    let mut pi = PROCESS_INFORMATION::default();
+    unsafe {
+        CreateProcessW(
+            PCWSTR(exe.as_ptr()),
+            Some(PWSTR(line.as_mut_ptr())),
+            None,
+            None,
+            false,
+            DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP,
+            None,
+            PCWSTR::null(),
+            &si,
+            &mut pi,
+        )?;
+        let _ = CloseHandle(pi.hThread);
+        let _ = CloseHandle(pi.hProcess);
+    }
+    Ok(pi.dwProcessId)
 }
 
 /// An inheritable pipe whose read end stays with the agent.
@@ -1976,6 +2013,24 @@ mod tests {
             assert!(kill_process(Some(pid), None).is_err());
             assert!(query_process_status(Some(pid), None).is_err());
         }
+    }
+
+    #[test]
+    fn a_detached_process_does_not_keep_the_pipes_of_others_open() {
+        use std::io::Read;
+        use std::os::windows::io::FromRawHandle;
+        let (read, write) = output_pipe().unwrap();
+        let ping = Path::new(r"C:\Windows\System32\PING.EXE");
+        let pid = spawn_detached(ping, &["-n", "30", "127.0.0.1"]).unwrap();
+        unsafe { CloseHandle(write) }.unwrap();
+        // Nobody else has the other end, so this does not wait for it.
+        let mut pipe = unsafe { std::fs::File::from_raw_handle(read.0) };
+        let (done, ended) = std::sync::mpsc::channel();
+        std::thread::spawn(move || done.send(pipe.read_to_end(&mut Vec::new())));
+        let ended = ended.recv_timeout(Duration::from_secs(10));
+        let running = kill_process(Some(pid), None).is_ok();
+        assert!(ended.is_ok_and(|e| e.is_ok()));
+        assert!(running, "it has to run while the pipe is read");
     }
 
     #[test]

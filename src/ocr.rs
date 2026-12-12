@@ -87,6 +87,33 @@ fn engine(language: Option<&str>) -> Result<OcrEngine> {
     }
 }
 
+/// How much larger the engine gets the image. It misses all the text of some
+/// small windows, or reads nonsense, and finds it at twice the size.
+fn enlarge(width: u32, height: u32, max: u32) -> u32 {
+    const SMALL: u32 = 1280 * 800;
+    let small = width.saturating_mul(height) <= SMALL;
+    if small && width.max(height) <= max / 2 {
+        2
+    } else {
+        1
+    }
+}
+
+/// Where a word at `[x, y, width, height]` is in an image of `size`, if that
+/// is where it is after turning the image back by `degrees`.
+fn tilted_back([x, y, w, h]: [f64; 4], degrees: f64, size: (u32, u32)) -> Bounds {
+    let (sin, cos) = degrees.to_radians().sin_cos();
+    let (mid_x, mid_y) = (f64::from(size.0) / 2.0, f64::from(size.1) / 2.0);
+    let (dx, dy) = (x + w / 2.0 - mid_x, y + h / 2.0 - mid_y);
+    let (cx, cy) = (mid_x + dx * cos - dy * sin, mid_y + dx * sin + dy * cos);
+    Bounds {
+        x: (cx - w / 2.0).round() as i32,
+        y: (cy - h / 2.0).round() as i32,
+        width: w.round() as i32,
+        height: h.round() as i32,
+    }
+}
+
 /// Recognizes the text in an image. Coordinates are in image pixels.
 pub fn recognize(img: &Image, language: Option<&str>) -> Result<OcrOutput> {
     // Already initialized (in either apartment) is fine.
@@ -101,8 +128,17 @@ pub fn recognize(img: &Image, language: Option<&str>) -> Result<OcrOutput> {
         );
     }
 
-    let bgra: Vec<u8> = img
-        .rgba
+    let times = enlarge(img.width, img.height, max);
+    let (width, height) = (img.width * times, img.height * times);
+    let larger;
+    let rgba = if times == 1 {
+        &img.rgba
+    } else {
+        larger =
+            crate::capture::resize_rgba_bilinear(&img.rgba, img.width, img.height, width, height);
+        &larger
+    };
+    let bgra: Vec<u8> = rgba
         .as_chunks::<4>()
         .0
         .iter()
@@ -114,26 +150,25 @@ pub fn recognize(img: &Image, language: Option<&str>) -> Result<OcrOutput> {
     let bitmap = SoftwareBitmap::CreateCopyFromBuffer(
         &buffer,
         BitmapPixelFormat::Bgra8,
-        img.width as i32,
-        img.height as i32,
+        width as i32,
+        height as i32,
     )?;
 
     let engine = engine(language)?;
     let result = engine.RecognizeAsync(&bitmap)?.join()?;
 
+    // It straightens the image when it takes the text for tilted, also when it
+    // is not, and says where the words are in that one.
+    let angle = result.TextAngle().and_then(|a| a.Value()).unwrap_or(0.0);
     let mut lines = Vec::new();
     for line in result.Lines()? {
         let mut words = Vec::new();
         for word in line.Words()? {
             let r = word.BoundingRect()?;
+            let scaled = [r.X, r.Y, r.Width, r.Height].map(|v| f64::from(v) / f64::from(times));
             words.push(Word {
                 text: word.Text()?.to_string(),
-                bounds: Bounds {
-                    x: r.X.round() as i32,
-                    y: r.Y.round() as i32,
-                    width: r.Width.round() as i32,
-                    height: r.Height.round() as i32,
-                },
+                bounds: tilted_back(scaled, angle, (img.width, img.height)),
             });
         }
         let Some(first) = words.first() else {
@@ -291,6 +326,29 @@ mod tests {
                 words,
             }],
         }
+    }
+
+    #[test]
+    fn only_small_images_are_enlarged_and_never_past_the_limit() {
+        assert_eq!(enlarge(640, 400, 10_000), 2);
+        assert_eq!(enlarge(1280, 720, 10_000), 2);
+        assert_eq!(enlarge(1920, 1080, 10_000), 1);
+        assert_eq!(enlarge(6_000, 20, 10_000), 1);
+        assert_eq!(enlarge(u32::MAX, u32::MAX, 10_000), 1);
+    }
+
+    #[test]
+    fn words_are_where_the_image_shows_them_when_it_is_taken_for_tilted() {
+        let at = |word, degrees| {
+            let b = tilted_back(word, degrees, (640, 400));
+            (b.x, b.y)
+        };
+        assert_eq!(at([41.0, 47.0, 46.0, 14.0], 0.0), (41, 47));
+        // What Windows said of a level window. The words are at 41, 47 and at
+        // 42, 306.
+        let near = |(x, y): (i32, i32), (a, b): (i32, i32)| x.abs_diff(a) < 3 && y.abs_diff(b) < 3;
+        assert!(near(at([38.0, 53.0, 46.0, 14.0], 1.4), (41, 47)));
+        assert!(near(at([44.0, 310.0, 98.0, 18.0], 1.4), (42, 305)));
     }
 
     #[test]
