@@ -1049,6 +1049,9 @@ pub fn expect(
     }
     let check = Check { on, timeout_ms };
     if let Err(found) = crate::replay::holds_now(t.port, &world, &target, &check, &rec.path)? {
+        if let Expect::Image { file, .. } = &check.on {
+            let _ = fs::remove_file(rec.path.with_file_name(file));
+        }
         bail!(
             "Not added: expected {}, found {found}. Add it once that is so.",
             check.on.describe()
