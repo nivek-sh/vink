@@ -520,8 +520,14 @@ function Test-Administrator {
 }
 
 function Get-AutostartTargets {
-    # Standard autostart (0.1.0-alpha.10+): a Run entry starting the vinkw.exe
-    # next to the vink.exe that registered it.
+    # Standard autostart: a Scheduled Task of this account that starts the
+    # vinkw.exe next to the vink.exe that registered it.
+    $taskName = "vink-child-agent-$([Security.Principal.WindowsIdentity]::GetCurrent().User.Value)"
+    $task = Get-ScheduledTask -TaskPath '\' -TaskName $taskName -ErrorAction SilentlyContinue
+    if ($task) {
+        [pscustomobject]@{ Launcher = $taskName; Exe = (Join-Path (Split-Path -Parent $task.Actions[0].Execute.Trim('"')) 'vink.exe') }
+    }
+    # From 0.1.0-alpha.10 to alpha.15 it was a Run entry.
     $runKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
     # Read the property only when the entry exists: strict mode makes it an error otherwise.
     $run = Get-ItemProperty -LiteralPath $runKey -Name 'vink-child-agent' -ErrorAction SilentlyContinue

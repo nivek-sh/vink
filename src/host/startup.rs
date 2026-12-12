@@ -10,6 +10,9 @@
 //! as soon as the session has an id, about a second before its Explorer runs.
 //! The keys are volatile and belong to that session alone: the user's startup
 //! settings and other sessions are left as they are.
+//!
+//! The agent does not depend on Explorer: a Scheduled Task starts it when the
+//! session logs on (see `autostart`), so skipping these programs never skips it.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
