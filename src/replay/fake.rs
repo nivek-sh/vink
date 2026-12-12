@@ -2,6 +2,7 @@
 //! when someone waits, and a note of which process got each input.
 
 use std::collections::{HashMap, VecDeque};
+use std::rc::Rc;
 use std::time::Duration;
 
 use anyhow::Result;
@@ -11,9 +12,10 @@ use super::Session;
 use super::link::{is_usable, on_screen};
 use crate::imagediff::Image;
 use crate::ocr::{Bounds, Line, OcrOutput, Word};
-use crate::protocol::{AgentRequest, AgentResponse, WindowInfo};
-use crate::recorder::World;
+use crate::protocol::{AgentRequest, AgentResponse, ErrorCode, WindowInfo};
+use crate::recorder::{Recorded, World, lines, selector};
 use crate::runs::RunInfo;
+use crate::turns::Controller;
 
 /// A running run of `game.exe` with one process.
 pub fn run(id: &str, label: Option<&str>, pid: u32) -> RunInfo {
@@ -80,7 +82,43 @@ fn own(world: &mut World) {
     }
 }
 
+pub const PORT: u16 = 1;
+
+pub fn req(v: Value) -> AgentRequest {
+    serde_json::from_value(v).unwrap()
+}
+
+/// A recording made on a fake session, written to JSON and read back as a
+/// file would be.
+#[derive(Default)]
+pub struct Recording(pub Vec<Recorded>);
+
+impl Recording {
+    /// Sends `r` after a pause of `gap` ms, recording it.
+    pub fn add(&mut self, on: &mut Fake, gap: u64, r: Value) -> &mut Recorded {
+        let r = req(r);
+        on.sleep(Duration::from_millis(gap));
+        let before = on.world.clone();
+        let t = on.now.as_millis() as u64;
+        let AgentResponse::Ok { data } = on.send(PORT, &r).unwrap() else {
+            panic!("{r:?} failed while recording");
+        };
+        let took = on.now.as_millis() as u64 - t;
+        for l in lines(PORT, &r, &data, before, (t, took), &|_| None, &|| {
+            World::default()
+        }) {
+            let text = serde_json::to_string(&l).unwrap();
+            self.0.push(serde_json::from_str(&text).unwrap());
+        }
+        self.0.last_mut().unwrap()
+    }
+}
+
 type Change = Box<dyn FnOnce(&mut Fake)>;
+/// What a window shows.
+type Paint = Rc<dyn Fn(&Fake, isize) -> Result<Image>>;
+/// What an app does with an input: the operation and its process.
+type React = Rc<dyn Fn(&mut Fake, &str, u32)>;
 type Launch = Box<dyn FnOnce(&mut Fake) -> String>;
 /// An operation, who got it, and where.
 pub type Got<T> = (String, T, Option<(i32, i32)>);
@@ -105,6 +143,13 @@ pub struct Fake {
     /// The next click finds the windows of this run gone, and the run ends
     /// this many milliseconds later (never, without a number).
     pub dies_on_click: Option<(String, Option<u64>)>,
+    /// Instead of one color per text.
+    pub paint: Option<Paint>,
+    pub react: Option<React>,
+    /// What each run wrote to its error output.
+    pub stderr: HashMap<String, Vec<String>>,
+    /// Controls have no action of their own: `ui_act` clicks them.
+    pub plain_controls: bool,
 }
 
 impl Fake {
@@ -133,7 +178,7 @@ impl Fake {
         }
     }
 
-    fn end_run(&mut self, id: &str) {
+    pub fn end_run(&mut self, id: &str) {
         self.world
             .windows
             .retain(|w| w.run_id.as_deref() != Some(id));
@@ -278,8 +323,23 @@ impl Fake {
                     .ok_or(none)?;
                 self.got.push((op, w.pid, None));
                 let control = self.controls.get(&w.hwnd).and_then(|c| c.first());
-                json!({ "action": "invoke", "control": control })
+                let action = if self.plain_controls {
+                    "click"
+                } else {
+                    "invoke"
+                };
+                json!({ "action": action, "control": control })
             }
+            R::Gamepad { run_id, .. } => {
+                let w = self.world.select(None, None, None, run_id.as_deref());
+                self.got.push((op, w.ok_or(none)?.pid, None));
+                json!({})
+            }
+            R::RunOutput { run_id, .. } => json!({
+                "run_id": run_id,
+                "output_captured": true,
+                "stderr": self.stderr.get(run_id).cloned().unwrap_or_default(),
+            }),
             R::UiTree { hwnd, .. } => {
                 let nodes = self.controls.get(&hwnd.unwrap_or(0));
                 json!({ "nodes": nodes.cloned().unwrap_or_default() })
@@ -332,7 +392,22 @@ impl Fake {
 impl Session for Fake {
     fn send(&mut self, _port: u16, req: &AgentRequest) -> Result<AgentResponse> {
         self.sent.push(req.clone());
-        Ok(match self.answer(req) {
+        let input = crate::dispatch::lane_of(req) == crate::dispatch::Lane::Input;
+        let run = selector(&mut req.clone()).and_then(|s| s.run_id.clone());
+        let run = run.and_then(|id| self.world.run(&id).cloned());
+        if input && run.is_some_and(|r| r.controller == Some(Controller::Person)) {
+            let code = ErrorCode::PersonInControl;
+            return Ok(AgentResponse::err_code(code, "a person has control"));
+        }
+        let before = self.got.len();
+        let answer = self.answer(req);
+        if let Some(react) = self.react.clone() {
+            let new = self.got[before..].to_vec();
+            for (op, pid, _) in new {
+                react(self, &op, pid);
+            }
+        }
+        Ok(match answer {
             Ok(data) => AgentResponse::Ok { data },
             Err(message) => AgentResponse::err(message),
         })
@@ -343,6 +418,9 @@ impl Session for Fake {
     }
 
     fn image(&mut self, _port: u16, hwnd: isize, _client_area: bool) -> Result<Image> {
+        if let Some(paint) = self.paint.clone() {
+            return paint(self, hwnd);
+        }
         // One color per text, so that windows can look different.
         let shade = self.texts.get(&hwnd).map_or(0, |t| t.len() as u8 * 20);
         Ok(Image {

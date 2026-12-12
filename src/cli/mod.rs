@@ -713,6 +713,21 @@ fn dispatch(cli: Cli) -> Result<()> {
                 Some(crate::compare::render_text(&outcome.report))
             })
         }
+        C::Shadow(opts) => {
+            crate::shadow::stop_on_ctrl_c();
+            let code = match crate::shadow::run(port, &opts) {
+                Ok(out) => {
+                    output::print_with(&out, |_| Some(crate::shadow::render_text(&out)))?;
+                    crate::shadow::exit_code(&out)
+                }
+                // 1 says that the copies differ.
+                Err(e) => {
+                    eprintln!("Error: {e:#}");
+                    2
+                }
+            };
+            std::process::exit(code);
+        }
         C::View {
             profiles,
             instances,

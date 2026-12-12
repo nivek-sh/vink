@@ -30,6 +30,12 @@
 //!   available) to simulate a slow mod for FPS delta benchmarks.
 //! - `--stop-present-after-ms <N>`: stop calling `Present()` while keeping the
 //!   window responsive (tests "app stopped presenting" vs capture failure).
+//!
+//! To compare two copies (`vink shadow`):
+//! - `--still`: nothing moves by itself, so the picture depends on input only.
+//! - `--respond-after-ms <N>`: show what an input did that much later.
+//! - `--differ-from-input <N>`: draw a blue block from the N-th input on, as a
+//!   build with a bug would.
 
 #![windows_subsystem = "windows"]
 
@@ -165,6 +171,10 @@ fn opt_str(name: &str) -> Option<String> {
         .position(|a| a == name)
         .and_then(|i| args.get(i + 1))
         .cloned()
+}
+
+fn flag(name: &str) -> bool {
+    std::env::args().any(|a| a == name)
 }
 
 fn debug_log(msg: &str) {
@@ -449,6 +459,9 @@ fn main() -> Result<()> {
     let debug_every_frames = opt_u64("--debug-every-frames").unwrap_or(60).max(1);
     let frame_delay_ms = opt_u64("--frame-delay-ms").unwrap_or(0) as u32;
     let stop_present_after_ms = opt_u64("--stop-present-after-ms");
+    let still = flag("--still");
+    let respond_after = Duration::from_millis(opt_u64("--respond-after-ms").unwrap_or(0));
+    let differ_from_input = opt_u64("--differ-from-input");
 
     let mod_dll = if crash_after_ms.is_some()
         || crash_after_frames.is_some()
@@ -515,6 +528,9 @@ fn main() -> Result<()> {
         let mut hung_once = false;
         // Frames each arrow key was seen down: left, right, up, down.
         let mut polled = [0u32; 4];
+        // What input did, as it is drawn: player, click and inputs.
+        let mut shown = INPUT.with_borrow(|i| (i.player, i.click, i.inputs));
+        let mut changed_at: Option<Instant> = None;
 
         loop {
             while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
@@ -629,10 +645,11 @@ fn main() -> Result<()> {
             let (cw, ch) = (client.right.max(1), client.bottom.max(1));
             let rtv = gpu.target((cw as u32, ch as u32))?;
 
-            gpu.ctx.ClearRenderTargetView(&rtv, &hue(frame));
+            let drawn = if still { 0 } else { frame };
+            gpu.ctx.ClearRenderTargetView(&rtv, &hue(drawn));
             let square = rect(
-                bounce(frame * 6, cw - SQUARE),
-                bounce(frame * 4, ch - SQUARE - CELL * 2),
+                bounce(drawn * 6, cw - SQUARE),
+                bounce(drawn * 4, ch - SQUARE - CELL * 2),
                 SQUARE,
                 SQUARE,
             );
@@ -651,11 +668,25 @@ fn main() -> Result<()> {
                         std::mem::take(&mut i.dirty),
                     )
                 });
+            let now = (player, click, inputs);
+            if shown == now {
+                changed_at = None;
+            } else if changed_at.get_or_insert_with(Instant::now).elapsed() >= respond_after {
+                (shown, changed_at) = (now, None);
+            }
+            let (player_shown, click_shown, inputs_shown) = shown;
             gpu.ctx.ClearView(
                 &rtv,
                 &[0.1, 0.9, 0.2, 1.0],
-                Some(&[rect(player.0, player.1, PLAYER, PLAYER)]),
+                Some(&[rect(player_shown.0, player_shown.1, PLAYER, PLAYER)]),
             );
+            if differ_from_input.is_some_and(|n| u64::from(inputs_shown) >= n) {
+                gpu.ctx.ClearView(
+                    &rtv,
+                    &[0.1, 0.2, 0.95, 1.0],
+                    Some(&[rect(cw / 2, 0, cw / 4, ch / 4)]),
+                );
+            }
             if pad_cur.buttons != 0 || pad_cur.right_trigger > 0 {
                 gpu.ctx.ClearView(
                     &rtv,
@@ -663,7 +694,7 @@ fn main() -> Result<()> {
                     Some(&[rect(16, 16, 160, 24)]),
                 );
             }
-            if let Some((x, y)) = click {
+            if let Some((x, y)) = click_shown {
                 gpu.ctx.ClearView(
                     &rtv,
                     &[0.95, 0.1, 0.1, 1.0],
@@ -674,7 +705,7 @@ fn main() -> Result<()> {
             let (mut ones, mut zeros) = (Vec::new(), Vec::new());
             for b in 0..BITS {
                 let cell = rect(4 + b as i32 * (CELL + 2), ch - CELL - 4, CELL, CELL);
-                if frame >> b & 1 == 1 {
+                if drawn >> b & 1 == 1 {
                     ones.push(cell)
                 } else {
                     zeros.push(cell)

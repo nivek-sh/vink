@@ -26,7 +26,7 @@ pub struct Rect {
 }
 
 impl Rect {
-    fn contains(&self, x: u32, y: u32) -> bool {
+    pub fn contains(&self, x: u32, y: u32) -> bool {
         x >= self.x && y >= self.y && x < self.x + self.width && y < self.y + self.height
     }
 }

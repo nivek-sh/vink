@@ -125,7 +125,7 @@ fn list(items: impl Iterator<Item = String>, none: &str) -> String {
 
 /// A title without what changes by itself: numbers (an FPS counter, a build)
 /// and the mark of an unsaved document.
-fn plain_title(title: &str) -> String {
+pub fn plain_title(title: &str) -> String {
     let letters: String = title
         .chars()
         .filter(|c| !c.is_numeric() && !matches!(c, '*' | '●' | '•'))

@@ -145,6 +145,18 @@ The CLI and MCP server give every action an id, except `live_input`. When a resp
 
 **WoW64 (32-bit) decision:** `vink_shim.dll` is x64-only. Modern Windows games and vink's Windows 11 Pro x64 target are 64-bit, while supporting WoW64 would require shipping a second `vink_shim32.dll`, resolving 32-bit `LoadLibraryW` across architectures, and maintaining dual-ABI hooks. When a 32-bit target is launched with shim features enabled, `IsWow64Process` skips injection with a `shim_note` advising to launch the 64-bit game executable directly if a 32-bit launcher spawned it.
 
+## The same steps in two copies
+
+`vink shadow` (`src/shadow/`, experimental) is a client: it needs nothing new from the agent. It reuses `vink replay` for everything a step does, `vink compare` to choose the two copies and to find error lines, and `src/imagediff.rs` for the pictures. A second engine would have to solve again how a recorded step finds its window.
+
+- **Why a recording.** Its lines already say the run and window of each step, with points relative to that window and the checks to wait for. Scenarios (`src/scenario.rs`) name their target once and run against the live agent only, so they cannot be played on two copies in turn, or tested without an agent.
+- **Two replayers.** `src/shadow/pair.rs` has one `Replayer` per copy, tied to its run (`Replayer::bind`). For each step it asks both whether they are `ready`, which looks once and sends no input, until both are or the deadline passes. Then each does its `step`.
+- **The guard.** Each replayer talks to the agent through a `Side` (`src/shadow/guard.rs`). It refuses a request that does not name its own run, a window of another run, and keyboard or mouse input for a process without its own input. It also ends everything at once when a person takes control, the time is over, vink is interrupted, the agent does not answer or the other copy closed. From then on only releases pass.
+- **Releases.** Key presses and gamepad holds are sent with `release_on_disconnect`, so the agent lets go of them if vink is killed. A copy without windows gets no `key_up`: the agent could not tell which app it is for and would release that key in all of them.
+- **Checkpoints.** `src/shadow/look.rs` compares once. `pair.rs` repeats it until both have been the same for `settle_ms`, or what is different has lasted until the deadline. When a comparison is impossible until then, the result is `not_comparable`, never `equal`.
+
+The tests (`src/shadow/tests.rs`) run two copies of a made-up app on the fake agent of the replay tests, with a clock that only moves when someone waits.
+
 ## Security boundaries
 
 See [SECURITY.md](../SECURITY.md). In short: the pipe admits only your account, an elevated agent limits what standard clients can do, and the elevated task runs from `%ProgramFiles%\vink`.

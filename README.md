@@ -487,6 +487,30 @@ vink compare --run rmlq2z8f1-1 --run rmlq2z8f1-2 --no-image
 
 `vink compare` (MCP tool `vink_compare`) checks two running copies in one call: it captures both windows back to back, computes the pixel diff and changed region when their sizes match (or reports both sizes and skips pixel diffing without scaling), saves or returns a side-by-side image (`--highlight` adds a third panel with changed pixels in red), and compares health state, FPS/VRAM deltas (`--seconds <n>` samples over a window instead of taking an instantaneous snapshot), and error-like log lines that appear on one side only. Pass `--no-image` (`image: false` in MCP) for the numbers only.
 
+#### The same steps in both copies
+
+`vink shadow` (MCP tool `vink_shadow`) is **experimental**: its name, options and result may still change. It does the steps of a [recording](#record-and-replay) in two running copies and finds the first one after which they differ. Record the steps in one copy, then put both copies where the recording began.
+
+```powershell
+vink run --profile mygame                        # both need input = "shim" in the profile
+vink run --profile mygame --instance b --deploy
+vink record start steps.jsonl
+vink key --profile mygame Return
+vink click --profile mygame 400 300 --client-area
+vink record stop
+# restart both copies, or go back to the same screen in both
+vink shadow steps.jsonl --profile mygame --instance b --out evidence
+```
+
+- **Steps.** No copy gets a step until both are ready for it: the window, the control and the checks of the recording (`vink record expect`) are there. Then it goes to `a` and right after to `b`. Each request names its own run and window, and both copies need a keyboard and mouse of their own (`--input shim`). vink refuses to start, before sending anything, if one has none, if more than one copy fits a name, or if a step would reach both: `vink exec`, the clipboard, or a UI Automation click. Launches and stops in the recording are skipped, because both copies are already open and stay open.
+- **Comparison.** After each step, vink waits until both have been the same for half a second (`--settle-ms`). A slower load is not a difference, unless it takes more than 15 seconds (`--timeout-ms`). It compares whether each copy is open, responds or crashed, its windows (process, title without digits, and size), and the picture of the window in use. `--log-errors` adds the error lines in the output and the logs. While a key or a gamepad button is held, it waits for the release to compare.
+- **What may differ.** Regions that move (`--mask x,y,width,height`), how much a color may change (`--threshold`), and the share of the picture that may change (`--max-ratio`, 1% by default). Keep them in the profile, under `[shadow]`. A full-screen animation that is never at the same frame in both needs `--max-ratio`, a large region or `--no-image`.
+- **Result.** It exits with 0 when they are `equal`, 1 when they are `different` and 2 when they are `not_comparable`: a picture is missing, every picture is one flat color, neither copy did the step as recorded, the app read no input, a person took control, or the time is over (`--max-ms`, 10 minutes by default). A missing picture is never equal. The result also lists what was not compared.
+- **Evidence.** For a difference, a new folder inside `--out` (default: `vink\shadow` in the temporary folder) keeps the picture of each copy, their diff, the requests sent so far and the report. vink never deletes these folders. Look through one before you share it: it has what you typed and what the windows showed.
+- **Stopping.** If one copy closes, a person takes control, or you press Ctrl+C, vink sends no more steps and lets go of the keys and gamepad buttons it held in both. If a step closes `a`, `b` still gets that same step, to tell whether it closes too. vink never closes a copy.
+
+Two limits: the copies get each step a moment apart, so an app that depends on exact timing may differ by itself, and a difference that shows later than `--settle-ms` after its step counts for a later one. An MCP server answers nothing else while `vink_shadow` runs.
+
 To watch the copies yourself, open a live view of them on your own desktop:
 
 ```powershell
@@ -664,7 +688,7 @@ vink also offers MCP resources, which a client can read or watch instead of poll
 
 A client that opens `subscriptions/listen` with `resourceSubscriptions` gets `notifications/resources/updated` when one changes. Window changes come from the agent's events, a run's logs from new lines in its log files, and the status from runs ending or the session going down. Changes closer together than 250 ms are announced once.
 
-To cut tool calls, `vink_act` runs a plan of input and waits in one call, `vink_wait_visual` replaces fixed sleeps, `vink_clipboard` pastes long text, `vink_verify_change` restarts, deploys, launches and checks an app in one call, `vink_health` summarizes run status, crash forensics, FPS/VRAM, logs and the last frame, `vink_bench` exports and compares JSON performance reports, and `vink_compare` captures and compares two running copies side by side with pixel diff, FPS/VRAM deltas and one-sided log errors (see the sections above).
+To cut tool calls, `vink_act` runs a plan of input and waits in one call, `vink_wait_visual` replaces fixed sleeps, `vink_clipboard` pastes long text, `vink_verify_change` restarts, deploys, launches and checks an app in one call, `vink_health` summarizes run status, crash forensics, FPS/VRAM, logs and the last frame, `vink_bench` exports and compares JSON performance reports, and `vink_compare` captures and compares two running copies side by side with pixel diff, FPS/VRAM deltas and one-sided log errors. `vink_shadow` (experimental) does a recording's steps in two copies and finds where they part ways (see the sections above).
 
 ## Automated tests
 

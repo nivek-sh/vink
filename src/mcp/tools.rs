@@ -1821,6 +1821,11 @@ fn compare(args: Value, ctx: &Ctx) -> Result<Value> {
     Ok(result)
 }
 
+fn shadow(args: Value, ctx: &Ctx) -> Result<Value> {
+    let a: crate::shadow::Options = parse(args)?;
+    Ok(text_result(crate::shadow::run(ctx.default_port, &a)?))
+}
+
 // ---------------------------------------------------------------------------
 // Registry
 // ---------------------------------------------------------------------------
@@ -2725,6 +2730,32 @@ pub static TOOLS: &[Tool] = &[
             "quality": { "type": "integer", "description": "JPEG quality 1-100 (default 85)" },
             "method": { "type": "string", "enum": ["auto", "dxgi", "print_window", "gdi", "wgc"], "description": "Window capture method (default auto)" },
             "out_path": { "type": "string", "description": "Optional file path to also save the side-by-side image" }
+        }
+    ),
+    tool!(
+        "vink_shadow",
+        crate::shadow::Options,
+        shadow,
+        "Experimental: do the steps of a recording (`vink record`) in two running copies of an app, waiting for both after each step, and return the first step after which they differ: picture, window, error or response. outcome is equal, different or not_comparable; a missing picture is never equal. Keeps both pictures, their diff and the actions in a folder. Both copies need input = 'shim'. Select them with profile + instances or run_ids. The call returns when the comparison ends (see max_ms).",
+        ["recording_path"],
+        {
+            "recording_path": { "type": "string", "description": "Recording of one copy of the app (.jsonl)" },
+            "profile": { "type": "string", "description": "Profile name or path (required with instances); its [shadow] section sets what may differ" },
+            "instances": { "type": "array", "items": { "type": "string" }, "description": "With profile: ['b'] for the unnamed copy and b, or ['a', 'b']" },
+            "run_ids": { "type": "array", "items": { "type": "string" }, "description": "The run ids of the two copies" },
+            "timeout_ms": { "type": "integer", "description": "Longest wait for both copies to be ready for a step, and to be the same after it (default: from profile, else 15000)" },
+            "settle_ms": { "type": "integer", "description": "How long both must stay the same after a step (default: from profile, else 500)" },
+            "max_ms": { "type": "integer", "description": "Longest time for the whole comparison; 0 sets no limit (default 600000)" },
+            "burst_ms": { "type": "integer", "description": "Do not compare between steps recorded less than this apart (default 0)" },
+            "threshold": { "type": "integer", "description": "Largest per-channel pixel difference (0-255) still counted as equal (default: from profile, else 8)" },
+            "max_ratio": { "type": "number", "description": "Largest share of changed pixels (0.0-1.0) in the same picture (default: from profile, else 0.01)" },
+            "masks": { "type": "array", "items": { "type": "string" }, "description": "Regions to ignore, each 'x,y,width,height'; added to those of the profile" },
+            "any_title": { "type": "boolean", "description": "The titles of the windows may differ (default: from profile)" },
+            "size_tolerance": { "type": "integer", "description": "Pixels a side each window may differ from its recorded size (default 4)" },
+            "window_frame": { "type": "boolean", "description": "Compare the title bar and borders too (default false)" },
+            "no_image": { "type": "boolean", "description": "Do not compare what the windows show (default false)" },
+            "log_errors": { "type": "boolean", "description": "Error lines that only one copy writes count as a difference (default false)" },
+            "out_dir": { "type": "string", "description": "Folder for the evidence (default: vink\\shadow in the temporary folder)" }
         }
     ),
 ];

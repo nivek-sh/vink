@@ -13,7 +13,7 @@ The protocol snapshot comes from the Serde types used by the agent and client. S
 
 A trailing `!` means the key must be sent or is always written by the type. A type that includes `null` can represent a null value separately from an omitted key. Names such as `WindowInfo` refer to definitions in the same snapshot. Batch success data and a receipt's saved response carry the shapes of the underlying operation.
 
-The snapshots check shapes. Review defaults, validation rules, behavior, attachment contents, and any values with meanings beyond their JSON types when changing the code. Error messages, tool descriptions, MCP result payloads, CLI output, and the profile format have their own compatibility needs outside this check.
+The snapshots check shapes. Review defaults, validation rules, behavior, attachment contents, and any values with meanings beyond their JSON types when changing the code. The tool `vink_shadow` is experimental: the snapshot records it, but its name and fields may change before they are frozen. Error messages, tool descriptions, MCP result payloads, CLI output, and the profile format have their own compatibility needs outside this check.
 
 The contract remains open until the stable 0.1.0 release. At the freeze, the checked shapes and names become the baseline for changes within protocol 3.
 
