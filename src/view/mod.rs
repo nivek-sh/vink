@@ -258,7 +258,10 @@ impl ViewState {
         if self.is_stopped() {
             return true;
         }
-        let _ = self.stop_cv.wait_timeout(guard, duration);
+        // A condition variable may also wake by itself.
+        let _ = self
+            .stop_cv
+            .wait_timeout_while(guard, duration, |_| !self.is_stopped());
         self.is_stopped()
     }
 
