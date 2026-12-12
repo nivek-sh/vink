@@ -50,6 +50,8 @@ pub const DEFAULT_SIZE_TOLERANCE: u32 = 4;
 const POLL: Duration = Duration::from_millis(150);
 /// Reading the screen costs more than listing windows.
 const POLL_SCREEN: Duration = Duration::from_millis(400);
+/// How long after its window closed a run may take to show that it ended.
+const ENDING: Duration = Duration::from_secs(3);
 /// A shorter pause than this was not for the app to catch up.
 const MIN_SETTLE_MS: u64 = 50;
 
@@ -861,7 +863,9 @@ impl Replayer<'_> {
             }
             R::WaitWindow { .. } => self.wait_window(port, rec),
             _ => match &rec.target {
-                Some(target) => self.act(port, rec, target, if pauses { 0 } else { gap }),
+                Some(target) => self
+                    .act(port, rec, target, if pauses { 0 } else { gap })
+                    .map_err(|miss| self.cause(port, target, miss)),
                 // For no window: the clipboard, the screen, letting go of keys.
                 None => {
                     let mut req = rec.req.clone();
@@ -883,6 +887,27 @@ impl Replayer<'_> {
                     })
                 }
             },
+        }
+    }
+
+    /// `miss`, or that the app ended, when a request failed because of that.
+    fn cause(&mut self, port: u16, target: &Target, miss: Miss) -> Miss {
+        if miss.kind != Kind::Failed {
+            return miss;
+        }
+        let end = self.s.now() + ENDING;
+        loop {
+            let Ok(world) = self.world(port) else {
+                return miss;
+            };
+            let links = self.links(port);
+            if let Some(ended) = links.ended(target, &world) {
+                return ended;
+            }
+            if links.is_open(target, &world) || self.s.now() >= end {
+                return miss;
+            }
+            self.s.sleep(POLL);
         }
     }
 

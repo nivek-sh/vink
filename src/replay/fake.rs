@@ -101,6 +101,9 @@ pub struct Fake {
     pub texts: HashMap<isize, String>,
     pub controls: HashMap<isize, Vec<Value>>,
     pub exit_code: i64,
+    /// The next click finds the windows of this run gone, and the run ends
+    /// this many milliseconds later (never, without a number).
+    pub dies_on_click: Option<(String, Option<u64>)>,
 }
 
 impl Fake {
@@ -185,6 +188,14 @@ impl Fake {
                 client_area,
                 ..
             } => {
+                if let Some((id, after)) = self.dies_on_click.take() {
+                    let of_run = |w: &WindowInfo| w.run_id.as_deref() == Some(&*id);
+                    self.world.windows.retain(|w| !of_run(w));
+                    if let Some(ms) = after {
+                        self.after(ms, move |f| f.end_run(&id));
+                    }
+                    return Err("Invalid window handle".into());
+                }
                 let named =
                     relative_to_process.is_some() || relative_to_hwnd.is_some() || run_id.is_some();
                 let w = self.world.select(

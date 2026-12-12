@@ -418,6 +418,20 @@ fn a_crash_is_reported_without_waiting_for_the_timeout() {
 }
 
 #[test]
+fn a_request_that_fails_because_the_app_ended_says_so() {
+    let mut rec = Recording::default();
+    let click = json!({ "op": "click", "x": 5, "y": 5, "button": "left", "double": false, "run_id": "r1-1" });
+    rec.add(&mut one("r1-1", 11, 101), 0, click);
+    for (after, kind) in [(Some(500), "run_ended"), (None, "failed")] {
+        let mut on = one("r9-1", 91, 901);
+        on.dies_on_click = Some(("r9-1".into(), after));
+        let out = replay(&mut on, &rec, &ReplayOptions::default());
+        assert_eq!(deviation(&out), (1, kind));
+        assert!(ms(on.now) < 4000);
+    }
+}
+
+#[test]
 fn a_resized_window_is_a_deviation_for_points_only() {
     let mut on = one("r1-1", 11, 101);
     let mut rec = Recording::default();

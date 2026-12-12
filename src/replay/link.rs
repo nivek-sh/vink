@@ -155,6 +155,23 @@ impl Links {
         self.runs.insert(recorded.id.clone(), now.to_string());
     }
 
+    /// Whether the window that `target` is linked to is still there.
+    pub fn is_open(&self, target: &Target, world: &World) -> bool {
+        let linked = target.window.as_ref();
+        linked
+            .and_then(|w| self.windows.get(&w.hwnd))
+            .is_none_or(|&(hwnd, pid)| world.window(hwnd).is_some_and(|w| w.pid == pid))
+    }
+
+    /// Why the run that `target` is linked to has ended, if it has.
+    pub fn ended(&self, target: &Target, world: &World) -> Option<Miss> {
+        let id = self.runs.get(&target.run.as_ref()?.id)?;
+        match trouble::<()>(id, world) {
+            Some(Found::Stop(miss)) => Some(miss),
+            _ => None,
+        }
+    }
+
     /// Recorded run ids and what they are now.
     pub fn report(&self) -> Vec<(String, String)> {
         let mut all: Vec<_> = self
