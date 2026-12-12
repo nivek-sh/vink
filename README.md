@@ -594,7 +594,7 @@ To cut tool calls, `vink_act` runs a plan of input and waits in one call, `vink_
 
 ## Automated tests
 
-`vink test` runs scenario files: a TOML file with a target and a list of steps. Steps can run a profile, launch an app, wait for a window, send keys, type, click, act on a control by name (`ui`), run a command, check that OCR finds a text (`expect_text`), compare the window with a baseline image (`expect_screenshot`, with masks and a tolerance), or replay a recording. See [examples/scenarios/notepad.toml](examples/scenarios/notepad.toml).
+`vink test` runs scenario files: a TOML file with a target and a list of steps. Steps can run a profile, launch an app, wait for a window, send keys, type, click, act on a control by name (`ui`), run a command, check that OCR finds a text (`expect_text`), compare the window with a baseline image (`expect_screenshot`, with masks and a tolerance), or replay a recording (`replay`, which fails at its first difference). See [examples/scenarios/notepad.toml](examples/scenarios/notepad.toml).
 
 ```powershell
 vink test examples/scenarios --junit vink-junit.xml
@@ -615,7 +615,32 @@ The runner must run in your signed-in Windows session (start it with `run.cmd`, 
 
 ## Record and replay
 
-`vink record start session.jsonl` records every request that changes the session (launches, input, UI Automation actions, commands), whether it comes from the CLI or an MCP client, with its timing. `vink record stop` ends the recording, and `vink replay session.jsonl` sends the same requests again (`--speed 2` plays twice as fast, `--speed 0` without pauses). Status queries and screenshots are not recorded. Actions given a `frame_id` are recorded with the window coordinates vink resolved, since the frame does not exist at replay time.
+`vink record start session.jsonl` records every request that changes the session (launches, input, UI Automation actions, commands), whether it comes from the CLI or an MCP client. `vink record stop` ends the recording, and `vink replay session.jsonl` does the same steps again. Status queries and screenshots are not recorded.
+
+```powershell
+vink record start session.jsonl
+vink run --profile mygame --instance b
+vink record expect --profile mygame --instance b --text "Press any key"   # the replay waits for it
+vink key --profile mygame --instance b Return
+vink record stop
+vink replay session.jsonl
+```
+
+**Targets.** Each line says which run and window the step was for. A replay ties them to the new ones, so pids, window handles and window positions may all be different. A run is the one its recorded launch starts, or the only running one with the same label, instance and executable. Its window is the one with a title it had in the recording, ignoring digits, letter case and the `*` of an unsaved file (`--any-title` accepts the app's only window). If two copies fit, the replay stops without sending the step: name the run with `--link game@b=RUN_ID`, or start each copy with its own `--instance`. Before a click, the window is brought to the front if another copy covers the point. The replay stops if it stays covered, or if the window has another size (`--size-tolerance`, 4 pixels a side by default).
+
+**Waits.** A step waits for its window, for the control a `ui` action uses, and for the checks added with `vink record expect`: text that OCR reads (`--text`), a control (`--ui`, `--ui-type`), what the window looks like (`--image`, saved as a PNG next to the recording) or the health of the run (`--state running`). Each wait ends after the check's own `--timeout-ms`, or 15 seconds; `vink replay --timeout-ms` replaces them all. The recorded times are only a reference. Before each input the replay waits until the window has not changed for half a second (`--settle-ms`), but no longer than the recording paused there. Pauses while a key is held are kept, and `--speed 1` keeps them all (`--speed 2` plays them twice as fast). An app that works in silence, with nothing moving on screen, needs a check to wait for.
+
+**The first difference.** The replay stops at the first step that does not go as recorded and exits with 1. `deviation` in its result has the step, what was expected, what was found and what to try. A crash, another exit code or a wait that no longer holds count too. `--keep-going` skips the step and goes on.
+
+**What a recording cannot do:**
+
+- Steps that name no app, such as a click at screen coordinates, cannot be tied to one. The replay stops there unless you pass `--allow-unlinked`. Record with `--profile`, `--run` or `--process`.
+- Two copies started outside vink look the same to it. Start them with `vink run` or `vink launch`.
+- Commands (`vink exec`) run as recorded, with any pid or path written in them.
+- Deploys, saved states and other changes to files are not in it. Put them back yourself before the replay.
+- Recordings made by 0.1.0-alpha.16 or older do not say which run and window each step was for. They still play, at their recorded times (`--speed` as before), and the result says so in `limits`: a slower load, a moved window or another result goes unnoticed. The replay stops if two copies of the app are open, or if a step names a run id, a pid, a window handle or a screenshot of the recorded session, because the same id may belong to another app now. For a run id, say which run it is with `--link RECORDED=RUN_ID`. Record them again to get the rest.
+
+A recording holds what you typed, the titles of the windows and, with `--image`, what they showed. Look through it before you share it.
 
 ## Python and TypeScript SDKs
 

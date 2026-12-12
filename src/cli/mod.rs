@@ -12,8 +12,8 @@ use anyhow::{Context, Result};
 use clap::{CommandFactory, FromArgMatches};
 
 pub use args::{
-    AllowCommand, AuthAction, Cli, Commands, GenerationCommand, InstancesCommand, MetricsAction,
-    ProfileCommand, RecordCommand, StateCommand,
+    AllowCommand, AuthAction, Cli, Commands, ExpectArgs, GenerationCommand, InstancesCommand,
+    MetricsAction, ProfileCommand, RecordCommand, StateCommand,
 };
 
 fn print_json(value: &impl serde::Serialize) -> Result<()> {
@@ -107,6 +107,36 @@ fn diff(
     Ok(())
 }
 
+fn record_expect(port: u16, a: ExpectArgs) -> Result<serde_json::Value> {
+    use crate::recorder::Expect;
+    let target = crate::ops::WindowTarget {
+        profile: a.profile,
+        instance: a.instance,
+        run_id: a.run,
+        process: a.process,
+        title: a.title,
+        hwnd: a.hwnd,
+        client_area: a.client_area.then_some(true),
+    };
+    let on = match (a.text, a.state) {
+        (Some(text), _) => Expect::Text { text, lang: a.lang },
+        (None, Some(state)) => Expect::Health { state },
+        (None, None) if a.image => Expect::Image {
+            file: Default::default(),
+            client_area: a.client_area,
+            threshold: a.threshold,
+            max_ratio: a.max_ratio,
+            masks: a.mask,
+        },
+        (None, None) => Expect::Ui {
+            name: a.ui,
+            control_type: a.ui_type,
+            exact: false,
+        },
+    };
+    crate::recorder::expect(port, target, on, a.timeout_ms)
+}
+
 fn dispatch(cli: Cli) -> Result<()> {
     let port = cli.port;
 
@@ -152,6 +182,7 @@ fn dispatch(cli: Cli) -> Result<()> {
         }
         C::Record { action } => print_json(&match action {
             RecordCommand::Start { file, force } => crate::recorder::start(&file, force)?,
+            RecordCommand::Expect(args) => record_expect(port, *args)?,
             RecordCommand::Stop => crate::recorder::stop()?,
             RecordCommand::Status => crate::recorder::status(),
         }),
@@ -160,13 +191,25 @@ fn dispatch(cli: Cli) -> Result<()> {
             speed,
             keep_going,
             to_port,
+            timeout_ms,
+            settle_ms,
+            size_tolerance,
+            links,
+            any_title,
+            allow_unlinked,
         } => {
-            let out = crate::recorder::replay(
+            let out = crate::replay::replay(
                 &file,
-                &crate::recorder::ReplayOptions {
+                &crate::replay::ReplayOptions {
                     speed,
                     port: to_port,
                     keep_going,
+                    timeout_ms,
+                    settle_ms,
+                    size_tolerance,
+                    links,
+                    any_title,
+                    allow_unlinked,
                 },
             )?;
             print_json(&out)?;

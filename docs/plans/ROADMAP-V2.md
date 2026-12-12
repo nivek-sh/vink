@@ -15,13 +15,13 @@ Esta sección fija la secuencia. Los identificadores E0–E8 y 2c.x siguen siend
 | Referencia | Alcance comprobado |
 |---|---|
 | Publicado hasta `v0.1.0-alpha.16` | Plan v1, E0–E5 y bloque A. La última alpha incorpora 2c.1–2c.5, `compare`, menú, espejo y mosaico, entrada por proceso y control desde la vista, E6.1, el inicio del agente estándar por tarea (8.9) y los botones X1/X2 (8.10). Dos FL27 y dos Big Ambitions recibieron órdenes independientes. El control desde la vista se probó con un script. |
-| En `main`, pendiente de publicar | Las generaciones de E6.2a. El aviso de `vink update` sobre los procesos que siguen con la versión anterior. |
+| En `main`, pendiente de publicar | Las generaciones de E6.2a. El replay por condiciones de E6.3a. El aviso de `vink update` sobre los procesos que siguen con la versión anterior. |
 | Límites comprobados | Sigue habiendo una sola Child Session conectada. Comparte la cuenta y sus permisos. Los ejecutables y el registro siguen compartidos entre copias. La protección frente al inicio de otras apps se probó con agente elevado. Faltan las [pruebas de 2c.6](PLAN-SESSION-BACKENDS.md#para-cerrarla-en-este-orden), el uso físico de la vista y E6.1 con un juego y `{instance_dir}`. |
 | Medición de referencia | En [cuatro tareas locales](../benchmarks/baseline.md#e3-bucle-de-agente-2026-12-10), las llamadas MCP bajaron de 24 a 7 y los tokens de imagen estimados de 5259 a 2277. Conservar por tarea los tiempos y las condiciones de espera. En dos tareas la comprobación tardó más. |
 
 ### Orden de trabajo
 
-**Siguiente · bloque B.** El bloque A se cerró el 11-dic-2026 con `alpha.16`. E6.2a está hecha. Sigue E6.2b. En paralelo: E6.4, y las revisiones de E6.3a, E7.8 y la propuesta de 8.8a.
+**Siguiente · bloque B.** El bloque A se cerró el 11-dic-2026 con `alpha.16`. E6.2a y E6.3a están hechas. Sigue E6.2b. En paralelo: E6.4, la prueba en vivo de E7.8 y las decisiones de la propuesta de 8.8a.
 
 | Bloque | Orden y dependencias | Criterio de cierre |
 |---|---|---|
@@ -413,8 +413,11 @@ Instalación base comprobada
 
 ### E6.3 · Caso reproducible
 
-- [ ] **6.3a · Replay por condiciones (M).** Enlazar cada objetivo lógico con su nuevo run y ventana. Usar condiciones de UIA, OCR, imagen o salud con plazos acotados y conservar los tiempos originales como referencia. Detectar la primera desviación y detenerse si el objetivo es ambiguo. Mantener la lectura de grabaciones JSONL anteriores y señalar sus límites.
+- [x] **6.3a · Replay por condiciones (M).** Enlazar cada objetivo lógico con su nuevo run y ventana. Usar condiciones de UIA, OCR, imagen o salud con plazos acotados y conservar los tiempos originales como referencia. Detectar la primera desviación y detenerse si el objetivo es ambiguo. Mantener la lectura de grabaciones JSONL anteriores y señalar sus límites.
   - **Prueba.** Variar PID, posición de ventana y tiempo de carga con dos copias abiertas. Ninguna acción debe terminar en la copia equivocada.
+  - **Hecho.** `vink replay` enlaza cada paso con su nuevo run y ventana, espera a sus condiciones y se detiene en la primera diferencia (`deviation`). `vink record expect` añade comprobaciones. `--link`, `--any-title`, `--size-tolerance` y `--allow-unlinked` resuelven los casos dudosos. Las grabaciones anteriores se leen y el resultado explica sus límites.
+  - **Comprobado el 12-dic-2026** con `dx11-spin` y el agente elevado de `alpha.16`. Con PID nuevos y dos o tres copias abiertas, cada clic y tecla llegó a su copia. Dos runs con el mismo nombre detienen la reproducción hasta elegir uno con `--link`. También se probaron una app que abre 4 s tarde, otra que no abre, otro tamaño, un crash, controles, imagen, salud y una grabación en el formato anterior.
+  - **Solo en pruebas automáticas.** Ventanas en otra posición: la app de prueba ocupa toda la sesión y no se pudo mover. Las comprobaciones de texto que se cumplen: en vivo solo se vio el rechazo. Falta un juego real.
 - [ ] **6.3b · Exportar e importar (M).** Versionar el paquete con manifiesto, estado **previo** al arranque, acciones, comprobaciones, entorno, frames y diagnóstico final. Distinguirlo del snapshot posterior al crash. Referenciar los archivos que deba aportar el destinatario. Excluir secretos, partidas personales y volcados salvo selección y revisión explícitas. Verificar integridad y rutas antes de importar. Abrir un paquete solo muestra su contenido. Exigir una decisión explícita antes de ejecutar acciones importadas.
   - **Prueba.** Otra persona con la base compatible reproduce el mismo fallo sin reconstruir el perfil a mano. Una base distinta o un paquete dañado se detecta antes de lanzar nada.
 
