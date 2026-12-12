@@ -77,6 +77,14 @@ env = {}                        # extra environment variables for --instance (sa
 # base = ["{app_dir}/data.pak"] # originals the build needs as they are now, besides the app's .exe
 # source = "C:/src/my_app"      # git folder the build comes from: its commit is noted down
 # max_mb = 20000                # space this app's generations may take, in MiB: one that does not fit is not created (unset: no limit but VINK_GENERATIONS_MB)
+# When two copies of the app count as the same, for `vink shadow` (experimental). Flags replace these; --mask adds to `ignore`.
+# [shadow]
+# ignore = ["0,0,300,40"]       # regions of the client area that may differ: "x,y,width,height"
+# threshold = 8                 # largest difference per color channel, 0-255 (default 8)
+# max_ratio = 0.01              # largest share of changed pixels, 0-1 (default 0.01)
+# timeout_ms = 15000            # longest wait until both are ready for a step, and the same after it (default 15000)
+# settle_ms = 500               # how long both must stay the same before the next step (default 500)
+# any_title = false             # the window titles may differ
 
 # Optional steps for `vink run --deploy`, in order. Each copies a file or runs a command on your desktop session.
 # [[deploy]]
