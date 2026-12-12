@@ -1,0 +1,391 @@
+//! A session for tests: runs and windows in memory, a clock that moves only
+//! when someone waits, and a note of which process got each input.
+
+use std::collections::{HashMap, VecDeque};
+use std::time::Duration;
+
+use anyhow::Result;
+use serde_json::{Value, json};
+
+use super::Session;
+use super::link::{is_usable, on_screen};
+use crate::imagediff::Image;
+use crate::ocr::{Bounds, Line, OcrOutput, Word};
+use crate::protocol::{AgentRequest, AgentResponse, WindowInfo};
+use crate::recorder::World;
+use crate::runs::RunInfo;
+
+/// A running run of `game.exe` with one process.
+pub fn run(id: &str, label: Option<&str>, pid: u32) -> RunInfo {
+    serde_json::from_value(json!({
+        "run_id": id,
+        "label": label,
+        "exe": r"C:\Games\game.exe",
+        "started_ms": 0,
+        "running": true,
+        "processes": [
+            { "pid": pid, "name": "game.exe", "running": true, "ownership": "job" }
+        ],
+        "output_captured": false,
+    }))
+    .unwrap()
+}
+
+/// A window of `game.exe` at the screen's corner.
+pub fn window(hwnd: isize, pid: u32, title: &str) -> WindowInfo {
+    let mut w = WindowInfo {
+        hwnd,
+        pid,
+        process_name: "game.exe".into(),
+        title: title.into(),
+        visible: true,
+        left: 0,
+        top: 0,
+        width: 816,
+        height: 639,
+        client_left: 0,
+        client_top: 0,
+        client_width: 800,
+        client_height: 600,
+        run_id: None,
+        run_label: None,
+    };
+    move_to(&mut w, 0, 0);
+    w
+}
+
+pub fn move_to(w: &mut WindowInfo, left: i32, top: i32) {
+    (w.left, w.top) = (left, top);
+    (w.client_left, w.client_top) = (left + 8, top + 31);
+}
+
+/// Windows know their run as the agent reports it.
+pub fn world(runs: Vec<RunInfo>, windows: Vec<WindowInfo>) -> World {
+    let mut w = World { windows, runs };
+    own(&mut w);
+    w
+}
+
+fn own(world: &mut World) {
+    for w in &mut world.windows {
+        let run = world
+            .runs
+            .iter()
+            .find(|r| r.processes.iter().any(|p| p.pid == w.pid));
+        if let Some(r) = run {
+            w.run_id = Some(r.run_id.clone());
+            w.run_label = r.label.clone();
+        }
+    }
+}
+
+type Change = Box<dyn FnOnce(&mut Fake)>;
+type Launch = Box<dyn FnOnce(&mut Fake) -> String>;
+/// An operation, who got it, and where.
+pub type Got<T> = (String, T, Option<(i32, i32)>);
+
+#[derive(Default)]
+pub struct Fake {
+    pub world: World,
+    pub now: Duration,
+    /// What happens by itself, and when.
+    later: Vec<(Duration, Change)>,
+    /// What each launch does: the run id it answers.
+    pub launches: VecDeque<Launch>,
+    /// The input that arrived: operation, process, and where in its client
+    /// area for the mouse.
+    pub got: Vec<Got<u32>>,
+    /// Every request, in order.
+    pub sent: Vec<AgentRequest>,
+    /// What OCR reads and which controls there are, by window.
+    pub texts: HashMap<isize, String>,
+    pub controls: HashMap<isize, Vec<Value>>,
+    pub exit_code: i64,
+}
+
+impl Fake {
+    pub fn new(world: World) -> Self {
+        Self {
+            world,
+            ..Self::default()
+        }
+    }
+
+    pub fn after(&mut self, ms: u64, change: impl FnOnce(&mut Fake) + 'static) {
+        self.later
+            .push((self.now + Duration::from_millis(ms), Box::new(change)));
+    }
+
+    /// Opens a window in front of the others.
+    pub fn open(&mut self, w: WindowInfo) {
+        self.world.windows.insert(0, w);
+        own(&mut self.world);
+    }
+
+    fn front(&mut self, hwnd: isize) {
+        if let Some(i) = self.world.windows.iter().position(|w| w.hwnd == hwnd) {
+            let w = self.world.windows.remove(i);
+            self.world.windows.insert(0, w);
+        }
+    }
+
+    fn end_run(&mut self, id: &str) {
+        self.world
+            .windows
+            .retain(|w| w.run_id.as_deref() != Some(id));
+        for r in &mut self.world.runs {
+            if r.run_id == id {
+                r.running = false;
+                r.processes.iter_mut().for_each(|p| p.running = false);
+            }
+        }
+    }
+
+    fn pointer(
+        &mut self,
+        op: &str,
+        target: Option<WindowInfo>,
+        client_area: bool,
+        at: (i32, i32),
+    ) -> Result<Value, String> {
+        let at = match target {
+            Some(w) => {
+                self.front(w.hwnd);
+                on_screen(&w, client_area, at)
+            }
+            None => at,
+        };
+        let under = self.world.windows.iter().find(|w| {
+            is_usable(w)
+                && (w.left..w.left + w.width).contains(&at.0)
+                && (w.top..w.top + w.height).contains(&at.1)
+        });
+        let under = under.ok_or("nothing there")?;
+        let inside = (at.0 - under.client_left, at.1 - under.client_top);
+        self.got.push((op.into(), under.pid, Some(inside)));
+        Ok(json!({ "screen_x": at.0, "screen_y": at.1 }))
+    }
+
+    fn answer(&mut self, req: &AgentRequest) -> Result<Value, String> {
+        use AgentRequest as R;
+        let op = crate::dispatch::op_name(req);
+        let none = "no such window";
+        Ok(match req {
+            R::Launch { .. } => {
+                let launch = self.launches.pop_front().ok_or("nothing to launch")?;
+                let id = launch(self);
+                json!({ "run_id": id })
+            }
+            R::Click {
+                x,
+                y,
+                relative_to_process,
+                relative_to_hwnd,
+                run_id,
+                client_area,
+                ..
+            } => {
+                let named =
+                    relative_to_process.is_some() || relative_to_hwnd.is_some() || run_id.is_some();
+                let w = self.world.select(
+                    *relative_to_hwnd,
+                    relative_to_process.as_deref(),
+                    None,
+                    run_id.as_deref(),
+                );
+                if named && w.is_none() {
+                    return Err(none.into());
+                }
+                self.pointer(&op, w.filter(|_| named), *client_area, (*x, *y))?
+            }
+            R::Scroll {
+                x,
+                y,
+                relative_to_hwnd,
+                run_id,
+                client_area,
+                ..
+            } => {
+                let w = self
+                    .world
+                    .select(*relative_to_hwnd, None, None, run_id.as_deref());
+                let at = x.zip(*y).ok_or("wherever the cursor is")?;
+                self.pointer(&op, w, *client_area, at)?
+            }
+            R::Key {
+                focus_process,
+                run_id,
+                frame_id,
+                ..
+            }
+            | R::TypeText {
+                focus_process,
+                run_id,
+                frame_id,
+                ..
+            }
+            | R::KeyDown {
+                focus_process,
+                run_id,
+                frame_id,
+                ..
+            } => {
+                let hwnd = match frame_id {
+                    Some(f) => f.strip_prefix('f').and_then(|h| h.parse().ok()),
+                    None => self
+                        .world
+                        .select(None, focus_process.as_deref(), None, run_id.as_deref())
+                        .map(|w| w.hwnd),
+                }
+                .ok_or(none)?;
+                self.front(hwnd);
+                let pid = self.world.window(hwnd).ok_or(none)?.pid;
+                self.got.push((op, pid, None));
+                json!({})
+            }
+            R::KeyUp {
+                focus_process,
+                run_id,
+                ..
+            } => {
+                let w = self
+                    .world
+                    .select(None, focus_process.as_deref(), None, run_id.as_deref());
+                self.got.push((op, w.map_or(0, |w| w.pid), None));
+                json!({})
+            }
+            R::UiAct {
+                hwnd,
+                run_id,
+                process_name,
+                ..
+            } => {
+                let w = self
+                    .world
+                    .select(*hwnd, process_name.as_deref(), None, run_id.as_deref())
+                    .ok_or(none)?;
+                self.got.push((op, w.pid, None));
+                let control = self.controls.get(&w.hwnd).and_then(|c| c.first());
+                json!({ "action": "invoke", "control": control })
+            }
+            R::UiTree { hwnd, .. } => {
+                let nodes = self.controls.get(&hwnd.unwrap_or(0));
+                json!({ "nodes": nodes.cloned().unwrap_or_default() })
+            }
+            R::Focus {
+                hwnd,
+                run_id,
+                process_name,
+                ..
+            } => {
+                let w = self
+                    .world
+                    .select(*hwnd, process_name.as_deref(), None, run_id.as_deref())
+                    .ok_or(none)?;
+                self.front(w.hwnd);
+                json!(w)
+            }
+            R::WaitVisual { hwnd, .. } => {
+                self.sleep(Duration::from_millis(50));
+                json!({ "met": true, "hwnd": hwnd })
+            }
+            R::Screenshot { hwnd, .. } => {
+                json!({ "frame": { "id": format!("f{}", hwnd.unwrap_or(0)) } })
+            }
+            R::Exec { .. } => json!({ "exit_code": self.exit_code, "stderr": "boom" }),
+            R::Stop { run_id, label, .. } => {
+                let runs = self.world.runs.iter();
+                let ids: Vec<String> = runs
+                    .filter(|r| r.running)
+                    .filter(|r| run_id.as_ref().is_none_or(|id| r.run_id == *id))
+                    .filter(|r| label.is_none() || r.label == *label)
+                    .map(|r| r.run_id.clone())
+                    .collect();
+                for id in &ids {
+                    let pid = self.world.run(id).map_or(0, |r| r.processes[0].pid);
+                    self.got.push((op.clone(), pid, None));
+                    self.end_run(id);
+                }
+                json!({ "stopped": ids.iter().map(|i| json!({ "run_id": i })).collect::<Vec<_>>() })
+            }
+            R::Kill { pid: Some(pid), .. } => {
+                self.got.push((op, *pid, None));
+                json!({ "killed_pids": [pid] })
+            }
+            other => return Err(format!("not faked: {other:?}")),
+        })
+    }
+}
+
+impl Session for Fake {
+    fn send(&mut self, _port: u16, req: &AgentRequest) -> Result<AgentResponse> {
+        self.sent.push(req.clone());
+        Ok(match self.answer(req) {
+            Ok(data) => AgentResponse::Ok { data },
+            Err(message) => AgentResponse::err(message),
+        })
+    }
+
+    fn world(&mut self, _port: u16) -> Result<World> {
+        Ok(self.world.clone())
+    }
+
+    fn image(&mut self, _port: u16, hwnd: isize, _client_area: bool) -> Result<Image> {
+        // One color per text, so that windows can look different.
+        let shade = self.texts.get(&hwnd).map_or(0, |t| t.len() as u8 * 20);
+        Ok(Image {
+            width: 4,
+            height: 4,
+            rgba: vec![shade; 64],
+        })
+    }
+
+    fn text(&mut self, _port: u16, hwnd: isize, _lang: Option<&str>) -> Result<OcrOutput> {
+        let text = self.texts.get(&hwnd).cloned().unwrap_or_default();
+        let bounds = Bounds {
+            x: 0,
+            y: 0,
+            width: 10,
+            height: 10,
+        };
+        let words: Vec<Word> = text
+            .split_whitespace()
+            .map(|w| Word {
+                text: w.into(),
+                bounds: bounds.clone(),
+            })
+            .collect();
+        Ok(OcrOutput {
+            language: "en".into(),
+            width: 4,
+            height: 4,
+            lines: vec![Line {
+                text: text.clone(),
+                bounds,
+                words,
+            }],
+            text,
+        })
+    }
+
+    fn now(&self) -> Duration {
+        self.now
+    }
+
+    fn sleep(&mut self, time: Duration) {
+        self.now += time;
+        let mut due: Vec<(Duration, Change)> = Vec::new();
+        let mut i = 0;
+        while i < self.later.len() {
+            if self.later[i].0 <= self.now {
+                due.push(self.later.remove(i));
+            } else {
+                i += 1;
+            }
+        }
+        due.sort_by_key(|d| d.0);
+        for (_, change) in due {
+            change(self);
+        }
+    }
+}

@@ -455,6 +455,7 @@ pub fn request_with(
         req,
     })?;
 
+    let before = crate::recorder::before(port, req);
     let mut retried = false;
     let incoming = loop {
         let (conn, fresh) = connection(port, connect_timeout)?;
@@ -472,7 +473,7 @@ pub fn request_with(
                     && let Some(resp) = recover_from_receipt(port, id, read_timeout)?
                 {
                     if let AgentResponse::Ok { data } = &resp {
-                        crate::recorder::record(port, req, data);
+                        crate::recorder::record(port, req, data, before);
                     }
                     return Ok(Reply {
                         resp,
@@ -487,7 +488,7 @@ pub fn request_with(
     let resp: AgentResponse = serde_json::from_value(incoming.json.clone())
         .with_context(|| format!("Invalid response from agent: {}", incoming.json))?;
     if let AgentResponse::Ok { data } = &resp {
-        crate::recorder::record(port, req, data);
+        crate::recorder::record(port, req, data, before);
     }
     Ok(Reply {
         resp,

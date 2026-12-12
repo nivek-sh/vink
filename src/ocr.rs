@@ -204,6 +204,22 @@ pub fn find(out: &OcrOutput, needle: &str) -> Vec<Match> {
     matches
 }
 
+/// Captures a window (or the screen) and recognizes its text.
+pub fn read(shot: &crate::frames::Shot, language: Option<&str>) -> Result<OcrOutput> {
+    let frame = crate::frames::capture(shot, None)?;
+    let out = recognize(&frame.image, language);
+    let _ = std::fs::remove_file(&frame.path);
+    out
+}
+
+/// `None` when `needle` is in the recognized text, or the start of the text
+/// that is there instead.
+pub fn missing(out: &OcrOutput, needle: &str) -> Option<String> {
+    find(out, needle)
+        .is_empty()
+        .then(|| out.text.chars().take(300).collect())
+}
+
 /// Where the text comes from.
 pub enum OcrSource {
     /// A PNG file on disk.

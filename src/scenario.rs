@@ -173,10 +173,13 @@ pub enum Step {
     Kill {
         process: String,
     },
+    /// Play a recording back (`vink replay`). Fails at its first deviation.
     Replay {
         file: PathBuf,
-        #[serde(default = "default_speed")]
-        speed: f64,
+        /// Also keep the recorded pauses (2 plays them twice as fast).
+        speed: Option<f64>,
+        /// Replaces the timeouts of the recording.
+        timeout_ms: Option<u64>,
     },
     /// Whether the target process is running.
     ExpectProcess {
@@ -187,10 +190,6 @@ pub enum Step {
 
 fn default_threshold() -> u8 {
     8
-}
-
-fn default_speed() -> f64 {
-    1.0
 }
 
 impl Step {
@@ -539,19 +538,16 @@ impl Runner<'_> {
             } => {
                 let shot = self.shot(None)?;
                 let deadline = Instant::now() + Duration::from_millis(*timeout_ms);
-                let last = loop {
-                    let frame = capture(&shot, None)?;
-                    let out = crate::ocr::recognize(&frame.image, lang.as_deref())?;
-                    let _ = fs::remove_file(&frame.path);
-                    if !crate::ocr::find(&out, text).is_empty() {
+                let seen = loop {
+                    let out = crate::ocr::read(&shot, lang.as_deref())?;
+                    let Some(seen) = crate::ocr::missing(&out, text) else {
                         return Ok(None);
-                    }
+                    };
                     if Instant::now() >= deadline {
-                        break out.text;
+                        break seen;
                     }
                     std::thread::sleep(Duration::from_millis(400));
                 };
-                let seen: String = last.chars().take(300).collect();
                 bail!("Text '{text}' did not appear within {timeout_ms}ms. OCR saw: {seen:?}");
             }
             Step::ExpectScreenshot {
@@ -642,17 +638,22 @@ impl Runner<'_> {
                     },
                 )?;
             }
-            Step::Replay { file, speed } => {
-                let out = crate::recorder::replay(
+            Step::Replay {
+                file,
+                speed,
+                timeout_ms,
+            } => {
+                let out = crate::replay::replay(
                     &self.path(file),
-                    &crate::recorder::ReplayOptions {
+                    &crate::replay::ReplayOptions {
                         speed: *speed,
                         port: Some(port),
-                        keep_going: false,
+                        timeout_ms: *timeout_ms,
+                        ..Default::default()
                     },
                 )?;
-                if out["failed"].as_u64().unwrap_or(0) > 0 {
-                    bail!("Replay failed: {}", out["steps"]);
+                if let Some(deviation) = crate::replay::deviation_text(&out) {
+                    bail!("Replay stopped. {deviation}");
                 }
             }
             Step::ExpectProcess { running } => {

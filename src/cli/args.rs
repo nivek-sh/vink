@@ -987,18 +987,39 @@ pub enum Commands {
         action: RecordCommand,
     },
 
-    /// Send a recording's requests to the agent again, with the same pacing
+    /// Do a recording's steps again on the new runs and windows of the same apps, stopping at the first difference
+    ///
+    /// Each step waits for its window, control and checks instead of for its recorded time.
+    /// Recordings made before vink noted runs and windows are sent at their recorded times.
     Replay {
         file: std::path::PathBuf,
-        /// Playback speed; 2 plays twice as fast, 0 sends requests back to back
-        #[arg(long, default_value_t = 1.0)]
-        speed: f64,
-        /// Continue after a failed request
+        /// Also keep the recorded pauses; 2 plays them twice as fast, 0 sends each step as soon as its conditions hold
+        #[arg(long, value_name = "FACTOR")]
+        speed: Option<f64>,
+        /// Skip a step that fails or cannot be tied to its app, and go on with the next
         #[arg(long)]
         keep_going: bool,
         /// Send to this agent instance instead of the recorded one
         #[arg(long = "to-port")]
         to_port: Option<u16>,
+        /// Longest wait for each window, control and check (default: the recording's, else 15000)
+        #[arg(long, value_name = "MS")]
+        timeout_ms: Option<u64>,
+        /// How long a window must stay unchanged before the next input, waiting at most the recorded pause; 0 turns it off
+        #[arg(long, value_name = "MS", default_value_t = crate::replay::DEFAULT_SETTLE_MS)]
+        settle_ms: u64,
+        /// Pixels a side a window may differ from its recorded size before a click in it counts as a difference
+        #[arg(long, value_name = "PX", default_value_t = crate::replay::DEFAULT_SIZE_TOLERANCE)]
+        size_tolerance: u32,
+        /// Use this running run for a recorded one, named by its recorded id or label (repeatable)
+        #[arg(long = "link", value_name = "RECORDED=RUN_ID", value_parser = crate::replay::parse_link)]
+        links: Vec<(String, String)>,
+        /// Accept an app's only window even if its title is not the recorded one
+        #[arg(long)]
+        any_title: bool,
+        /// Also send steps that name no app, or only a handle of the recorded session, exactly as recorded
+        #[arg(long)]
+        allow_unlinked: bool,
     },
 
     /// Compare two PNG screenshots pixel by pixel; exits with code 1 when more than --max-ratio of the pixels changed
@@ -1506,6 +1527,63 @@ pub enum MetricsAction {
     Clear,
 }
 
+#[derive(clap::Args)]
+#[command(group(clap::ArgGroup::new("check").required(true).args(["text", "ui", "ui_type", "image", "state"]).multiple(true)))]
+pub struct ExpectArgs {
+    #[arg(short = 'P', long)]
+    pub profile: Option<String>,
+    /// With --profile: the running copy launched as this instance (e.g. b)
+    #[arg(
+        long,
+        value_name = "NAME",
+        requires = "profile",
+        conflicts_with = "run"
+    )]
+    pub instance: Option<String>,
+    /// Only consider windows belonging to this run
+    #[arg(long = "run", value_name = "RUN_ID")]
+    pub run: Option<String>,
+    #[arg(long)]
+    pub process: Option<String>,
+    #[arg(long)]
+    pub title: Option<String>,
+    #[arg(long)]
+    pub hwnd: Option<isize>,
+    /// Text that OCR finds in the window
+    #[arg(long, conflicts_with_all = ["ui", "ui_type", "image", "state"])]
+    pub text: Option<String>,
+    /// OCR language tag, such as en-US (default: your Windows languages)
+    #[arg(long, requires = "text")]
+    pub lang: Option<String>,
+    /// Name (or part of it) of a UI Automation control
+    #[arg(long, value_name = "NAME", conflicts_with_all = ["image", "state"])]
+    pub ui: Option<String>,
+    /// Type of the control, such as button or edit
+    #[arg(long, value_name = "TYPE", conflicts_with_all = ["image", "state"])]
+    pub ui_type: Option<String>,
+    /// What the window shows now, saved as a PNG next to the recording
+    #[arg(long, conflicts_with = "state")]
+    pub image: bool,
+    /// With --image: compare only the window's client area
+    #[arg(long, requires = "image")]
+    pub client_area: bool,
+    /// With --image: largest per-channel difference (0-255) still counted as equal
+    #[arg(long, requires = "image", default_value_t = crate::recorder::DEFAULT_THRESHOLD)]
+    pub threshold: u8,
+    /// With --image: largest share of changed pixels (0.0-1.0) that still counts as a match
+    #[arg(long, requires = "image", default_value_t = crate::recorder::DEFAULT_MAX_RATIO)]
+    pub max_ratio: f64,
+    /// With --image: region to ignore, as x,y,width,height (repeatable)
+    #[arg(long, value_name = "X,Y,W,H", requires = "image")]
+    pub mask: Vec<crate::imagediff::Rect>,
+    /// Health of the app's run
+    #[arg(long, value_enum)]
+    pub state: Option<crate::recorder::RunState>,
+    /// Longest wait for it in a replay (default 15000)
+    #[arg(long, value_name = "MS")]
+    pub timeout_ms: Option<u64>,
+}
+
 #[derive(Subcommand)]
 pub enum RecordCommand {
     /// Start recording to FILE
@@ -1515,6 +1593,8 @@ pub enum RecordCommand {
         #[arg(long)]
         force: bool,
     },
+    /// Add a check to the active recording: the replay waits until it holds before going on
+    Expect(Box<ExpectArgs>),
     /// Stop the active recording
     Stop,
     /// Show whether a recording is active
