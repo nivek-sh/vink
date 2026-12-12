@@ -16,7 +16,7 @@ use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Map, Value, json};
 
 use crate::case::Outcome;
-use crate::limits::{Judged, Limits, Measurement, Plan, Series, median};
+use crate::limits::{Judged, Limits, Measurement, PersonHasIt, Plan, Series, median};
 use crate::ops::{RunOptions, run_loaded};
 use crate::protocol::{AgentRequest, AgentResponse, VisualCondition};
 use crate::replay::Session;
@@ -274,7 +274,7 @@ pub(crate) fn measure(
     let p = &final_perf["perf"];
     let mut run = settled(s, port, run_id)?;
     if person {
-        bail!("A person had control of the app during the measurement");
+        return Err(PersonHasIt.into());
     }
     let others = also_running(s, port, run_id);
     let running = run.running;

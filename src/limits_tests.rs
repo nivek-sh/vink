@@ -319,6 +319,15 @@ fn what_could_not_be_done_is_tried_again_and_blamed_on_nobody() {
 }
 
 #[test]
+fn the_app_is_not_started_again_under_a_person() {
+    let mut series = Series::new(5);
+    series.add(Err(anyhow::Error::from(PersonHasIt)));
+    assert_eq!(series.next(), None);
+    let limits: Limits = toml::from_str("min_fps = 55").unwrap();
+    assert_eq!(limits.judge(&series).verdict, Inconclusive);
+}
+
+#[test]
 fn limits_are_read_strictly() {
     let read = |text: &str| toml::from_str::<Limits>(text);
     assert!(read("min_fps = 55\nmax_start_ms = 5000").is_ok());

@@ -221,11 +221,25 @@ impl Measurement {
     }
 }
 
+/// Somebody took the app. Starting it again would take it from them.
+#[derive(Debug)]
+pub struct PersonHasIt;
+
+impl std::fmt::Display for PersonHasIt {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("A person had control of the app during the measurement")
+    }
+}
+
+impl std::error::Error for PersonHasIt {}
+
 /// Measurements of the same app, one after the other.
 #[derive(Debug, Clone)]
 pub struct Series {
     pub asked: u32,
     pub measurements: Vec<Measurement>,
+    /// A person has the app now.
+    taken: bool,
 }
 
 impl Series {
@@ -233,6 +247,7 @@ impl Series {
         Self {
             asked,
             measurements: Vec::new(),
+            taken: false,
         }
     }
 
@@ -245,12 +260,13 @@ impl Series {
     pub fn next(&self) -> Option<u32> {
         let not_done = self.count(Went::NotDone);
         let done = self.measurements.len() - not_done;
-        (done < self.asked as usize && not_done < GIVE_UP)
+        (done < self.asked as usize && not_done < GIVE_UP && !self.taken)
             .then(|| self.measurements.len() as u32 + 1)
     }
 
     /// An error: it could not be done here.
     pub fn add(&mut self, result: Result<Measurement>) -> &Measurement {
+        self.taken |= result.as_ref().is_err_and(|e| e.is::<PersonHasIt>());
         let mut new = result.unwrap_or_else(|e| Measurement {
             measurement: 0,
             went: Went::NotDone,
