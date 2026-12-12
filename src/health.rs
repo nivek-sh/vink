@@ -10,10 +10,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 
 use crate::capture::{CaptureRequest, RawImage, capture_frame, encode_raw_image};
-use crate::protocol::{AgentRequest, AgentResponse, CaptureMethod, ImageFormat};
+use crate::protocol::{CaptureMethod, ImageFormat};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(test, derive(schemars::JsonSchema))]
@@ -282,39 +281,6 @@ fn resolve_frame(
         },
         Vec::new(),
     )
-}
-
-/// Client-side helper shared by `vink health` (CLI) and `vink_health` (MCP).
-pub fn query(
-    default_port: u16,
-    profile: Option<&str>,
-    run_id: Option<&str>,
-    tail_lines: usize,
-    include_frame: bool,
-    max_width: Option<u32>,
-    format: ImageFormat,
-) -> Result<(Value, Vec<u8>)> {
-    let (port, label) = match profile {
-        Some(spec) => {
-            let (_, prof) = crate::profile::load_profile(spec)?;
-            (prof.effective_port(default_port), Some(prof.app.name))
-        }
-        None => (default_port, None),
-    };
-    crate::client::require(port, "oracles")?;
-    let req = AgentRequest::RunHealth {
-        run_id: run_id.map(str::to_string),
-        label,
-        tail_lines,
-        include_frame,
-        max_width,
-        format,
-    };
-    let reply = crate::client::request(port, &req, Duration::from_secs(3))?;
-    match reply.resp {
-        AgentResponse::Ok { data } => Ok((data, reply.attachment)),
-        AgentResponse::Error { message, .. } => bail!("Agent error: {message}"),
-    }
 }
 
 #[cfg(test)]

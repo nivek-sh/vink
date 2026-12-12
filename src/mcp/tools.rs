@@ -16,10 +16,11 @@ use serde_json::{Value, json};
 
 use super::observe::{self, Reply, Shot};
 use crate::agent::send_request;
+use crate::copies;
 use crate::host::{PreviewAction, control_preview};
 use crate::ops::{
     ResolvedTarget, RunOptions, UpOptions, WindowTarget as Target, run_profile, shutdown_session,
-    status_snapshot, stop_profile,
+    status_snapshot,
 };
 use crate::profile::{list_profiles, load_profile, run_deploy};
 use crate::protocol::{
@@ -182,6 +183,7 @@ struct DeployArgs {
 #[derive(Deserialize)]
 struct LogsArgs {
     profile: Option<String>,
+    instance: Option<String>,
     run_id: Option<String>,
     tail: usize,
     file: Option<String>,
@@ -455,6 +457,8 @@ struct KillArgs {
     pid: Option<u32>,
     process: Option<String>,
     run_id: Option<String>,
+    profile: Option<String>,
+    instance: Option<String>,
 }
 
 #[derive(Deserialize, Default, Clone, Copy)]
@@ -584,6 +588,7 @@ struct GamepadArgs {
 struct HealthArgs {
     run_id: Option<String>,
     profile: Option<String>,
+    instance: Option<String>,
     tail: usize,
     frame: bool,
     max_width: u32,
@@ -593,6 +598,7 @@ struct HealthArgs {
 #[derive(Deserialize)]
 struct BenchArgs {
     profile: Option<String>,
+    instance: Option<String>,
     run_id: Option<String>,
     times: Option<u32>,
     seconds: Option<u64>,
@@ -884,27 +890,13 @@ fn run(args: Value, ctx: &Ctx) -> Result<Value> {
 
 fn stop(args: Value, ctx: &Ctx) -> Result<Value> {
     let a: StopArgs = parse(args)?;
-    let grace_ms = a.grace_ms;
-    if a.instance.is_some() && (a.profile.is_none() || a.run_id.is_some()) {
-        anyhow::bail!("instance goes with profile, not with run_id");
-    }
-    match (a.run_id, a.profile) {
-        (Some(run_id), _) => agent(
-            ctx.default_port,
-            AgentRequest::Stop {
-                run_id: Some(run_id),
-                label: None,
-                grace_ms,
-            },
-        ),
-        (None, Some(profile)) => Ok(text_result(stop_profile(
-            ctx.default_port,
-            &profile,
-            a.instance.as_deref(),
-            std::time::Duration::from_millis(grace_ms),
-        )?)),
-        (None, None) => anyhow::bail!("vink_stop needs a profile or a run_id"),
-    }
+    Ok(text_result(copies::stop(
+        ctx.default_port,
+        a.profile.as_deref(),
+        a.instance.as_deref(),
+        a.run_id.as_deref(),
+        Duration::from_millis(a.grace_ms),
+    )?))
 }
 
 fn deploy(args: Value, _ctx: &Ctx) -> Result<Value> {
@@ -917,16 +909,16 @@ fn deploy(args: Value, _ctx: &Ctx) -> Result<Value> {
 
 fn logs(args: Value, ctx: &Ctx) -> Result<Value> {
     let a: LogsArgs = parse(args)?;
-    if a.profile.is_none() && a.run_id.is_none() {
-        anyhow::bail!("vink_logs needs a profile or a run_id");
-    }
-    Ok(text_result(crate::ops::logs(
+    Ok(text_result(copies::logs(
         ctx.default_port,
-        a.profile.as_deref(),
-        a.run_id.as_deref(),
-        a.tail,
-        a.file.as_deref(),
-        a.history,
+        &copies::LogsQuery {
+            profile: a.profile.as_deref(),
+            instance: a.instance.as_deref(),
+            run_id: a.run_id.as_deref(),
+            tail: a.tail,
+            file: a.file.as_deref(),
+            history: a.history,
+        },
     )?))
 }
 
@@ -1194,43 +1186,8 @@ fn wait_event(args: Value, ctx: &Ctx) -> Result<Value> {
 
 fn process_status(args: Value, ctx: &Ctx) -> Result<Value> {
     let a: ProcessStatusArgs = parse(args)?;
-    let no_target = a.pid.is_none()
-        && a.target.profile.is_none()
-        && a.target.instance.is_none()
-        && a.target.run_id.is_none()
-        && a.target.process.is_none()
-        && a.target.title.is_none()
-        && a.target.hwnd.is_none();
-    if let Some(run_id) = &a.target.run_id {
-        return Ok(text_result(crate::history::show(ctx.default_port, run_id)?));
-    }
-    if no_target {
-        return agent(
-            ctx.default_port,
-            AgentRequest::Runs {
-                run_id: None,
-                label: a.label,
-            },
-        );
-    }
-    let by_instance = a.target.instance.is_some();
-    let t = a.target.resolve(ctx.default_port)?;
-    if by_instance && a.pid.is_none() {
-        return agent(
-            t.port,
-            AgentRequest::Runs {
-                run_id: t.run_id,
-                label: None,
-            },
-        );
-    }
-    agent(
-        t.port,
-        AgentRequest::ProcessStatus {
-            pid: a.pid,
-            process_name: t.process,
-        },
-    )
+    let status = copies::process_status(ctx.default_port, a.target, a.pid, a.label)?;
+    Ok(text_result(status))
 }
 
 fn screenshot(args: Value, ctx: &Ctx) -> Result<Value> {
@@ -1389,14 +1346,14 @@ fn scroll(args: Value, ctx: &Ctx) -> Result<Value> {
 
 fn kill(args: Value, ctx: &Ctx) -> Result<Value> {
     let a: KillArgs = parse(args)?;
-    agent(
-        ctx.default_port,
-        AgentRequest::Kill {
-            pid: a.pid,
-            process_name: a.process,
-            run_id: a.run_id,
-        },
-    )
+    let target = copies::KillTarget {
+        profile: a.profile,
+        instance: a.instance,
+        run_id: a.run_id,
+        pid: a.pid,
+        process: a.process,
+    };
+    Ok(text_result(copies::kill(ctx.default_port, target)?))
 }
 
 fn preview(args: Value, _ctx: &Ctx) -> Result<Value> {
@@ -1586,14 +1543,17 @@ fn gamepad(args: Value, ctx: &Ctx) -> Result<Value> {
 fn health(args: Value, ctx: &Ctx) -> Result<Value> {
     let a: HealthArgs = parse(args)?;
     let want_frame = a.frame;
-    let (report, frame_bytes) = crate::health::query(
+    let (report, frame_bytes) = copies::health(
         ctx.default_port,
-        a.profile.as_deref(),
-        a.run_id.as_deref(),
-        a.tail,
-        want_frame,
-        Some(a.max_width),
-        a.format,
+        &copies::HealthQuery {
+            profile: a.profile.as_deref(),
+            instance: a.instance.as_deref(),
+            run_id: a.run_id.as_deref(),
+            tail_lines: a.tail,
+            include_frame: want_frame,
+            max_width: Some(a.max_width),
+            format: a.format,
+        },
     )?;
     let images = if want_frame && !frame_bytes.is_empty() {
         vec![observe::encoded_content(&frame_bytes, a.format)]
@@ -1609,6 +1569,7 @@ fn bench(args: Value, ctx: &Ctx) -> Result<Value> {
         ctx.default_port,
         &crate::bench::BenchOptions {
             profile: a.profile,
+            instance: a.instance,
             run_id: a.run_id,
             times: a.times.map(|n| n.min(crate::limits::MOST_TIMES)),
             seconds: a.seconds,
@@ -1984,11 +1945,11 @@ pub static TOOLS: &[Tool] = &[
         "vink_stop",
         StopArgs,
         stop,
-        "Stop a run (run_id from vink_launch or vink_run) or the runs a profile launched, without closing the Child Session. Windows get WM_CLOSE first; what is still running after grace_ms is terminated. Only processes that belong to the run are touched. If the agent knows no run for the profile, its processes are stopped by name.",
+        "Stop a run (run_id from vink_launch or vink_run) or every copy that a profile launched, without closing the Child Session. Windows get WM_CLOSE first; what is still running after grace_ms is terminated. Only processes that belong to the run are touched. If the agent knows no run for the profile, its processes are stopped by name. stopped has what was stopped, and is empty when nothing ran.",
         [],
         {
             "profile": { "type": "string", "description": "Profile name (e.g. 'fl27') or path to .toml" },
-            "run_id": { "type": "string", "description": "Run id returned by vink_launch or vink_run" },
+            "run_id": { "type": "string", "description": "Run id returned by vink_launch or vink_run. With profile, that only gives the port of its agent" },
             "instance": { "type": "string", "description": "With profile: stop only this named copy (e.g. 'b'), not the others" },
             "grace_ms": { "type": "integer", "default": 3000, "description": "Ms to wait after WM_CLOSE before terminating" }
         }
@@ -2010,10 +1971,11 @@ pub static TOOLS: &[Tool] = &[
         "vink_logs",
         LogsArgs,
         logs,
-        "Read what a run wrote: only the lines its log files gained since it was launched (a profile's [logs] files, e.g. sider.log), plus stdout/stderr when launched with capture_output. With a profile, reads its newest run; history: true reads the end of each log file instead.",
+        "Read what a run wrote: only the lines its log files gained since it was launched (a profile's [logs] files, e.g. sider.log), plus stdout/stderr when launched with capture_output. With a profile, reads the newest run of its unnamed copy, or of the only named one; run_id and label say which. history: true reads the end of each log file instead.",
         [],
         {
             "profile": { "type": "string", "description": "Profile name (e.g. 'fl27') or path to .toml: reads its newest run" },
+            "instance": { "type": "string", "description": "With profile: read the newest run of this named copy (e.g. 'b')" },
             "run_id": { "type": "string", "description": "Run to read (from vink_run or vink_launch)" },
             "tail": { "type": "integer", "default": 80, "description": "At most this many of the newest lines per file or stream" },
             "file": { "type": "string", "description": "Optional substring filter for log file paths" },
@@ -2455,12 +2417,14 @@ pub static TOOLS: &[Tool] = &[
         "vink_kill",
         KillArgs,
         kill,
-        "Terminate a process inside the Child Session by pid or process name, or every process of a run by run_id (nothing outside the run).",
+        "Terminate a process inside the Child Session by pid or process name, or every process of one run (nothing outside it): by run_id, or by profile and instance. Returns killed_pids.",
         [],
         {
             "pid": { "type": "integer" },
-            "process": { "type": "string" },
-            "run_id": { "type": "string" }
+            "process": { "type": "string", "description": "Every process with this name, of any copy" },
+            "run_id": { "type": "string", "description": "The run to end. Not with pid, process or instance" },
+            "profile": { "type": "string", "description": "End the copy that runs: the only one, or the unnamed one. With pid, process or run_id, only gives the port of its agent" },
+            "instance": { "type": "string", "description": "With profile: end this named copy (e.g. 'b')" }
         }
     ),
     tool!(
@@ -2663,7 +2627,8 @@ pub static TOOLS: &[Tool] = &[
         [],
         {
             "run_id": { "type": "string", "description": "Run id from vink_launch or vink_run (default: newest run, or newest run of profile)" },
-            "profile": { "type": "string", "description": "Profile name or path to inspect its newest run" },
+            "profile": { "type": "string", "description": "Profile name or path: the newest run of its unnamed copy, or of the only named one" },
+            "instance": { "type": "string", "description": "With profile: the newest run of this named copy (e.g. 'b')" },
             "tail": { "type": "integer", "default": 20, "description": "Trailing lines per stream and log file" },
             "frame": { "type": "boolean", "default": true, "description": "Attach the last frame inline as an image" },
             "max_width": { "type": "integer", "default": 1024, "description": "Downscale attached frame to at most this width" },
@@ -2678,7 +2643,8 @@ pub static TOOLS: &[Tool] = &[
         [],
         {
             "profile": { "type": "string", "description": "Profile name or path to launch and benchmark" },
-            "run_id": { "type": "string", "description": "Existing run id to benchmark without launching or stopping it" },
+            "instance": { "type": "string", "description": "With profile: start and measure this named copy (e.g. 'b'). The others stay open" },
+            "run_id": { "type": "string", "description": "Existing run id to benchmark without launching or stopping it. Not with profile" },
             "times": { "type": "integer", "description": "How many times to start the profile and measure it, one after the other, 1 to 100 (default: the profile's [limits], or 1 without limits)" },
             "seconds": { "type": "integer", "description": "How long each measurement takes, in seconds (default: the profile's [limits], or 10)" },
             "warmup": { "type": "integer", "description": "Seconds to wait before each measurement (default: the profile's [limits], or 2)" },

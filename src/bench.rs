@@ -36,6 +36,8 @@ const PAUSE_MS: f64 = 200.0;
 #[derive(Debug, Clone)]
 pub struct BenchOptions {
     pub profile: Option<String>,
+    /// The copy of the profile to start and measure.
+    pub instance: Option<String>,
     pub run_id: Option<String>,
     /// These three: what the profile's limits say, or a default.
     pub times: Option<u32>,
@@ -462,6 +464,15 @@ pub fn run(
     opts: &BenchOptions,
     progress: &mut dyn FnMut(&Measurement),
 ) -> Result<Value> {
+    ensure!(
+        opts.profile.is_none() || opts.run_id.is_none(),
+        "--profile starts the app to measure it and --run measures one that is open: pass only one"
+    );
+    crate::copies::check_choice(
+        opts.profile.as_deref(),
+        opts.instance.as_deref(),
+        opts.run_id.as_deref(),
+    )?;
     let baseline = match &opts.compare {
         Some(path) => {
             let text = std::fs::read_to_string(path)
@@ -540,6 +551,7 @@ fn run_of_profile(
                     deploy: opts.deploy && !deployed,
                     force_deploy: opts.force_deploy && !deployed,
                     restart: true,
+                    instance: opts.instance.clone(),
                     ..Default::default()
                 },
             )?;

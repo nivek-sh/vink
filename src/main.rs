@@ -15,6 +15,7 @@ mod clipboard;
 mod compare;
 #[cfg(test)]
 mod contract;
+mod copies;
 mod cover;
 mod crash;
 mod dbwin;

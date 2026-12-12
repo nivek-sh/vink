@@ -184,7 +184,7 @@ vink logs --profile fl27 --tail 40
 vink stop --profile fl27
 ```
 
-`vink logs --profile` shows only what the profile's newest run wrote to its `[logs]` files, not lines from earlier runs. vink notes where each file ended at launch and where it ended when the run stopped. A log the app rewrites on start counts as all new. Add `--history` for the end of each file instead.
+`vink logs --profile` shows only what the profile's newest run wrote to its `[logs]` files, not lines from earlier runs. With [several copies](#two-copies-of-the-same-app) open it reads the one without a name; `--instance b` reads another, and the answer says which run it is (`run_id`, `label`). vink notes where each file ended at launch and where it ended when the run stopped. A log the app rewrites on start counts as all new. Add `--history` for the end of each file instead.
 
 For another app, create a profile with `vink profile new`:
 
@@ -303,6 +303,7 @@ A profile can choose its own files with `[history] keep = ["dump", "frame", "out
 
 ```powershell
 vink health --profile fl27 --out last-frame.png
+vink health --profile mygame --instance b      # that copy
 vink health --run rmlq2z8f1-1 --tail 40
 ```
 
@@ -504,7 +505,11 @@ vink screenshot --run rmlq2z8f1-2 --out copy-b.png
 vink verify --profile mygame --instance b --out copy-b.png
 ```
 
-When you pass `--profile` alone and the agent knows running copies of that profile: one running copy → vink uses it; several → vink uses the copy without an instance name; if only named instances are running, vink fails and lists them so you can pass `--instance` (it never picks one silently). When no run of that profile is known (the app was started outside vink), vink falls back to matching by process name. `vink run --instance b --restart` restarts only that copy, `vink stop --profile mygame --instance b` stops only that copy, and `vink stop --profile mygame` stops them all.
+When you pass `--profile` alone and the agent knows running copies of that profile: one running copy → vink uses it; several → vink uses the copy without an instance name; if only named instances are running, vink fails and lists them so you can pass `--instance` (it never picks one silently). When no run of that profile is known (the app was started outside vink), vink falls back to matching by process name. `vink run --instance b --restart` restarts only that copy, `vink stop --profile mygame --instance b` stops only that copy, and `vink stop --profile mygame` stops them all. `vink kill --profile mygame --instance b` and `vink bench --profile mygame --instance b` are for that copy too.
+
+`vink health` and `vink logs` also answer about a copy that has ended. Without `--instance` they take the newest run of the copy without a name, also when it crashed and another copy is still open. When only named copies are known, they take the only one, or fail and list them if there are several.
+
+`--run` says which copy by itself. `--profile` next to it only gives the port of its agent, and options that contradict it (`--instance`, `--pid`, `--process`) are refused.
 
 **When the app has its own flag or environment variable to keep copies apart** (for example `-userpath <dir>` or `--user-data-dir=<dir>`), **use that first** — it is the preferred way because the app itself keeps its data apart, without file-system redirection. Put those extra arguments and environment variables under `[instances]`; they are only applied when launched with `--instance`:
 

@@ -191,14 +191,22 @@ pub fn run(port: u16, command: Commands) -> Result<()> {
                 timeout_ms,
             },
         ),
-        C::Kill { pid, process, run } => send(
+        C::Kill {
+            pid,
+            process,
+            run,
+            profile,
+            instance,
+        } => super::print_json(&crate::copies::kill(
             port,
-            AgentRequest::Kill {
-                pid,
-                process_name: process,
+            crate::copies::KillTarget {
+                profile,
+                instance,
                 run_id: run,
+                pid,
+                process,
             },
-        ),
+        )?),
         C::WaitWindow {
             profile,
             instance,
@@ -397,24 +405,8 @@ pub fn run(port: u16, command: Commands) -> Result<()> {
             pid,
             process,
         } => {
-            let by_run = run.is_some() || instance.is_some();
-            let t = target(profile, instance, run, process, None, None, false).resolve(port)?;
-            if by_run && pid.is_none() {
-                return send(
-                    t.port,
-                    AgentRequest::Runs {
-                        run_id: t.run_id,
-                        label: None,
-                    },
-                );
-            }
-            send(
-                t.port,
-                AgentRequest::ProcessStatus {
-                    pid,
-                    process_name: t.process,
-                },
-            )
+            let target = target(profile, instance, run, process, None, None, false);
+            super::print_json(&crate::copies::process_status(port, target, pid, None)?)
         }
         C::Control {
             action,

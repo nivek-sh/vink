@@ -61,6 +61,7 @@
       "compare_path": "string",
       "deploy": "boolean = false",
       "force_deploy": "boolean = false",
+      "instance": "string",
       "keep_running": "boolean = false",
       "out_path": "string",
       "profile": "string",
@@ -261,6 +262,7 @@
     "vink_health": {
       "format": "\"jpeg\"|\"png\" = \"png\"",
       "frame": "boolean = true",
+      "instance": "string",
       "max_width": "integer = 1024",
       "profile": "string",
       "run_id": "string",
@@ -316,8 +318,10 @@
       "run_id": "string"
     },
     "vink_kill": {
+      "instance": "string",
       "pid": "integer",
       "process": "string",
+      "profile": "string",
       "run_id": "string"
     },
     "vink_launch": {
@@ -342,6 +346,7 @@
     "vink_logs": {
       "file": "string",
       "history": "boolean = false",
+      "instance": "string",
       "profile": "string",
       "run_id": "string",
       "tail": "integer = 80"
