@@ -1222,6 +1222,7 @@ fn act(req: AgentRequest, config: &AgentConfig, conn_id: u64) -> AgentResponse {
                 input,
                 steam,
                 instance: instance.as_ref(),
+                own_programs: !config.restrict_launch,
                 capture_output,
                 label,
                 crash_monitor,

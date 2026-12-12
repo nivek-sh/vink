@@ -410,14 +410,25 @@ pub fn run_profile(default_port: u16, spec: &str, opts: &RunOptions) -> Result<s
         resolved.instance_dir.is_some(),
     )?;
     let touches_state = opts.state.is_some() || opts.clean_state;
+    let mut state_parts = Vec::new();
+    let mut apart = None;
     if touches_state {
         let name = opts
             .instance
             .as_deref()
             .context("--state and --clean-state need --instance: a state belongs to an instance")?;
-        crate::state::Scope::of_profile(&prof, name)?;
+        let scope = crate::state::Scope::of_profile(&prof, name)?;
         if let Some(state) = &opts.state {
-            crate::state::check_saved(&prof, state)?;
+            state_parts = crate::state::check_saved(&prof, state)?;
+        }
+        // Otherwise what the instance has from a generation goes away first.
+        if !opts.fresh && opts.generation.is_none() {
+            let mut parts = state_parts.clone();
+            if opts.clean_state {
+                parts.extend(scope.rels());
+            }
+            crate::generation::check_state_apart(&scope.store, name, &parts)?;
+            apart = Some((scope.store, parts));
         }
     }
     let generation = match (&opts.generation, opts.instance.as_deref()) {
@@ -435,6 +446,7 @@ pub fn run_profile(default_port: u16, spec: &str, opts: &RunOptions) -> Result<s
             );
             let generation = crate::generation::find_for(&prof, spec)?;
             generation.check(&prof, name)?;
+            generation.check_apart_from(&prof, name, &state_parts)?;
             Some(generation)
         }
         (None, _) => None,
@@ -447,6 +459,18 @@ pub fn run_profile(default_port: u16, spec: &str, opts: &RunOptions) -> Result<s
         None => prof.app.name.clone(),
     };
     let mut warnings: Vec<String> = Vec::new();
+    if let Some(name) = opts.instance.as_deref()
+        && own_files.is_some()
+        && (generation.is_some() || !opts.fresh)
+        && let Some(agent) = no_own_programs(port)
+    {
+        warnings.extend(crate::generation::check_programs(
+            &prof,
+            name,
+            generation.as_ref(),
+            agent,
+        )?);
+    }
     let touches_files = opts.fresh || touches_state || generation.is_some();
     let replaces = opts.restart || touches_files;
     let replacing = replaces.then_some(label.as_str());
@@ -488,6 +512,10 @@ pub fn run_profile(default_port: u16, spec: &str, opts: &RunOptions) -> Result<s
         warnings.push(format!(
             "A change to the files of instance {name} was interrupted. They are back as they were before it"
         ));
+        // And so is the generation it had.
+        if let Some((store, parts)) = &apart {
+            crate::generation::check_state_apart(store, name, parts)?;
+        }
     }
 
     // What a crash left in the instance, kept before anything changes it.
@@ -532,9 +560,10 @@ pub fn run_profile(default_port: u16, spec: &str, opts: &RunOptions) -> Result<s
     };
 
     if placed.is_none()
-        && let Some(files) = own_files
+        && own_files.is_some()
+        && let Some(name) = opts.instance.as_deref()
     {
-        match crate::generation::status(&files.store) {
+        match crate::generation::status(&prof, name) {
             Ok(Some(status)) => placed = Some(serde_json::to_value(status)?),
             Ok(None) => {}
             Err(e) => warnings.push(format!("Its generation is unknown: {e:#}")),
@@ -611,6 +640,19 @@ pub fn run_profile(default_port: u16, spec: &str, opts: &RunOptions) -> Result<s
         out["instance_dir"] = dir.into();
     }
     Ok(out)
+}
+
+/// Why the agent would start the original programs and not an instance's own,
+/// if it would. The launch reports a missing agent.
+fn no_own_programs(port: u16) -> Option<crate::generation::NoPrograms> {
+    use crate::generation::NoPrograms;
+    let Ok(AgentResponse::Ok { data }) = send_request(port, &AgentRequest::Status) else {
+        return None;
+    };
+    if data["launch_restricted"].as_bool() == Some(true) {
+        return Some(NoPrograms::Restricted);
+    }
+    (!crate::client::has_feature(port, "instance_programs")).then_some(NoPrograms::Older)
 }
 
 fn check_fresh_allowed(

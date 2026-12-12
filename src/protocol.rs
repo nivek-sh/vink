@@ -1082,6 +1082,10 @@ pub struct LaunchResult {
     /// Where the instance keeps its version of the separated folders.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub instance_files: Option<String>,
+    /// The instance's own version of the program, when that is the one that
+    /// runs (feature `instance_programs`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instance_program: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
 }

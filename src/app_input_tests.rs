@@ -870,6 +870,8 @@ fn a_person_takes_an_app_from_the_agent_in_the_middle_of_a_batch() {
     use crate::provenance::Area;
     use std::sync::Arc;
 
+    let _front = crate::turns::FRONT.lock();
+
     const WAIT: Duration = Duration::from_secs(20);
     let (a, b) = (App::start(BY_MESSAGE), App::start(BY_MESSAGE));
     let (name, server) = crate::agent::serve_with_input("turns", 4);

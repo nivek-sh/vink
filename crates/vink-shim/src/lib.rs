@@ -8,6 +8,7 @@ mod input_hooks;
 #[allow(dead_code)]
 mod input_shm;
 mod instance;
+mod programs;
 mod xinput;
 
 use std::ffi::c_void;
@@ -50,6 +51,8 @@ pub const SHIM_FLAG_XINPUT: usize = 1 << 1;
 pub const SHIM_FLAG_INSTANCE: usize = 1 << 2;
 /// Give the app its own keyboard and mouse (see `input_hooks.rs`).
 pub const SHIM_FLAG_INPUT: usize = 1 << 3;
+/// Start the instance's own versions of programs (see `programs.rs`).
+pub const SHIM_FLAG_OWN_PROGRAMS: usize = 1 << 4;
 
 #[repr(C)]
 struct PROCESS_INFORMATION {
@@ -428,6 +431,23 @@ unsafe fn inject_self_into_child(h_process: HANDLE, child_pid: DWORD) {
     }
 }
 
+/// The text at `at`, if any.
+///
+/// # Safety
+///
+/// `at` is null or a text that ends in a zero.
+unsafe fn text_at(at: LPCWSTR) -> Option<String> {
+    if at.is_null() {
+        return None;
+    }
+    // SAFETY: as above.
+    let text = unsafe {
+        let len = (0..).take_while(|&i| *at.add(i) != 0).count();
+        std::slice::from_raw_parts(at, len)
+    };
+    Some(String::from_utf16_lossy(text))
+}
+
 unsafe extern "system" fn hooked_create_process_internal_w(
     user_token: HANDLE,
     app: LPCWSTR,
@@ -448,10 +468,16 @@ unsafe extern "system" fn hooked_create_process_internal_w(
     }
     let f: FnCreateProcessInternalW = unsafe { std::mem::transmute(orig) };
     let caller_suspended = (flags & CREATE_SUSPENDED) != 0;
+    let own = (ENABLED_FLAGS.load(Ordering::Acquire) & SHIM_FLAG_OWN_PROGRAMS != 0)
+        .then(|| unsafe { programs::find(text_at(app).as_deref(), text_at(cmd).as_deref()) })
+        .flatten();
+    let stored: Option<Vec<u16>> = own
+        .as_ref()
+        .map(|own| own.stored.encode_utf16().chain([0]).collect());
     let ok = unsafe {
         f(
             user_token,
-            app,
+            stored.as_ref().map_or(app, |path| path.as_ptr()),
             cmd,
             proc_attr,
             thread_attr,
@@ -467,6 +493,15 @@ unsafe extern "system" fn hooked_create_process_internal_w(
     if ok != 0 && !pi.is_null() {
         let info = unsafe { &*pi };
         if !info.hProcess.is_null() {
+            if let Some(own) = &own
+                // SAFETY: just created, and suspended.
+                && let Err(e) = unsafe { early::run_as(info.hProcess, &own.original) }
+            {
+                shim_log(&format!(
+                    "child pid={} runs from {}: {e}",
+                    info.dwProcessId, own.stored
+                ));
+            }
             unsafe { inject_self_into_child(info.hProcess, info.dwProcessId) };
         }
         if !caller_suspended && !info.hThread.is_null() {

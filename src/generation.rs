@@ -17,17 +17,22 @@
 //! (`app_dir\...`) and not with a drive when they can, so the same build has
 //! the same id in another folder or account.
 //!
+//! A file of an instance is from its generation or part of its state, never
+//! both. Nothing can tell them apart later, so what would mix them is refused.
+//!
 //! An instance gets its own copy of the files, put in place all at once by
 //! `swap.rs`, with a record of where they came from. Like the saved states,
 //! all of this runs in the client with the user's own rights.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path, PathBuf};
+use std::time::SystemTime;
 
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use crate::early;
 use crate::instances::{self, DELETED_MARK, Files, TemplateVars};
 use crate::profile::{DeployInstance, DeployReport, Profile, load_profile};
 use crate::state::{self, SavedFile, Scope, hex, inside, inventory};
@@ -54,6 +59,8 @@ const LATEST: &str = "latest";
 const FORMAT: u32 = 1;
 /// Generations an instance remembers having had, for `rollback`.
 const KEEP_PREVIOUS: usize = 20;
+/// Bigger files are not searched for the folder the deploy wrote in.
+const SEARCHED_BYTES: u64 = 64 * 1024 * 1024;
 /// Files named in a report that only counts the rest.
 const SHOWN: usize = 5;
 /// Folders that are not in the same place everywhere. The first one wins when
@@ -319,6 +326,25 @@ fn check_not_state(parts: &Parts, state: &[PathBuf]) -> Result<()> {
     Ok(())
 }
 
+/// Fails when some of `state`, parts of an instance that are about to be
+/// saved or replaced, came from its generation: putting back one of the two
+/// later would undo the other.
+pub fn check_state_apart(store: &Path, instance: &str, state: &[PathBuf]) -> Result<()> {
+    let Some(record) = read_record(store)? else {
+        return Ok(());
+    };
+    let deployed = record.files.iter().map(|f| &f.part).chain(&record.marks);
+    for part in deployed {
+        if state.iter().any(|s| inside(Path::new(part), s).is_some()) {
+            bail!(
+                "Instance {instance} has generation {}, and this state would include {part}, which the generation put there. Name the app's saves and settings in the profile's [state] paths, so that only they are the state. `vink run --fresh` starts the instance without the generation",
+                record.id
+            );
+        }
+    }
+    Ok(())
+}
+
 /// What `vink generation create` did.
 #[derive(Debug, Clone, Serialize)]
 pub struct CreateReport {
@@ -329,6 +355,9 @@ pub struct CreateReport {
     pub existed: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub alias: Option<String>,
+    /// What may make it behave differently somewhere else, `warnings` too.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub limits: Vec<String>,
     pub deploy: DeployReport,
 }
 
@@ -372,6 +401,7 @@ fn create_in(app_dir: &Path, prof: &Profile, alias: Option<&str>) -> Result<Crea
         }
         Ok(CreateReport {
             dir: app_dir.join(&info.id).display().to_string(),
+            limits: limits(&info, prof),
             info,
             existed,
             alias: alias.map(str::to_string),
@@ -404,9 +434,19 @@ fn build(staging: &Path, exe: &Path, prof: &Profile) -> Result<(Info, DeployRepo
         .as_deref()
         .map(source_of)
         .transpose()?;
+    let runs = prof.deploy.iter().any(|step| step.run.is_some());
+    let originals = || runs.then(|| dates(&files.folders));
+    let before = originals();
     let mut deploy = crate::profile::run_deploy(prof, true, false, Some(&target))?;
     // `warnings` says the same, and not about an instance.
     deploy.warnings.clear();
+    let touched = differences(before.unwrap_or_default(), originals().unwrap_or_default());
+    if !touched.is_empty() {
+        warnings.push(format!(
+            "While the deploy ran, files in the original folders changed. If it was the deploy, the generation does not have those changes, and every instance sees them: {}",
+            Sample::of(touched).text()
+        ));
+    }
 
     let kept = staging.join(FILES);
     for folder in outermost(&files.folders) {
@@ -429,16 +469,24 @@ fn build(staging: &Path, exe: &Path, prof: &Profile) -> Result<(Info, DeployRepo
     let manifest = describe(&kept, base)?;
     let parts = parts_of(&manifest, &files, exe)?;
     check_not_state(&parts, &state_parts(prof, "any")?)?;
-    let programs: Vec<String> = manifest
-        .files
-        .iter()
-        .filter(|f| f.path.to_lowercase().ends_with(".exe"))
-        .map(|f| f.path.clone())
+    let names = || manifest.files.iter().map(|f| f.path.clone());
+    let shared: Vec<String> = names()
+        .filter(|name| is_program(name) && !early::is_64_bit(&kept.join(name)))
         .collect();
-    if !programs.is_empty() {
+    if !shared.is_empty() {
         warnings.push(format!(
-            "Windows starts programs from the original folder and not from an instance's, so these are kept but are not the ones that run: {}",
-            Sample::of(programs).text()
+            "An instance can only run its own version of a 64-bit (x64) program, so the original ones run instead of these: {}",
+            Sample::of(shared).text()
+        ));
+    }
+    let staged = staging.file_name().unwrap_or_default().to_string_lossy();
+    let tied: Vec<String> = names()
+        .filter(|name| mentions(&kept.join(name), &staged))
+        .collect();
+    if !tied.is_empty() {
+        warnings.push(format!(
+            "These files have the path of the temporary folder the deploy wrote in. It is not there anymore, and each deploy uses another, so it never gives the same generation twice: {}",
+            Sample::of(tied).text()
         ));
     }
 
@@ -471,8 +519,78 @@ fn build(staging: &Path, exe: &Path, prof: &Profile) -> Result<(Info, DeployRepo
     Ok((info, deploy))
 }
 
+fn is_program(name: &str) -> bool {
+    name.to_lowercase().ends_with(".exe")
+}
+
+/// Size and date of every file below `folders`, as far as they can be read.
+fn dates(folders: &[PathBuf]) -> BTreeMap<PathBuf, (u64, Option<SystemTime>)> {
+    let mut out = BTreeMap::new();
+    let mut left = outermost(folders);
+    while let Some(dir) = left.pop() {
+        for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+            // Of the link itself, if it is one.
+            let Ok(meta) = entry.metadata() else {
+                continue;
+            };
+            if instances::is_reparse_point(&meta) {
+                continue;
+            }
+            if meta.is_dir() {
+                left.push(entry.path());
+            } else {
+                out.insert(entry.path(), (meta.len(), meta.modified().ok()));
+            }
+        }
+    }
+    out
+}
+
+/// The files that are not the same in both, or only in one.
+fn differences<T: PartialEq>(
+    before: BTreeMap<PathBuf, T>,
+    after: BTreeMap<PathBuf, T>,
+) -> Vec<String> {
+    let there = before.keys().chain(after.keys());
+    let changed: BTreeSet<&PathBuf> = there.filter(|p| before.get(*p) != after.get(*p)).collect();
+    changed.iter().map(|p| p.display().to_string()).collect()
+}
+
+/// Whether the file at `path` has `text`, as UTF-8 or as UTF-16.
+fn mentions(path: &Path, text: &str) -> bool {
+    let small = std::fs::metadata(path).is_ok_and(|m| m.len() <= SEARCHED_BYTES);
+    let Some(data) = small.then(|| std::fs::read(path).ok()).flatten() else {
+        return false;
+    };
+    let wide: Vec<u8> = text.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    let first = text.as_bytes()[0];
+    data.iter()
+        .enumerate()
+        .filter(|(_, b)| **b == first)
+        .any(|(at, _)| data[at..].starts_with(text.as_bytes()) || data[at..].starts_with(&wide))
+}
+
+/// What may make the same generation behave differently somewhere else.
+fn limits(info: &Info, prof: &Profile) -> Vec<String> {
+    let mut all = info.warnings.clone();
+    if prof.generations.base.is_empty() {
+        all.push(
+            "The app's original files are not checked, other than the program that runs from there: list the ones it needs in [generations] base".into(),
+        );
+    }
+    if prof.state.paths.is_empty() {
+        all.push(
+            "The profile does not say which files are the app's saves and settings, so they cannot be saved and put back apart: list them in [state] paths".into(),
+        );
+    }
+    all
+}
+
 /// The manifest of what a deploy left in `kept`. Marks for removed originals
 /// go to the manifest and leave the folder.
+///
+/// A program that the deploy replaces is not needed from the original
+/// folder, unless it is one that keeps running from there.
 fn describe(kept: &Path, base: Vec<SavedFile>) -> Result<Manifest> {
     let found = inventory(kept, &names_in(kept)?)?;
     let (marks, files): (Vec<_>, Vec<_>) = found
@@ -493,6 +611,14 @@ fn describe(kept: &Path, base: Vec<SavedFile>) -> Result<Manifest> {
         !files.is_empty() || !removed.is_empty(),
         "The deploy put nothing in the folders in [instances] folders"
     );
+    let base = base
+        .into_iter()
+        .filter(|f| {
+            !(is_program(&f.path)
+                && written.contains(&f.path.to_lowercase())
+                && early::is_64_bit(&kept.join(&f.path)))
+        })
+        .collect();
     Ok(Manifest {
         format: FORMAT,
         files,
@@ -671,6 +797,20 @@ impl Generation {
             );
         }
         Ok(())
+    }
+
+    /// Fails when one of its files is in the saved state `name`, whose
+    /// `parts` may not be the ones the profile has now.
+    pub fn check_apart_from(
+        &self,
+        prof: &Profile,
+        instance: &str,
+        parts: &[PathBuf],
+    ) -> Result<()> {
+        let files = own_files(prof, instance)?;
+        let own = parts_of(&self.manifest, &files, Path::new(&prof.app.launch_exe))?;
+        check_not_state(&own, parts)
+            .context("The saved state has files that the generation also has")
     }
 
     /// Everything that can be checked before the instance is stopped.
@@ -909,6 +1049,9 @@ pub struct UseReport {
     /// deploy left.
     #[serde(skip_serializing_if = "Sample::is_empty")]
     pub other_files: Sample,
+    /// What may make it behave differently somewhere else.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub limits: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub failure_state: Option<state::SaveReport>,
 }
@@ -927,6 +1070,7 @@ pub fn place(
     let state = state_parts(prof, instance)?;
     let mut report = place_in(&files, exe, &state, generation, previous)?;
     report.instance = instance.into();
+    report.limits = limits(&generation.info, prof);
     files.record_metadata(exe, Some(&prof.app.name))?;
     Ok(report)
 }
@@ -1025,14 +1169,8 @@ fn place_in(
             .with_context(|| format!("Could not create {}", path.display()))?;
     }
 
-    let ours: BTreeSet<String> = names.iter().chain(&marks).map(|p| lower(p)).collect();
-    let mut other_files = Vec::new();
-    for drive in names_in(store)? {
-        if drive.as_os_str().len() == 1 {
-            list_others(store, &drive, &ours, state, &mut other_files)?;
-        }
-    }
-    other_files.sort();
+    let ours = names.iter().chain(&marks).map(|p| lower(p)).collect();
+    let other_files = others(store, &ours, state)?;
     Ok(UseReport {
         id: info.id.clone(),
         instance: String::new(),
@@ -1042,6 +1180,7 @@ fn place_in(
         bytes: info.bytes,
         replaced_changes: Sample::of(replaced_changes),
         other_files: Sample::of(other_files),
+        limits: Vec::new(),
         failure_state: None,
     })
 }
@@ -1096,6 +1235,18 @@ fn topmost(mut parts: Vec<PathBuf>) -> Vec<PathBuf> {
         }
     }
     out
+}
+
+/// Files of an instance that are not in `ours` nor in `state`.
+fn others(store: &Path, ours: &BTreeSet<String>, state: &[PathBuf]) -> Result<Vec<String>> {
+    let mut out = Vec::new();
+    for drive in names_in(store)? {
+        if drive.as_os_str().len() == 1 {
+            list_others(store, &drive, ours, state, &mut out)?;
+        }
+    }
+    out.sort();
+    Ok(out)
 }
 
 /// Files below `at` that are not in `ours` nor in `state`.
@@ -1175,13 +1326,128 @@ pub struct Status {
     /// Files changed or deleted since, by the app or by a deploy.
     #[serde(skip_serializing_if = "Sample::is_empty")]
     pub changed: Sample,
+    /// Files that are neither from the generation nor state (`UseReport`).
+    #[serde(skip_serializing_if = "Sample::is_empty")]
+    pub other_files: Sample,
+    /// What may make it behave differently somewhere else.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub limits: Vec<String>,
 }
 
-/// The generation in `store`, or `None` when its files came from elsewhere.
-pub fn status(store: &Path) -> Result<Option<Status>> {
-    Ok(read_record(store)?.map(|record| Status {
+/// The generation an instance has, or `None` when its files came from
+/// elsewhere.
+pub fn status(prof: &Profile, instance: &str) -> Result<Option<Status>> {
+    let store = own_files(prof, instance)?.store;
+    let state = state_parts(prof, instance)?;
+    status_in(
+        &app_dir(Path::new(&prof.app.launch_exe))?,
+        &store,
+        prof,
+        &state,
+    )
+}
+
+fn status_in(
+    app_dir: &Path,
+    store: &Path,
+    prof: &Profile,
+    state: &[PathBuf],
+) -> Result<Option<Status>> {
+    let Some(record) = read_record(store)? else {
+        return Ok(None);
+    };
+    let limits = match open(&app_dir.join(&record.id)) {
+        Ok(generation) => limits(&generation.info, prof),
+        Err(e) => vec![format!("{e:#}")],
+    };
+    let files = record.files.iter().map(|f| &f.part);
+    let ours = files.chain(&record.marks).map(|p| lower(Path::new(p)));
+    let other_files = others(store, &ours.collect(), state)?;
+    Ok(Some(Status {
         changed: Sample::of(changed(store, &record)),
+        other_files: Sample::of(other_files),
+        limits,
         id: record.id,
+    }))
+}
+
+/// Why the agent would not start an instance's own programs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NoPrograms {
+    /// It only starts the files an administrator allowed.
+    Restricted,
+    /// It is older than them.
+    Older,
+}
+
+/// Fails when the agent would start the original app instead of the version
+/// that comes with the generation the instance has or is about to get: the
+/// run would seem to test something else. Returns a warning when that
+/// happens with other programs, which the app may never start.
+pub fn check_programs(
+    prof: &Profile,
+    instance: &str,
+    generation: Option<&Generation>,
+    agent: NoPrograms,
+) -> Result<Option<String>> {
+    let files = own_files(prof, instance)?;
+    check_programs_in(&files, Path::new(&prof.app.launch_exe), generation, agent)
+}
+
+fn check_programs_in(
+    files: &Files,
+    exe: &Path,
+    generation: Option<&Generation>,
+    agent: NoPrograms,
+) -> Result<Option<String>> {
+    let (id, programs): (String, Vec<(PathBuf, PathBuf)>) = match generation {
+        Some(g) => {
+            let parts = parts_of(&g.manifest, files, exe)?;
+            let kept = g.dir.join(FILES);
+            let all = parts.files.into_iter();
+            let all = all.map(|(part, f)| (part, kept.join(&f.path)));
+            (g.info.id.clone(), all.collect())
+        }
+        None => {
+            let Some(record) = read_record(&files.store)? else {
+                return Ok(None);
+            };
+            let all = record.files.iter().map(|f| PathBuf::from(&f.part));
+            let all = all.map(|part| (part.clone(), files.store.join(part)));
+            (record.id.clone(), all.collect())
+        }
+    };
+    let programs: Vec<PathBuf> = programs
+        .into_iter()
+        .filter(|(part, at)| is_program(&lower(part)) && early::is_64_bit(at))
+        .map(|(part, _)| part)
+        .collect();
+    let (why, instead) = match agent {
+        NoPrograms::Restricted => (
+            "this elevated agent only starts the files an administrator allowed",
+            "Use an agent without administrator rights, or register this one with `vink autostart install --elevated --admin-clients-only`",
+        ),
+        NoPrograms::Older => (
+            "the running agent is older and only starts the original",
+            "Update the agent, and restart the session with `vink shutdown` and `vink up`",
+        ),
+    };
+    let app = files.stored(exe).map(|p| lower(&p));
+    if let Some(part) = programs
+        .iter()
+        .find(|part| Some(lower(&files.store.join(part))) == app)
+    {
+        bail!(
+            "Generation {id} has its own version of the app ({}), but {why}. {instead}",
+            part.display()
+        );
+    }
+    let names: Vec<String> = programs.iter().map(|p| p.display().to_string()).collect();
+    Ok((!names.is_empty()).then(|| {
+        format!(
+            "Generation {id} has its own versions of these programs, but {why}. If the app starts them, the original ones run: {}",
+            Sample::of(names).text()
+        )
     }))
 }
 
@@ -1340,10 +1606,17 @@ pub fn render_create_text(report: &CreateReport) -> String {
         };
         out.push_str(&format!("From commit {}{dirty}.\n", source.commit));
     }
-    for warning in &info.warnings {
-        out.push_str(&format!("Warning: {warning}.\n"));
-    }
+    push_limits(&mut out, &report.limits);
     out
+}
+
+fn push_limits(out: &mut String, limits: &[String]) {
+    if !limits.is_empty() {
+        out.push_str("It may not behave the same somewhere else:\n");
+    }
+    for limit in limits {
+        out.push_str(&format!("- {limit}.\n"));
+    }
 }
 
 pub fn render_use_text(report: &UseReport) -> String {
@@ -1379,6 +1652,7 @@ pub fn render_use_text(report: &UseReport) -> String {
             report.id
         ));
     }
+    push_limits(&mut out, &report.limits);
     out
 }
 

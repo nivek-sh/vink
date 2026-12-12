@@ -151,6 +151,11 @@ pub(crate) fn inside(path: &Path, base: &Path) -> Option<PathBuf> {
 }
 
 impl Scope {
+    /// Its parts, relative to the store.
+    pub fn rels(&self) -> Vec<PathBuf> {
+        self.parts.iter().map(|p| p.rel.clone()).collect()
+    }
+
     /// The state of `instance` of a profile's app.
     pub fn of_profile(prof: &Profile, instance: &str) -> Result<Self> {
         let exe = Path::new(&prof.app.launch_exe);
@@ -535,8 +540,7 @@ fn save_in(
                 &mut copied,
             )?;
         }
-        let rels: Vec<PathBuf> = scope.parts.iter().map(|p| p.rel.clone()).collect();
-        let files = serde_json::to_string_pretty(&inventory(&temp, &rels)?)?;
+        let files = serde_json::to_string_pretty(&inventory(&temp, &scope.rels())?)?;
         swap::write_whole(&temp.join(FILES_FILE), &files)?;
         let info = StateInfo {
             name: name.to_string(),
@@ -909,6 +913,7 @@ pub fn save(
     let scope = Scope::of_profile(&prof, instance)?;
     let running = is_running(port, &prof, instance).unwrap_or(false);
     swap::recover(&scope.store)?;
+    crate::generation::check_state_apart(&scope.store, instance, &scope.rels())?;
     let mut report = save_in(&app_states(&scope.exe)?, &scope, name, replace, None)?;
     if running {
         report.warning =
@@ -931,8 +936,11 @@ pub fn restore(port: u16, spec: &str, instance: &str, name: &str) -> Result<Rest
     let (_, prof) = crate::profile::load_profile(spec)?;
     ensure_stopped(port, &prof, spec, instance)?;
     // Before the crash's state: keeping it may push out an old one.
-    check_saved(&prof, name)?;
-    recover_instance(Path::new(&prof.app.launch_exe), instance)?;
+    let parts = check_saved(&prof, name)?;
+    let exe = Path::new(&prof.app.launch_exe);
+    recover_instance(exe, instance)?;
+    let store = instances::store_dir(exe, instance)?;
+    crate::generation::check_state_apart(&store, instance, &parts)?;
     let failure_state = keep_failure(port, &prof, instance)?;
     let restored = restore_profile(&prof, instance, name)?;
     Ok(RestoreOutcome {
@@ -951,7 +959,8 @@ pub fn restore_profile(prof: &Profile, instance: &str, name: &str) -> Result<Res
 
 /// Fails unless the profile's app has a saved state `name` with all its
 /// files as they were saved, so nothing is given up for one that is damaged.
-pub fn check_saved(prof: &Profile, name: &str) -> Result<()> {
+/// Returns the parts of an instance that it would replace.
+pub fn check_saved(prof: &Profile, name: &str) -> Result<Vec<PathBuf>> {
     check_state_name(name)?;
     let app_dir = app_states(Path::new(&prof.app.launch_exe))?;
     if app_dir.is_dir() {
@@ -961,7 +970,7 @@ pub fn check_saved(prof: &Profile, name: &str) -> Result<()> {
     check_saved_in(&app_dir.join(name))
 }
 
-fn check_saved_in(dir: &Path) -> Result<()> {
+fn check_saved_in(dir: &Path) -> Result<Vec<PathBuf>> {
     let Saved {
         info,
         parts,
@@ -969,7 +978,8 @@ fn check_saved_in(dir: &Path) -> Result<()> {
     } = open_saved(dir)?;
     expected
         .check(&inventory(dir, &parts)?)
-        .with_context(|| format!("Saved state {} is damaged", info.name))
+        .with_context(|| format!("Saved state {} is damaged", info.name))?;
+    Ok(parts)
 }
 
 /// Undoes a restore of `instance` that was interrupted. True when there was
@@ -1427,6 +1437,8 @@ mod tests {
         let mut names: Vec<String> = std::fs::read_dir(dir)
             .unwrap()
             .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            // A scanner can keep it there for a moment after it is released.
+            .filter(|name| name != ".vink-lock")
             .collect();
         names.sort();
         names

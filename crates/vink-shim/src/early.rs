@@ -9,6 +9,11 @@
 //! instance has its own version of are named by their full path. The table
 //! is put back once the process has loaded its imports.
 //!
+//! An instance may also have its own version of the program. Windows starts
+//! it from the instance's store, where the rest of the app is not, so the
+//! process is told that it is in the original folder before it looks at
+//! anything: it finds its DLLs there, and the shim gives it the instance's.
+//!
 //! The agent (for the app) and the shim (for what the app starts) both
 //! compile this file.
 
@@ -234,6 +239,63 @@ fn ascii(path: &str) -> Option<String> {
     (len > 0 && short.is_ascii()).then_some(short)
 }
 
+/// Whether `program` is a 64-bit program: the only ones that get the shim.
+pub fn is_64_bit(program: &std::path::Path) -> bool {
+    use std::io::{Read, Seek, SeekFrom};
+    const X64: [u8; 2] = 0x8664u16.to_le_bytes();
+    let machine = || -> std::io::Result<[u8; 2]> {
+        let mut file = std::fs::File::open(program)?;
+        let mut header = [0u8; 4];
+        file.seek(SeekFrom::Start(0x3C))?;
+        file.read_exact(&mut header)?;
+        file.seek(SeekFrom::Start(u32::from_le_bytes(header).into()))?;
+        // `PE\0\0` and the machine.
+        let mut start = [0u8; 6];
+        file.read_exact(&mut start)?;
+        Ok(if start.starts_with(b"PE\0\0") {
+            [start[4], start[5]]
+        } else {
+            [0; 2]
+        })
+    };
+    machine().is_ok_and(|m| m == X64)
+}
+
+/// Makes `process` believe that its program is `path`, which is where it will
+/// look for its DLLs and what Windows will answer when it asks.
+///
+/// # Safety
+///
+/// `process` is open with full access, suspended, and has not run yet.
+pub unsafe fn run_as(process: *mut c_void, path: &str) -> Result<(), &'static str> {
+    const PARAMETERS: usize = 0x20;
+    const IMAGE_PATH: usize = 0x60;
+    let process = Process(process);
+    let mut info = ProcessBasicInformation::default();
+    let size = std::mem::size_of::<ProcessBasicInformation>() as u32;
+    // SAFETY: the plain structures and offsets of the x64 PEB.
+    let (text_at, at, capacity) = unsafe {
+        let to = (&raw mut info).cast::<c_void>();
+        if NtQueryInformationProcess(process.0, 0, to, size, std::ptr::null_mut()) < 0 {
+            return Err("its parameters were not found");
+        }
+        let parameters: usize = process.read(info.peb + PARAMETERS)?;
+        // A `UNICODE_STRING`: two lengths in bytes and the text's address.
+        let text_at = parameters + IMAGE_PATH;
+        let [length, _]: [u16; 2] = process.read(text_at)?;
+        (text_at, process.read::<usize>(text_at + 8)?, length)
+    };
+    let text: Vec<u8> = path.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    // Over the old one: the loader takes it to be where the kernel put it. An
+    // instance's path has the original one inside, so it is always longer.
+    let length = u16::try_from(text.len())
+        .ok()
+        .filter(|l| *l <= capacity)
+        .ok_or("the original path is longer than the instance's")?;
+    process.write(at, &[text, vec![0, 0]].concat())?;
+    process.write(text_at, &length.to_le_bytes())
+}
+
 /// A process whose import table was changed.
 #[must_use]
 pub struct Changed {
@@ -408,7 +470,43 @@ mod tests {
                 "own={}",
                 loaded_from("vcruntime140.dll").unwrap_or_default()
             );
+            println!("me={}", std::env::current_exe().unwrap().display());
         }
+    }
+
+    #[test]
+    fn a_program_believes_to_be_where_it_is_told() {
+        const CREATE_SUSPENDED: u32 = 0x4;
+        let me = std::env::current_exe().unwrap();
+        assert!(is_64_bit(&me));
+        assert!(!is_64_bit(std::path::Path::new(file!())));
+        let root = std::env::temp_dir().join(format!("vink_run_as_{}", std::process::id()));
+        // As a store does, it repeats the original path.
+        let text = me.display().to_string().replace(':', "");
+        let copy = root.join(text);
+        std::fs::create_dir_all(copy.parent().unwrap()).unwrap();
+        std::fs::copy(&me, &copy).unwrap();
+
+        let tests = module_path!().split_once("::").unwrap().1;
+        let app = Command::new(&copy)
+            .args(["--exact", &format!("{tests}::app_with_changed_imports")])
+            .arg("--nocapture")
+            .env(APP, "1")
+            .stdout(Stdio::piped())
+            .creation_flags(CREATE_SUSPENDED)
+            .spawn()
+            .unwrap();
+        let process = app.as_raw_handle();
+        let done = unsafe { run_as(process, &me.display().to_string()) };
+        let longer = format!("{}{}", copy.display(), "x".repeat(20));
+        let too_long = unsafe { run_as(process, &longer) };
+        unsafe { NtResumeProcess(process) };
+        let out = app.wait_with_output().unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(done, Ok(()));
+        assert!(too_long.is_err());
+        let out = String::from_utf8_lossy(&out.stdout).into_owned();
+        assert!(out.contains(&format!("me={}", me.display())), "{out}");
     }
 
     #[test]

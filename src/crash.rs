@@ -895,6 +895,7 @@ mod tests {
             input: Default::default(),
             steam: false,
             instance: None,
+            own_programs: false,
             capture_output: true,
             label: Some("dbg-clean-test".into()),
             crash_monitor: true,
