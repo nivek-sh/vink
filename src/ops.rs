@@ -411,6 +411,7 @@ pub fn run_profile(default_port: u16, spec: &str, opts: &RunOptions) -> Result<s
     )?;
     let touches_state = opts.state.is_some() || opts.clean_state;
     let mut state_parts = Vec::new();
+    let mut apart = None;
     if touches_state {
         let name = opts
             .instance
@@ -427,6 +428,7 @@ pub fn run_profile(default_port: u16, spec: &str, opts: &RunOptions) -> Result<s
                 parts.extend(scope.rels());
             }
             crate::generation::check_state_apart(&scope.store, name, &parts)?;
+            apart = Some((scope.store, parts));
         }
     }
     let generation = match (&opts.generation, opts.instance.as_deref()) {
@@ -510,6 +512,10 @@ pub fn run_profile(default_port: u16, spec: &str, opts: &RunOptions) -> Result<s
         warnings.push(format!(
             "A change to the files of instance {name} was interrupted. They are back as they were before it"
         ));
+        // And so is the generation it had.
+        if let Some((store, parts)) = &apart {
+            crate::generation::check_state_apart(store, name, parts)?;
+        }
     }
 
     // What a crash left in the instance, kept before anything changes it.
