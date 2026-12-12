@@ -933,6 +933,36 @@ What went wrong:
 
 If the case ended with a crash or with the app hung, and that no longer happens, each attempt waits for it until `--timeout-ms` is over (15 seconds by default). An app without files of its own (`[instances]`) starts each attempt from what it left before, and `limits` says so.
 
+### Find the build that broke it
+
+`vink bisect` (MCP tool `vink_bisect`) finds the first build that fails. Give it a case and a generation that does not fail. It does the case with one [generation](#generations) after another, each attempt as `vink repeat` does it, and halves what is left each time.
+
+```powershell
+vink bisect c-4f0c --good before-menu --up              # up to the generation of the case
+vink bisect c-4f0c --good g-51ab --bad latest --times 5 # up to the last one built
+```
+
+```text
+c-4f0c2a91d3b8e657  9 generations, 31 attempts
+Failure:    crash 0xC0000005 mod.dll
+First bad:  g-9b21d0c47aa1e05f, made 2026-12-10 16:20Z, 5c02f7be91aa
+Last good:  g-03fe5d1c88b2746c, made 2026-12-10 15:02Z, 88d1c0e4b7f3
+  Changed: app_dir\mods\mod.dll
+...
+A good one had to go well 5 times.
+```
+
+- **A failure is a proof, and going well once is not.** One attempt that shows the failure makes a generation bad. A good one has to go well `--times` times (3), or more if the failure does not always come: as many as it takes to miss it only 5% of the times, going by how often the bad ones failed. The last good one needs twice as many. If that is more than `--max-times` (20), it says so and blames nobody.
+- **Both ends are tried first.** If the good one fails, or the bad one does not, there is nothing to look for.
+- **Which failure.** The one of the case, wherever the code is in each build. If the case did not fail, it is the first failure that the bad one shows. `--any-failure` counts them all. A generation that fails in another way, or that cannot be tried, is `unknown` and is left out. If the answer depends on it, you get the candidates.
+- **Which generations.** All the ones built here after the good one and before the bad one, by when each was first made. `--among g-1,g-2` names them instead, the oldest first.
+- **It may have come more than once.** The search skips most generations, so it does not see a failure that went away and came back. `--all` tries every one.
+- **It names a build, not a cause.** It lists the files that changed from the last good one, but does not say which of them is to blame. Without `crash_monitor = true` in `[app]`, different crashes may count as the same failure.
+- **What is kept.** A new folder in `--out` (default: `vink\bisect` in your temporary folder) has `bisect.json`, written again after each attempt, and a folder for each generation with the `summary.json` of its attempts, which `vink report --with` takes.
+- **Exit code.** 0 when it was found. 1 when the attempts do not say which one it is. 2 when they could not be done, when `--max-ms` was over, or when the command itself failed.
+
+The app needs files of its own to put each generation in (`[instances]`).
+
 ### Report what failed
 
 `vink report` turns a case into one HTML page. Anybody can open it in a browser, without vink and without a network, and see what failed, at which step, and whether a fixed build still fails. Save the result of each run of the case to a file, and name the file as the report should call it:

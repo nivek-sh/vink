@@ -2,9 +2,11 @@
 
 use anyhow::Result;
 
-use super::args::{CaseCommand, CaseHow, RepeatArgs};
+use super::args::{BisectArgs, CaseCommand, CaseHow, RepeatArgs};
 use super::output;
-use crate::case::{self, ExportOptions, ImportOptions, RepeatOptions, RunOptions, Verdict};
+use crate::case::{
+    self, BisectOptions, ExportOptions, ImportOptions, RepeatOptions, RunOptions, Verdict,
+};
 use crate::replay::ReplayOptions;
 
 pub fn run(port: u16, action: CaseCommand) -> Result<()> {
@@ -65,10 +67,12 @@ pub fn run(port: u16, action: CaseCommand) -> Result<()> {
         CaseCommand::Run {
             case,
             keep_open,
+            generation,
             how,
         } => {
             let opts = RunOptions {
                 keep_open,
+                generation,
                 ..how.into()
             };
             let report = case::run(port, &case, &opts)?;
@@ -94,7 +98,7 @@ impl From<CaseHow> for RunOptions {
         Self {
             up: how.up,
             env: how.env,
-            generation: how.generation,
+            generation: None,
             allow_other_base: how.allow_other_base,
             keep_open: false,
             replay: ReplayOptions {
@@ -119,11 +123,34 @@ pub fn repeat(port: u16, args: RepeatArgs) -> Result<i32> {
         max_setup_failures: args.max_setup_failures,
         max_ms: args.max_ms,
         out_dir: args.out,
-        run: args.how.into(),
+        run: RunOptions {
+            generation: args.generation,
+            ..args.how.into()
+        },
     };
     let report = case::repeat(port, &args.case, &opts, &mut |so_far| {
         eprintln!("{}", so_far.progress());
     })?;
+    output::print_with(&report, |_| Some(report.text()))?;
+    Ok(report.exit_code())
+}
+
+/// `vink bisect`. Answers the exit code.
+pub fn bisect(port: u16, args: BisectArgs) -> Result<i32> {
+    let opts = BisectOptions {
+        good: args.good,
+        bad: args.bad,
+        among: args.among,
+        times: args.times,
+        max_times: args.max_times,
+        any_failure: args.any_failure,
+        all: args.all,
+        max_setup_failures: args.max_setup_failures,
+        max_ms: args.max_ms,
+        out_dir: args.out,
+        run: args.how.into(),
+    };
+    let report = case::bisect(port, &args.case, &opts, &mut |line| eprintln!("{line}"))?;
     output::print_with(&report, |_| Some(report.text()))?;
     Ok(report.exit_code())
 }

@@ -15,13 +15,13 @@ Esta sección fija la secuencia. Los identificadores E0–E8 y 2c.x siguen siend
 | Referencia | Alcance comprobado |
 |---|---|
 | Publicado hasta `v0.1.0-alpha.16` | Plan v1, E0–E5 y bloque A. La última alpha incorpora 2c.1–2c.5, `compare`, menú, espejo y mosaico, entrada por proceso y control desde la vista, E6.1, el inicio del agente estándar por tarea (8.9) y los botones X1/X2 (8.10). Dos FL27 y dos Big Ambitions recibieron órdenes independientes. El control desde la vista se probó con un script. |
-| En `main`, pendiente de publicar | Las generaciones de E6.2a, E6.2b y E6.2c. El replay por condiciones de E6.3a y los casos de E6.3b. `vink shadow` de E7.7. Grabar desde `vink view` de E7.1a y convertir grabaciones en tests de E7.1b. `vink repeat` de E6.5 y los informes de E6.6. El historial de ejecuciones de E6.4. Los turnos entre persona y agente de E7.8. El aviso de `vink update` sobre los procesos que siguen con la versión anterior. |
+| En `main`, pendiente de publicar | Las generaciones de E6.2a, E6.2b y E6.2c. El replay por condiciones de E6.3a y los casos de E6.3b. `vink shadow` de E7.7. Grabar desde `vink view` de E7.1a y convertir grabaciones en tests de E7.1b. `vink repeat` de E6.5, los informes de E6.6 y `vink bisect` de E7.2a. El historial de ejecuciones de E6.4. Los turnos entre persona y agente de E7.8. El aviso de `vink update` sobre los procesos que siguen con la versión anterior. |
 | Límites comprobados | Sigue habiendo una sola Child Session conectada. Comparte la cuenta y sus permisos. El registro sigue compartido entre copias, y también los ejecutables de 32 bits y todos los que arranca el agente elevado. La protección frente al inicio de otras apps se probó con agente elevado. Faltan las [pruebas de 2c.6](PLAN-SESSION-BACKENDS.md#para-cerrarla-en-este-orden), el uso físico de la vista y E6.1 con un juego y `{instance_dir}`. |
 | Medición de referencia | En [cuatro tareas locales](../benchmarks/baseline.md#e3-bucle-de-agente-2026-12-10), las llamadas MCP bajaron de 24 a 7 y los tokens de imagen estimados de 5259 a 2277. Conservar por tarea los tiempos y las condiciones de espera. En dos tareas la comprobación tardó más. |
 
 ### Orden de trabajo
 
-**Siguiente · bloque B.** El bloque A se cerró el 11-dic-2026 con `alpha.16`. E6.2, E6.3, E6.4 y E7.8 están hechas. E6.5, E6.6, E7.7, E7.1a y E7.1b también. Siguen E7.2a, E7.9 y E8.8a, con sus [decisiones aprobadas](../proposals/interface-freeze.md#decisiones-tomadas).
+**Siguiente · bloque B.** El bloque A se cerró el 11-dic-2026 con `alpha.16`. E6.2, E6.3, E6.4 y E7.8 están hechas. E6.5, E6.6, E7.7, E7.1a, E7.1b y E7.2a también. Siguen E7.9 y E8.8a, con sus [decisiones aprobadas](../proposals/interface-freeze.md#decisiones-tomadas).
 
 | Bloque | Orden y dependencias | Criterio de cierre |
 |---|---|---|
@@ -484,8 +484,13 @@ Conservar la numeración de E7. Antes de cada iniciativa comprobar qué se puede
 
 ### E7.2 · Localizar el cambio con `vink bisect`
 
-- [ ] **7.2a · Primera generación defectuosa (M, tras E6.5).** Revalidar los extremos bueno y malo con el mismo caso. Buscar por bisección si la secuencia admite una transición estable y confirmar las generaciones adyacentes. Si hay fallos intermitentes o evidencia de varias transiciones, ampliar las muestras o devolver candidatos y un resultado inconcluso.
+- [x] **7.2a · Primera generación defectuosa (M, tras E6.5).** Revalidar los extremos bueno y malo con el mismo caso. Buscar por bisección si la secuencia admite una transición estable y confirmar las generaciones adyacentes. Si hay fallos intermitentes o evidencia de varias transiciones, ampliar las muestras o devolver candidatos y un resultado inconcluso.
   - **Prueba.** Localizar una regresión conocida, rechazar extremos inválidos y evitar un falso culpable en un caso intermitente.
+  - **Hecho.** `vink bisect CASO --good GEN [--bad GEN]` y la herramienta `vink_bisect`. Cada intento es uno de `vink repeat` con otra generación. Resultados: `found`, `not_between`, `came_and_went`, `too_rare`, `unsure`, `not_done` y `out_of_time`. Se guardan `bisect.json` y una carpeta por generación con su `summary.json`.
+  - **Decisiones.** Un intento con el fallo basta para dar por mala una generación. Para darla por buena hacen falta al menos tres limpios, o más según la frecuencia del fallo en las malas, y la última buena necesita el doble. El fallo se compara sin la posición dentro del módulo, que cambia en cada build. Una generación con otro fallo se aparta. El orden es el de creación; las que llegaron con un caso de otro equipo solo entran si son un extremo o se nombran con `--among`.
+  - **Comprobado.** Pruebas automáticas con resultados conocidos y 1200 búsquedas con fallos al azar (30, 50 y 80 %), con un 5 % de culpables equivocados como mucho. En vivo, con `dx11-spin` y un agente sin permisos de administrador: un fallo que entra en la cuarta de siete generaciones, también con la DLL en otra posición; un fallo que solo sale uno de cada cuatro arranques (79 intentos, sin culpar a otra); extremos equivocados, otro fallo en medio, un fallo que va y viene, `--any-failure`, `--max-ms`, `--max-times`, `--up`, sin agente, una app cerrada desde fuera, los códigos de salida, la herramienta MCP y el resumen en `vink report`.
+  - **Corregido en la prueba en vivo.** Tras un crash, Windows puede tardar un momento en soltar las DLL de la app. El siguiente intento no podía borrar la copia anterior y fallaba enseguida. Ahora vink espera hasta 10 segundos. También vale para `vink repeat` y `--fresh`.
+  - **Sin comprobar.** Un juego real. El agente elevado. Un caso llegado de otro equipo, que cubren las pruebas automáticas.
 - [ ] **7.2b · Reducir los candidatos (L, ampliación opcional tras 7.2a).** Aplicar `ddmin` a grupos compatibles de archivos declarados en el perfil, en copias desechables. Distinguir una combinación inválida del fallo buscado.
   - **Prueba.** Aislar dos archivos que solo fallan juntos y reproducir el resultado. Evaluar después la integración con `git bisect`.
 
