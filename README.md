@@ -569,8 +569,8 @@ vink run --profile mygame --instance b --generation latest   # stop b, give it t
 vink generation use stable --profile mygame --instance a     # the same for a stopped instance, without launching
 vink generation rollback --profile mygame --instance b       # the one b had before
 vink generation alias stable g-9b1f --profile mygame         # stable now names another one
-vink generation list --profile mygame                        # ids, aliases, and which instances and saved states use each
-vink generation rm g-9b1f --profile mygame                   # only when no instance, alias or saved state uses it
+vink generation list --profile mygame                        # ids, aliases, and which instances, saved states and cases use each
+vink generation rm g-9b1f --profile mygame                   # only when no instance, alias, saved state or case uses it
 vink generation rm --alias stable --profile mygame           # forget a name; its generation stays
 vink generation clean --profile mygame --dry-run             # what can be deleted, what stays and why (--older-than, --keep)
 ```
@@ -600,6 +600,7 @@ vink never deletes a generation by itself. `vink generation clean` deletes the o
 
 - the ones an alias names or an instance has, and the one each instance would get with `rollback`;
 - the ones a saved state was made with, `failed-<run>` included: without it, the state would not repeat what it was saved from. States saved by an older vink do not say which one that was, so they keep none;
+- the ones a [case](#share-a-run-as-a-case) kept here is about;
 - the last one built for each app (`--keep N` for more), and with `--older-than <days>` the ones built since.
 
 `--dry-run` shows the same result without deleting anything: what would go, what would stay and why, and how much space it would free. The [history of runs](#history) does not keep a generation, because every run would. Its records still say which one it was.
@@ -714,6 +715,51 @@ vink replay session.jsonl
 - Recordings made by 0.1.0-alpha.16 or older do not say which run and window each step was for. They still play, at their recorded times (`--speed` as before), and the result says so in `limits`: a slower load, a moved window or another result goes unnoticed. The replay stops if two copies of the app are open, or if a step names a run id, a pid, a window handle or a screenshot of the recorded session, because the same id may belong to another app now. For a run id, say which run it is with `--link RECORDED=RUN_ID`. Record them again to get the rest.
 
 A recording holds what you typed, the titles of the windows and, with `--image`, what they showed. Look through it before you share it.
+
+### Share a run as a case
+
+A case is one file with what somebody else needs to do a run again: the steps, the profile, which build and which saved state it started from, and how it ended. Record before the app starts, and export once the run ended:
+
+```powershell
+vink record start crash.jsonl
+vink run --profile mygame --instance b --generation latest --state level3
+vink key --profile mygame --instance b Return          # ... until it crashes
+vink record stop
+vink case export crash.jsonl --out crash.zip           # writes nothing yet: shows all it would have, and its id
+vink case export crash.jsonl --out crash.zip --reviewed c-4f0c2a91d3b8e657
+```
+
+The other person looks at it, imports it and allows it. Only then can it run:
+
+```powershell
+vink case show crash.zip                                # steps, typed text, commands, files. Runs nothing
+vink case import crash.zip                              # checks every file, and that the app here is the same version
+vink case trust c-4f0c
+vink case run c-4f0c --up                               # same, different or inconclusive; exits with 1 unless it is the same
+vink case run c-4f0c --generation latest                # the same steps with your fix
+vink case list
+vink case rm c-4f0c
+```
+
+**What it has.** By default: the steps and checks of the recording, the profile, the ids of the build and the state, the versions of vink and Windows and the GPU, how the run ended, and the last image before a crash (`--no-frame` leaves it out). What may be private or large is only named, unless you ask for it with `--include`:
+
+| `--include` | What it adds |
+|---|---|
+| `state` | The files of the saved state the run started from. They are somebody's saves. |
+| `generation` | The files of the build. |
+| `env` | The values of the profile's variables. Otherwise only their names go, and `vink case run --env NAME=VALUE` gives them. |
+| `dump` | The crash dump, which is a piece of the app's memory. |
+| `output`, `logs` | What the app printed, and what its log files gained during the run. |
+
+Without `state` or `generation`, the other person needs the same ones: `import` says what is missing. Originals that the build needs are never included, only their size and SHA-256.
+
+**Read it before you share it.** Your folders are written as `<vink:user>` or `<vink:app_dir>`, and `export` warns when your account or computer name is still in the text. It cannot know what else is private: text typed during the recording, commands, window titles and the image go as they are. That is why the first `export` only shows them. `--reviewed` takes the id of exactly what you saw, and fails if anything changed since.
+
+**A case does what somebody else wrote.** `show` and `import` never run anything. They reject a file with paths that leave their place, steps that a recording does not have, or content that does not match its hashes. `run` refuses until you allow that case with `vink case trust` (`--revoke` takes it back), and MCP clients have no way to do it. vink does not check whether the steps are harmless: they may include commands, and the [Child Session is not a sandbox](docs/TROUBLESHOOTING.md#known-limitations). Trust a case as you would trust a script from the same person.
+
+**The verdict.** `run` uses an instance of its own, so it does not touch yours. `same` means that every step worked and the app ended as it did then. For a crash, that is the same exception at the same offset of the same module. `different` says what changed. `inconclusive` means that it could not tell, for example because a step failed before the app got there. A crash that depends on timing may need several runs.
+
+MCP clients have `vink_case`. Cases are kept in `%LOCALAPPDATA%\vink\cases`, and one protects its generation from `vink generation clean`.
 
 ## Python and TypeScript SDKs
 

@@ -109,6 +109,16 @@ The CLI and MCP server give every action an id, except `live_input`. When a resp
 - **A failed app that gets stopped.** Windows ends a process some seconds after it fails, when `WerFault.exe` has reported it. So before ending a run, the agent looks for a `WerFault.exe` of Windows whose parent is a process of the run, and records a crash. Before that process exists there is no proof, and the run counts as stopped.
 - **What a client adds.** The launch's `context` carries what only the client knows (profile, generation, initial state). The agent checks its form and writes it down; it decides nothing with it, except which files to keep.
 
+## Cases
+
+`src/case/` turns a recorded run into a file for somebody else (E6.3b). All of it runs in the client, with the user's rights.
+
+- **The file** is a ZIP with `case.json` and the files it lists, each with its size and SHA-256. The id is the SHA-256 of `case.json`, which says nothing of when it was exported, so the same content always gives the same id. That is what makes the two-step export work: `--reviewed <id>` builds it again and writes it only if the id has not changed.
+- **Folders** are written as `<vink:user>`, `<vink:app_dir>` or `<vink:instance_dir>` (`places.rs`) and become those of the other computer on import. Launches in the recording lose their arguments and variables: the profile has them.
+- **Reading one is reading untrusted data** (`package.rs`). Names, number of files, unpacked size (`--max-mb`) and every hash are checked before anything is kept. Only the steps that a recording can have are accepted. The build and the state go through `generation::adopt` and `state::adopt`, which accept only paths inside the folders the profile separates.
+- **Permission** is in `local.json`, next to the case and not part of it: the file cannot bring its own. Importing the same case again keeps it only for the same app.
+- **Running one** (`run.rs`) is `vink run` with the case's profile in the instance `case-<8 digits>`, and then `vink replay`, with its launches led to that run. The verdict compares how it ended with what the case says.
+
 ## Shim
 
 `vink_shim.dll` is injected only when requested while the target process is created with `CREATE_SUSPENDED`:
