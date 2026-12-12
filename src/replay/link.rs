@@ -175,6 +175,15 @@ impl Links {
         self.runs.insert(recorded.id.clone(), now.to_string());
     }
 
+    /// `target` was just read from window `w`: it stands for itself.
+    pub fn take(&mut self, target: &Target, w: &WindowInfo) {
+        if let Some(run) = &target.run {
+            self.launched(run, &run.id);
+        }
+        self.windows.insert(w.hwnd, (w.hwnd, w.pid));
+        self.pids.insert(w.pid, w.pid);
+    }
+
     /// Whether the window that `target` is linked to is still there.
     pub fn is_open(&self, target: &Target, world: &World) -> bool {
         let linked = target.window.as_ref();
