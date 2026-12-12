@@ -674,7 +674,10 @@ fn evidence(
             }
             Some(_) => left_out.push(what.into()),
             None if wanted && name != FRAME => {
-                bail!("The run left no {name} to include, or it was deleted")
+                let keep = if name == OUTPUT { "output" } else { "dump" };
+                bail!(
+                    "The run left no {name} to include, or it was deleted. vink only keeps it if [history] keep in the profile has {keep:?} when the run starts"
+                )
             }
             None => {}
         }
