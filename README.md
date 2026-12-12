@@ -508,11 +508,44 @@ A state is saved whole or not at all: if a file cannot be read, because the app 
 
 When a run of an instance crashes, what it left stays in the instance until something touches it again. So before `vink run` or `vink state restore` change the instance, vink keeps that state as `failed-<run>`, and `vink state list` shows the crash next to it. If it cannot keep it, because a file is locked for example, or cannot ask the agent about the crash, it stops there and leaves the instance as it is: run the same command again once that is solved, or set `keep_failures = 0` to go on without keeping it. It only knows about crashes the running agent saw, so not after the agent restarted, nor when the app was stopped before Windows finished closing it. MCP clients have `vink_state` (`action: "save"`, `"restore"`, `"list"` or `"remove"`), and `vink_run` takes `state` and `clean_state`. Registry keys are not part of the state yet.
 
+#### Generations
+
+`--deploy` copies a build into an instance and forgets what was there. A generation is a complete copy of what your `[[deploy]]` steps produce, with the SHA-256 of every file, so you can choose which build an instance runs and go back:
+
+```powershell
+vink generation create --profile mygame --alias stable       # run the deploy into a new generation; no instance changes
+vink run --profile mygame --instance b --generation latest   # stop b, give it the last build, launch
+vink generation use stable --profile mygame --instance a     # the same for a stopped instance, without launching
+vink generation rollback --profile mygame --instance b       # the one b had before
+vink generation alias stable g-9b1f --profile mygame         # stable now names another one
+vink generation list --profile mygame                        # ids, aliases, and which instances have each
+vink generation rm g-9b1f --profile mygame                   # only when no instance or alias uses it
+vink generation rm --alias stable --profile mygame           # forget a name; its generation stays
+```
+
+The profile needs `[instances] folders` and `[[deploy]]`. Optionally, it can say more about what the build needs:
+
+```toml
+[generations]
+base = ["{app_dir}/data.pak"]     # originals the build needs as they are now; the app's .exe is always one
+source = "C:/src/mygame"          # git folder the build comes from: its commit is noted down
+
+[[deploy]]
+remove = "{app_dir}/mods/old.dll" # a file (or the files of a folder) the instance must not see; the original stays
+```
+
+- **An id names the content.** It is a hash of the files, what the deploy removes and the originals it needs. Deploying the same build again gives the same generation. `generation.json` also keeps the profile, the commit and the date, which are not part of the id. Commands take the id, its first digits (`g-` and four or more), an alias or `latest`.
+- **A generation is complete or it does not exist.** The deploy writes to a separate folder in `%LOCALAPPDATA%\vink\generations`, so an interrupted or failed one leaves your generations and instances alone. vink checks the files and the originals before it stops an instance, and checks the copy again before it puts it in place, all at once.
+- **Your saves stay.** Changing generation replaces only the files that came from one. `[state] paths` are never touched, and a deploy that writes in them is refused, so list your saves and settings there. If the app had changed a deployed file, that change is lost and the result says which file it was. It also counts the files that come from neither, such as logs or what an older `--deploy` left; add `--fresh` to start without them.
+- **Programs are not replaced.** Windows starts `.exe` files from the original folder, so a generation can change an app's DLLs, data and settings but not its executable. vink warns when a deploy brings one.
+
+Profiles without generations work as before. MCP clients have `vink_generation`, and `vink_run` takes `generation`.
+
 Some limits:
 
 - Instances share the registry, and the programs (`.exe`) of the original folder.
 - 32-bit programs always use the original folders.
-- A `[[deploy]]` command only changes the instance if it installs to `{app_dir}`. A path written in the script is the original one. Pass the folder to the script: `run = '& "C:/mods/my_mod/install.ps1" -GameDir "{app_dir}"'`. vink warns about commands that do not use `{app_dir}`.
+- A `[[deploy]]` command only changes the instance if it installs to `{app_dir}`. A path written in the script is the original one. Pass the folder to the script: `run = '& "C:/mods/my_mod/install.ps1" -GameDir "{app_dir}"'`. vink warns about commands that do not use `{app_dir}`. In a generation, `{app_dir}` is a temporary folder: a script that writes that path into a file leaves a path that will not exist.
 - Both copies must fit in your GPU's memory. Before starting another copy of a profile, `vink run` checks free dedicated VRAM against `[instances] vram_mb` (or the largest running copy of that profile) plus `[instances] vram_margin_mb` (default 512 MB). By default it warns (`[instances] vram = "warn"`); set `vram = "refuse"` or `"off"`, or override for one launch with `--vram warn|refuse|off`. Set `[instances] max = N` to cap how many live copies of the profile can run at once. If a second copy exits with code 0 within `[instances] handover_ms` (default 5000 ms, override with `--handover-ms`, `0` disables) without showing a window while another copy is running, `vink run` warns that the app probably handed the launch over to the running copy.
 - This uses `vink_shim.dll`, so do not use it with online games that have anti-cheat.
 

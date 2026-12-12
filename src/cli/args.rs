@@ -282,6 +282,14 @@ pub enum Commands {
         /// With --instance: stop it and delete only its [state] paths (saves, settings, caches), keeping what was deployed
         #[arg(long, requires = "instance")]
         clean_state: bool,
+        /// With --instance: stop it and give it the files of this generation first: an id or its start, an alias, or latest (see `vink generation`). Runs after --clean-state and before --state
+        #[arg(
+            long,
+            value_name = "ID",
+            requires = "instance",
+            conflicts_with_all = ["deploy", "force_deploy"]
+        )]
+        generation: Option<String>,
         /// Override [instances] vram for this launch: warn, refuse, or off
         #[arg(long, value_enum)]
         vram: Option<crate::profile::VramPolicy>,
@@ -1278,6 +1286,12 @@ pub enum Commands {
         action: StateCommand,
     },
 
+    /// Keep complete, checked copies of what a profile deploys, and choose which one an instance uses
+    Generation {
+        #[command(subcommand)]
+        action: GenerationCommand,
+    },
+
     /// List or remove per-instance file stores (%LOCALAPPDATA%\vink\instances)
     Instances {
         /// Warn when total store size exceeds this limit in MiB (0 disables)
@@ -1569,6 +1583,67 @@ pub enum StateCommand {
     Rm {
         /// Name of the saved state
         name: String,
+        /// Profile name (e.g. fl27) or path to a .toml profile
+        #[arg(short = 'P', long)]
+        profile: String,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum GenerationCommand {
+    /// Run the profile's [[deploy]] steps into a new generation (%LOCALAPPDATA%\vink\generations), without touching any instance
+    Create {
+        /// Profile name (e.g. fl27) or path to a .toml profile
+        #[arg(short = 'P', long)]
+        profile: String,
+        /// Also make this alias name it (e.g. stable)
+        #[arg(long, value_name = "NAME")]
+        alias: Option<String>,
+    },
+    /// Give a stopped instance the files of a generation. Its [state] paths stay as they are
+    Use {
+        /// Id or its start, alias, or latest
+        generation: String,
+        /// Profile name (e.g. fl27) or path to a .toml profile
+        #[arg(short = 'P', long)]
+        profile: String,
+        /// Instance that gets it (e.g. b)
+        #[arg(long, value_name = "NAME")]
+        instance: String,
+    },
+    /// Give a stopped instance the generation it had before. Run it again to go further back
+    Rollback {
+        /// Profile name (e.g. fl27) or path to a .toml profile
+        #[arg(short = 'P', long)]
+        profile: String,
+        /// Instance to take back (e.g. b)
+        #[arg(long, value_name = "NAME")]
+        instance: String,
+    },
+    /// List generations, the last one built first
+    List {
+        /// Only the generations of this profile's app
+        #[arg(short = 'P', long)]
+        profile: Option<String>,
+    },
+    /// Make an alias name a generation, such as stable
+    Alias {
+        /// The alias (letters, digits, -, _ and .)
+        alias: String,
+        /// Id or its start, another alias, or latest
+        generation: String,
+        /// Profile name (e.g. fl27) or path to a .toml profile
+        #[arg(short = 'P', long)]
+        profile: String,
+    },
+    /// Remove a generation that no instance or alias uses, or only an alias
+    Rm {
+        /// Id or its start, or latest
+        #[arg(required_unless_present = "alias")]
+        generation: Option<String>,
+        /// Remove only this alias. The generation stays
+        #[arg(long, value_name = "NAME", conflicts_with = "generation")]
+        alias: Option<String>,
         /// Profile name (e.g. fl27) or path to a .toml profile
         #[arg(short = 'P', long)]
         profile: String,

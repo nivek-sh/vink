@@ -197,6 +197,13 @@
       "steps[].ry": "number",
       "title": "string"
     },
+    "vink_generation": {
+      "action": "\"alias\"|\"create\"|\"list\"|\"remove\"|\"rollback\"|\"use\"!",
+      "alias": "string",
+      "generation": "string",
+      "instance": "string",
+      "profile": "string"
+    },
     "vink_health": {
       "format": "\"jpeg\"|\"png\"",
       "frame": "boolean",
@@ -346,6 +353,7 @@
       "deploy": "boolean",
       "force_deploy": "boolean",
       "fresh": "boolean",
+      "generation": "string",
       "handover_ms": "integer",
       "instance": "string",
       "no_hide_rdp": "boolean",

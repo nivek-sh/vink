@@ -132,6 +132,7 @@ struct RunArgs {
     fresh: Option<bool>,
     state: Option<String>,
     clean_state: Option<bool>,
+    generation: Option<String>,
     vram: Option<crate::profile::VramPolicy>,
     handover_ms: Option<u64>,
 }
@@ -604,6 +605,26 @@ struct StateArgs {
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum GenerationAction {
+    Create,
+    Use,
+    Rollback,
+    List,
+    Alias,
+    Remove,
+}
+
+#[derive(Deserialize)]
+struct GenerationArgs {
+    action: GenerationAction,
+    profile: Option<String>,
+    instance: Option<String>,
+    generation: Option<String>,
+    alias: Option<String>,
+}
+
+#[derive(Deserialize)]
 struct InstancesArgs {
     action: InstancesAction,
     target: Option<String>,
@@ -694,6 +715,7 @@ fn run(args: Value, ctx: &Ctx) -> Result<Value> {
             fresh: a.fresh.unwrap_or(false),
             state: a.state,
             clean_state: a.clean_state.unwrap_or(false),
+            generation: a.generation,
             vram: a.vram,
             handover_ms: a.handover_ms,
         },
@@ -1532,6 +1554,45 @@ fn state(args: Value, ctx: &Ctx) -> Result<Value> {
     Ok(text_result(value))
 }
 
+fn generation(args: Value, ctx: &Ctx) -> Result<Value> {
+    use crate::generation as g;
+    let a: GenerationArgs = parse(args)?;
+    let need = |value: &Option<String>, what: &str| {
+        value
+            .clone()
+            .with_context(|| format!("{what} is required for this action"))
+    };
+    let port = ctx.default_port;
+    let profile = || need(&a.profile, "profile");
+    let instance = || need(&a.instance, "instance");
+    let generation = || need(&a.generation, "generation");
+    let value = match a.action {
+        GenerationAction::List => serde_json::to_value(g::list(a.profile.as_deref())?)?,
+        GenerationAction::Create => {
+            serde_json::to_value(g::create(&profile()?, a.alias.as_deref())?)?
+        }
+        GenerationAction::Use => {
+            serde_json::to_value(g::use_one(port, &profile()?, &instance()?, &generation()?)?)?
+        }
+        GenerationAction::Rollback => {
+            serde_json::to_value(g::rollback(port, &profile()?, &instance()?)?)?
+        }
+        GenerationAction::Alias => serde_json::to_value(g::name(
+            &profile()?,
+            &need(&a.alias, "alias")?,
+            &generation()?,
+        )?)?,
+        GenerationAction::Remove => match (&a.alias, &a.generation) {
+            (Some(alias), None) => serde_json::to_value(g::unname(&profile()?, alias)?)?,
+            (Some(_), Some(_)) => {
+                bail!("remove takes a generation or an alias, not both")
+            }
+            _ => serde_json::to_value(g::remove(&profile()?, &generation()?)?)?,
+        },
+    };
+    Ok(text_result(value))
+}
+
 fn compare(args: Value, ctx: &Ctx) -> Result<Value> {
     let a: CompareArgs = parse(args)?;
     let masks = a
@@ -1663,6 +1724,7 @@ pub static TOOLS: &[Tool] = &[
             "fresh": { "type": "boolean", "description": "With instance: stop it and delete its own files ([instances] folders and {instance_dir}), so it starts clean (default false)" },
             "state": { "type": "string", "description": "With instance: stop it and put this saved state back first (see vink_state). Runs after fresh and before deploy" },
             "clean_state": { "type": "boolean", "description": "With instance: stop it and delete only its [state] paths (saves, settings, caches), keeping what was deployed (default false)" },
+            "generation": { "type": "string", "description": "With instance: stop it and give it the files of this generation first: an id or its start, an alias, or 'latest' (see vink_generation). Not with deploy. Its [state] paths stay as they are" },
             "vram": { "type": "string", "enum": ["warn", "refuse", "off"], "description": "Override [instances] vram for this launch: warn (default), refuse, or off" },
             "handover_ms": { "type": "integer", "description": "Override [instances] handover_ms: warn if another copy exits with code 0 within this many ms without showing a window (default 5000, 0 disables)" }
         }
@@ -2387,6 +2449,20 @@ pub static TOOLS: &[Tool] = &[
             "instance": { "type": "string", "description": "save: instance to save from; restore: instance to put it into" },
             "name": { "type": "string", "description": "save, restore, remove: state name (letters, digits, -, _ and .)" },
             "force": { "type": "boolean", "description": "save: replace a saved state with the same name (default false)" }
+        }
+    ),
+    tool!(
+        "vink_generation",
+        GenerationArgs,
+        generation,
+        "Keep complete, checked copies (generations) of what a profile's [[deploy]] steps produce, and choose which one an instance uses. create runs the deploy into a new generation without touching any instance, and gives it an id that depends only on its files, what it removes and the originals it needs; use puts it in a stopped instance, all at once, leaving its [state] paths alone; rollback gives the instance the one it had before; alias makes a name such as 'stable' stand for one; list shows them, the last one built first, with the instances that have each; remove deletes one that nothing uses, or only an alias. vink_run takes generation to do the same as use and launch. The profile needs [instances] folders and [[deploy]].",
+        ["action"],
+        {
+            "action": { "type": "string", "enum": ["create", "use", "rollback", "list", "alias", "remove"], "description": "What to do" },
+            "profile": { "type": "string", "description": "Profile name or path (required except for list, where it filters by the profile's app)" },
+            "instance": { "type": "string", "description": "use, rollback: the instance to change" },
+            "generation": { "type": "string", "description": "use, alias, remove: an id or its start, an alias, or 'latest'" },
+            "alias": { "type": "string", "description": "create: also give it this name; alias: the name to give (letters, digits, -, _ and .); remove, without generation: the name to forget" }
         }
     ),
     tool!(

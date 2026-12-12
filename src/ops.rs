@@ -2,7 +2,7 @@ use std::os::windows::process::CommandExt;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use windows::Win32::Foundation::{
     GetHandleInformation, HANDLE, HANDLE_FLAG_INHERIT, HANDLE_FLAGS, SetHandleInformation,
 };
@@ -357,6 +357,8 @@ pub struct RunOptions {
     pub state: Option<String>,
     /// Delete the instance's `[state] paths` first, keeping the rest.
     pub clean_state: bool,
+    /// Put this generation in the instance first: an id, an alias or `latest`.
+    pub generation: Option<String>,
     /// Override `[instances] vram` (`warn`, `refuse`, `off`) for this launch.
     pub vram: Option<crate::profile::VramPolicy>,
     /// Override `[instances] handover_ms` for this launch (`0` disables).
@@ -418,6 +420,25 @@ pub fn run_profile(default_port: u16, spec: &str, opts: &RunOptions) -> Result<s
             crate::state::check_saved(&prof, state)?;
         }
     }
+    let generation = match (&opts.generation, opts.instance.as_deref()) {
+        (Some(_), None) => {
+            bail!("--generation needs --instance: the original folders are never changed")
+        }
+        (Some(spec), Some(name)) => {
+            ensure!(
+                !opts.deploy && !opts.force_deploy,
+                "--generation and --deploy both say what is deployed: use one of them"
+            );
+            ensure!(
+                opts.state.is_none() || !prof.state.paths.is_empty(),
+                "Without [state] paths in the profile, a saved state may also hold deployed files, and they would mix with the generation's: list its saves and settings there"
+            );
+            let generation = crate::generation::find_for(&prof, spec)?;
+            generation.check(&prof, name)?;
+            Some(generation)
+        }
+        (None, _) => None,
+    };
     let label = match &instance {
         Some(i) => {
             i.check()?;
@@ -426,7 +447,8 @@ pub fn run_profile(default_port: u16, spec: &str, opts: &RunOptions) -> Result<s
         None => prof.app.name.clone(),
     };
     let mut warnings: Vec<String> = Vec::new();
-    let replaces = opts.restart || opts.fresh || touches_state;
+    let touches_files = opts.fresh || touches_state || generation.is_some();
+    let replaces = opts.restart || touches_files;
     let replacing = replaces.then_some(label.as_str());
     if prof.instances.max.is_some()
         && let Ok(AgentResponse::Ok { data }) = send_request(
@@ -453,7 +475,7 @@ pub fn run_profile(default_port: u16, spec: &str, opts: &RunOptions) -> Result<s
     };
 
     if let Some(name) = opts.instance.as_deref()
-        && (opts.fresh || touches_state)
+        && touches_files
     {
         crate::state::ensure_no_other_run(port, &prof, name)?;
     }
@@ -484,10 +506,14 @@ pub fn run_profile(default_port: u16, spec: &str, opts: &RunOptions) -> Result<s
         }
     }
 
-    let (mut cleaned, mut restored) = (None, None);
+    let (mut cleaned, mut restored, mut placed) = (None, None, None);
     if let Some(name) = opts.instance.as_deref() {
         if opts.clean_state {
             cleaned = Some(crate::state::clean_profile(&prof, name)?);
+        }
+        if let Some(generation) = &generation {
+            let report = crate::generation::place(&prof, name, generation, None)?;
+            placed = Some(serde_json::to_value(report)?);
         }
         if let Some(state) = &opts.state {
             restored = Some(crate::state::restore_profile(&prof, name, state)?);
@@ -504,6 +530,16 @@ pub fn run_profile(default_port: u16, spec: &str, opts: &RunOptions) -> Result<s
     } else {
         None
     };
+
+    if placed.is_none()
+        && let Some(files) = own_files
+    {
+        match crate::generation::status(&files.store) {
+            Ok(Some(status)) => placed = Some(serde_json::to_value(status)?),
+            Ok(None) => {}
+            Err(e) => warnings.push(format!("Its generation is unknown: {e:#}")),
+        }
+    }
 
     if let Some(dir) = &resolved.instance_dir {
         std::fs::create_dir_all(dir)
@@ -559,6 +595,9 @@ pub fn run_profile(default_port: u16, spec: &str, opts: &RunOptions) -> Result<s
     }
     if let Some(restored) = restored {
         out["state"] = serde_json::to_value(restored)?;
+    }
+    if let Some(placed) = placed {
+        out["generation"] = placed;
     }
     if opts.instance.is_some()
         && let Some(warning) = crate::instances::default_size_warning()
@@ -1298,6 +1337,7 @@ pub fn verify_change(
             fresh: false,
             state: None,
             clean_state: false,
+            generation: None,
             vram: None,
             handover_ms: None,
         },

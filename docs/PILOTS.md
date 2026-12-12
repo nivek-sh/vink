@@ -384,6 +384,7 @@ vink creates files and settings in these locations on your PC. Screenshots, repo
 | `%LOCALAPPDATA%\vink\dumps\` | Crash minidumps and pre-crash PNGs | Only when `crash_monitor = true` / `--crash-monitor` catches a crash |
 | `%LOCALAPPDATA%\vink\instances\` | Per-instance copy-on-write files | Only when using `--instance` with `[instances] folders` or `{instance_dir}` |
 | `%LOCALAPPDATA%\vink\states\` | Saved instance states | When using `vink state`, or when a run of an instance crashes |
+| `%LOCALAPPDATA%\vink\generations\` | Copies of the builds a profile deploys | Only when using `vink generation create` |
 | `%LOCALAPPDATA%\vink\metrics.jsonl` | Command names, success, and duration (no arguments or paths) | Only if you explicitly ran `vink metrics enable` |
 | `%TEMP%\vink\` | Temporary agent/MCP files | During sessions |
 | Windows Credential Manager | Generic credential for Child Session logon (DPAPI-encrypted) | Running `vink init` or `vink auth save` |

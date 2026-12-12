@@ -15,13 +15,13 @@ Esta sección fija la secuencia. Los identificadores E0–E8 y 2c.x siguen siend
 | Referencia | Alcance comprobado |
 |---|---|
 | Publicado hasta `v0.1.0-alpha.16` | Plan v1, E0–E5 y bloque A. La última alpha incorpora 2c.1–2c.5, `compare`, menú, espejo y mosaico, entrada por proceso y control desde la vista, E6.1, el inicio del agente estándar por tarea (8.9) y los botones X1/X2 (8.10). Dos FL27 y dos Big Ambitions recibieron órdenes independientes. El control desde la vista se probó con un script. |
-| En `main`, pendiente de publicar | El aviso de `vink update` sobre los procesos que siguen con la versión anterior. |
+| En `main`, pendiente de publicar | Las generaciones de E6.2a. El aviso de `vink update` sobre los procesos que siguen con la versión anterior. |
 | Límites comprobados | Sigue habiendo una sola Child Session conectada. Comparte la cuenta y sus permisos. Los ejecutables y el registro siguen compartidos entre copias. La protección frente al inicio de otras apps se probó con agente elevado. Faltan las [pruebas de 2c.6](PLAN-SESSION-BACKENDS.md#para-cerrarla-en-este-orden), el uso físico de la vista y E6.1 con un juego y `{instance_dir}`. |
 | Medición de referencia | En [cuatro tareas locales](../benchmarks/baseline.md#e3-bucle-de-agente-2026-12-10), las llamadas MCP bajaron de 24 a 7 y los tokens de imagen estimados de 5259 a 2277. Conservar por tarea los tiempos y las condiciones de espera. En dos tareas la comprobación tardó más. |
 
 ### Orden de trabajo
 
-**Siguiente · bloque B.** El bloque A se cerró el 11-dic-2026 con `alpha.16`. Empezar por E6.2a con las [identidades](#e62--generaciones-inmutables) ya definidas. En paralelo: E6.3a, E7.8 y la propuesta de 8.8a.
+**Siguiente · bloque B.** El bloque A se cerró el 11-dic-2026 con `alpha.16`. E6.2a está hecha. Sigue E6.2b. En paralelo: E6.4, y las revisiones de E6.3a, E7.8 y la propuesta de 8.8a.
 
 | Bloque | Orden y dependencias | Criterio de cierre |
 |---|---|---|
@@ -395,9 +395,13 @@ Instalación base comprobada
 - Sin generaciones, la ejecución lo indica y sigue funcionando como hasta ahora.
 - Un identificador abreviado que coincide con varios se rechaza.
 
-- [ ] **6.2a · Crear y elegir una generación (M).** Preparar el despliegue aparte. Publicar el manifiesto y su identificador solo al completar la copia y verificar los SHA-256 de binarios, recursos y configuración declarados. Registrar la base requerida, las eliminaciones, el perfil efectivo y la revisión de origen si existe. Proponer `run --generation` y `rollback` para seleccionar una generación anterior. Mantener el flujo actual de perfiles sin generaciones.
+- [x] **6.2a · Crear y elegir una generación (M).** Preparar el despliegue aparte. Publicar el manifiesto y su identificador solo al completar la copia y verificar los SHA-256 de binarios, recursos y configuración declarados. Registrar la base requerida, las eliminaciones, el perfil efectivo y la revisión de origen si existe. Proponer `run --generation` y `rollback` para seleccionar una generación anterior. Mantener el flujo actual de perfiles sin generaciones.
   - **Prueba.** Interrumpir un deploy y verificar que sigue disponible la última generación completa.
+  - **Hecho.** `vink generation create|use|rollback|list|alias|rm`, `vink run --generation` y la herramienta MCP `vink_generation`. El perfil admite `[generations] base` y `source`, y pasos `[[deploy]] remove`. Sin generaciones, nada cambia.
+  - **Comprobado el 12-dic-2026**, con `dx11-spin`, dos generaciones de 80 MiB y el agente elevado de `alpha.16`. De 25 `create`, 19 se interrumpieron matando el proceso: la generación anterior se pudo usar siempre. De 40 cambios de generación, 19 se interrumpieron: ninguna instancia quedó con archivos mezclados. Dos copias corrieron a la vez con generaciones distintas. Al cambiar y al volver atrás se conservó la partida de `[state] paths`. Se rechazó una generación dañada, una en uso al borrarla y un identificador desconocido, sin parar la copia abierta. La carpeta original no cambió. Las pruebas automáticas cubren además el rechazo cuando cambió la base.
+  - **Sin comprobar.** Un corte de luz y un juego real.
 - [ ] **6.2b · Separar las escrituras (M).** Definir qué rutas pertenecen al deploy y cuáles al estado. Rechazar solapamientos ambiguos, incluidos los perfiles cuyo estado abarca toda la instancia. Detectar cambios de base, ejecutables que sigan compartidos y scripts que escriban fuera del destino preparado. Explicar qué impide reproducir el caso.
+  - **Límite heredado de 6.2a.** Windows arranca el `.exe` desde la carpeta original. Una generación que trae el ejecutable de la app no lo sustituye, y `create` lo avisa. Afecta a los equipos cuya build es el propio `.exe`: decidir aquí cómo arrancarlo desde la generación.
   - **Prueba.** Abrir dos copias de la misma generación, modificar y limpiar una, alternar entre dos generaciones y verificar por hash el original, la otra copia, las generaciones y la partida inicial.
 - [ ] **6.2c · Limitar el almacenamiento (M).** Reutilizar archivos idénticos por contenido manteniendo las escrituras separadas. Añadir cuota, vista previa de limpieza y protección de generaciones referenciadas por instancias, estados y casos conservados.
   - **Prueba.** Dos generaciones comparten recursos, se elimina una y la otra sigue siendo reproducible. Una cuota insuficiente se informa antes de sustituir datos.
