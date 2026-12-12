@@ -109,6 +109,10 @@ Los riesgos A1–A3 se identificaron al revisar el código. Las pruebas deben re
   - *Sin probar:* el flujo de publicación completo y `vink update` por la red, que se ensayan en A5.
   - *Límite:* quien controle las publicaciones de GitHub, pero no la clave, aún puede ofrecer una versión antigua firmada como si fuera la última. `vink update` no baja de versión, pero `install.ps1` sí la aceptaría.
 - [ ] **A5 · Publicar `0.1.0-alpha.16` (S, tras A1–A4).** Revisar las notas desde `alpha.15`, las limitaciones y los dos roadmaps. Ejecutar formato, Clippy, pruebas del workspace, del contrato y de extremo a extremo con dx11-spin. Ensayar la actualización y la convivencia de cliente y agente de versiones distintas. Publicar, verificar los artefactos descargados y actualizar la CLI y la copia elevada de prueba. Confirmar versiones con `vink doctor` y registrar el resultado.
+  - *Preparado (11-dic-2026):* versión, notas y documentos. Pasan formato, Clippy, las pruebas del workspace y del contrato.
+    - **Versiones mezcladas, en vivo.** El cliente `alpha.16` pasó los e2e con un agente elevado anterior (dx11-spin con una y dos copias, y Notepad). El cliente `alpha.15` publicado lanzó, escribió, hizo clic, capturó y paró Notepad con un agente `alpha.16`.
+    - El actualizador de `alpha.15` lee las sumas por nombre de archivo, así que admite las líneas nuevas del instalador.
+    - *Falta:* publicar, comprobar lo descargado, actualizar de verdad desde `alpha.15`, y renovar la CLI y el agente elevado.
   - **Mantenimiento local independiente de la publicación.** Revisar las entradas temporales de `spinstate` y la copia `.old` antes de retirarlas.
 
 ## Historial de E0–E5

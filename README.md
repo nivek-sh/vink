@@ -127,7 +127,7 @@ powershell -ExecutionPolicy Bypass -File "vink-$tag-install.ps1" -Version $tag
 To pass options with the one-liner, run the script as a script block:
 
 ```powershell
-& ([scriptblock]::Create((irm https://raw.githubusercontent.com/nivek-sh/vink/main/install.ps1))) -Version v0.1.0-alpha.15
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/nivek-sh/vink/main/install.ps1))) -Version v0.1.0-alpha.16
 ```
 
 | Option | Effect |
@@ -572,10 +572,10 @@ vink test examples/scenarios --junit vink-junit.xml
 For CI, the repository is also a GitHub Action. Child Sessions need Windows 11 Pro, Enterprise or Education, so use a self-hosted runner where `vink doctor` passes:
 
 ```yaml
-- uses: nivek-sh/vink@v0.1.0-alpha.15
+- uses: nivek-sh/vink@v0.1.0-alpha.16
   with:
     scenarios: tests/vink
-    version: v0.1.0-alpha.15
+    version: v0.1.0-alpha.16
 ```
 
 The runner must run in your signed-in Windows session (start it with `run.cmd`, for example from a logon task), not as a Windows service: a service runs in session 0, which cannot open a Child Session. GitHub does not charge for self-hosted runners. On a public repository, anyone who opens a pull request could run code on that machine, so only trigger the job on pushes to your branches or by hand (`workflow_dispatch`), never on `pull_request` from forks.

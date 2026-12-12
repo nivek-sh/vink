@@ -9,7 +9,7 @@ It includes two tracks:
 
 Both tracks run one realistic bug-reproduction, diagnosis, and fix-verification loop **without vink** (your normal workflow) and **with vink**, then record the measurements in the [results form](#8-results-form).
 
-> **Version note:** The commands in this guide exist in release `v0.1.0-alpha.15`. The few marked *(main only)* are newer than that release and need a build from `main`. We checked the commands against the source code, but nobody outside the project has followed this guide yet.
+> **Version note:** The commands in this guide exist in release `v0.1.0-alpha.16`. We checked the commands against the source code, but nobody outside the project has followed this guide yet.
 
 ---
 
@@ -210,9 +210,9 @@ vink shutdown
 
 > `vink diff` ends with exit code 1 when the images differ. That is normal here.
 
-#### Optional, *main only*: two builds side by side
+#### Optional: two builds side by side
 
-With a build from `main`, you can run the old and the new build at the same time. First add `[instances]` folders to the profile, as described in [Two copies of the same app](../README.md#two-copies-of-the-same-app). Then start two named copies and compare them:
+You can run the old and the new build at the same time. First add `[instances]` folders to the profile, as described in [Two copies of the same app](../README.md#two-copies-of-the-same-app). Then start two named copies and compare them:
 
 ```powershell
 vink run --profile mygame --instance a
@@ -383,11 +383,11 @@ vink creates files and settings in these locations on your PC. Screenshots, repo
 | `%APPDATA%\vink\profiles\` | Your `.toml` profiles | Running `install.ps1` or `vink profile new` |
 | `%LOCALAPPDATA%\vink\dumps\` | Crash minidumps and pre-crash PNGs | Only when `crash_monitor = true` / `--crash-monitor` catches a crash |
 | `%LOCALAPPDATA%\vink\instances\` | Per-instance copy-on-write files | Only when using `--instance` with `[instances] folders` or `{instance_dir}` |
-| `%LOCALAPPDATA%\vink\states\` | Saved instance states | *Main only*, when using `vink state` |
+| `%LOCALAPPDATA%\vink\states\` | Saved instance states | When using `vink state`, or when a run of an instance crashes |
 | `%LOCALAPPDATA%\vink\metrics.jsonl` | Command names, success, and duration (no arguments or paths) | Only if you explicitly ran `vink metrics enable` |
 | `%TEMP%\vink\` | Temporary agent/MCP files | During sessions |
 | Windows Credential Manager | Generic credential for Child Session logon (DPAPI-encrypted) | Running `vink init` or `vink auth save` |
-| `HKCU\...\Run\vink-child-agent` or a Scheduled Task whose name starts with `vink-child-agent` | Starts `vink agent --only-child-session` in the Child Session | Running `vink init` or `vink autostart install` |
+| A Scheduled Task whose name starts with `vink-child-agent` | Starts `vink agent --only-child-session` in the Child Session | Running `vink init` or `vink autostart install` |
 | `HKLM` Terminal Services / WinStations keys | Enables Child Sessions, RDP hardware GPU, and `DWMFRAMEINTERVAL` | One-time `vink setup` / `vink init` |
 
 ---

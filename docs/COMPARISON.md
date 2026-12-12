@@ -5,7 +5,7 @@ This page compares vink with other tools that run Windows apps out of the way, d
 **How to read it**
 
 - **We have not tested any of the alternatives.** What we say about them comes from their own sites, documentation and repositories, read on **11 December 2026**. These tools change often, so follow the links before you decide.
-- What we say about vink was checked against this repository. Features marked † are on `main` but not in the latest release, `0.1.0-alpha.15`. Planned features are left out.
+- What we say about vink was checked against this repository. It describes release `0.1.0-alpha.16`. Planned features are left out.
 - **"Not found"** means that we did not find it in the pages we read. It does not mean that the tool cannot do it.
 - We make vink, so read our conclusions with that in mind. Corrections are welcome as an [issue](https://github.com/nivek-sh/vink/issues).
 
@@ -47,7 +47,7 @@ The vink rows are checked against our code. **Everything else is documented by t
 
 | Tool | Where the app runs | How it is controlled | Two copies at once |
 |---|---|---|---|
-| **vink** | A Windows Child Session on your PC, using its GPU | CLI, MCP, Python and TypeScript. Keys, mouse, UI Automation, OCR, virtual gamepad without a driver | Yes. It hides copies from each other and can give each its own files, saved states† and input† |
+| **vink** | A Windows Child Session on your PC, using its GPU | CLI, MCP, Python and TypeScript. Keys, mouse, UI Automation, OCR, virtual gamepad without a driver | Yes. It hides copies from each other and can give each its own files, saved states and input |
 | **Anode** | A Windows child session on your PC, using its GPU if you turn that on | CLI and MCP. Keys, mouse, UI Automation, optional virtual gamepad with a driver | Not found. Its docs say that single-instance apps are shared |
 | **BgDesk** | A Windows child session, split into up to 12 areas | MCP. Keys, mouse, drag, a clipboard per agent | Yes for Chromium and Electron apps, each with its own data folder. Other single-instance apps: one area only |
 | **Power Automate** | A child session, or a virtual desktop (preview) | Low-code flows | Not found. Some apps cannot run in both sessions |
@@ -67,7 +67,7 @@ The vink rows are checked against our code. **Everything else is documented by t
 
 | Tool | Results and diagnosis | Permissions and setup | Change the app? | Price and license |
 |---|---|---|---|---|
-| **vink** | Screenshots, image diff, side-by-side comparison†, live view†, logs per run, JUnit. Crash exit code and last frame; optional minidump with module and offset. FPS, GPU and VRAM | Administrator once, restart, Windows password | No. Some options inject a DLL | Free, AGPL-3.0-or-later |
+| **vink** | Screenshots, image diff, side-by-side comparison, live view, logs per run, JUnit. Crash exit code and last frame; optional minidump with module and offset. FPS, GPU and VRAM | Administrator once, restart, Windows password | No. Some options inject a DLL | Free, AGPL-3.0-or-later |
 | **Anode** | Screenshots, control tree, command output, seat audio. Crash dumps and FPS reports not found | Administrator once. Windows password if you sign in with a PIN. Restart for the GPU option | No | Free, MIT. Optional business licence |
 | **BgDesk** | Live view of every agent with a timeline, screenshots. Crash and performance data not found | Administrator once, Windows password, no restart | No | Free, MIT |
 | **Power Automate** | Debugging in the flow designer. Crash and performance data not found | Administrator once, sign-in | No | [Premium: US$15 per user a month](https://www.microsoft.com/en-us/power-platform/products/power-automate/pricing), billed yearly |
@@ -111,7 +111,7 @@ Anode shares some of vink's limits. It does not run on Windows Home, it is not a
 
 BgDesk uses the same kind of Windows session, but divides one large screen into areas. Each agent gets its own, up to 12, with its own windows and clipboard. Many actions go straight to the window as messages, so agents work in parallel. The rest take turns with the real mouse and keyboard.
 
-A local web page shows every agent live. You can take over an agent's area with your own mouse and keyboard, then hand it back. An agent can also ask you to step in. vink has a live view with control†, but no request for help and no separate area for each agent.
+A local web page shows every agent live. You can take over an agent's area with your own mouse and keyboard, then hand it back. An agent can also ask you to step in. vink has a live view with control, but no request for help and no separate area for each agent.
 
 Its README says that game engines were not tested. We did not find a virtual gamepad, crash data, performance data or separate game files for each copy.
 
@@ -169,7 +169,7 @@ The project also has an SDK for local virtual machines and containers, and Cua S
 
 Nucleus Co-op starts several copies of a game so that people can play together on one PC. It links the game files, deals with single-instance checks, sends each controller to its own window and connects the copies. [ProtoInput](https://github.com/Ilyaki/ProtoInput) (MIT), which it includes, redirects mice and keyboards with hooks inside the game.
 
-vink's `--instance` and `--input shim`† use the same general ideas, and Nucleus Co-op had them first, for many more games. Its release notes also warn about antivirus detections. We did not find background sessions, control by scripts or agents, screenshots or diagnosis.
+vink's `--instance` and `--input shim` use the same general ideas, and Nucleus Co-op had them first, for many more games. Its release notes also warn about antivirus detections. We did not find background sessions, control by scripts or agents, screenshots or diagnosis.
 
 **Choose it** to play. Its game handlers are also the better starting point for a game that vink cannot start twice.
 
@@ -221,4 +221,4 @@ You upload a build and describe the tests in plain language. AI agents play it a
 
 Running apps in a background Child Session is not unique: Anode, BgDesk, Power Automate and UiPath all do it. Nor are Steam support, a virtual gamepad, a live view with control, or several copies of a game.
 
-What we did not find in any other single tool here is the combination: an external, local tool that runs two copies of an unmodified app or game in the background, keeps their files apart, gives each its own input†, and compares their images†, logs, crashes, FPS and VRAM. If you do not need that combination, one of the tools above may suit you better.
+What we did not find in any other single tool here is the combination: an external, local tool that runs two copies of an unmodified app or game in the background, keeps their files apart, gives each its own input, and compares their images, logs, crashes, FPS and VRAM. If you do not need that combination, one of the tools above may suit you better.
