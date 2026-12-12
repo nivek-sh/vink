@@ -725,6 +725,7 @@ vink record start crash.jsonl
 vink run --profile mygame --instance b --generation latest --state level3
 vink key --profile mygame --instance b Return          # ... until it crashes
 vink record stop
+# add --profile <path> if the profile is not in a profiles folder
 vink case export crash.jsonl --out crash.zip           # writes nothing yet: shows all it would have, and its id
 vink case export crash.jsonl --out crash.zip --reviewed c-4f0c2a91d3b8e657
 ```
@@ -741,7 +742,7 @@ vink case list
 vink case rm c-4f0c
 ```
 
-**What it has.** By default: the steps and checks of the recording, the profile, the ids of the build and the state, the versions of vink and Windows and the GPU, how the run ended, and the last image before a crash (`--no-frame` leaves it out). What may be private or large is only named, unless you ask for it with `--include`:
+**What it has.** By default: the steps and checks of the recording, the profile, the ids of the build and the state, the versions of vink and Windows and the GPU, how the run ended, and the last image before a crash (`--no-frame` leaves it out). What may be private or large is only named, unless you ask for it with `--include` (once for each: `--include state --include generation`):
 
 | `--include` | What it adds |
 |---|---|
@@ -757,7 +758,7 @@ Without `state` or `generation`, the other person needs the same ones: `import` 
 
 **A case does what somebody else wrote.** `show` and `import` never run anything. They reject a file with paths that leave their place, steps that a recording does not have, or content that does not match its hashes. `run` refuses until you allow that case with `vink case trust` (`--revoke` takes it back), and MCP clients have no way to do it. vink does not check whether the steps are harmless: they may include commands, and the [Child Session is not a sandbox](docs/TROUBLESHOOTING.md#known-limitations). Trust a case as you would trust a script from the same person.
 
-**The verdict.** `run` uses an instance of its own, so it does not touch yours. `same` means that every step worked and the app ended as it did then. For a crash, that is the same exception at the same offset of the same module. `different` says what changed. `inconclusive` means that it could not tell, for example because a step failed before the app got there. A crash that depends on timing may need several runs.
+**The verdict.** `run` uses an instance of its own, so it does not touch yours. `same` means that every step worked and the app ended as it did then. For a crash, that is the same exception at the same offset of the same module, or only the same exception if the profile does not have `crash_monitor = true` in `[app]`. `different` says what changed. `inconclusive` means that it could not tell, for example because a step failed before the app got there. A crash that depends on timing may need several runs.
 
 MCP clients have `vink_case`. Cases are kept in `%LOCALAPPDATA%\vink\cases`, and one protects its generation from `vink generation clean`.
 

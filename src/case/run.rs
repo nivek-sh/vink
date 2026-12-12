@@ -381,12 +381,17 @@ pub fn judge(expected: &Outcome, found: &Outcome, replay: &Value) -> (Verdict, S
     if crashed {
         let other = other_crash(expected, found);
         if found.result == Some(RunResult::Crashed) && other.is_none() {
-            let why = match replay.get("deviation") {
+            let mut why = match replay.get("deviation") {
                 Some(d) if d["step"].is_number() => {
                     format!("The same crash, at step {}: {}", d["step"], found.text())
                 }
                 _ => format!("The same crash: {}", found.text()),
             };
+            if !(expected.knows_the_place() && found.knows_the_place()) {
+                why.push_str(
+                    ". Only the exception was compared: without `crash_monitor = true` in the profile, vink does not know where in the app it was",
+                );
+            }
             return (Verdict::Same, why);
         }
         if found.result == Some(RunResult::Crashed) {

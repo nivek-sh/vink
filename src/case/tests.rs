@@ -550,6 +550,42 @@ fn only_steps_that_a_recording_has_are_accepted() {
 }
 
 #[test]
+fn a_case_stops_nothing_that_it_did_not_start() {
+    let temp = Temp::new("stops");
+    let ann = Computer::new(&temp, "ann");
+    let mut crash = Crash::new(&ann);
+    let stop = |ended: Value| {
+        step(json!({
+            "t_ms": 0, "port": 47291, "v": 2, "ended": ended,
+            "req": { "op": "stop", "label": "game@b", "grace_ms": 1 },
+        }))
+    };
+    let without = crash.make(&ann, &[]).unwrap();
+    assert!(!without.case.left_out.join("\n").contains("stopped"));
+    // As `vink run` does before it starts the app, with a copy open or not.
+    let earlier = json!({ "run": run_ref("r0-9") });
+    let both = json!([earlier, { "run": run_ref("r1-1") }]);
+    crash.recorded.insert(0, stop(json!([earlier])));
+    crash.recorded.insert(0, stop(json!([])));
+    let process = json!([{ "process": "game.exe" }]);
+    crash.recorded.push(stop(process.clone()));
+    crash.recorded.push(stop(both.clone()));
+    let made = crash.make(&ann, &[]).unwrap();
+    assert_eq!(made.recorded.len(), without.recorded.len() + 1);
+    let kept = &made.recorded.last().unwrap().ended;
+    assert_eq!(json!(kept), json!([{ "run": run_ref("r1-1") }]));
+    assert!(made.case.left_out.join("\n").contains("stopped"));
+
+    // Nor one that somebody made by hand.
+    for ended in [json!([earlier]), process, both] {
+        let mut steps = made.recorded.clone();
+        steps.push(stop(ended));
+        let said = said(package::check_steps(&steps, &made.case.files));
+        assert!(said.contains("does not start"), "{said}");
+    }
+}
+
+#[test]
 fn what_cannot_be_included_is_an_error_and_not_a_surprise() {
     let temp = Temp::new("include");
     let ann = Computer::new(&temp, "ann");
@@ -708,7 +744,14 @@ fn the_verdict_tells_the_same_failure_from_another() {
         let (got, why) = judge(was, now, replay);
         assert_eq!(got, verdict, "{was:?} {now:?} {replay}: {why}");
         assert!(!why.is_empty());
+        assert!(!why.contains("Only the exception"), "{why}");
     }
+    let mut vague = failure.clone();
+    if let Some(crash) = &mut vague.crash {
+        (crash.faulting_module, crash.faulting_offset) = (None, None);
+    }
+    let (got, why) = judge(&vague, &failure, &clean);
+    assert!(got == Same && why.contains("Only the exception"), "{why}");
 }
 
 #[test]

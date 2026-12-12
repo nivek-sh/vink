@@ -152,6 +152,12 @@ impl Outcome {
         }
     }
 
+    /// Whether the crash says in which module it was, and where in it.
+    pub fn knows_the_place(&self) -> bool {
+        let crash = self.crash.as_ref();
+        crash.is_some_and(|c| c.faulting_module.is_some() && c.faulting_offset.is_some())
+    }
+
     pub fn text(&self) -> String {
         if let Some(crash) = &self.crash {
             return format!("crashed: {}", crash.summary);
@@ -460,6 +466,12 @@ pub fn first_launch(recorded: &[Recorded]) -> Option<&RunRef> {
     recorded.iter().find_map(|r| r.started.as_ref())
 }
 
+/// Whether `run` is one that these steps start.
+pub fn starts(recorded: &[Recorded], run: &RunRef) -> bool {
+    let mut started = recorded.iter().filter_map(|r| r.started.as_ref());
+    started.any(|s| s.id == run.id)
+}
+
 /// Fails unless every step is one that a recording can have, for the app the
 /// case is about.
 pub fn check_steps(recorded: &[Recorded], files: &[SavedFile]) -> Result<()> {
@@ -493,6 +505,13 @@ pub fn check_steps(recorded: &[Recorded], files: &[SavedFile]) -> Result<()> {
                 crate::dispatch::op_name(other)
             ),
         }
+        // The other person may have a copy of the app open, under that name.
+        ensure!(
+            rec.ended
+                .iter()
+                .all(|e| e.run.as_ref().is_some_and(|run| starts(recorded, run))),
+            "Step {at} stops something that the case does not start"
+        );
         for check in &rec.wait {
             if let Expect::Image { file, .. } = &check.on {
                 let name = file.to_string_lossy();

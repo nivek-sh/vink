@@ -23,7 +23,7 @@ use crate::history::{InitialState, LaunchContext, StartedFrom};
 use crate::instances;
 use crate::profile::{Profile, load_profile};
 use crate::protocol::AgentRequest;
-use crate::recorder::{self, Expect, Recorded};
+use crate::recorder::{self, Ended, Expect, Recorded};
 use crate::runs::RunInfo;
 use crate::state;
 
@@ -94,7 +94,9 @@ pub fn export(port: u16, opts: &ExportOptions) -> Result<ExportReport> {
     let spec = opts.profile.as_deref().or(named).context(
         "The run does not say which profile it had: pass --profile, or start the app with `vink run` while recording",
     )?;
-    let (_, prof) = load_profile(spec)?;
+    let (_, prof) = load_profile(spec).with_context(|| {
+        format!("Say with --profile where the profile of the run is: the run only names it, {spec}")
+    })?;
     let folder = opts.recording.parent().unwrap_or(Path::new(""));
     let made = make(&recorded, folder, &run, &prof, opts)?;
 
@@ -182,7 +184,7 @@ pub struct Made {
     pub case: Case,
     case_json: String,
     profile: Value,
-    recorded: Vec<Recorded>,
+    pub(super) recorded: Vec<Recorded>,
     contents: Contents,
 }
 
@@ -299,7 +301,15 @@ pub fn make(
         limits.push("The profile is not the one the run had: it changed since, or the run had other options. The case has the one there is now".into());
     }
 
+    let outcome = Outcome::of(run);
+    if outcome.crash.is_some() && !outcome.knows_the_place() {
+        limits.push("Nobody knows where in the app the crash was, so any other crash with the same exception counts as the same. Set `crash_monitor = true` in [app] of the profile and record it again to know".into());
+    }
+
     let (steps, images) = portable_steps(recorded, folder, &here, exe)?;
+    if steps.len() < recorded.len() {
+        left_out.push("the steps that stopped something the recording did not start".into());
+    }
     for (name, from) in images {
         contents.add(name, Content::File(from));
     }
@@ -481,7 +491,6 @@ fn changed_since(base: &[state::SavedFile], exe: &Path, when: u64) -> bool {
 }
 
 fn step_limits(steps: &[Recorded], limits: &mut Vec<String>) {
-    let own = package::first_launch(steps);
     let numbers = |of: &dyn Fn(&Recorded) -> bool| -> String {
         let found = steps.iter().enumerate().filter(|(_, r)| of(r));
         let all: Vec<String> = found.map(|(i, _)| (i + 1).to_string()).collect();
@@ -497,14 +506,14 @@ fn step_limits(steps: &[Recorded], limits: &mut Vec<String>) {
         let Some(target) = r.target.as_ref().filter(|_| r.unlinked.is_none()) else {
             return false;
         };
-        match (&target.run, own) {
-            (Some(run), Some(own)) => (&run.label, &run.exe) != (&own.label, &own.exe),
-            _ => target.window.is_some(),
+        match &target.run {
+            Some(run) => !package::starts(steps, run),
+            None => target.window.is_some(),
         }
     });
     if !foreign.is_empty() {
         limits.push(format!(
-            "These steps are for another app, which the case does not start: {foreign}"
+            "These steps are for an app that the case does not start, or for a copy that was already open: {foreign}"
         ));
     }
 }
@@ -516,7 +525,9 @@ type Images = Vec<(String, PathBuf)>;
 /// name each one gets and where it is.
 ///
 /// A launch keeps only what tells one from another. The profile says how to
-/// start the app, and its arguments and variables may be private.
+/// start the app, and its arguments and variables may be private. A stop keeps
+/// only what the recording had started: `vink run` first stops the copy there
+/// was, and the other person may have one of their own with that name.
 fn portable_steps(
     recorded: &[Recorded],
     folder: &Path,
@@ -528,6 +539,16 @@ fn portable_steps(
     let mut steps = Vec::new();
     for rec in recorded {
         let mut step = rec.clone();
+        if matches!(
+            step.req,
+            AgentRequest::Stop { .. } | AgentRequest::Kill { .. }
+        ) {
+            let own = |e: &Ended| e.run.as_ref().is_some_and(|r| package::starts(recorded, r));
+            step.ended.retain(own);
+            if step.ended.is_empty() {
+                continue;
+            }
+        }
         if matches!(step.req, AgentRequest::Launch { .. }) {
             let context = context_of(rec);
             let context = LaunchContext {

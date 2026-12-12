@@ -1767,7 +1767,7 @@ pub enum CaseCommand {
         /// Run to export (default: the last one that the recording starts)
         #[arg(long, value_name = "RUN_ID")]
         run: Option<String>,
-        /// Also put in what may be private or large (repeatable, or separated by commas)
+        /// Also put in what may be private or large (repeatable)
         #[arg(long, value_name = "WHAT", value_delimiter = ',')]
         include: Vec<crate::case::Extra>,
         /// Leave out the last image before the crash
