@@ -269,6 +269,19 @@ impl Fake {
                 let at = x.zip(*y).ok_or("wherever the cursor is")?;
                 self.pointer(&op, w, *client_area, at)?
             }
+            R::Drag {
+                x1,
+                y1,
+                relative_to_hwnd,
+                run_id,
+                client_area,
+                ..
+            } => {
+                let w = self
+                    .world
+                    .select(*relative_to_hwnd, None, None, run_id.as_deref());
+                self.pointer(&op, w, *client_area, (*x1, *y1))?
+            }
             R::Key {
                 focus_process,
                 run_id,
