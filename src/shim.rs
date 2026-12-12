@@ -30,6 +30,7 @@ pub const FLAG_HIDE_RDP: usize = 1 << 0;
 pub const FLAG_XINPUT: usize = 1 << 1;
 pub const FLAG_INSTANCE: usize = 1 << 2;
 pub const FLAG_INPUT: usize = 1 << 3;
+pub const FLAG_OWN_PROGRAMS: usize = 1 << 4;
 
 /// Finds the instance's own version of a DLL the app imports, by its name.
 pub type OwnVersion<'a> = &'a dyn Fn(&str) -> Option<String>;

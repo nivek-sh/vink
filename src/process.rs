@@ -434,6 +434,14 @@ pub(crate) fn ensure_in_current_session(pid: u32) -> Result<()> {
 pub(crate) fn resolve_shim_dll_path() -> Option<PathBuf> {
     let exe = std::env::current_exe().ok()?;
     let candidate = exe.parent()?.join("vink_shim.dll");
+    // Cargo keeps tests in a folder below the one `cargo build` writes to.
+    #[cfg(test)]
+    let candidate = exe
+        .ancestors()
+        .skip(1)
+        .map(|dir| dir.join("vink_shim.dll"))
+        .find(|dll| dll.exists())
+        .unwrap_or(candidate);
     if !candidate.exists() {
         return None;
     }
@@ -590,6 +598,9 @@ fn null_input() -> Result<HANDLE> {
 /// the shim when asked, optionally attaches the in-agent crash mini-debugger,
 /// and lets it run. With `capture_output`, stdout and stderr go to the run's
 /// buffers; only those two pipe ends are inherited.
+///
+/// `program` is the instance's own version of `exe_path`, which then runs as
+/// if it were there. `own_programs` does the same for what the app starts.
 #[allow(clippy::too_many_arguments)]
 fn spawn_run(
     exe_path: &Path,
@@ -603,6 +614,8 @@ fn spawn_run(
     crash_monitor: bool,
     instance: Option<String>,
     files: Option<&crate::instances::Files>,
+    own_programs: bool,
+    program: Option<&Path>,
     extra_env: &[(String, String)],
     recorded_env: &BTreeMap<String, String>,
 ) -> Result<Spawned> {
@@ -615,7 +628,8 @@ fn spawn_run(
         cmdline.push_str(&quote_win_arg(a));
     }
     let cmd_wide: Vec<u16> = cmdline.encode_utf16().chain(std::iter::once(0)).collect();
-    let app_wide: Vec<u16> = exe_path
+    let app_wide: Vec<u16> = program
+        .unwrap_or(exe_path)
         .to_string_lossy()
         .encode_utf16()
         .chain(std::iter::once(0))
@@ -665,7 +679,7 @@ fn spawn_run(
         }
     };
 
-    let exe_display = exe_path.display().to_string();
+    let exe_display = program.unwrap_or(exe_path).display().to_string();
     // The shim is injected while the process is suspended, which a debugger
     // created with it would block: attach the debugger after resuming instead.
     let use_debug_create =
@@ -818,7 +832,24 @@ fn spawn_run(
         }
     };
 
+    if program.is_some() {
+        let original = exe_path.to_string_lossy().replace('/', "\\");
+        // SAFETY: just created, and suspended.
+        if let Err(e) = unsafe { crate::early::run_as(pi_proc.0, &original) } {
+            unsafe {
+                let _ = TerminateProcess(pi_proc, 1);
+                let _ = CloseHandle(pi_thread);
+                let _ = CloseHandle(pi_proc);
+            }
+            close_read_pipes();
+            bail!("The instance's own version of {original} could not start: {e}");
+        }
+    }
+
     let mut shim_flags = 0usize;
+    if own_programs && files.is_some() {
+        shim_flags |= crate::shim::FLAG_OWN_PROGRAMS;
+    }
     if hide_rdp {
         shim_flags |= crate::shim::FLAG_HIDE_RDP;
     }
@@ -1003,6 +1034,9 @@ pub struct LaunchSpec<'a> {
     pub input: InputSource,
     pub steam: bool,
     pub instance: Option<&'a crate::protocol::Instance>,
+    /// Run the instance's own versions of programs, where it has them. Not
+    /// for an agent that only starts the files an administrator allowed.
+    pub own_programs: bool,
     pub capture_output: bool,
     pub label: Option<String>,
     pub crash_monitor: bool,
@@ -1023,13 +1057,32 @@ pub fn launch_app(spec: LaunchSpec) -> Result<LaunchResult> {
         input,
         steam,
         instance,
+        own_programs,
         capture_output,
         label,
         crash_monitor,
         handover_ms,
     } = spec;
     let exe_path = Path::new(exe);
-    if !exe_path.exists() {
+    let files = match instance {
+        Some(instance) => crate::instances::Files::of(exe_path, instance)?,
+        None => None,
+    };
+    let own = files
+        .as_ref()
+        .and_then(|f| f.stored(exe_path))
+        .filter(|p| p.is_file());
+    let shared = own.as_deref().and_then(|own| {
+        if !own_programs {
+            Some("this agent only starts the files an administrator allowed")
+        } else if !crate::early::is_64_bit(own) {
+            Some("it is not a 64-bit program")
+        } else {
+            None
+        }
+    });
+    let program = own.filter(|_| shared.is_none());
+    if program.is_none() && !exe_path.exists() {
         bail!("Executable not found: {exe}");
     }
     let exe_name = exe_path
@@ -1055,10 +1108,11 @@ pub fn launch_app(spec: LaunchSpec) -> Result<LaunchResult> {
     } else {
         Default::default()
     };
-    let files = match instance {
-        Some(instance) => crate::instances::Files::of(exe_path, instance)?,
-        None => None,
-    };
+    if let Some(why) = shared {
+        warnings.push(format!(
+            "The instance has its own version of {exe_name}, but the original one was started: {why}"
+        ));
+    }
     // Order matters: later entries win for the same variable name.
     // Profile/instance env overrides steam and run_as_invoker; vink's own
     // shim variables come last so the shim always sees what it expects.
@@ -1109,6 +1163,8 @@ pub fn launch_app(spec: LaunchSpec) -> Result<LaunchResult> {
         crash_monitor,
         instance.map(|i| i.name.clone()),
         files.as_ref(),
+        own_programs,
+        program.as_deref(),
         &env,
         user_env,
     )?;
@@ -1143,6 +1199,7 @@ pub fn launch_app(spec: LaunchSpec) -> Result<LaunchResult> {
         args: args.to_vec(),
         env: user_env.clone(),
         instance_files: files.map(|f| f.store.display().to_string()),
+        instance_program: program.map(|p| p.display().to_string()),
         warnings,
     };
 
@@ -1674,6 +1731,7 @@ mod tests {
             input: InputSource::Session,
             steam: false,
             instance: None,
+            own_programs: false,
             capture_output: true,
             label: Some("env-launch-test".into()),
             crash_monitor: false,
@@ -1701,6 +1759,138 @@ mod tests {
             assert!(Instant::now() < deadline, "cmd.exe did not exit in time");
             thread::sleep(Duration::from_millis(20));
         }
+    }
+
+    const OWN_PROGRAM: &str = "VINK_TEST_OWN_PROGRAM";
+
+    /// Not a test on its own: the app of the next one. Says which file it is
+    /// and which one it believes to be, and starts the program next to it.
+    #[test]
+    fn app_that_starts_another() {
+        let Ok(starts) = std::env::var(OWN_PROGRAM) else {
+            return;
+        };
+        let me = std::env::current_exe().unwrap();
+        let name = me.file_name().unwrap().to_string_lossy();
+        let real = process_image_path_for_pid(std::process::id()).unwrap();
+        println!("{name} is {} as {}", real.display(), me.display());
+        let mut commands = vec![Command::new(me.with_file_name("inner.exe"))];
+        if starts == "by name" {
+            commands.push(Command::new("inner.exe"));
+        }
+        if starts != "nothing" {
+            for mut command in commands {
+                let out = command
+                    .args(std::env::args().skip(1))
+                    .env(OWN_PROGRAM, "nothing")
+                    .output()
+                    .unwrap();
+                print!("{}", String::from_utf8_lossy(&out.stdout));
+            }
+        }
+    }
+
+    #[test]
+    fn an_instance_runs_its_own_programs() {
+        if resolve_shim_dll_path().is_none_or(|dll| !dll.exists()) {
+            eprintln!("skipped: `cargo build -p vink-shim` makes the DLL it needs");
+            return;
+        }
+        let root = std::env::temp_dir().join(format!("vink_own_{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let me = std::env::current_exe().unwrap();
+        let outer = root.join("outer.exe");
+        for name in ["outer.exe", "inner.exe"] {
+            std::fs::copy(&me, root.join(name)).unwrap();
+        }
+        let instance = crate::protocol::Instance {
+            name: "own".into(),
+            objects: Vec::new(),
+            folders: vec!["{app_dir}".into()],
+        };
+        let files = crate::instances::Files::of(&outer, &instance)
+            .unwrap()
+            .unwrap();
+        let own = |name: &str| files.stored(&root.join(name)).unwrap();
+        let args = [
+            "--exact",
+            "process::tests::app_that_starts_another",
+            "--nocapture",
+        ]
+        .map(String::from);
+        let run = |starts: &str, own_programs: bool| {
+            let env = BTreeMap::from([(OWN_PROGRAM.to_string(), starts.to_string())]);
+            let launch = launch_app(LaunchSpec {
+                exe: &outer.display().to_string(),
+                args: &args,
+                env: &env,
+                working_dir: None,
+                wait_process: None,
+                timeout_ms: 5_000,
+                run_as_invoker: false,
+                hide_rdp: false,
+                gamepad: false,
+                input: InputSource::Session,
+                steam: false,
+                instance: Some(&instance),
+                own_programs,
+                capture_output: true,
+                label: None,
+                crash_monitor: false,
+                handover_ms: None,
+            })
+            .unwrap();
+            let run_id = launch.run_id.clone().unwrap();
+            let deadline = Instant::now() + Duration::from_secs(60);
+            while crate::runs::info(&run_id).unwrap().running {
+                assert!(Instant::now() < deadline, "it did not end");
+                thread::sleep(Duration::from_millis(20));
+            }
+            let out = crate::runs::output(&run_id, 50).unwrap();
+            let said: Vec<String> = out
+                .stdout
+                .into_iter()
+                .filter(|line| line.contains(" as "))
+                .collect();
+            (launch, said)
+        };
+        let says = |name: &str, from: &Path| {
+            let (from, to) = (from.join(name), root.join(name));
+            format!("{name} is {} as {}", from.display(), to.display())
+        };
+        let store = own("inner.exe").parent().unwrap().to_path_buf();
+
+        let mut seen = vec![run("by path", true)];
+        std::fs::create_dir_all(&store).unwrap();
+        std::fs::copy(&me, own("inner.exe")).unwrap();
+        seen.push(run("by name", true));
+        std::fs::copy(&me, own("outer.exe")).unwrap();
+        seen.push(run("by name", true));
+        seen.push(run("by path", false));
+        std::fs::remove_file(&outer).unwrap();
+        seen.push(run("nothing", true));
+        let _ = files.forget();
+        let _ = std::fs::remove_dir(files.store.parent().unwrap());
+        let _ = std::fs::remove_dir_all(&root);
+
+        let said: Vec<_> = seen.iter().map(|(_, said)| said.clone()).collect();
+        let (outer, inner) = (|at| says("outer.exe", at), |at| says("inner.exe", at));
+        assert_eq!(said[0], [outer(&root), inner(&root)]);
+        assert_eq!(said[1], [outer(&root), inner(&store), inner(&store)]);
+        assert_eq!(said[2], [outer(&store), inner(&store), inner(&store)]);
+        assert_eq!(said[3], [outer(&root), inner(&root)]);
+        assert_eq!(said[4], [outer(&store)]);
+        let programs: Vec<bool> = seen
+            .iter()
+            .map(|(launch, _)| launch.instance_program.is_some())
+            .collect();
+        assert_eq!(programs, [false, false, true, false, true]);
+        let warnings = &seen[3].0.warnings;
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.contains("the original one was started"))
+        );
     }
 
     #[test]

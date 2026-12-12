@@ -96,6 +96,11 @@ to = "{{app_dir}}/mods"
         place_in(&self.files(instance), &self.exe(), &[], &generation, None)
     }
 
+    fn status(&self, instance: &str) -> Option<Status> {
+        let store = self.files(instance).store;
+        status_in(&self.shelf(), &store, &self.prof, &[]).unwrap()
+    }
+
     fn back(&self, instance: &str) -> Result<UseReport> {
         let files = self.files(instance);
         let (generation, previous) = last_one(&self.shelf(), &files.store, instance)?;
@@ -238,11 +243,11 @@ fn copies_do_not_share_their_files() {
     write(&app.own("a", r"mods\mod.dll"), "changed");
     assert_eq!(app.read("b", r"mods\mod.dll").unwrap(), "build 1");
     find(&app.shelf(), &id).unwrap().check_files().unwrap();
-    let have = status(&app.files("a").store).unwrap().unwrap();
+    let have = app.status("a").unwrap();
     assert_eq!((have.id.as_str(), have.changed.count), (id.as_str(), 1));
-    let have = status(&app.files("b").store).unwrap().unwrap();
+    let have = app.status("b").unwrap();
     assert!(have.changed.is_empty());
-    assert!(status(&app.files("c").store).unwrap().is_none());
+    assert!(app.status("c").is_none());
     // The same one puts it right.
     let report = app.give("a", &id).unwrap();
     assert!(!report.unchanged && report.previous.is_none());
@@ -304,7 +309,7 @@ fn a_damaged_generation_changes_nothing() {
     let error = place_in(&app.files("a"), &app.exe(), &[], &generation, None).unwrap_err();
     assert!(format!("{error:#}").contains("damaged"), "{error:#}");
     assert_eq!(app.read("a", r"mods\mod.dll").unwrap(), "build 1");
-    let have = status(&app.files("a").store).unwrap().unwrap();
+    let have = app.status("a").unwrap();
     assert_eq!(have.id, one.info.id);
     // The same deploy repairs it.
     assert!(!app.create().unwrap().existed);
@@ -473,4 +478,177 @@ fn parts_inside_another_one_are_left_out() {
         topmost(parts.map(PathBuf::from).to_vec()),
         [r"C\A", r"C\a b\x", r"C\a.txt"].map(PathBuf::from)
     );
+}
+
+/// The start of a program, as far as what decides where it runs from.
+fn program(path: &Path, machine: u16, text: &str) {
+    let mut data = vec![0u8; 0x40];
+    data[0x3C] = 0x40;
+    data.extend(b"PE\0\0");
+    data.extend(machine.to_le_bytes());
+    data.extend(text.as_bytes());
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, data).unwrap();
+}
+
+const X64: u16 = 0x8664;
+const X86: u16 = 0x014C;
+
+#[test]
+fn a_generation_with_the_app_needs_an_agent_that_can_start_it() {
+    let app = App::with("programs", "");
+    let build = app.root.join("build");
+    let mut whole = app;
+    // The build is the whole app.
+    whole.prof.deploy[0].to = Some("{app_dir}".into());
+    program(&build.join("game.exe"), X64, "build 1");
+    let one = whole.create().unwrap();
+    assert!(!one.limits.iter().any(|l| l.contains("64-bit")), "{one:?}");
+    // The original program does not run anymore, so it may change.
+    write(&whole.root.join(r"app\game.exe"), "rebuilt");
+    let generation = find(&whole.shelf(), &one.info.id).unwrap();
+    generation.check_base(&whole.exe()).unwrap();
+
+    let check = |instance: &str, generation, agent| {
+        check_programs_in(&whole.files(instance), &whole.exe(), generation, agent)
+    };
+    for agent in [NoPrograms::Restricted, NoPrograms::Older] {
+        assert!(check("a", None, agent).unwrap().is_none());
+        let error = check("a", Some(&generation), agent)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("its own version of the app"), "{error}");
+    }
+    // And the same when it has it already.
+    whole.give("a", &one.info.id).unwrap();
+    check("a", None, NoPrograms::Restricted).unwrap_err();
+
+    // Another program only may not be the right one.
+    program(&build.join("game.exe"), X86, "build 2");
+    program(&build.join("tool.exe"), X64, "build 2");
+    let two = whole.create().unwrap();
+    let shared = two.info.warnings.iter().find(|w| w.contains("64-bit"));
+    assert!(
+        shared.is_some_and(|w| w.contains("game.exe") && !w.contains("tool.exe")),
+        "{two:?}"
+    );
+    let generation = find(&whole.shelf(), &two.info.id).unwrap();
+    let warning = check("a", Some(&generation), NoPrograms::Older).unwrap();
+    assert!(warning.is_some_and(|w| w.contains("tool.exe")));
+    // This one runs the original app, so it is tied to it.
+    write(&whole.root.join(r"app\game.exe"), "rebuilt again");
+    generation.check_base(&whole.exe()).unwrap_err();
+}
+
+#[test]
+fn what_would_not_be_the_same_elsewhere_is_told() {
+    let mut app = App::new("limits");
+    let has = |all: &[String], what: &str| all.iter().any(|l| l.contains(what));
+    let plain = app.create().unwrap();
+    assert!(plain.info.warnings.is_empty(), "{plain:?}");
+    assert!(has(&plain.limits, "[generations] base") && has(&plain.limits, "[state] paths"));
+
+    app.prof.generations.base = vec!["{app_dir}/intro.mp4".into()];
+    app.prof.state.paths = vec!["{app_dir}/saves".into()];
+    let intro = app.root.join(r"app\intro.mp4").display().to_string();
+    let copy = app.prof.deploy[0].clone();
+    let script = format!(
+        "Set-Content -LiteralPath '{{app_dir}}/utf8.ini' -Value '{{app_dir}}' -Encoding utf8; \
+         Set-Content -LiteralPath '{{app_dir}}/utf16.ini' -Value '{{app_dir}}' -Encoding unicode; \
+         Set-Content -LiteralPath '{{app_dir}}/fine.ini' -Value '.partial- no'; \
+         Add-Content -LiteralPath '{intro}' -Value 'more'"
+    );
+    app.prof.deploy.push(crate::profile::DeployEntry {
+        run: Some(script),
+        from: None,
+        to: None,
+        ..copy
+    });
+    let report = app.create().unwrap();
+    assert_eq!(report.limits, report.info.warnings);
+    let about = |what: &str| report.limits.iter().find(|l| l.contains(what)).unwrap();
+    let originals = about("original folders changed");
+    assert!(originals.contains("intro.mp4") && !originals.contains("game.exe"));
+    let tied = about("temporary folder");
+    assert!(
+        tied.contains("utf8.ini") && tied.contains("utf16.ini") && !tied.contains("fine.ini"),
+        "{tied}"
+    );
+
+    // They go with it to the instance.
+    app.prof.deploy.pop();
+    app.prof.generations.base.clear();
+    let id = app.create().unwrap().info.id;
+    app.give("a", &id).unwrap();
+    write(&app.own("a", "cache.bin"), "x");
+    let have = app.status("a").unwrap();
+    assert!(has(&have.limits, "[generations] base"), "{have:?}");
+    assert!(have.changed.is_empty() && have.other_files.count == 1);
+    instances::remove_store(&app.shelf().join(&id)).unwrap();
+    assert!(has(&app.status("a").unwrap().limits, &id));
+}
+
+#[test]
+fn a_state_never_takes_files_of_the_generation() {
+    let app = App::new("apart");
+    let store = app.files("a").store;
+    let part = |name: &str| {
+        let own = app.own("a", name);
+        own.strip_prefix(&store).unwrap().to_path_buf()
+    };
+    let whole = [part("")];
+    write(&app.own("a", "save.dat"), "progress");
+    check_state_apart(&store, "a", &whole).unwrap();
+    app.give("a", &app.create().unwrap().info.id).unwrap();
+    for state in [whole, [part("mods")], [part(r"MODS\mod.dll")]] {
+        let error = check_state_apart(&store, "a", &state).unwrap_err();
+        assert!(error.to_string().contains("mod"), "{error}");
+    }
+    check_state_apart(&store, "a", &[part("saves"), part("save.dat")]).unwrap();
+}
+
+/// The test the plan asks for (E6.2b).
+#[test]
+fn changing_one_copy_changes_nothing_else() {
+    let app = App::new("alternate");
+    let all = |root: &Path| {
+        let found = inventory(root, &names_in(root).unwrap()).unwrap();
+        let records = [RECORD_FILE, ".vink-instance.json"];
+        found
+            .into_iter()
+            .filter(|f| !records.contains(&f.path.as_str()))
+            .collect::<Vec<_>>()
+    };
+    let one = app.create().unwrap().info.id;
+    write(&app.root.join(r"build\mod.dll"), "build 2");
+    let two = app.create().unwrap().info.id;
+    for instance in ["a", "b"] {
+        app.give(instance, &one).unwrap();
+        write(&app.own(instance, r"saves\slot1.sav"), "start");
+    }
+    let save = app.root.join("saved");
+    let state = app.own("a", "saves");
+    write(&save.join("slot1.sav"), "start");
+    let fixed = || {
+        let b = app.files("b").store;
+        [app.root.join("app"), b, app.shelf(), save.clone()].map(|root| all(&root))
+    };
+    let before = fixed();
+
+    write(&app.own("a", r"mods\mod.dll"), "patched");
+    write(&app.own("a", "game.log"), "crash");
+    write(&app.own("a", r"saves\slot1.sav"), "lost");
+    for (id, build) in [(&two, "build 2"), (&one, "build 1"), (&two, "build 2")] {
+        app.give("a", id).unwrap();
+        assert_eq!(app.read("a", r"mods\mod.dll").unwrap(), build);
+        assert_eq!(app.read("a", r"saves\slot1.sav").unwrap(), "lost");
+        assert!(fixed() == before);
+    }
+    // Clean, with the first save.
+    app.files("a").forget().unwrap();
+    app.give("a", &one).unwrap();
+    std::fs::create_dir_all(&state).unwrap();
+    std::fs::copy(save.join("slot1.sav"), state.join("slot1.sav")).unwrap();
+    assert_eq!(all(&app.files("a").store), before[1]);
+    assert!(fixed() == before);
 }

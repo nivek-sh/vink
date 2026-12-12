@@ -14,7 +14,8 @@
     "app_input",
     "live_input",
     "mouse_x_buttons",
-    "control_turns"
+    "control_turns",
+    "instance_programs"
   ],
   "requests": {
     "batch": {
@@ -800,6 +801,7 @@
       "args": "[string]",
       "env": "map[string]",
       "instance_files": "null|string",
+      "instance_program": "null|string",
       "launched_pid": "integer!",
       "run_id": "null|string",
       "shim_injected": "boolean!",

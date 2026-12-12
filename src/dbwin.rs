@@ -172,6 +172,7 @@ mod tests {
             input: Default::default(),
             steam: false,
             instance: None,
+            own_programs: false,
             capture_output: false,
             label: Some("dbwin-test".into()),
             crash_monitor: false,
