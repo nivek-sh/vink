@@ -2,9 +2,11 @@
 //!
 //! Draws live BGRA frames into a double-buffered offscreen bitmap with aspect
 //! ratio letterboxing (single target) or a labeled grid (multiple targets).
-//! `window/input.rs` gives the mouse and keyboard to the app, when asked to.
+//! `window/input.rs` gives the mouse and keyboard to the app, when asked to,
+//! and `window/record.rs` shows and starts the recording of it.
 
 mod input;
+mod record;
 
 use std::ffi::c_void;
 use std::sync::Arc;
@@ -62,6 +64,8 @@ const COLOR_BG: COLORREF = COLORREF(0x0018_1818); // RGB(24, 24, 24)
 const COLOR_HEADER_BG: COLORREF = COLORREF(0x0026_2626); // RGB(38, 38, 38)
 const COLOR_BORDER: COLORREF = COLORREF(0x003A_3A3A); // RGB(58, 58, 58)
 const COLOR_TARGET: COLORREF = COLORREF(0x00FF_9A4D); // RGB(77, 154, 255)
+const COLOR_RECORD: COLORREF = COLORREF(0x0020_20B4); // RGB(180, 32, 32)
+const COLOR_PAUSED: COLORREF = COLORREF(0x0010_5A8C); // RGB(140, 90, 16)
 const COLOR_LABEL_TEXT: COLORREF = COLORREF(0x00EB_EBEB); // RGB(235, 235, 235)
 const COLOR_STATUS_TEXT: COLORREF = COLORREF(0x00B4_B4B4); // RGB(180, 180, 180)
 const COLOR_CLOSED_TEXT: COLORREF = COLORREF(0x0078_78E0); // RGB(224, 120, 120)
@@ -156,6 +160,8 @@ struct PaintResources {
     header_brush: HBRUSH,
     border_brush: HBRUSH,
     target_brush: HBRUSH,
+    record_brush: HBRUSH,
+    paused_brush: HBRUSH,
     label_font: HFONT,
     status_font: HFONT,
 }
@@ -168,6 +174,8 @@ impl PaintResources {
                 header_brush: CreateSolidBrush(COLOR_HEADER_BG),
                 border_brush: CreateSolidBrush(COLOR_BORDER),
                 target_brush: CreateSolidBrush(COLOR_TARGET),
+                record_brush: CreateSolidBrush(COLOR_RECORD),
+                paused_brush: CreateSolidBrush(COLOR_PAUSED),
                 label_font: create_ui_font(13, FW_SEMIBOLD.0 as i32, dpi),
                 status_font: create_ui_font(15, FW_NORMAL.0 as i32, dpi),
             }
@@ -196,6 +204,8 @@ impl Drop for PaintResources {
                 HGDIOBJ(self.header_brush.0),
                 HGDIOBJ(self.border_brush.0),
                 HGDIOBJ(self.target_brush.0),
+                HGDIOBJ(self.record_brush.0),
+                HGDIOBJ(self.paused_brush.0),
                 HGDIOBJ(self.label_font.0),
                 HGDIOBJ(self.status_font.0),
             ] {
@@ -250,7 +260,12 @@ impl WindowContext {
             .iter()
             .map(|slot| slot.lock().label.clone())
             .collect();
-        format_window_title(&labels) + &self.input_note()
+        format!(
+            "{}{}{}",
+            self.title_mark(),
+            format_window_title(&labels),
+            self.input_note()
+        )
     }
 
     /// Where each target goes in a client area of this size.
@@ -264,7 +279,9 @@ impl WindowContext {
         } else {
             (0, 0)
         };
-        compute_grid(count, width, height, header, gap, self.aspect_hint())
+        let bar = self.bar_height();
+        let hint = self.aspect_hint();
+        compute_grid(count, width, height - bar, header, gap, hint).moved_down(bar)
     }
 
     fn aspect_hint(&self) -> (u32, u32) {
@@ -336,7 +353,9 @@ impl WindowContext {
                 let _ = SetBkMode(mem_dc, TRANSPARENT);
             }
 
+            self.draw_bar(mem_dc, cw);
             let grid = self.grid(cw, ch);
+            let recorded = self.state.recorder.status().cell;
 
             for cell_layout in &grid.cells {
                 let Some(slot) = self.state.cells.get(cell_layout.index) else {
@@ -358,7 +377,10 @@ impl WindowContext {
                         };
                         let old_font = SelectObject(mem_dc, HGDIOBJ(self.res.label_font.0));
                         SetTextColor(mem_dc, COLOR_LABEL_TEXT);
-                        let label = cell_label(&guard.label, turn);
+                        let mut label = cell_label(&guard.label, turn);
+                        if recorded == Some(cell_layout.index) {
+                            label.insert_str(0, self.title_mark());
+                        }
                         let mut wide: Vec<u16> = label.encode_utf16().collect();
                         DrawTextW(
                             mem_dc,
@@ -397,7 +419,9 @@ impl WindowContext {
 
                 if cell_layout.header.is_some() {
                     let outer_rc = to_win_rect(cell_layout.outer);
-                    let brush = if self.input.target() == Some(cell_layout.index) {
+                    let brush = if recorded == Some(cell_layout.index) {
+                        self.res.record_brush
+                    } else if self.input.target() == Some(cell_layout.index) {
                         self.res.target_brush
                     } else {
                         self.res.border_brush
@@ -569,9 +593,21 @@ unsafe extern "system" fn view_wnd_proc(
                 }
                 LRESULT(0)
             }
-            _ if input::is_input(msg) => get_ctx(hwnd)
-                .and_then(|ctx| ctx.on_input(hwnd, msg, wparam, lparam))
-                .unwrap_or_else(|| DefWindowProcW(hwnd, msg, wparam, lparam)),
+            WM_SYSCOMMAND if record::is_command(wparam) => {
+                if let Some(ctx) = get_ctx(hwnd) {
+                    ctx.on_record_command(hwnd, wparam.0 & 0xFFF0);
+                }
+                LRESULT(0)
+            }
+            _ if input::is_input(msg) => {
+                let typed = record::typed_by(hwnd, msg, wparam);
+                get_ctx(hwnd)
+                    .and_then(|ctx| {
+                        ctx.input.typed = typed;
+                        ctx.on_input(hwnd, msg, wparam, lparam)
+                    })
+                    .unwrap_or_else(|| DefWindowProcW(hwnd, msg, wparam, lparam))
+            }
             WM_ENTERSIZEMOVE => {
                 if let Some(ctx) = get_ctx(hwnd) {
                     ctx.user_resized = true;
@@ -622,6 +658,7 @@ unsafe extern "system" fn view_wnd_proc(
                     }
                     ctx.maybe_size_single_on_first_frame(hwnd);
                     ctx.update_input(hwnd);
+                    ctx.sync_record_menu(hwnd);
                     let _ = InvalidateRect(Some(hwnd), None, false);
                 }
                 LRESULT(0)
@@ -796,6 +833,7 @@ fn create_window(state: &Arc<ViewState>, control: ControlOptions) -> Result<HWND
     let (win_w, win_h) = outer_size_for_client(client_w, client_h, dpi);
 
     input::add_menu(hwnd, control.on);
+    record::add_menu(hwnd, state.recorder.is_offered());
     let ctx = Box::new(WindowContext {
         input: WindowInput::new(control, state.cells.len()),
         state: Arc::clone(state),
@@ -810,6 +848,7 @@ fn create_window(state: &Arc<ViewState>, control: ControlOptions) -> Result<HWND
 
     unsafe {
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, ctx_ptr as isize);
+        (*ctx_ptr).sync_record_menu(hwnd);
         let _ = SendMessageW(
             hwnd,
             WM_SETICON,

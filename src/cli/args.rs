@@ -1471,7 +1471,38 @@ pub enum Commands {
         /// Your first click or key takes control of the app from the agent, until you give it back in the menu of the view's title bar or close the view. If the view hangs, the agent gets it back after this many ms (1000..=600000). 0 shares the app with the agent
         #[arg(long, value_name = "MS", default_value_t = crate::turns::DEFAULT_LEASE_MS, value_parser = parse_control_lease)]
         control_lease: u64,
+        #[command(flatten)]
+        record: ViewRecordArgs,
     },
+}
+
+/// Recording what a person does at a view (`view/record.rs`).
+#[derive(clap::Args)]
+pub struct ViewRecordArgs {
+    /// Let you record what you do in the app to FILE, for `vink replay`. It only starts when you choose Record > Start recording in the menu of the view's title bar
+    #[arg(
+        long,
+        value_name = "FILE",
+        requires = "control",
+        conflicts_with = "window_frame"
+    )]
+    record: Option<std::path::PathBuf>,
+    /// With --record: overwrite FILE if it exists
+    #[arg(long, requires = "record")]
+    force: bool,
+    /// What to do with the keys that make text. The Record menu changes it too
+    #[arg(long, value_enum, requires = "record", default_value_t = crate::view::record::steps::Typing::Hide)]
+    record_typing: crate::view::record::steps::Typing,
+}
+
+impl From<ViewRecordArgs> for crate::view::record::RecordOptions {
+    fn from(a: ViewRecordArgs) -> Self {
+        Self {
+            file: a.record,
+            force: a.force,
+            typing: a.record_typing,
+        }
+    }
 }
 
 fn parse_control_lease(text: &str) -> Result<u64, String> {

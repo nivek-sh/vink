@@ -6,9 +6,11 @@
 //!
 //! With `--control`, or from the window's menu, the mouse and keyboard go to
 //! one of the apps (`control.rs`). A second thread per target sends them.
+//! The person may also record what they do to one app (`record.rs`).
 
 pub mod control;
 pub mod layout;
+pub mod record;
 mod window;
 
 use std::collections::HashMap;
@@ -23,7 +25,6 @@ use serde::Serialize;
 
 use crate::live_input::LiveInputReply;
 use crate::ops::{WindowTarget, fetch_runs, format_running_copies};
-use crate::protocol::LiveEvent;
 use crate::protocol::{
     AgentRequest, AgentResponse, CaptureMethod, CaptureResult, ControlAction, ImageFormat,
     ProcessStatusResult, WindowInfo,
@@ -33,12 +34,13 @@ use crate::runs::RunInfo;
 use crate::turns::Controller;
 use crate::wic::WicDecoder;
 
-use self::control::{ControlOptions, Lane, Turn};
+use self::control::{ControlOptions, Lane, Queued, Turn};
 use self::layout::{
     CellStatus, FramePacer, TargetSpec, all_targets_closed, build_target_specs,
     format_target_label, is_minimized_origin, is_minimized_window, select_matching_window,
     target_window_size,
 };
+use self::record::{RecordOptions, Recorder, RecordingReport};
 
 /// How often a live worker refreshes window metadata (title changes and
 /// minimized state when `since_frame` reports `unchanged`).
@@ -83,6 +85,7 @@ pub struct ViewOptions {
     pub quality: Option<u8>,
     pub method: ViewCaptureMethod,
     pub control: ControlOptions,
+    pub record: RecordOptions,
 }
 
 impl Default for ViewOptions {
@@ -99,6 +102,7 @@ impl Default for ViewOptions {
             quality: None,
             method: ViewCaptureMethod::Auto,
             control: ControlOptions::default(),
+            record: RecordOptions::default(),
         }
     }
 }
@@ -130,6 +134,9 @@ pub struct ViewReport {
     pub fps: u32,
     pub duration_ms: u64,
     pub targets: Vec<TargetReport>,
+    /// What the person recorded.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub recordings: Vec<RecordingReport>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -196,6 +203,7 @@ pub(crate) struct ViewState {
     pub cells: Vec<Arc<CellSlot>>,
     /// The input of each cell.
     pub lanes: Vec<Arc<Lane>>,
+    pub recorder: Recorder,
     ports: Vec<u16>,
     pub hwnd: AtomicIsize,
     pub repaint_pending: AtomicBool,
@@ -206,9 +214,10 @@ pub(crate) struct ViewState {
 }
 
 impl ViewState {
-    fn new(cells: Vec<Arc<CellSlot>>, ports: Vec<u16>) -> Self {
+    fn new(cells: Vec<Arc<CellSlot>>, ports: Vec<u16>, record: RecordOptions) -> Self {
         Self {
             lanes: cells.iter().map(|_| Arc::default()).collect(),
+            recorder: Recorder::new(record),
             ports,
             cells,
             hwnd: AtomicIsize::new(0),
@@ -924,7 +933,7 @@ fn send_input_loop(
     index: usize,
     state: &Arc<ViewState>,
 ) {
-    let send = |mut events: Vec<LiveEvent>| -> Result<LiveInputReply> {
+    let send = |mut events: Vec<Queued>| -> Result<LiveInputReply> {
         let (status, shows) = {
             let cell = state.cells[index].lock();
             (cell.status, cell.shows)
@@ -951,18 +960,28 @@ fn send_input_loop(
             hwnd,
             run_id: run_id.clone(),
             area,
-            events,
+            events: events.iter().map(|q| q.event.clone()).collect(),
             lease_ms: crate::live_input::DEFAULT_LEASE_MS,
             // An older agent shares the app, as it always did.
             control_lease_ms: (lease_ms > 0 && crate::client::has_feature(port, "control_turns"))
                 .then_some(lease_ms),
         };
-        let reply: LiveInputReply = match crate::client::send_request(port, &request)? {
-            AgentResponse::Ok { data } => {
-                serde_json::from_value(data).context("Invalid live_input response from agent")?
+        let sent = || -> Result<LiveInputReply> {
+            match crate::client::send_request(port, &request)? {
+                AgentResponse::Ok { data } => {
+                    serde_json::from_value(data).context("Invalid live_input response from agent")
+                }
+                AgentResponse::Error { message, .. } => bail!("{message}"),
             }
-            AgentResponse::Error { message, .. } => bail!("{message}"),
         };
+        let reply = match sent() {
+            Ok(reply) => reply,
+            Err(e) => {
+                state.recorder.failed(&events, &format!("{e:#}"));
+                return Err(e);
+            }
+        };
+        state.recorder.sent(hwnd, events);
         if reply.controller.is_some() {
             state.cells[index].lock().controller = reply.controller;
         }
@@ -991,6 +1010,8 @@ fn send_input_loop(
 /// end.
 pub fn run(default_port: u16, opts: &ViewOptions) -> Result<ViewReport> {
     let started = Instant::now();
+    let mut record = opts.record.clone();
+    record.check()?;
     let pacer = FramePacer::new(opts.fps);
     let targets = resolve_view_targets(default_port, opts)?;
     if opts.control.on {
@@ -1023,7 +1044,7 @@ pub fn run(default_port: u16, opts: &ViewOptions) -> Result<ViewReport> {
         .collect();
 
     let ports = targets.iter().map(|t| t.port).collect();
-    let state = Arc::new(ViewState::new(cells.clone(), ports));
+    let state = Arc::new(ViewState::new(cells.clone(), ports, record));
 
     let capture = CaptureOptions {
         pacer,
@@ -1056,6 +1077,7 @@ pub fn run(default_port: u16, opts: &ViewOptions) -> Result<ViewReport> {
 
     let window_result = window::run_window(Arc::clone(&state), opts.control.clone());
     state.request_stop();
+    state.recorder.close();
     // A worker may still be waiting for a capture in the session. The view
     // process can exit as soon as its window closes.
     let exit_reason = window_result?;
@@ -1091,6 +1113,7 @@ pub fn run(default_port: u16, opts: &ViewOptions) -> Result<ViewReport> {
         fps: pacer.fps(),
         duration_ms: started.elapsed().as_millis() as u64,
         targets: target_reports,
+        recordings: state.recorder.reports(),
     })
 }
 
@@ -1111,6 +1134,22 @@ pub fn render_text(report: &ViewReport) -> String {
         }
         out.push('\n');
     }
+    for r in &report.recordings {
+        out.push_str(&format!("  Recorded {} steps to {}", r.steps, r.file));
+        if r.ended != crate::recorder::EndedBy::Person {
+            out.push_str(&format!(", until {}", r.ended.describe()));
+        }
+        if let Some(detail) = &r.detail {
+            out.push_str(&format!(" ({detail})"));
+        }
+        if r.hidden > 0 {
+            out.push_str(&format!(
+                ". {} of them stand for text that was left out",
+                r.hidden
+            ));
+        }
+        out.push('\n');
+    }
     out
 }
 
@@ -1120,6 +1159,13 @@ pub(crate) mod tests {
 
     /// One live cell for each size, or one that waits for its window.
     pub(crate) fn state_showing(sizes: &[Option<(u32, u32)>]) -> Arc<ViewState> {
+        state_recording(sizes, RecordOptions::default())
+    }
+
+    pub(crate) fn state_recording(
+        sizes: &[Option<(u32, u32)>],
+        record: RecordOptions,
+    ) -> Arc<ViewState> {
         let cell = |size: &Option<(u32, u32)>| {
             Arc::new(CellSlot::new(CellData {
                 label: "a".into(),
@@ -1140,7 +1186,7 @@ pub(crate) mod tests {
         };
         let cells: Vec<_> = sizes.iter().map(cell).collect();
         let ports = vec![0; cells.len()];
-        Arc::new(ViewState::new(cells, ports))
+        Arc::new(ViewState::new(cells, ports, record))
     }
 
     #[test]
@@ -1174,6 +1220,13 @@ pub(crate) mod tests {
                     input_error: Some("gone".into()),
                 },
             ],
+            recordings: vec![RecordingReport {
+                file: "demo.jsonl".into(),
+                steps: 4,
+                hidden: 1,
+                ended: crate::recorder::EndedBy::AppEnded,
+                detail: Some("it crashed".into()),
+            }],
         };
         let text = render_text(&report);
         assert!(text.contains("all targets closed"), "{text}");
@@ -1184,6 +1237,10 @@ pub(crate) mod tests {
         );
         assert!(
             text.contains("fl27@b: closed (118 frames, 7 unchanged), input failed: gone"),
+            "{text}"
+        );
+        assert!(
+            text.contains("Recorded 4 steps to demo.jsonl, until the app ended (it crashed). 1 of"),
             "{text}"
         );
     }

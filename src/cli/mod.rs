@@ -743,6 +743,7 @@ fn dispatch(cli: Cli) -> Result<()> {
             pointer,
             release_key,
             control_lease,
+            record,
         } => {
             let report = crate::view::run(
                 port,
@@ -763,6 +764,7 @@ fn dispatch(cli: Cli) -> Result<()> {
                         release_key,
                         lease_ms: control_lease,
                     },
+                    record: record.into(),
                 },
             )?;
             output::print_with(&report, |_| Some(crate::view::render_text(&report)))

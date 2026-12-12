@@ -16,6 +16,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 
 use super::layout::Rect;
+use super::record::steps::Mark;
 use crate::input::{PAUSE, ScancodeKey, parse_key_combo};
 use crate::live_input::LiveInputReply;
 use crate::protocol::{LiveEvent, MouseButton};
@@ -195,10 +196,20 @@ pub fn absolute_delta(from: (i32, i32), to: (i32, i32), screen: (i32, i32)) -> (
     )
 }
 
+/// An event on its way to the app.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Queued {
+    pub event: LiveEvent,
+    /// The person was recording this app when it happened.
+    pub mark: Option<Mark>,
+}
+
 /// Events that wait to be sent.
 #[derive(Debug, Default)]
 struct Queue {
-    events: Vec<LiveEvent>,
+    events: Vec<Queued>,
+    /// Some of the events being sent now belong to a recording.
+    sending_marked: bool,
     /// The view is in front and this target has its mouse and keyboard.
     active: bool,
     /// The view controls this target, so it says now and then that it is there.
@@ -209,9 +220,12 @@ struct Queue {
 
 impl Queue {
     /// Adds an event, or joins it to the last one when nothing is lost.
-    fn push(&mut self, event: LiveEvent) {
+    fn push(&mut self, event: LiveEvent, mark: Option<Mark>) {
         use LiveEvent as E;
-        match (self.events.last_mut(), &event) {
+        // What is recorded never joins what is not.
+        let last = self.events.last_mut();
+        let last = last.filter(|q| q.mark.is_some() == mark.is_some());
+        match (last.map(|q| &mut q.event), &event) {
             (Some(E::Move { x, y }), E::Move { x: nx, y: ny }) => (*x, *y) = (*nx, *ny),
             (Some(E::MoveBy { dx, dy }), E::MoveBy { dx: mx, dy: my }) => {
                 *dx = dx.saturating_add(*mx);
@@ -227,7 +241,7 @@ impl Queue {
             // A key that repeats faster than the app takes it.
             (Some(last @ E::Key { down: true, .. }), E::Key { down: true, .. })
                 if *last == event => {}
-            _ => self.events.push(event),
+            _ => self.events.push(Queued { event, mark }),
         }
     }
 }
@@ -237,13 +251,13 @@ fn is_side_button(event: &LiveEvent) -> bool {
 }
 
 /// Whether the events need an agent that knows `mouse_x_buttons`.
-pub fn has_side_buttons(events: &[LiveEvent]) -> bool {
-    events.iter().any(is_side_button)
+pub fn has_side_buttons(events: &[Queued]) -> bool {
+    events.iter().any(|q| is_side_button(&q.event))
 }
 
 /// Leaves what an agent without `mouse_x_buttons` takes.
-pub fn drop_side_buttons(events: &mut Vec<LiveEvent>) {
-    events.retain(|e| !is_side_button(e));
+pub fn drop_side_buttons(events: &mut Vec<Queued>) {
+    events.retain(|q| !is_side_button(&q.event));
 }
 
 /// What the last answers for a target said.
@@ -259,7 +273,7 @@ pub struct Answer {
 /// What a lane does next.
 enum Next {
     /// No events when it is only time to ask again.
-    Send(Vec<LiveEvent>),
+    Send(Vec<Queued>),
     GiveBack,
 }
 
@@ -277,9 +291,21 @@ impl Lane {
         self.queue.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    #[cfg(test)]
     pub fn push(&self, event: LiveEvent) {
-        self.lock().push(event);
+        self.push_marked(event, None);
+    }
+
+    /// With a `mark`, the event also goes to the recording once the app got it.
+    pub fn push_marked(&self, event: LiveEvent, mark: Option<Mark>) {
+        self.lock().push(event, mark);
         self.wake.notify_one();
+    }
+
+    /// Nothing for the recording is on its way.
+    pub fn is_quiet(&self) -> bool {
+        let queue = self.lock();
+        !queue.sending_marked && queue.events.iter().all(|q| q.mark.is_none())
     }
 
     /// Whether to keep asking about the cursor.
@@ -312,6 +338,11 @@ impl Lane {
     /// What waits to be sent, for tests without an agent.
     #[cfg(test)]
     pub fn take(&self) -> Vec<LiveEvent> {
+        self.take_marked().into_iter().map(|q| q.event).collect()
+    }
+
+    #[cfg(test)]
+    pub fn take_marked(&self) -> Vec<Queued> {
         std::mem::take(&mut self.lock().events)
     }
 
@@ -325,7 +356,9 @@ impl Lane {
         let mut queue = self.lock();
         loop {
             if !queue.events.is_empty() {
-                return Some(Next::Send(std::mem::take(&mut queue.events)));
+                let events = std::mem::take(&mut queue.events);
+                queue.sending_marked = events.iter().any(|q| q.mark.is_some());
+                return Some(Next::Send(events));
             }
             if queue.stopped {
                 return None;
@@ -352,7 +385,7 @@ impl Lane {
     /// the agent, and `changed` hears when an answer says something new.
     pub fn run(
         &self,
-        mut send: impl FnMut(Vec<LiveEvent>) -> Result<LiveInputReply>,
+        mut send: impl FnMut(Vec<Queued>) -> Result<LiveInputReply>,
         give_back: impl Fn() -> Result<()>,
         changed: impl Fn(),
     ) {
@@ -378,7 +411,11 @@ impl Lane {
                 error: Some(format!("{e:#}")),
                 ..Answer::default()
             });
-            self.lock().in_control = answer.has_control;
+            {
+                let mut queue = self.lock();
+                queue.in_control = answer.has_control;
+                queue.sending_marked = false;
+            }
             let mut last = self.answer.lock().unwrap_or_else(|e| e.into_inner());
             if *last != answer {
                 *last = answer;
@@ -568,10 +605,11 @@ mod tests {
             w(true),
             w(false),
         ] {
-            queue.push(event);
+            queue.push(event, None);
         }
+        let events: Vec<_> = queue.events.into_iter().map(|q| q.event).collect();
         assert_eq!(
-            queue.events,
+            events,
             [
                 LiveEvent::Move { x: 5, y: 6 },
                 button(true),
@@ -594,6 +632,7 @@ mod tests {
             move || {
                 lane.run(
                     |events| {
+                        let events: Vec<_> = events.into_iter().map(|q| q.event).collect();
                         tell.send(events.clone()).unwrap();
                         if events.contains(&LiveEvent::Move { x: 9, y: 9 }) {
                             bail!("gone");
@@ -633,6 +672,38 @@ mod tests {
         thread.join().unwrap();
         assert_eq!(lane.answer().error.as_deref(), Some("gone"));
         assert_eq!((lane.sent(), changes.load(Ordering::SeqCst)), (1, 2));
+    }
+
+    #[test]
+    fn what_is_recorded_keeps_its_marks_until_it_is_sent() {
+        let lane = Lane::default();
+        let mark = |at_ms| {
+            Some(Mark {
+                at_ms,
+                ..Default::default()
+            })
+        };
+        lane.push(LiveEvent::Move { x: 1, y: 1 });
+        assert!(lane.is_quiet());
+        lane.push_marked(LiveEvent::Move { x: 2, y: 2 }, mark(5));
+        lane.push_marked(LiveEvent::Move { x: 3, y: 3 }, mark(9));
+        lane.push(LiveEvent::Move { x: 4, y: 4 });
+        assert!(!lane.is_quiet());
+        lane.stop();
+        let mut sent = Vec::new();
+        let send = |events| {
+            assert!(!lane.is_quiet(), "on its way");
+            sent = events;
+            Ok(LiveInputReply::default())
+        };
+        lane.run(send, || Ok(()), || {});
+        assert!(lane.is_quiet());
+        let sent: Vec<_> = sent
+            .into_iter()
+            .map(|q| (q.event, q.mark.map(|m| m.at_ms)))
+            .collect();
+        let at = |x| LiveEvent::Move { x, y: x };
+        assert_eq!(sent, [(at(1), None), (at(3), Some(5)), (at(4), None)]);
     }
 
     #[test]
@@ -714,14 +785,17 @@ mod tests {
     fn an_older_agent_still_gets_what_is_not_a_side_button() {
         let left_up = Pressed::Button(MouseButton::Left).event(false, false);
         let x1 = Pressed::Button(MouseButton::X1);
-        let mut events = vec![
+        let mut events = [
             x1.event(true, false),
             left_up.clone(),
             x1.event(false, false),
-        ];
+        ]
+        .map(|event| Queued { event, mark: None })
+        .to_vec();
         assert!(has_side_buttons(&events));
         drop_side_buttons(&mut events);
-        assert_eq!(events, [left_up]);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].event, left_up);
         assert!(!has_side_buttons(&events));
     }
 

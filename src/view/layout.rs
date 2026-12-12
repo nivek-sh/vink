@@ -256,6 +256,20 @@ pub fn choose_grid_dimensions(
     (cols, rows)
 }
 
+impl GridLayout {
+    /// The same cells below something `by` pixels high.
+    pub fn moved_down(mut self, by: i32) -> Self {
+        for cell in &mut self.cells {
+            cell.outer.y += by;
+            cell.content.y += by;
+            if let Some(header) = &mut cell.header {
+                header.y += by;
+            }
+        }
+        self
+    }
+}
+
 /// Computes cell rectangles for `count` targets inside `(canvas_w, canvas_h)`.
 ///
 /// For one target, returns a single full-bleed cell without a header bar. For
