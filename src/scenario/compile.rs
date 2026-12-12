@@ -15,6 +15,7 @@ use serde_json::{Map, Value, json};
 use super::cast::Cast;
 use super::file::{comment, tidy, toml_value};
 use super::learn::{Anchor, Learned, Lessons, Privacy, learn};
+use crate::history::StartedFrom;
 use crate::imagediff::{self, Image};
 use crate::protocol::{AgentRequest, MouseButton, VisualCondition};
 use crate::recorder::{
@@ -507,8 +508,20 @@ impl Draft<'_> {
                 self.entries.pop();
             }
             let context = context.as_deref();
-            if context.is_some_and(|c| c.generation.is_some() || c.initial_state.is_some()) {
-                self.note("The recording began with saved files (a state or a generation). Put them back before the test.");
+            if context.is_some_and(|c| c.generation.is_some()) {
+                self.note("The recording began with the files of a generation. Put them back before the test.");
+            }
+            match context.and_then(|c| Some(c.initial_state.as_ref()?.kind)) {
+                Some(StartedFrom::Saved) => {
+                    self.note("The recording began with a saved state. Put it back before the test.");
+                }
+                Some(StartedFrom::Empty) => self.note(
+                    "The recording began without saved files. Delete them before the test.",
+                ),
+                Some(StartedFrom::Inherited) => self.note(
+                    "The recording began with the files that the instance had then. The test begins with those it has now.",
+                ),
+                Some(StartedFrom::Unknown) | None => {}
             }
             let target = self.cast.app_target(app)?;
             self.push("run", "start the app", target, json!({ "restart": true }));

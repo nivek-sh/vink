@@ -629,6 +629,28 @@ fn a_profile_starts_the_app() {
     assert!(text.contains(start), "{text}");
     assert!(!text.contains("do = \"stop\"") && !text.contains("has to be open"));
     assert!(text.contains("do = \"run\"\nrestart = true\n"), "{text}");
+    assert!(!text.contains("began with"), "{text}");
+
+    // What it started from is only told when vink knows.
+    for (kind, said) in [
+        ("unknown", None),
+        ("saved", Some("a saved state")),
+        ("empty", Some("without saved files")),
+        ("inherited", Some("the files that the instance had")),
+    ] {
+        let mut rec = Recording(rec.0.clone());
+        if let AgentRequest::Launch { context, .. } = &mut rec.0[1].req {
+            let from = json!({ "profile": "editor", "initial_state": { "kind": kind } });
+            *context = serde_json::from_value(from).unwrap();
+        }
+        let dir = Folder::new(kind);
+        let opts = Options::default();
+        let (_, text) = dir.convert(&mut Fake::default(), &rec, &opts).unwrap();
+        match said {
+            Some(said) => assert!(text.contains(said), "{text}"),
+            None => assert!(!text.contains("The recording began"), "{text}"),
+        }
+    }
 
     // The recording found it open: the profile is the person's to name.
     let mut f = app(AS_RECORDED);

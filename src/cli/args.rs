@@ -1737,7 +1737,7 @@ pub enum RecordCommand {
         #[arg(long)]
         learn: bool,
         /// Profile of the recorded app, so that the test can start it
-        #[arg(long)]
+        #[arg(short = 'P', long)]
         profile: Option<String>,
         /// Also write texts, pictures and window titles that may show hidden text
         #[arg(long)]
