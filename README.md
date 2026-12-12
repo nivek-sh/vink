@@ -1023,9 +1023,9 @@ vink bisect c-4f0c --good g-51ab --bad latest --times 5 # up to the last one bui
 ```text
 c-4f0c2a91d3b8e657  9 generations, 31 attempts
 Failure:    crash 0xC0000005 mod.dll
-First bad:  g-9b21d0c47aa1, made 2026-12-10 16:20:41 UTC, 5c02f7be91aa
-Last good:  g-03fe5d1c88b2, made 2026-12-10 15:02:10 UTC, 88d1c0e4b7f3
-  Changed: mod.dll
+First bad:  g-9b21d0c47aa1e05f, made 2026-12-10 16:20Z, 5c02f7be91aa
+Last good:  g-03fe5d1c88b2746c, made 2026-12-10 15:02Z, 88d1c0e4b7f3
+  Changed: app_dir\mods\mod.dll
 ...
 A good one had to go well 5 times.
 ```
