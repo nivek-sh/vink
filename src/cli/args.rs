@@ -1693,6 +1693,30 @@ pub enum RecordCommand {
     Stop,
     /// Show whether a recording is active
     Status,
+    /// Write a test for `vink test` from a recording, to read, change and keep
+    ///
+    /// The file is TOML, with the pictures it compares with next to it. Clicks are written by
+    /// position unless --learn looks for what is under them. What the recording does not have,
+    /// such as hidden text, becomes a step that fails until you write it.
+    ToScenario {
+        /// A recording made with `vink record` or `vink view`
+        recording: std::path::PathBuf,
+        /// Where to write the scenario (default: the recording's name with .toml)
+        #[arg(long, short)]
+        out: Option<std::path::PathBuf>,
+        /// Do the steps again in the running session, as `vink replay` does, to find each click by its control, text or picture
+        #[arg(long)]
+        learn: bool,
+        /// Profile of the recorded app, so that the test can start it
+        #[arg(long)]
+        profile: Option<String>,
+        /// Also write texts, pictures and window titles that may show hidden text
+        #[arg(long)]
+        include_private: bool,
+        /// Overwrite the scenario and its pictures if they exist
+        #[arg(long)]
+        force: bool,
+    },
 }
 
 #[derive(Subcommand)]
