@@ -635,6 +635,7 @@ mod tests {
             client_height: (h - 38).max(0),
             run_id: run_id.map(str::to_string),
             run_label: run_label.map(str::to_string),
+            controller: None,
         }
     }
 

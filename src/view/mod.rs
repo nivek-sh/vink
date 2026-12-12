@@ -25,14 +25,15 @@ use crate::live_input::LiveInputReply;
 use crate::ops::{WindowTarget, fetch_runs, format_running_copies};
 use crate::protocol::LiveEvent;
 use crate::protocol::{
-    AgentRequest, AgentResponse, CaptureMethod, CaptureResult, ImageFormat, ProcessStatusResult,
-    WindowInfo,
+    AgentRequest, AgentResponse, CaptureMethod, CaptureResult, ControlAction, ImageFormat,
+    ProcessStatusResult, WindowInfo,
 };
 use crate::provenance::Area;
 use crate::runs::RunInfo;
+use crate::turns::Controller;
 use crate::wic::WicDecoder;
 
-use self::control::{ControlOptions, Lane};
+use self::control::{ControlOptions, Lane, Turn};
 use self::layout::{
     CellStatus, FramePacer, TargetSpec, all_targets_closed, build_target_specs,
     format_target_label, is_minimized_origin, is_minimized_window, select_matching_window,
@@ -168,6 +169,8 @@ pub(crate) struct CellData {
     pub known_size: Option<(u32, u32)>,
     /// The window the frame shows, and which part of it.
     pub shows: Option<(isize, Area)>,
+    /// Who controls the app; `None` when its agent does not know.
+    pub controller: Option<Controller>,
     pub frames_received: u64,
     pub frames_unchanged: u64,
     pub disconnected: bool,
@@ -227,6 +230,12 @@ impl ViewState {
         self.ports.iter().all(takes)
     }
 
+    /// Who controls the app of a cell.
+    pub(crate) fn turn(&self, index: usize) -> Turn {
+        let has_control = self.lanes[index].answer().has_control;
+        Turn::of(self.cells[index].lock().controller, has_control)
+    }
+
     pub(crate) fn request_stop(&self) {
         self.stop.store(true, Ordering::Release);
         for lane in &self.lanes {
@@ -249,7 +258,10 @@ impl ViewState {
         if self.is_stopped() {
             return true;
         }
-        let _ = self.stop_cv.wait_timeout(guard, duration);
+        // A condition variable may also wake by itself.
+        let _ = self
+            .stop_cv
+            .wait_timeout_while(guard, duration, |_| !self.is_stopped());
         self.is_stopped()
     }
 
@@ -510,8 +522,15 @@ fn resolve_view_targets(default_port: u16, opts: &ViewOptions) -> Result<Vec<Res
 }
 
 enum ProbeResult {
-    Ready { label: String, hwnd: isize },
-    Minimized { label: String },
+    Ready {
+        label: String,
+        hwnd: isize,
+        controller: Option<Controller>,
+    },
+    Minimized {
+        label: String,
+        controller: Option<Controller>,
+    },
     Waiting,
     Closed,
     Disconnected,
@@ -534,13 +553,17 @@ fn probe_target(target: &ResolvedViewTarget, has_seen_window: bool) -> ProbeResu
             Some(w.title.as_str()),
             &target.fallback_label,
         );
+        // The agent only marks the windows of people.
+        let controller = crate::client::has_feature(target.port, "control_turns")
+            .then(|| w.controller.unwrap_or(Controller::Agent));
         if is_minimized_window(w) {
-            return ProbeResult::Minimized { label };
+            return ProbeResult::Minimized { label, controller };
         }
         return if w.visible {
             ProbeResult::Ready {
                 label,
                 hwnd: w.hwnd,
+                controller,
             }
         } else {
             ProbeResult::Waiting
@@ -634,7 +657,11 @@ fn pull_target_loop(
         if needs_probe || last_meta_check.elapsed() >= META_REFRESH_INTERVAL {
             last_meta_check = Instant::now();
             match probe_target(&target, has_seen_window) {
-                ProbeResult::Ready { label, hwnd } => {
+                ProbeResult::Ready {
+                    label,
+                    hwnd,
+                    controller,
+                } => {
                     if capture_hwnd != Some(hwnd) {
                         active_method = preferred_method;
                         capture_hwnd = Some(hwnd);
@@ -644,21 +671,25 @@ fn pull_target_loop(
                     consecutive_misses = 0;
                     consecutive_disconnects = 0;
                     let mut guard = cell.lock();
-                    if guard.label != label {
+                    if guard.label != label || guard.controller != controller {
                         guard.label = label;
+                        guard.controller = controller;
                         drop(guard);
                         window::notify_repaint(&state);
                     }
                 }
-                ProbeResult::Minimized { label } => {
+                ProbeResult::Minimized { label, controller } => {
                     has_seen_window = true;
                     needs_probe = true;
                     consecutive_disconnects = 0;
                     let changed = {
                         let mut guard = cell.lock();
-                        let c = guard.status != CellStatus::Minimized || guard.label != label;
+                        let c = guard.status != CellStatus::Minimized
+                            || guard.label != label
+                            || guard.controller != controller;
                         guard.status = CellStatus::Minimized;
                         guard.label = label;
+                        guard.controller = controller;
                         c
                     };
                     if changed {
@@ -885,7 +916,14 @@ fn pull_target_loop(
 }
 
 /// Sends the mouse and keyboard of one cell to its app until the view ends.
-fn send_input_loop(port: u16, run_id: Option<String>, index: usize, state: &Arc<ViewState>) {
+/// With a `lease_ms`, the person takes control of the app from the agent.
+fn send_input_loop(
+    port: u16,
+    run_id: Option<String>,
+    lease_ms: u64,
+    index: usize,
+    state: &Arc<ViewState>,
+) {
     let send = |mut events: Vec<LiveEvent>| -> Result<LiveInputReply> {
         let (status, shows) = {
             let cell = state.cells[index].lock();
@@ -894,8 +932,9 @@ fn send_input_loop(port: u16, run_id: Option<String>, index: usize, state: &Arc<
         let Some((hwnd, area)) = shows else {
             return Ok(LiveInputReply::default());
         };
-        // What was down may still have to go up.
-        if status != CellStatus::Live && events.is_empty() {
+        // What was down may still have to go up, and control has to be kept.
+        let in_control = state.lanes[index].answer().has_control;
+        if status != CellStatus::Live && events.is_empty() && !in_control {
             return Ok(LiveInputReply::default());
         }
         // An older agent refuses the whole request over a side button. The rest
@@ -914,16 +953,38 @@ fn send_input_loop(port: u16, run_id: Option<String>, index: usize, state: &Arc<
             area,
             events,
             lease_ms: crate::live_input::DEFAULT_LEASE_MS,
+            // An older agent shares the app, as it always did.
+            control_lease_ms: (lease_ms > 0 && crate::client::has_feature(port, "control_turns"))
+                .then_some(lease_ms),
         };
-        let reply = match crate::client::send_request(port, &request)? {
+        let reply: LiveInputReply = match crate::client::send_request(port, &request)? {
             AgentResponse::Ok { data } => {
                 serde_json::from_value(data).context("Invalid live_input response from agent")?
             }
             AgentResponse::Error { message, .. } => bail!("{message}"),
         };
+        if reply.controller.is_some() {
+            state.cells[index].lock().controller = reply.controller;
+        }
         refused.map_or(Ok(reply), Err)
     };
-    state.lanes[index].run(send, || window::notify_input(state));
+    let give_back = || -> Result<()> {
+        let request = AgentRequest::Control {
+            action: ControlAction::Release,
+            run_id: None,
+            pid: None,
+            process_name: None,
+            title_contains: None,
+            hwnd: None,
+            wait_ms: 0,
+        };
+        if let AgentResponse::Error { message, .. } = crate::client::send_request(port, &request)? {
+            bail!("{message}");
+        }
+        state.cells[index].lock().controller = Some(Controller::Agent);
+        Ok(())
+    };
+    state.lanes[index].run(send, give_back, || window::notify_input(state));
 }
 
 /// Opens the native mirror window and blocks until it closes or all targets
@@ -948,6 +1009,7 @@ pub fn run(default_port: u16, opts: &ViewOptions) -> Result<ViewReport> {
                 frame: None,
                 known_size: t.initial_size,
                 shows: None,
+                controller: None,
                 frames_received: 0,
                 frames_unchanged: 0,
                 disconnected: false,
@@ -975,6 +1037,7 @@ pub fn run(default_port: u16, opts: &ViewOptions) -> Result<ViewReport> {
     for (idx, target) in targets.into_iter().enumerate() {
         let cell = Arc::clone(&cells[idx]);
         let st = Arc::clone(&state);
+        let lease_ms = opts.control.lease_ms;
         let for_input = (target.port, target.run_id.clone(), Arc::clone(&state));
         let pull = std::thread::Builder::new()
             .name(format!("vink-view-{idx}"))
@@ -983,7 +1046,7 @@ pub fn run(default_port: u16, opts: &ViewOptions) -> Result<ViewReport> {
             .name(format!("vink-view-input-{idx}"))
             .spawn(move || {
                 let (port, run_id, state) = for_input;
-                send_input_loop(port, run_id, idx, &state);
+                send_input_loop(port, run_id, lease_ms, idx, &state);
             });
         if let Err(err) = pull.and(send) {
             state.request_stop();
@@ -1069,6 +1132,7 @@ pub(crate) mod tests {
                 }),
                 known_size: *size,
                 shows: None,
+                controller: None,
                 frames_received: 0,
                 frames_unchanged: 0,
                 disconnected: false,

@@ -48,7 +48,7 @@ flowchart LR
 Protocol 3 (`src/wire.rs`) runs over one persistent connection. [PROTOCOL.md](PROTOCOL.md) says how to change it without breaking older clients and agents.
 
 1. The client sends `VNK3\n` and a hello, `{"hello": {"protocol": 3, "vink_version": "...", "features": [...]}}`.
-2. The agent answers with its own hello, listing the features both ends support: today `receipts`, `lanes`, `attachments`, `events`, `game_input`, `oracles`, `run_target`, `launch_env`, `gpu_memory`, `app_input`, `live_input` and `mouse_x_buttons`. A compatible addition is a new feature, so a client can tell what an older agent lacks and say so. Only an incompatible change bumps `protocol`; the agent then answers with `{"error": {"message": "Protocol mismatch: ..."}}`, which tells you to restart the session. A client of an older vink, which sends JSON lines, gets that error as a JSON line.
+2. The agent answers with its own hello, listing the features both ends support: today `receipts`, `lanes`, `attachments`, `events`, `game_input`, `oracles`, `run_target`, `launch_env`, `gpu_memory`, `app_input`, `live_input`, `mouse_x_buttons` and `control_turns`. A compatible addition is a new feature, so a client can tell what an older agent lacks and say so. Only an incompatible change bumps `protocol`; the agent then answers with `{"error": {"message": "Protocol mismatch: ..."}}`, which tells you to restart the session. A client of an older vink, which sends JSON lines, gets that error as a JSON line.
 3. Every message after that is a frame: `[u32 json_len][u32 bin_len][json][bin]`, little endian. A request is `{"seq": 7, "op": "...", ...}` (requests are defined in `src/protocol.rs`); its answer carries the same `seq` and is `{"status": "ok", "data": ...}` or `{"status": "error", "message": "...", "code": "..."}`. Several requests may be in flight, and answers come back as each finishes, not in the order sent.
 4. The binary part carries payloads both ways. A screenshot's image comes back there, and an image to copy (`clipboard_set`) goes there, so the agent never reads or writes files for clients and the two need no shared disk.
 
@@ -64,6 +64,20 @@ The CLI and MCP server keep the connection for the life of the process and open 
 ### Live input
 
 `live_input` (`src/live_input.rs`) carries what a person does at a view: cursor positions in pixels of the window, relative movement, and keys and buttons going down and up, without pauses. What is down belongs to the connection and has a 3 s lease that each request renews, so it goes up when the view closes or hangs. The answer says whether the app hides and confines the cursor; the view uses it to capture the mouse. For an app with its own input, the shim notes `SetCursor` and `ShowCursor`. These requests get no receipt, because there are many a second, and they are not recorded by `vink record`.
+
+### Turns between a person and the agent
+
+The agent process decides who controls each app (`src/turns.rs`, feature `control_turns`). An app is a run with all its processes, or a process that no run owns. It is the agent's, which means everyone's, until a `live_input` with `control_lease_ms` presses, types, turns the wheel or moves a captured mouse. From then on the app belongs to that connection.
+
+- **One counter orders everything.** A request takes its value when its frame is read, before it gets a thread or waits for a lane, and every change of control raises it. A request may act on an app only while no other connection controls it and control has not changed since the request arrived. So an old order stays cancelled after control is given back.
+- **The check happens at every event.** The request runs with its order on its thread. It names the app before it brings a window to the front, and each press, movement, character and gamepad state is sent under the table's lock (`turns::send`), so a change of control comes before the event or after it. Pauses and the waits of a batch end at once (`turns::pause`). What goes up is never refused. UI Automation actions are checked right before they run, not under the lock, because an app may answer them only after a dialog closes.
+- **A change takes effect before its own event waits for the lane.** The order that runs there stops, releases what it pressed and leaves the lane, and held keys, buttons and gamepads of that app go up. The batch ends at that step whatever `stop_on_error` says. A batch that acts on several apps stops as a whole when a person takes one of them.
+- **Passing over an app does not wait.** A view sends one request at a time, so a cursor position that waited for the lane would hold back the click that stops the agent. While an action runs there, the positions of a person who does not control the app are dropped.
+- **Errors.** `person_in_control`: a person has the app now. `control_changed`: a person took it after the request arrived, and it is free again. Both messages name the app; the first says how to get control back.
+- **Getting it back.** `{"op": "control", "action": "release"}` without a target gives back what the connection controls, and with one that app, whoever has it. Closing the connection gives it back at once. A view that stays silent loses it after its lease (10 s by default, 1 s to 10 min); any `live_input` of the connection renews it, and the view sends one every 250 ms while it has control, also when it is not in front. The next person to press something takes over from the previous one.
+- **Asking.** `{"op": "control"}` says who controls an app, or lists those that people control, and `wait_ms` waits until no person does. `runs`, `run_health` and `windows` carry `controller`.
+
+Only input is refused: `key`, `key_down`, `key_up`, `type_text`, the mouse requests, `gamepad`, `focus`, `ui_act`, `live_input`, and the batches with them. Input without a target counts as input to the window in front or under the point. A view that sends no `control_lease_ms`, such as an older one, shares the app as before and is refused while another person controls it. Apps that use the session's input still share its one lane, cursor and focus, so a person who controls one of them waits for the agent's action in another to finish.
 
 ### Lanes, deadlines and receipts
 
@@ -111,6 +125,6 @@ See [SECURITY.md](../SECURITY.md). In short: the pipe admits only your account, 
 
 ## Testing
 
-- `cargo test --workspace` runs the unit tests: the wire protocol, lanes and receipts, MCP tool schemas against their argument types, profiles, deploy steps, the named-pipe transport and the agent's exec/launch policy. None of them need a Child Session.
+- `cargo test --workspace` runs the unit tests: the wire protocol, lanes and receipts, MCP tool schemas against their argument types, profiles, deploy steps, the named-pipe transport, the turns between a person and the agent, and the agent's exec/launch policy. None of them need a Child Session, and none can touch the desktop's mouse and keyboard: `SendInput` is off in tests.
 - `tests/e2e.rs` drives Notepad in a real Child Session. It runs only with `VINK_E2E=1` (add `VINK_E2E_SHUTDOWN=1` to log the session off afterwards).
 - CI also measures coverage with `cargo llvm-cov` and keeps the lcov report as a build artifact.

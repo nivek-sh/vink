@@ -42,6 +42,22 @@ pub struct LiveInputReply {
     pub cursor_hidden: bool,
     /// The app keeps the cursor inside an area.
     pub cursor_confined: bool,
+    /// Who controls the app (feature `control_turns`, see `turns.rs`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub controller: Option<crate::turns::Controller>,
+    /// This client is the person who controls it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub has_control: bool,
+}
+
+/// Whether an event is a person acting on the app, who then takes control of it
+/// from the agent. Passing over it with the mouse is not.
+pub fn takes_control(event: &LiveEvent) -> bool {
+    match event {
+        LiveEvent::Button { down, .. } | LiveEvent::Key { down, .. } => *down,
+        LiveEvent::Wheel { .. } | LiveEvent::Text { .. } | LiveEvent::MoveBy { .. } => true,
+        LiveEvent::Move { .. } => false,
+    }
 }
 
 /// Whether an event needs the window in front when it uses the session's
@@ -83,7 +99,8 @@ pub fn run(
     lease_ms: u64,
     connection: u64,
 ) -> Result<LiveInputReply> {
-    let app = crate::app_input::ready(window)
+    // A view also asks while its app is minimized, which has to stay so.
+    let app = (events.is_empty() || crate::app_input::ready(window))
         .then(|| AppInput::of_window(window))
         .flatten();
     // First: the events may take longer than what is left of the leases.
@@ -113,6 +130,7 @@ pub fn run(
         own_input: app.is_some(),
         cursor_hidden,
         cursor_confined,
+        ..LiveInputReply::default()
     })
 }
 
@@ -206,5 +224,19 @@ mod tests {
         assert!(!needs_focus(&LiveEvent::Move { x: 1, y: 2 }));
         assert!(!needs_focus(&LiveEvent::MoveBy { dx: 1, dy: 2 }));
         assert!(needs_focus(&LiveEvent::Text { text: "a".into() }));
+    }
+
+    #[test]
+    fn only_acting_on_an_app_takes_control_of_it() {
+        let key = |down| LiveEvent::Key {
+            scancode: 0x1E,
+            extended: false,
+            down,
+        };
+        assert!(takes_control(&key(true)));
+        assert!(!takes_control(&key(false)), "it was pressed before");
+        assert!(!takes_control(&LiveEvent::Move { x: 1, y: 2 }));
+        // Captured, so the app's camera turns.
+        assert!(takes_control(&LiveEvent::MoveBy { dx: 1, dy: 2 }));
     }
 }

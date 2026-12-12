@@ -1,4 +1,3 @@
-use std::thread;
 use std::time::Duration;
 
 use anyhow::{Result, bail};
@@ -17,6 +16,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::protocol::MouseButton;
+use crate::turns;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct ScancodeKey {
@@ -279,7 +279,30 @@ fn make_unicode_input(code_unit: u16, key_up: bool) -> INPUT {
     }
 }
 
+/// Sends what presses, types or moves something, unless the app is no longer
+/// this request's to control. What goes up always goes, through
+/// [`dispatch_inputs`].
+fn press_inputs(inputs: &[INPUT]) -> Result<()> {
+    let keyboard = inputs.iter().any(|i| i.r#type == INPUT_KEYBOARD);
+    if keyboard {
+        turns::send_to_front(|| dispatch_inputs(inputs))
+    } else {
+        turns::send(|| dispatch_inputs(inputs))
+    }
+}
+
+/// Holds what `down` pressed for a while, then sends `up`, also after an error,
+/// so nothing stays down.
+fn press_for(down: &[INPUT], hold: Duration, up: &[INPUT]) -> Result<()> {
+    let held = press_inputs(down).and_then(|()| Ok(turns::pause(hold)?));
+    let released = dispatch_inputs(up);
+    held.and(released)
+}
+
 fn dispatch_inputs(inputs: &[INPUT]) -> Result<()> {
+    if cfg!(test) {
+        bail!("Tests do not touch the desktop's mouse and keyboard");
+    }
     let sent = unsafe { SendInput(inputs, std::mem::size_of::<INPUT>() as i32) };
     if sent as usize != inputs.len() {
         let err = windows::core::Error::from_thread();
@@ -292,17 +315,20 @@ fn dispatch_inputs(inputs: &[INPUT]) -> Result<()> {
 }
 
 pub(crate) fn send_raw_key_down(keys: &[ScancodeKey]) -> Result<()> {
-    let downs: Vec<INPUT> = keys.iter().map(|&k| make_key_input(k, false)).collect();
-    dispatch_inputs(&downs)
+    press_inputs(&key_downs(keys))
 }
 
 pub(crate) fn send_raw_key_up(keys: &[ScancodeKey]) -> Result<()> {
-    let ups: Vec<INPUT> = keys
-        .iter()
-        .rev()
-        .map(|&k| make_key_input(k, true))
-        .collect();
-    dispatch_inputs(&ups)
+    dispatch_inputs(&key_ups(keys))
+}
+
+fn key_downs(keys: &[ScancodeKey]) -> Vec<INPUT> {
+    keys.iter().map(|&k| make_key_input(k, false)).collect()
+}
+
+fn key_ups(keys: &[ScancodeKey]) -> Vec<INPUT> {
+    let ups = keys.iter().rev().map(|&k| make_key_input(k, true));
+    ups.collect()
 }
 
 pub fn send_key_sequence(keys: &[String], hold_ms: u64, delay_ms: u64) -> Result<()> {
@@ -313,14 +339,11 @@ pub fn send_key_sequence(keys: &[String], hold_ms: u64, delay_ms: u64) -> Result
     for (idx, step) in keys.iter().enumerate() {
         let combo = parse_key_combo(step)?;
 
-        send_raw_key_down(&combo)?;
-
-        thread::sleep(Duration::from_millis(hold_ms.max(15)));
-
-        send_raw_key_up(&combo)?;
+        let hold = Duration::from_millis(hold_ms.max(15));
+        press_for(&key_downs(&combo), hold, &key_ups(&combo))?;
 
         if idx + 1 < keys.len() && delay_ms > 0 {
-            thread::sleep(Duration::from_millis(delay_ms));
+            turns::pause(Duration::from_millis(delay_ms))?;
         }
     }
     Ok(())
@@ -337,18 +360,16 @@ pub fn send_unicode_text(text: &str, hold_ms: u64, delay_ms: u64) -> Result<usiz
                     code: 0x1C,
                     extended: false,
                 };
-                dispatch_inputs(&[make_key_input(k, false)])?;
-                thread::sleep(Duration::from_millis(hold_ms.max(15)));
-                dispatch_inputs(&[make_key_input(k, true)])?;
+                let hold = Duration::from_millis(hold_ms.max(15));
+                press_for(&key_downs(&[k]), hold, &key_ups(&[k]))?;
             }
             '\t' => {
                 let k = ScancodeKey {
                     code: 0x0F,
                     extended: false,
                 };
-                dispatch_inputs(&[make_key_input(k, false)])?;
-                thread::sleep(Duration::from_millis(hold_ms.max(15)));
-                dispatch_inputs(&[make_key_input(k, true)])?;
+                let hold = Duration::from_millis(hold_ms.max(15));
+                press_for(&key_downs(&[k]), hold, &key_ups(&[k]))?;
             }
             _ => {
                 let mut utf16 = [0u16; 2];
@@ -362,16 +383,12 @@ pub fn send_unicode_text(text: &str, hold_ms: u64, delay_ms: u64) -> Result<usiz
                     .rev()
                     .map(|&u| make_unicode_input(u, true))
                     .collect();
-                dispatch_inputs(&downs)?;
-                if hold_ms > 0 {
-                    thread::sleep(Duration::from_millis(hold_ms));
-                }
-                dispatch_inputs(&ups)?;
+                press_for(&downs, Duration::from_millis(hold_ms), &ups)?;
             }
         }
         count += 1;
         if idx + 1 < chars.len() && delay_ms > 0 {
-            thread::sleep(Duration::from_millis(delay_ms));
+            turns::pause(Duration::from_millis(delay_ms))?;
         }
     }
     Ok(count)
@@ -445,7 +462,7 @@ pub fn send_mouse_move(x: i32, y: i32, relative_rect: Option<RECT>) -> Result<(i
     let (screen_x, screen_y) = resolve_screen_xy(x, y, relative_rect);
     let (ax, ay) = to_absolute_coords(screen_x, screen_y);
     let move_flags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK;
-    dispatch_inputs(&[make_mouse_input(ax, ay, 0, move_flags)])?;
+    press_inputs(&[make_mouse_input(ax, ay, 0, move_flags)])?;
     Ok((screen_x, screen_y))
 }
 
@@ -477,9 +494,9 @@ pub fn send_mouse_move_relative(dx: i32, dy: i32, steps: u32, duration_ms: u64) 
         0
     };
     for (idx, (sx, sy)) in chunks.iter().enumerate() {
-        dispatch_inputs(&[make_mouse_input(*sx, *sy, 0, MOUSEEVENTF_MOVE)])?;
+        press_inputs(&[make_mouse_input(*sx, *sy, 0, MOUSEEVENTF_MOVE)])?;
         if idx + 1 < chunks.len() && step_delay > 0 {
-            thread::sleep(Duration::from_millis(step_delay));
+            turns::pause(Duration::from_millis(step_delay))?;
         }
     }
     Ok(())
@@ -497,16 +514,18 @@ pub fn send_mouse_click(
     let (ax, ay) = to_absolute_coords(screen_x, screen_y);
 
     let move_flags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK;
-    dispatch_inputs(&[make_mouse_input(ax, ay, 0, move_flags)])?;
-    thread::sleep(Duration::from_millis(20));
+    press_inputs(&[make_mouse_input(ax, ay, 0, move_flags)])?;
+    turns::pause(Duration::from_millis(20))?;
 
     let clicks = if double { 2 } else { 1 };
     for c in 0..clicks {
-        dispatch_inputs(&[make_mouse_button_input(ax, ay, button, true, move_flags)])?;
-        thread::sleep(Duration::from_millis(hold_ms.max(20)));
-        dispatch_inputs(&[make_mouse_button_input(ax, ay, button, false, move_flags)])?;
+        press_for(
+            &[make_mouse_button_input(ax, ay, button, true, move_flags)],
+            Duration::from_millis(hold_ms.max(20)),
+            &[make_mouse_button_input(ax, ay, button, false, move_flags)],
+        )?;
         if c + 1 < clicks {
-            thread::sleep(Duration::from_millis(50));
+            turns::pause(Duration::from_millis(50))?;
         }
     }
 
@@ -526,35 +545,49 @@ pub fn send_mouse_drag(
     let (ax1, ay1) = to_absolute_coords(sx1, sy1);
     let move_flags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK;
 
-    dispatch_inputs(&[make_mouse_input(ax1, ay1, 0, move_flags)])?;
-    thread::sleep(Duration::from_millis(20));
-    dispatch_inputs(&[make_mouse_button_input(ax1, ay1, button, true, move_flags)])?;
+    press_inputs(&[make_mouse_input(ax1, ay1, 0, move_flags)])?;
+    turns::pause(Duration::from_millis(20))?;
+    press_inputs(&[make_mouse_button_input(ax1, ay1, button, true, move_flags)])?;
 
-    let steps = steps.max(1);
-    let step_delay = (duration_ms / steps as u64).max(5);
-    for i in 1..=steps {
-        let t = i as f64 / steps as f64;
-        let cx = sx1 + ((sx2 - sx1) as f64 * t).round() as i32;
-        let cy = sy1 + ((sy2 - sy1) as f64 * t).round() as i32;
-        let (acx, acy) = to_absolute_coords(cx, cy);
-        dispatch_inputs(&[make_mouse_input(acx, acy, 0, move_flags)])?;
-        thread::sleep(Duration::from_millis(step_delay));
-    }
-
-    let (ax2, ay2) = to_absolute_coords(sx2, sy2);
-    dispatch_inputs(&[make_mouse_button_input(ax2, ay2, button, false, move_flags)])?;
+    let moved = (|| {
+        let steps = steps.max(1);
+        let step_delay = (duration_ms / steps as u64).max(5);
+        for i in 1..=steps {
+            let t = i as f64 / steps as f64;
+            let cx = sx1 + ((sx2 - sx1) as f64 * t).round() as i32;
+            let cy = sy1 + ((sy2 - sy1) as f64 * t).round() as i32;
+            let (acx, acy) = to_absolute_coords(cx, cy);
+            press_inputs(&[make_mouse_input(acx, acy, 0, move_flags)])?;
+            turns::pause(Duration::from_millis(step_delay))?;
+        }
+        Ok(())
+    })();
+    // Also after an error, so the button does not stay down. Then it goes up
+    // where the cursor is: the end of the drag was never reached.
+    let released = if moved.is_ok() {
+        let (ax2, ay2) = to_absolute_coords(sx2, sy2);
+        dispatch_inputs(&[make_mouse_button_input(ax2, ay2, button, false, move_flags)])
+    } else {
+        send_mouse_button(button, false)
+    };
+    moved.and(released)?;
     Ok(((sx1, sy1), (sx2, sy2)))
 }
 
 /// Presses or releases a button where the cursor is.
 pub(crate) fn send_mouse_button(button: MouseButton, down: bool) -> Result<()> {
-    dispatch_inputs(&[make_mouse_button_input(
+    let input = [make_mouse_button_input(
         0,
         0,
         button,
         down,
         MOUSE_EVENT_FLAGS(0),
-    )])
+    )];
+    if down {
+        press_inputs(&input)
+    } else {
+        dispatch_inputs(&input)
+    }
 }
 
 /// Turns the wheel where the cursor is. One notch is 120 units; touchpads send
@@ -565,7 +598,7 @@ pub(crate) fn send_mouse_wheel(units: i32, horizontal: bool) -> Result<()> {
     } else {
         MOUSEEVENTF_WHEEL
     };
-    dispatch_inputs(&[make_mouse_input(0, 0, units as u32, flag)])
+    press_inputs(&[make_mouse_input(0, 0, units as u32, flag)])
 }
 
 pub fn send_mouse_scroll(
@@ -576,7 +609,7 @@ pub fn send_mouse_scroll(
 ) -> Result<Option<(i32, i32)>> {
     let moved_to = if let Some((x, y)) = pos {
         let xy = send_mouse_move(x, y, relative_rect)?;
-        thread::sleep(Duration::from_millis(15));
+        turns::pause(Duration::from_millis(15))?;
         Some(xy)
     } else {
         None

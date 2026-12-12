@@ -13,7 +13,8 @@
     "gpu_memory",
     "app_input",
     "live_input",
-    "mouse_x_buttons"
+    "mouse_x_buttons",
+    "control_turns"
   ],
   "requests": {
     "batch": {
@@ -38,6 +39,15 @@
     "clipboard_set": {
       "image": "boolean",
       "text": "null|string"
+    },
+    "control": {
+      "action": "ControlAction",
+      "hwnd": "integer|null",
+      "pid": "integer|null",
+      "process_name": "null|string",
+      "run_id": "null|string",
+      "title_contains": "null|string",
+      "wait_ms": "integer"
     },
     "drag": {
       "button": "MouseButton",
@@ -127,6 +137,7 @@
     },
     "live_input": {
       "area": "Area",
+      "control_lease_ms": "integer|null",
       "events": "[LiveEvent]",
       "hwnd": "integer!",
       "lease_ms": "integer",
@@ -284,6 +295,9 @@
     "CaptureMethod": {
       "(value)": "\"auto\"|\"dxgi\"|\"gdi\"|\"print_window\"|\"wgc\""
     },
+    "ControlAction": {
+      "(value)": "\"release\"|\"status\""
+    },
     "EventFilter": {
       "after_seq": "integer|null",
       "contains": "null|string",
@@ -371,6 +385,9 @@
       "image": "[integer; 2]|null!",
       "sequence": "integer!",
       "text_chars": "integer|null!"
+    },
+    "control": {
+      "(value)": "ControlReport"
     },
     "drag": {
       "client_area": "boolean",
@@ -600,6 +617,25 @@
       "sequence": "integer!",
       "text": "null|string"
     },
+    "ControlAction": {
+      "(value)": "\"release\"|\"status\""
+    },
+    "ControlReport": {
+      "apps": "[ControlState]!",
+      "free": "boolean!",
+      "released": "integer"
+    },
+    "ControlState": {
+      "controller": "Controller!",
+      "for_ms": "integer|null",
+      "lease_left_ms": "integer|null",
+      "pid": "integer|null",
+      "run_id": "null|string",
+      "run_label": "null|string"
+    },
+    "Controller": {
+      "(value)": "\"agent\"|\"person\""
+    },
     "CoveringWindow": {
       "covered_pct": "integer!",
       "hwnd": "integer!",
@@ -627,7 +663,7 @@
       "thread_id": "integer|null"
     },
     "ErrorCode": {
-      "(value)": "\"busy\"|\"expired\"|\"id_reused\"|\"indeterminate\"|\"stale_frame\"|\"unknown_id\"|\"unknown_sub\""
+      "(value)": "\"busy\"|\"control_changed\"|\"expired\"|\"id_reused\"|\"indeterminate\"|\"person_in_control\"|\"stale_frame\"|\"unknown_id\"|\"unknown_sub\""
     },
     "EventFilter": {
       "after_seq": "integer|null",
@@ -789,8 +825,10 @@
       "wheel.units": "integer!"
     },
     "LiveInputReply": {
+      "controller": "Controller|null",
       "cursor_confined": "boolean!",
       "cursor_hidden": "boolean!",
+      "has_control": "boolean",
       "held": "integer!",
       "own_input": "boolean!",
       "sent": "integer!"
@@ -875,6 +913,7 @@
     },
     "RunHealthReport": {
       "alive": "boolean!",
+      "controller": "Controller|null",
       "covered_by": "[CoveringWindow]",
       "crash": "CrashReport|null",
       "crash_monitor_pids": "[integer]!",
@@ -896,6 +935,7 @@
     },
     "RunInfo": {
       "args": "[string]",
+      "controller": "Controller|null",
       "covered_by": "[CoveringWindow]",
       "crash": "CrashReport|null",
       "ended_ms": "integer|null",
@@ -997,6 +1037,7 @@
       "client_left": "integer!",
       "client_top": "integer!",
       "client_width": "integer!",
+      "controller": "Controller|null",
       "height": "integer!",
       "hwnd": "integer!",
       "left": "integer!",

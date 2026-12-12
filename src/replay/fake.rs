@@ -49,6 +49,7 @@ pub fn window(hwnd: isize, pid: u32, title: &str) -> WindowInfo {
         client_height: 600,
         run_id: None,
         run_label: None,
+        controller: None,
     };
     move_to(&mut w, 0, 0);
     w

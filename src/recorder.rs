@@ -561,6 +561,7 @@ pub fn is_recordable(req: &AgentRequest) -> bool {
             | AgentRequest::RunPerf { .. }
             | AgentRequest::RunHealth { .. }
             | AgentRequest::GpuMemory
+            | AgentRequest::Control { .. }
             | AgentRequest::Receipt { .. }
             | AgentRequest::Subscribe(_)
             | AgentRequest::Unsubscribe { .. }

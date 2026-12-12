@@ -614,7 +614,51 @@ pub enum AgentRequest {
         /// Clamped to 100..=60000 ms.
         #[serde(default = "default_live_lease_ms")]
         lease_ms: u64,
+        /// The first press, wheel turn, text or relative movement takes
+        /// control of the app from the agent (feature `control_turns`, see
+        /// `turns.rs`) until it is given back, the connection closes or no
+        /// request arrives for this long. Clamped to 1000..=600000 ms. Without
+        /// it the app is shared.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        control_lease_ms: Option<u64>,
     },
+    /// Who controls an app, the agent or a person at a live view, and giving
+    /// it back to the agent (feature `control_turns`, see `turns.rs`).
+    Control {
+        #[serde(default)]
+        action: ControlAction,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        run_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pid: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        process_name: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        title_contains: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        hwnd: Option<isize>,
+        /// With `status`: wait up to this long until no person has control.
+        #[serde(default, skip_serializing_if = "is_zero_ms")]
+        wait_ms: u64,
+    },
+}
+
+/// What a `control` request does.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum ControlAction {
+    /// Says who controls the app, or which apps a person controls when the
+    /// request names none.
+    #[default]
+    Status,
+    /// Gives the app back to the agent, or everything this connection
+    /// controls when the request names none.
+    Release,
+}
+
+fn is_zero_ms(ms: &u64) -> bool {
+    *ms == 0
 }
 
 /// One thing a hand did with the mouse or the keyboard.
@@ -933,6 +977,9 @@ pub struct WindowInfo {
     /// Label of that run (profile name or `<profile>@<instance>`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run_label: Option<String>,
+    /// Set to `person` while a person controls the app from a live view.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub controller: Option<crate::turns::Controller>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1100,7 +1147,6 @@ impl AgentResponse {
     }
 
     /// The machine-readable reason of an error.
-    #[cfg(test)]
     pub fn code(&self) -> Option<&str> {
         match self {
             Self::Error { code, .. } => code.as_deref(),
@@ -1428,6 +1474,16 @@ mod tests {
                     LiveEvent::Text { text: "ñ".into() },
                 ],
                 lease_ms: 900,
+                control_lease_ms: Some(5_000),
+            },
+            AgentRequest::Control {
+                action: ControlAction::Release,
+                run_id: Some("r1-2".into()),
+                pid: Some(4),
+                process_name: Some("a.exe".into()),
+                title_contains: Some("A".into()),
+                hwnd: Some(9),
+                wait_ms: 250,
             },
         ]
     }
@@ -1493,7 +1549,7 @@ mod tests {
     #[test]
     fn every_request_round_trips_through_the_envelope() {
         let reqs = all_requests();
-        assert_eq!(reqs.len(), 37, "add new request kinds to all_requests()");
+        assert_eq!(reqs.len(), 38, "add new request kinds to all_requests()");
         for req in reqs {
             let sent = wire(&req);
             assert_eq!(sent["seq"], 7);
@@ -1549,7 +1605,8 @@ mod tests {
                 "run_perf",
                 "run_health",
                 "gpu_memory",
-                "live_input"
+                "live_input",
+                "control"
             ]
         );
     }
@@ -1573,6 +1630,26 @@ mod tests {
             }
             other => panic!("unexpected {other:?}"),
         }
+
+        // As an older view asks, which shares the app.
+        let env: RequestEnvelope =
+            serde_json::from_value(json!({"op": "live_input", "hwnd": 1})).unwrap();
+        assert!(matches!(
+            env.req,
+            AgentRequest::LiveInput {
+                control_lease_ms: None,
+                ..
+            }
+        ));
+        let env: RequestEnvelope = serde_json::from_value(json!({"op": "control"})).unwrap();
+        assert!(matches!(
+            env.req,
+            AgentRequest::Control {
+                action: ControlAction::Status,
+                wait_ms: 0,
+                ..
+            }
+        ));
 
         for (name, expected) in [("x1", MouseButton::X1), ("x2", MouseButton::X2)] {
             let env: RequestEnvelope =

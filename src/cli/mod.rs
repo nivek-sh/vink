@@ -711,6 +711,7 @@ fn dispatch(cli: Cli) -> Result<()> {
             control,
             pointer,
             release_key,
+            control_lease,
         } => {
             let report = crate::view::run(
                 port,
@@ -729,6 +730,7 @@ fn dispatch(cli: Cli) -> Result<()> {
                         on: control,
                         pointer,
                         release_key,
+                        lease_ms: control_lease,
                     },
                 },
             )?;

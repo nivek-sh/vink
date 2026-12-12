@@ -681,6 +681,7 @@ mod tests {
             client_height: 720,
             run_id: None,
             run_label: None,
+            controller: None,
         }
     }
 

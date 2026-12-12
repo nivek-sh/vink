@@ -315,7 +315,7 @@ The answer says whether the condition held (`met`), how long it took, and for `c
 
 ### Plans: several actions in one request
 
-`vink act` runs a list of steps on one window as a single request. No other client's input lands between the steps, and the plan stops at the first step that fails. A wait that times out counts as a failure.
+`vink act` runs a list of steps on one window as a single request. No other client's input lands between the steps, and the plan stops at the first step that fails. A wait that times out counts as a failure. It also stops, even with `--continue-on-error`, when a person takes control of the app from a live view.
 
 ```powershell
 vink act --process notepad.exe '[
@@ -468,7 +468,19 @@ Your mouse, with its side buttons, and keyboard then go to the app while the vie
 
 Games with a camera want the mouse's movement instead of its position. When the app hides the cursor and keeps it in place, the view keeps your mouse once you click the app (`--pointer auto`). Ctrl+Alt+Shift+M gives it back; the title bar says so, and `--release-key` changes it. The same keys capture the mouse when the view does not notice that the app wants it. `--pointer capture` keeps it from every click on the app, and `--pointer free` never does by itself.
 
-Apps launched with `--input shim` get your input next to whatever an AI agent does in other apps. For the rest, the view brings the app to the front of the session, and you and the agent share its mouse and keyboard.
+You and an AI agent take turns in each app. Your first click, key, wheel turn or captured mouse movement takes control of that app: input from commands and MCP tools to it is refused, what was queued or half done is cancelled, and the keys, buttons and gamepads it held are released. Only moving the cursor over the app does not take control. The agent can still look: screenshots, OCR, UI trees, logs and health keep working, and so does its work in other apps. The title bar, or the header of each app in a grid, says who has control.
+
+Give it back with **Give control back to the agent** in the menu of the view's title bar, by turning **Control with mouse and keyboard** off, or by closing the view. Switching to another window does not give it back. If the view hangs or loses its connection, the agent gets control again by itself, after 10 seconds at most (`--control-lease <ms>`). With `--control-lease 0` the view never takes control, and you share the app with the agent.
+
+```powershell
+vink control                                  # the apps that a person controls
+vink control status --run r1234-1 --wait 60000  # wait until the person gives it back
+vink control release --run r1234-1            # give it back from a terminal
+```
+
+The agent sees it as `controller` (`agent` or `person`) in `vink_process_status`, `vink_windows`, `vink_health` and `vink_control`, whose `wait_ms` waits for its turn. A refused input has the code `person_in_control`, or `control_changed` when you took control and gave it back before the input could run: old orders never run later. When two people watch the same app, the last one to click has control.
+
+Apps launched with `--input shim` get your input next to whatever an AI agent does in other apps. The rest share the session's one mouse, keyboard and focus. Your view brings the app to the front, input the agent sends to another of these apps brings that one to the front, and each waits for the other to finish.
 
 Nothing is copied up front, whatever the size of the game. The instance reads the original files, and those it changes, creates or deletes are kept in `%LOCALAPPDATA%\vink\instances` (`instance_files` in the output). The originals never change. An instance keeps its files between runs; `--fresh` starts it from the originals again. Without a profile, use `--instance-folder` (repeatable). Folders can start with `{app_dir}`, `{documents}`, `{appdata}`, `{localappdata}`, `{locallow}`, `{saved_games}` or `{user}`.
 

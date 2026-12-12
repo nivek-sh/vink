@@ -1875,6 +1875,7 @@ mod tests {
             hung_windows: Vec::new(),
             covered_by: Vec::new(),
             own_input: Vec::new(),
+            controller: None,
         }
     }
 

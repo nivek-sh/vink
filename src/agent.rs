@@ -23,8 +23,8 @@ use crate::process::{
     query_process_status, wait_for_window, window_client_screen_rect,
 };
 use crate::protocol::{
-    ActionFrame, AgentRequest, AgentResponse, AgentStatus, BatchStep, ErrorCode, PROTOCOL_VERSION,
-    ReplyData, RequestEnvelope, ResponseEnvelope,
+    ActionFrame, AgentRequest, AgentResponse, AgentStatus, BatchStep, ControlAction, ErrorCode,
+    PROTOCOL_VERSION, ReplyData, RequestEnvelope, ResponseEnvelope,
 };
 use crate::provenance::{self, Checked, Plan};
 use crate::setup::{
@@ -32,6 +32,7 @@ use crate::setup::{
     is_current_process_elevated,
 };
 use crate::transport::{Pipe, PipeAccess, PipeListener, pipe_name};
+use crate::turns::{self, Place};
 use crate::wire;
 
 pub use crate::client::{send_request, send_request_with_timeout};
@@ -120,6 +121,7 @@ fn ensure_safe_for_input(allow_console_input: bool) -> Result<()> {
 /// window does not exist or cannot be focused.
 fn focus_target_window(process: Option<&str>, run_id: Option<&str>) -> Result<Option<isize>> {
     if process.is_none() && run_id.is_none() {
+        turns::aim_at_front()?;
         // It goes to the window in front, which may have its own input.
         return Ok(crate::app_input::in_front());
     }
@@ -133,6 +135,7 @@ fn focus_target_window(process: Option<&str>, run_id: Option<&str>) -> Result<Op
             (None, None) => unreachable!(),
         }
     };
+    turns::aim_at_window(win.hwnd)?;
     if !crate::app_input::ready(win.hwnd) {
         focus_window(win.hwnd)?;
         std::thread::sleep(Duration::from_millis(30));
@@ -149,6 +152,39 @@ fn app_of(hwnd: Option<isize>) -> Option<AppInput> {
 /// input to that app, not for the session's keyboard and mouse. Input without
 /// a target shares the session's lane, whoever gets it.
 fn app_lane(req: &AgentRequest) -> Option<u32> {
+    use AgentRequest as R;
+    match req {
+        // They use the session's focus and mouse, whatever the app.
+        R::Focus { .. } | R::UiAct { .. } => None,
+        R::Gamepad { pid: Some(pid), .. } => crate::app_input::has_own_input(*pid).then_some(*pid),
+        // Only when all its input is for one app. Its waits are for no one.
+        R::Batch { steps, .. } => {
+            let mut inputs = input_steps(steps);
+            let app = app_lane(inputs.next()?)?;
+            inputs.all(|s| app_lane(s) == Some(app)).then_some(app)
+        }
+        req => crate::app_input::pid_with_own_input(target_window(req)?),
+    }
+}
+
+/// The steps of a batch that send input.
+fn input_steps(steps: &[AgentRequest]) -> impl Iterator<Item = &AgentRequest> {
+    steps
+        .iter()
+        .filter(|s| crate::dispatch::lane_of(s) == crate::dispatch::Lane::Input)
+}
+
+/// The app an input request names, if it names one that is there.
+fn target_place(req: &AgentRequest) -> Option<Place> {
+    use AgentRequest as R;
+    match req {
+        R::Gamepad { pid: Some(pid), .. } => Some(turns::place_of_pid(*pid)),
+        req => turns::place_of_window(target_window(req)?),
+    }
+}
+
+/// The window an input request names, if it names one that is there.
+fn target_window(req: &AgentRequest) -> Option<isize> {
     use AgentRequest as R;
     let (frame, hwnd, process, title, run) = match req {
         R::Key {
@@ -214,10 +250,20 @@ fn app_lane(req: &AgentRequest) -> Option<u32> {
             &None,
             run_id,
         ),
-        R::Gamepad { pid: Some(pid), .. } => {
-            return crate::app_input::has_own_input(*pid).then_some(*pid);
-        }
         R::Gamepad {
+            hwnd,
+            process_name,
+            title_contains,
+            run_id,
+            ..
+        }
+        | R::Focus {
+            hwnd,
+            process_name,
+            title_contains,
+            run_id,
+        }
+        | R::UiAct {
             hwnd,
             process_name,
             title_contains,
@@ -225,28 +271,15 @@ fn app_lane(req: &AgentRequest) -> Option<u32> {
             ..
         } => (None, *hwnd, process_name, title_contains, run_id),
         R::LiveInput { hwnd, run_id, .. } => (None, Some(*hwnd), &None, &None, run_id),
-        // Only when all its input is for one app. Its waits are for no one.
-        R::Batch { steps, .. } => {
-            let mut inputs = steps
-                .iter()
-                .filter(|s| crate::dispatch::lane_of(s) == crate::dispatch::Lane::Input);
-            let app = app_lane(inputs.next()?)?;
-            return inputs.all(|s| app_lane(s) == Some(app)).then_some(app);
-        }
         _ => return None,
     };
-    let hwnd = match frame {
-        Some(id) => provenance::find(id).ok()?.info.hwnd?,
-        None if hwnd.is_none() && process.is_none() && title.is_none() && run.is_none() => {
-            return None;
-        }
-        None => {
-            find_window(hwnd, process.as_deref(), title.as_deref(), run.as_deref())
-                .ok()??
-                .hwnd
-        }
-    };
-    crate::app_input::pid_with_own_input(hwnd)
+    match frame {
+        Some(id) => provenance::find(id).ok()?.info.hwnd,
+        None if hwnd.is_none() && process.is_none() && title.is_none() && run.is_none() => None,
+        None => find_window(hwnd, process.as_deref(), title.as_deref(), run.as_deref())
+            .ok()?
+            .map(|w| w.hwnd),
+    }
 }
 
 fn resolve_relative_rect(
@@ -262,6 +295,7 @@ fn resolve_relative_rect(
     let Some(win) = find_window(hwnd, process_name, None, run_id)? else {
         bail!("Target window for relative mouse coordinates not found");
     };
+    turns::aim_at_window(win.hwnd)?;
     if focus && !crate::app_input::ready(win.hwnd) {
         let _ = focus_window(win.hwnd);
         std::thread::sleep(Duration::from_millis(50));
@@ -303,6 +337,7 @@ impl PointerTarget<'_> {
     /// and the first `hit_test` points must not be covered.
     fn resolve(&self, points: &[(i32, i32)], hit_test: usize, focus: bool) -> Result<Resolved> {
         if let Some(frame_id) = self.frame_id {
+            aim_at_frame(frame_id)?;
             let checked = provenance::check(Plan {
                 frame_id,
                 points,
@@ -312,6 +347,7 @@ impl PointerTarget<'_> {
             // A frame of the whole screen has no window of its own.
             let there = || crate::app_input::under(*checked.screen.first()?);
             let hwnd = checked.record.info.hwnd.or_else(there);
+            aim_at_points(&checked.screen, hwnd)?;
             return Ok((checked.screen.clone(), None, hwnd, Some(checked)));
         }
         let resolved = resolve_relative_rect(
@@ -327,8 +363,39 @@ impl PointerTarget<'_> {
             (None, Some(&at)) => (None, crate::app_input::under(at)),
             (None, None) => (None, crate::app_input::in_front()),
         };
+        let on_screen: Vec<_> = points
+            .iter()
+            .map(|&(x, y)| resolve_screen_xy(x, y, rect))
+            .collect();
+        aim_at_points(&on_screen, hwnd)?;
         Ok((points.to_vec(), rect, hwnd, None))
     }
+}
+
+/// The window of a frame, before anything brings it to the front. A frame that
+/// is not known fails later, with its own error.
+fn aim_at_frame(frame_id: &str) -> Result<()> {
+    let window = provenance::find(frame_id).ok().and_then(|r| r.info.hwnd);
+    Ok(window.map_or(Ok(()), turns::aim_at_window)?)
+}
+
+/// The session's mouse reaches whatever is at each point, which may be another
+/// app than the window `target`.
+fn aim_at_points(points: &[(i32, i32)], target: Option<isize>) -> Result<()> {
+    if target
+        .and_then(crate::app_input::pid_with_own_input)
+        .is_some()
+    {
+        turns::aim_at_window(target.unwrap_or_default())?;
+        return Ok(());
+    }
+    if points.is_empty() && target.is_none() {
+        turns::aim_at_front()?;
+    }
+    for &point in points.iter().rev() {
+        turns::aim_at_point(point)?;
+    }
+    Ok(())
 }
 
 /// Focuses the window keys go to: the frame's (checked), or the target's.
@@ -338,20 +405,27 @@ fn focus_for_keys(
     run_id: Option<&str>,
 ) -> Result<Option<isize>> {
     if let Some(frame_id) = frame_id {
+        aim_at_frame(frame_id)?;
         let checked = provenance::check(Plan {
             frame_id,
             points: &[],
             hit_test: 0,
             focus: true,
         })?;
+        if checked.record.info.hwnd.is_none() {
+            turns::aim_at_front()?;
+        }
         return Ok(checked.record.info.hwnd);
     }
     focus_target_window(focus_process, run_id)
 }
 
-/// A failed action; a stale frame carries the `stale_frame` code.
+/// A failed action. A stale frame carries the `stale_frame` code, and an app
+/// that someone else controls the one of `turns::Refusal`.
 fn action_error(e: anyhow::Error) -> AgentResponse {
-    if e.downcast_ref::<provenance::StaleFrame>().is_some() {
+    if let Some(refusal) = e.downcast_ref::<turns::Refusal>() {
+        AgentResponse::err_code(refusal.code(), format!("{e:#}"))
+    } else if e.downcast_ref::<provenance::StaleFrame>().is_some() {
         AgentResponse::err_code(ErrorCode::StaleFrame, format!("{e:#}"))
     } else {
         AgentResponse::err(format!("{e:#}"))
@@ -369,6 +443,35 @@ fn action_frame(checked: &Checked) -> ActionFrame<'_> {
             .into_iter()
             .map(|(x, y)| [x, y])
             .collect(),
+    }
+}
+
+/// The app a `control` request names; `None` when it names none.
+fn control_target(
+    run_id: Option<&str>,
+    pid: Option<u32>,
+    process: Option<&str>,
+    title: Option<&str>,
+    hwnd: Option<isize>,
+) -> Result<Option<Place>> {
+    if let Some(run_id) = run_id {
+        // Fails for a run this agent does not know.
+        let info = crate::runs::info(run_id)?;
+        return Ok(Some(Place {
+            run: Some(info.run_id),
+            label: info.label,
+            pid: 0,
+        }));
+    }
+    if let Some(pid) = pid {
+        return Ok(Some(turns::place_of_pid(pid)));
+    }
+    if process.is_none() && title.is_none() && hwnd.is_none() {
+        return Ok(None);
+    }
+    match find_window(hwnd, process, title, None)? {
+        Some(win) => Ok(Some(turns::place_of_pid(win.pid))),
+        None => bail!("No matching window found"),
     }
 }
 
@@ -594,8 +697,10 @@ fn handle_connection(pipe: Pipe, state: Arc<AgentState>) -> Result<()> {
         subs: Mutex::new(Default::default()),
         closed: AtomicBool::new(false),
     });
+    turns::connect(conn_id);
     let served = serve_requests(&conn, &state);
     conn.closed.store(true, Ordering::SeqCst);
+    turns::disconnect(conn_id);
     crate::keys::release_for_connection(conn_id);
     crate::gamepad::release_for_connection(conn_id);
     served
@@ -630,10 +735,14 @@ fn serve_requests(conn: &Arc<Connection>, state: &Arc<AgentState>) -> Result<()>
             continue;
         }
         let (conn, state) = (Arc::clone(conn), Arc::clone(state));
+        // Before its thread and its lane: from here on, a person who takes
+        // control cancels it.
+        let order = turns::Order::accept(conn.id);
         std::thread::spawn(move || {
             let seq = env.seq;
             let env = match env.req {
                 AgentRequest::Subscribe(filter) => {
+                    drop(order);
                     conn.stream_events(seq, filter);
                     conn.in_flight.fetch_sub(1, Ordering::SeqCst);
                     return;
@@ -646,7 +755,7 @@ fn serve_requests(conn: &Arc<Connection>, state: &Arc<AgentState>) -> Result<()>
                 req => RequestEnvelope { req, ..env },
             };
             let shutdown = matches!(env.req, AgentRequest::Shutdown);
-            let (resp, receipt, attachment) = serve(&state, conn.id, env, bin);
+            let (resp, receipt, attachment) = serve(&state, conn.id, &order, env, bin);
             let sent = conn.reply(seq, &resp, receipt.as_ref(), &attachment);
             conn.in_flight.fetch_sub(1, Ordering::SeqCst);
             if shutdown {
@@ -668,8 +777,9 @@ fn serve_requests(conn: &Arc<Connection>, state: &Arc<AgentState>) -> Result<()>
 fn serve(
     state: &AgentState,
     conn_id: u64,
+    order: &turns::Order,
     env: RequestEnvelope,
-    input: Vec<u8>,
+    mut input: Vec<u8>,
 ) -> (AgentResponse, Option<crate::dispatch::Receipt>, Vec<u8>) {
     match env.req {
         AgentRequest::Receipt { request_id } => (
@@ -690,16 +800,76 @@ fn serve(
         ),
         req => {
             let mut attachment = Vec::new();
-            let (resp, receipt) =
-                state
-                    .dispatcher
-                    .run(env.id, env.deadline_ms, req, app_lane, |r| {
-                        let (resp, bin) = handle_request(r, input, &state.config, conn_id);
-                        attachment = bin;
-                        resp
-                    });
+            let _entered = order.enter();
+            // Before it waits for its lane, so that an order running there
+            // stops and makes room.
+            take_control(&req, &state.config, conn_id);
+            let watches = without_hover(&req, conn_id);
+            let mut run = |id, deadline_ms, req| {
+                state.dispatcher.run(id, deadline_ms, req, app_lane, |r| {
+                    let input = std::mem::take(&mut input);
+                    let (resp, bin) = handle_request(r, input, &state.config, conn_id);
+                    attachment = bin;
+                    resp
+                })
+            };
+            let (resp, receipt) = match watches {
+                Some(watches) => match run(None, Some(0), req) {
+                    (resp, _) if resp.code() == Some("expired") => run(None, None, watches),
+                    answer => answer,
+                },
+                None => run(env.id, env.deadline_ms, req),
+            };
             (resp, receipt, attachment)
         }
+    }
+}
+
+/// When `req` only moves the mouse of someone who watches over an app, the same
+/// request without moving it. It must not wait for an action of the agent: a
+/// view sends one request at a time, so the click that stops that action would
+/// wait behind it.
+fn without_hover(req: &AgentRequest, conn_id: u64) -> Option<AgentRequest> {
+    let AgentRequest::LiveInput {
+        events,
+        control_lease_ms: Some(_),
+        ..
+    } = req
+    else {
+        return None;
+    };
+    let moves =
+        |e: &crate::protocol::LiveEvent| matches!(e, crate::protocol::LiveEvent::Move { .. });
+    if events.is_empty() || !events.iter().all(moves) {
+        return None;
+    }
+    // Who has control may be dragging.
+    if target_place(req).is_some_and(|place| turns::controller_of(&place, conn_id).1) {
+        return None;
+    }
+    let mut req = req.clone();
+    if let AgentRequest::LiveInput { events, .. } = &mut req {
+        events.clear();
+    }
+    Some(req)
+}
+
+/// Gives the app to a person whose live input acts on it, or keeps it theirs.
+fn take_control(req: &AgentRequest, config: &AgentConfig, conn_id: u64) {
+    let AgentRequest::LiveInput {
+        events,
+        control_lease_ms: Some(lease_ms),
+        ..
+    } = req
+    else {
+        return;
+    };
+    turns::renew(conn_id);
+    if events.iter().any(crate::live_input::takes_control)
+        && ensure_safe_for_input(config.allow_console_input).is_ok()
+        && let Some(place) = target_place(req)
+    {
+        turns::take(&place, conn_id, *lease_ms);
     }
 }
 
@@ -743,7 +913,9 @@ fn batchable(req: &AgentRequest) -> bool {
     )
 }
 
-/// Runs the steps of a batch in order, reporting each one.
+/// Runs the steps of a batch in order, reporting each one. It ends at the step
+/// where a person takes control of an app it acts on, whatever `stop_on_error`
+/// says: the steps left were meant for what the app showed before.
 fn run_batch(
     steps: Vec<AgentRequest>,
     stop_on_error: bool,
@@ -759,6 +931,13 @@ fn run_batch(
             crate::dispatch::op_name(step)
         ));
     }
+    // All its apps at once: its waits end too when a person takes one, and
+    // nothing is copied for a paste that will not come.
+    for place in input_steps(&steps).filter_map(target_place) {
+        if let Err(refusal) = turns::aim_at(place) {
+            return action_error(refusal.into());
+        }
+    }
     let started = std::time::Instant::now();
     let mut results = Vec::with_capacity(steps.len());
     let mut failed_step = None;
@@ -766,7 +945,10 @@ fn run_batch(
     for (i, step) in steps.into_iter().enumerate() {
         let op = crate::dispatch::op_name(&step);
         let t = std::time::Instant::now();
-        let (resp, _) = handle_request(step, Vec::new(), config, conn_id);
+        let resp = match turns::check() {
+            Ok(()) => handle_request(step, Vec::new(), config, conn_id).0,
+            Err(refusal) => action_error(refusal.into()),
+        };
         let ms = t.elapsed().as_millis() as u64;
         let (ok, result) = match resp {
             // A wait that timed out did not do what the plan needs.
@@ -805,7 +987,7 @@ fn run_batch(
             completed += 1;
         } else {
             failed_step.get_or_insert(i);
-            if stop_on_error {
+            if stop_on_error || turns::check().is_err() {
                 break;
             }
         }
@@ -1093,9 +1275,12 @@ fn act(req: AgentRequest, config: &AgentConfig, conn_id: u64) -> AgentResponse {
                 Ok(None) => return AgentResponse::err("No matching window found"),
                 Err(e) => return AgentResponse::err(format!("{e:#}")),
             };
+            if let Err(refusal) = turns::aim_at_window(win.hwnd) {
+                return action_error(refusal.into());
+            }
             match focus_window(win.hwnd) {
                 Ok(()) => AgentResponse::ok(ReplyData::Focus(&win)),
-                Err(e) => AgentResponse::err(format!("{e:#}")),
+                Err(e) => action_error(e),
             }
         }
         AgentRequest::WaitWindow {
@@ -1116,7 +1301,7 @@ fn act(req: AgentRequest, config: &AgentConfig, conn_id: u64) -> AgentResponse {
                 window: &win,
             }),
             Ok(None) => AgentResponse::ok(ReplyData::WaitWindowGone { gone: true }),
-            Err(e) => AgentResponse::err(format!("{e:#}")),
+            Err(e) => action_error(e),
         },
         AgentRequest::WaitVisual {
             hwnd,
@@ -1136,7 +1321,7 @@ fn act(req: AgentRequest, config: &AgentConfig, conn_id: u64) -> AgentResponse {
             };
             match crate::visual::wait(&target, condition, quiet_ms, threshold, timeout_ms) {
                 Ok(res) => AgentResponse::ok(ReplyData::WaitVisual(&res)),
-                Err(e) => AgentResponse::err(format!("{e:#}")),
+                Err(e) => action_error(e),
             }
         }
         AgentRequest::ProcessStatus { pid, process_name } => {
@@ -1184,7 +1369,7 @@ fn act(req: AgentRequest, config: &AgentConfig, conn_id: u64) -> AgentResponse {
                     }
                     AgentResponse::ok(ReplyData::Key { sent: &keys })
                 }
-                Err(e) => AgentResponse::err(format!("{e:#}")),
+                Err(e) => action_error(e),
             }
         }
         AgentRequest::TypeText {
@@ -1219,7 +1404,7 @@ fn act(req: AgentRequest, config: &AgentConfig, conn_id: u64) -> AgentResponse {
                     }
                     AgentResponse::ok(ReplyData::TypeText { typed_chars: chars })
                 }
-                Err(e) => AgentResponse::err(format!("{e:#}")),
+                Err(e) => action_error(e),
             }
         }
         AgentRequest::MouseMove {
@@ -1258,7 +1443,7 @@ fn act(req: AgentRequest, config: &AgentConfig, conn_id: u64) -> AgentResponse {
                     screen_y: sy,
                     frame: checked.as_ref().map(action_frame),
                 }),
-                Err(e) => AgentResponse::err(format!("{e:#}")),
+                Err(e) => action_error(e),
             }
         }
         AgentRequest::Click {
@@ -1307,7 +1492,7 @@ fn act(req: AgentRequest, config: &AgentConfig, conn_id: u64) -> AgentResponse {
                         frame: checked.as_ref().map(action_frame),
                     })
                 }
-                Err(e) => AgentResponse::err(format!("{e:#}")),
+                Err(e) => action_error(e),
             }
         }
         AgentRequest::Drag {
@@ -1355,7 +1540,7 @@ fn act(req: AgentRequest, config: &AgentConfig, conn_id: u64) -> AgentResponse {
                     to: [sx2, sy2],
                     frame: checked.as_ref().map(action_frame),
                 }),
-                Err(e) => AgentResponse::err(format!("{e:#}")),
+                Err(e) => action_error(e),
             }
         }
         AgentRequest::Scroll {
@@ -1401,7 +1586,7 @@ fn act(req: AgentRequest, config: &AgentConfig, conn_id: u64) -> AgentResponse {
                     at: moved,
                     frame: checked.as_ref().map(action_frame),
                 }),
-                Err(e) => AgentResponse::err(format!("{e:#}")),
+                Err(e) => action_error(e),
             }
         }
         AgentRequest::Kill {
@@ -1506,6 +1691,9 @@ fn act(req: AgentRequest, config: &AgentConfig, conn_id: u64) -> AgentResponse {
                 Ok(None) => return AgentResponse::err("No matching window found for ui_act"),
                 Err(e) => return AgentResponse::err(format!("{e:#}")),
             };
+            if let Err(refusal) = turns::aim_at_window(win.hwnd) {
+                return action_error(refusal.into());
+            }
             let query = crate::uia::UiQuery {
                 name,
                 control_type,
@@ -1513,7 +1701,7 @@ fn act(req: AgentRequest, config: &AgentConfig, conn_id: u64) -> AgentResponse {
             };
             match crate::uia::act(win.hwnd, &query, action, value.as_deref()) {
                 Ok(v) => AgentResponse::ok(ReplyData::UiAct(&v)),
-                Err(e) => AgentResponse::err(format!("{e:#}")),
+                Err(e) => action_error(e),
             }
         }
         AgentRequest::Shutdown => AgentResponse::ok(ReplyData::Shutdown {
@@ -1548,7 +1736,7 @@ fn act(req: AgentRequest, config: &AgentConfig, conn_id: u64) -> AgentResponse {
                     lease_ms: clamped_ms,
                     held_count,
                 }),
-                Err(e) => AgentResponse::err(format!("{e:#}")),
+                Err(e) => action_error(e),
             }
         }
         AgentRequest::KeyUp {
@@ -1561,21 +1749,25 @@ fn act(req: AgentRequest, config: &AgentConfig, conn_id: u64) -> AgentResponse {
             }
             // The target only says which app's own keyboard; a key held in the
             // session's is released even if the window is gone.
-            let app = if focus_process.is_some() || run_id.is_some() {
+            let window = if focus_process.is_some() || run_id.is_some() {
                 find_window(None, focus_process.as_deref(), None, run_id.as_deref())
                     .ok()
                     .flatten()
-                    .and_then(|w| AppInput::of_window(w.hwnd))
+                    .map(|w| w.hwnd)
             } else {
                 None
             };
+            if let Some(Err(refusal)) = window.map(turns::aim_at_window) {
+                return action_error(refusal.into());
+            }
+            let app = app_of(window);
             match crate::keys::key_up(app.as_ref(), &keys) {
                 Ok((released_count, remaining_held)) => AgentResponse::ok(ReplyData::KeyUp {
                     released: &keys,
                     released_count,
                     remaining_held,
                 }),
-                Err(e) => AgentResponse::err(format!("{e:#}")),
+                Err(e) => action_error(e),
             }
         }
         AgentRequest::MouseMoveRelative {
@@ -1608,7 +1800,7 @@ fn act(req: AgentRequest, config: &AgentConfig, conn_id: u64) -> AgentResponse {
                     dy,
                     steps: steps.max(1),
                 }),
-                Err(e) => AgentResponse::err(format!("{e:#}")),
+                Err(e) => action_error(e),
             }
         }
         AgentRequest::Gamepad {
@@ -1644,7 +1836,7 @@ fn act(req: AgentRequest, config: &AgentConfig, conn_id: u64) -> AgentResponse {
                 disconnect_owner: owner,
             }) {
                 Ok(data) => AgentResponse::ok(data),
-                Err(e) => AgentResponse::err(format!("{e:#}")),
+                Err(e) => action_error(e),
             }
         }
         AgentRequest::RunPerf {
@@ -1691,12 +1883,30 @@ fn act(req: AgentRequest, config: &AgentConfig, conn_id: u64) -> AgentResponse {
             area,
             events,
             lease_ms,
+            control_lease_ms: _,
         } => {
             if let Err(e) = ensure_safe_for_input(allow_console_input) {
                 return AgentResponse::err(format!("{e:#}"));
             }
             let sent = match find_window(Some(hwnd), None, None, run_id.as_deref()) {
-                Ok(Some(win)) => crate::live_input::run(win.hwnd, area, &events, lease_ms, conn_id),
+                Ok(Some(win)) => {
+                    let place = turns::place_of_pid(win.pid);
+                    let (controller, yours) = turns::controller_of(&place, conn_id);
+                    let events = match turns::aim_at(place) {
+                        Ok(()) => &events[..],
+                        // The cursor of someone who only watches, and keys that
+                        // went up when the other person took control.
+                        Err(_) if !events.iter().any(crate::live_input::takes_control) => &[],
+                        Err(refusal) => return action_error(refusal.into()),
+                    };
+                    crate::live_input::run(win.hwnd, area, events, lease_ms, conn_id).map(|reply| {
+                        crate::live_input::LiveInputReply {
+                            controller: Some(controller),
+                            has_control: yours,
+                            ..reply
+                        }
+                    })
+                }
                 Ok(None) => {
                     crate::live_input::let_go(&events, conn_id);
                     return AgentResponse::err("The window is no longer open");
@@ -1705,13 +1915,61 @@ fn act(req: AgentRequest, config: &AgentConfig, conn_id: u64) -> AgentResponse {
             };
             match sent {
                 Ok(reply) => AgentResponse::ok(ReplyData::LiveInput(&reply)),
-                Err(e) => AgentResponse::err(format!("{e:#}")),
+                Err(e) => action_error(e),
             }
+        }
+        AgentRequest::Control {
+            action,
+            run_id,
+            pid,
+            process_name,
+            title_contains,
+            hwnd,
+            wait_ms,
+        } => {
+            let place = match control_target(
+                run_id.as_deref(),
+                pid,
+                process_name.as_deref(),
+                title_contains.as_deref(),
+                hwnd,
+            ) {
+                Ok(place) => place,
+                Err(e) => return AgentResponse::err(format!("{e:#}")),
+            };
+            let report = match action {
+                ControlAction::Status => {
+                    turns::status(place.as_ref(), Duration::from_millis(wait_ms))
+                }
+                ControlAction::Release => turns::release(place.as_ref(), conn_id),
+            };
+            AgentResponse::ok(ReplyData::Control(&report))
         }
         AgentRequest::GpuMemory => {
             AgentResponse::ok(ReplyData::GpuMemory(&crate::perf::query_gpu_memory()))
         }
     }
+}
+
+/// Serves `clients` connections at once on a test pipe, with input allowed. In
+/// tests it only reaches apps with their own (see `input.rs`).
+#[cfg(test)]
+pub(crate) fn serve_with_input(tag: &str, clients: usize) -> (String, std::thread::JoinHandle<()>) {
+    let name = format!(r"\\.\pipe\vink-test-agent-{tag}-{}", std::process::id());
+    let mut listener = PipeListener::bind(&name, PipeAccess::CurrentUser).unwrap();
+    let state = Arc::new(AgentState {
+        config: AgentConfig::resolve(1, true, false, ExecFlags::default(), false, false),
+        dispatcher: crate::dispatch::Dispatcher::default(),
+    });
+    let server = std::thread::spawn(move || {
+        std::thread::scope(|s| {
+            for _ in 0..clients {
+                let pipe = listener.accept().unwrap();
+                s.spawn(|| handle_connection(pipe, Arc::clone(&state)).unwrap());
+            }
+        });
+    });
+    (name, server)
 }
 
 #[cfg(test)]

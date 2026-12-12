@@ -44,7 +44,7 @@ use windows::core::{BOOL, PCWSTR, w};
 use crate::host::load_embedded_icon;
 
 use self::input::WindowInput;
-use super::control::ControlOptions;
+use super::control::{ControlOptions, cell_label};
 use super::layout::{
     BASE_GRID_GAP, BASE_HEADER_HEIGHT, CellStatus, GridLayout, Rect, compute_grid, fit_letterbox,
     format_window_title, initial_client_size, scale_for_dpi,
@@ -342,6 +342,7 @@ impl WindowContext {
                 let Some(slot) = self.state.cells.get(cell_layout.index) else {
                     continue;
                 };
+                let turn = self.state.turn(cell_layout.index);
                 let guard = slot.lock();
 
                 if let Some(hdr) = cell_layout.header {
@@ -357,7 +358,8 @@ impl WindowContext {
                         };
                         let old_font = SelectObject(mem_dc, HGDIOBJ(self.res.label_font.0));
                         SetTextColor(mem_dc, COLOR_LABEL_TEXT);
-                        let mut wide: Vec<u16> = guard.label.encode_utf16().collect();
+                        let label = cell_label(&guard.label, turn);
+                        let mut wide: Vec<u16> = label.encode_utf16().collect();
                         DrawTextW(
                             mem_dc,
                             &mut wide,
@@ -558,6 +560,12 @@ unsafe extern "system" fn view_wnd_proc(
             WM_SYSCOMMAND if wparam.0 & 0xFFF0 == input::CONTROL_COMMAND => {
                 if let Some(ctx) = get_ctx(hwnd) {
                     ctx.toggle_control(hwnd);
+                }
+                LRESULT(0)
+            }
+            WM_SYSCOMMAND if wparam.0 & 0xFFF0 == input::GIVE_BACK_COMMAND => {
+                if let Some(ctx) = get_ctx(hwnd) {
+                    ctx.give_back(hwnd);
                 }
                 LRESULT(0)
             }

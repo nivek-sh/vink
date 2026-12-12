@@ -21,7 +21,7 @@ use crate::ops::{
 };
 use crate::profile::{list_profiles, load_profile, run_deploy};
 use crate::protocol::{
-    AgentRequest, AgentResponse, CaptureMethod, ExecShell, ImageFormat, MouseButton,
+    AgentRequest, AgentResponse, CaptureMethod, ControlAction, ExecShell, ImageFormat, MouseButton,
 };
 
 /// Per-call context shared by every handler.
@@ -206,6 +206,13 @@ struct WindowsArgs {
 struct TargetArgs {
     #[serde(flatten)]
     target: Target,
+}
+
+#[derive(Deserialize)]
+struct ControlArgs {
+    #[serde(flatten)]
+    target: Target,
+    wait_ms: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -832,6 +839,23 @@ fn windows(args: Value, ctx: &Ctx) -> Result<Value> {
         ctx.default_port,
         AgentRequest::Windows {
             only_visible: !a.all.unwrap_or(false),
+        },
+    )
+}
+
+fn control(args: Value, ctx: &Ctx) -> Result<Value> {
+    let a: ControlArgs = parse(args)?;
+    let t = a.target.resolve(ctx.default_port)?;
+    agent(
+        t.port,
+        AgentRequest::Control {
+            action: ControlAction::Status,
+            run_id: t.run_id,
+            pid: None,
+            process_name: t.process,
+            title_contains: t.title,
+            hwnd: t.hwnd,
+            wait_ms: a.wait_ms.unwrap_or(0),
         },
     )
 }
@@ -1816,6 +1840,22 @@ pub static TOOLS: &[Tool] = &[
         [],
         {
             "all": { "type": "boolean", "description": "Include hidden/untitled windows (default false)" }
+        }
+    ),
+    tool!(
+        "vink_control",
+        ControlArgs,
+        control,
+        "Say who controls an app: the agent (you), or a person at a live view. While a person does, input tools for that app fail with person_in_control and reads still work. Use wait_ms to wait until they give it back, then look at the app again before acting. Without a target, lists the apps that a person controls.",
+        [],
+        {
+            "profile": { "type": "string" },
+            "instance": { "type": "string", "description": "With profile: the running copy launched as this instance (e.g. 'b')" },
+            "run_id": { "type": "string", "description": "The app of this run (from vink_launch or vink_run)" },
+            "process": { "type": "string" },
+            "title": { "type": "string" },
+            "hwnd": { "type": "integer" },
+            "wait_ms": { "type": "integer", "description": "Wait up to this long until no person has control (default 0); the answer says in free whether that happened" }
         }
     ),
     tool!(

@@ -42,6 +42,7 @@ pub const FEATURES: &[&str] = &[
     "app_input",
     "live_input",
     "mouse_x_buttons",
+    "control_turns",
 ];
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

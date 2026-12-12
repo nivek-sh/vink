@@ -251,7 +251,8 @@ pub fn wait(
         if res.met || Instant::now() >= deadline {
             break;
         }
-        std::thread::sleep(POLL);
+        // Inside a batch, ends when a person takes control.
+        crate::turns::pause(POLL)?;
     }
     res.elapsed_ms = start.elapsed().as_millis() as u64;
     if !res.met {
