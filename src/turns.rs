@@ -382,6 +382,7 @@ impl std::ops::DerefMut for Table {
 
 /// The table, without the people whose lease ended.
 fn table() -> Table {
+    debug_assert!(!sending(), "this thread would wait for itself");
     let mut guard = TABLE.lock().unwrap_or_else(PoisonError::into_inner);
     let freed = guard.get_or_insert_default().expire(Instant::now());
     let table = Table(guard);
@@ -489,6 +490,11 @@ fn has_order() -> bool {
     CURRENT.with_borrow(Option::is_some)
 }
 
+/// Inside [`send`], with the table locked by this thread.
+fn sending() -> bool {
+    CURRENT.with_borrow(|c| c.as_ref().is_some_and(|c| c.sending))
+}
+
 fn refusal_of(table: &Turns, current: &Current) -> Result<(), Refusal> {
     current
         .aims
@@ -557,6 +563,10 @@ pub fn send<T>(f: impl FnOnce() -> Result<T>) -> Result<T> {
 /// [`send`] for the session's keyboard, which types in whatever window is in
 /// front: another app may have come forward since the order aimed.
 pub fn send_to_front<T>(f: impl FnOnce() -> Result<T>) -> Result<T> {
+    // As when a held key is sent: this thread has the table already.
+    if sending() {
+        return f();
+    }
     let someone = has_order() && table().held().next().is_some();
     let front = someone
         .then(|| place_of_window(unsafe { GetForegroundWindow() }.0 as isize))
@@ -935,7 +945,8 @@ mod tests {
             send(|| {
                 sent += 1;
                 // As when a held key is sent inside.
-                send(|| Ok(()))
+                send(|| Ok(()))?;
+                send_to_front(|| Ok(()))
             })
             .unwrap();
 
