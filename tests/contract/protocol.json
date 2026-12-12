@@ -1163,27 +1163,27 @@
     "process_crashed": {
       "exception_code": "string!",
       "exception_name": "null|string!",
-      "label": "null|string!",
       "last_frame_path": "null|string!",
       "location": "null|string!",
       "minidump_path": "null|string!",
       "pid": "integer!",
       "process_name": "string!",
       "run_id": "string!",
+      "run_label": "null|string!",
       "summary": "string!"
     },
     "process_exited": {
       "exit_code": "integer|null!",
-      "label": "null|string!",
       "pid": "integer!",
       "process_name": "string!",
-      "run_id": "string!"
+      "run_id": "string!",
+      "run_label": "null|string!"
     },
     "run_ended": {
       "exit_code": "integer|null!",
-      "label": "null|string!",
       "process_name": "null|string!",
-      "run_id": "string!"
+      "run_id": "string!",
+      "run_label": "null|string!"
     },
     "screen_changed": {
       "hwnd": "integer|null!",

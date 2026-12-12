@@ -5,6 +5,7 @@ use anyhow::{Context, Result, bail};
 use super::args::RunsCommand;
 use super::{Commands, output};
 use crate::agent::send_request;
+use crate::events::EventType;
 use crate::history;
 use crate::ops::WindowTarget;
 use crate::protocol::{AgentRequest, AgentResponse, ControlAction};
@@ -19,13 +20,14 @@ pub(crate) fn send(port: u16, req: AgentRequest) -> Result<()> {
 /// Prints events as JSON lines until `count` came or `timeout_ms` passed.
 fn stream_events(
     port: u16,
-    filter: crate::protocol::EventFilter,
-    types: &[String],
+    mut filter: crate::protocol::EventFilter,
+    types: &[EventType],
     count: Option<usize>,
     timeout_ms: Option<u64>,
 ) -> Result<()> {
     use std::io::Write;
     use std::time::{Duration, Instant};
+    EventType::ask_for(types, &mut filter)?;
     let stream = crate::client::subscribe(port, filter)?;
     let deadline = timeout_ms.map(|ms| Instant::now() + Duration::from_millis(ms));
     let mut seen = 0;
@@ -38,7 +40,7 @@ fn stream_events(
         let Some(event) = stream.next(wait)? else {
             continue;
         };
-        if types.is_empty() || types.iter().any(|t| event["type"] == t.as_str()) {
+        if types.is_empty() || EventType::of(&event).is_some_and(|t| types.contains(&t)) {
             let mut out = std::io::stdout().lock();
             writeln!(out, "{event}")?;
             out.flush()?;

@@ -592,8 +592,8 @@ pub enum Commands {
         #[arg(long = "kind", value_enum)]
         kinds: Vec<crate::protocol::EventKind>,
         /// Only events of this type, such as window_shown or screen_stable (repeatable)
-        #[arg(long = "type")]
-        types: Vec<String>,
+        #[arg(long = "type", value_enum)]
+        types: Vec<crate::events::EventType>,
         /// Stream new lines of this file (repeatable)
         #[arg(long = "log")]
         logs: Vec<String>,
@@ -2234,7 +2234,10 @@ mod tests {
     #[test]
     fn up_waits_for_timeout_ms_like_the_other_commands() {
         let up = Cli::try_parse_from(["vink", "up", "--timeout-ms", "5"]).unwrap();
-        assert!(matches!(up.command, crate::cli::Commands::Up { timeout_ms: 5, .. }));
+        assert!(matches!(
+            up.command,
+            crate::cli::Commands::Up { timeout_ms: 5, .. }
+        ));
         assert!(Cli::try_parse_from(["vink", "up", "--wait-ms", "5"]).is_err());
     }
 

@@ -597,7 +597,7 @@
       "run_id": "string",
       "timeout_ms": "integer = 30000",
       "title": "string",
-      "types": "[string]"
+      "types": "[\"foreground\"|\"log_line\"|\"process_crashed\"|\"process_exited\"|\"run_ended\"|\"screen_changed\"|\"screen_stable\"|\"window_closed\"|\"window_shown\"]"
     },
     "vink_wait_visual": {
       "condition": "\"changed\"|\"non_black\"|\"stable\"!",

@@ -246,7 +246,7 @@ impl EventStream {
     /// The next event, or `None` when none came within `timeout`.
     pub fn next(&self, timeout: Duration) -> Result<Option<Value>> {
         match self.events.recv_timeout(timeout) {
-            Ok(event) => Ok(Some(event)),
+            Ok(event) => Ok(Some(crate::events::modern(event))),
             Err(RecvTimeoutError::Timeout) => Ok(None),
             Err(RecvTimeoutError::Disconnected) => {
                 bail!("vink-agent closed the connection; the event stream ended")

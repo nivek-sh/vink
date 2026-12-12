@@ -149,5 +149,8 @@ fn a_client_of_this_version_talks_to_an_agent_of_alpha_16() {
         let got = stream.next(Duration::from_secs(5)).unwrap().unwrap();
         assert_eq!(got["type"], event["type"]);
         assert_eq!(got["seq"], event["seq"]);
+        assert!(got.get("label").is_none(), "{got}");
+        let label = event.get("label").or(event.get("run_label"));
+        assert_eq!(got.get("run_label"), label);
     }
 }

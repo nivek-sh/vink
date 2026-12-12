@@ -123,7 +123,7 @@ fn affected<'a>(
             u => {
                 let run = run_of(u).unwrap_or("");
                 match kind {
-                    "process_exited" | "run_ended" => ev["run_id"] == run,
+                    "process_exited" | "process_crashed" | "run_ended" => ev["run_id"] == run,
                     "log_line" => log_paths
                         .get(run)
                         .is_some_and(|p| p.iter().any(|p| ev["path"] == p.as_str())),
@@ -287,6 +287,8 @@ mod tests {
         assert_eq!(affected(&line, &uris, &paths), ["vink://run/r1/logs"]);
         let other = json!({ "type": "log_line", "path": "C:/b.log" });
         assert!(affected(&other, &uris, &paths).is_empty());
+        let crashed = json!({ "type": "process_crashed", "run_id": "r1" });
+        assert_eq!(affected(&crashed, &uris, &paths), ["vink://run/r1/logs"]);
         let ended = json!({ "type": "run_ended", "run_id": "r1" });
         assert_eq!(
             affected(&ended, &uris, &paths),

@@ -17,6 +17,7 @@ use serde_json::{Value, json};
 use super::observe::{self, Reply, Shot};
 use crate::agent::send_request;
 use crate::copies;
+use crate::events::EventType;
 use crate::host::{PreviewAction, control_preview};
 use crate::ops::{
     ResolvedTarget, RunOptions, UpOptions, WindowTarget as Target, run_profile, shutdown_session,
@@ -332,7 +333,7 @@ struct WaitEventArgs {
     #[serde(default)]
     kinds: Vec<crate::protocol::EventKind>,
     #[serde(default)]
-    types: Vec<String>,
+    types: Vec<EventType>,
     #[serde(default)]
     log_paths: Vec<String>,
     contains: Option<String>,
@@ -1147,19 +1148,18 @@ fn wait_event(args: Value, ctx: &Ctx) -> Result<Value> {
     use std::time::Instant;
     let a: WaitEventArgs = parse(args)?;
     let t = a.target.resolve(ctx.default_port)?;
-    let stream = crate::client::subscribe(
-        t.port,
-        crate::protocol::EventFilter {
-            kinds: a.kinds,
-            process_name: t.process,
-            title_contains: t.title,
-            run_id: t.run_id,
-            log_paths: a.log_paths,
-            contains: a.contains,
-            quiet_ms: a.quiet_ms,
-            after_seq: a.after_seq,
-        },
-    )?;
+    let mut filter = crate::protocol::EventFilter {
+        kinds: a.kinds,
+        process_name: t.process,
+        title_contains: t.title,
+        run_id: t.run_id,
+        log_paths: a.log_paths,
+        contains: a.contains,
+        quiet_ms: a.quiet_ms,
+        after_seq: a.after_seq,
+    };
+    EventType::ask_for(&a.types, &mut filter)?;
+    let stream = crate::client::subscribe(t.port, filter)?;
     let timeout = Duration::from_millis(a.timeout_ms);
     let deadline = Instant::now() + timeout;
     let mut newest = stream.seq.max(a.after_seq.unwrap_or(0));
@@ -1176,7 +1176,7 @@ fn wait_event(args: Value, ctx: &Ctx) -> Result<Value> {
         };
         let seq = event["seq"].as_u64().unwrap_or(0);
         newest = newest.max(seq);
-        if a.types.is_empty() || a.types.iter().any(|t| event["type"] == t.as_str()) {
+        if a.types.is_empty() || EventType::of(&event).is_some_and(|t| a.types.contains(&t)) {
             // Continue right after this event, so the next call misses
             // nothing that came after it.
             return Ok(text_result(json!({ "event": event, "after_seq": seq })));
@@ -2227,7 +2227,7 @@ pub static TOOLS: &[Tool] = &[
         "vink_wait_event",
         WaitEventArgs,
         wait_event,
-        "Wait for the next event in the Child Session and return it: a window shown, closed or brought to the front (window, foreground), a run's process exiting or the run ending (process), a new line in a log file (log, with log_paths), or the screen or a window staying unchanged for quiet_ms (screen). Filter by profile/instance/process/title, run_id and types such as window_shown, run_ended, log_line or screen_stable. To miss nothing between calls, pass the after_seq of the previous result: kept window and process events after it are replayed first.",
+        "Wait for the next event in the Child Session and return it: a window shown, closed or brought to the front (window, foreground), a run's process crashing or exiting, or the run ending (process), a new line in a log file (log, with log_paths), or the screen or a window staying unchanged for quiet_ms (screen). Filter by profile/instance/process/title, run_id and types such as window_shown, run_ended, log_line or screen_stable. To miss nothing between calls, pass the after_seq of the previous result: kept window and process events after it are replayed first.",
         [],
         {
             "profile": { "type": "string" },
@@ -2235,8 +2235,8 @@ pub static TOOLS: &[Tool] = &[
             "process": { "type": "string", "description": "Only windows and processes of this process; for screen events, the window to watch" },
             "title": { "type": "string", "description": "Only windows whose title contains this" },
             "run_id": { "type": "string", "description": "Only window, foreground, process and screen events of this run" },
-            "kinds": { "type": "array", "items": { "type": "string", "enum": ["window", "foreground", "process", "log", "screen"] }, "description": "Default: window, foreground and process, plus log and screen when log_paths or quiet_ms is given" },
-            "types": { "type": "array", "items": { "type": "string" }, "description": "Only these event types: window_shown, window_closed, foreground, process_exited, run_ended, log_line, screen_stable, screen_changed" },
+            "kinds": { "type": "array", "items": { "type": "string", "enum": ["window", "foreground", "process", "log", "screen"] }, "description": "Default: the kinds of types, or without types window, foreground and process, plus log and screen when log_paths or quiet_ms is given" },
+            "types": { "type": "array", "items": { "type": "string", "enum": EventType::all() }, "description": "Only these event types. process_crashed has the exception and the minidump; run_ended means that no process of the run is left" },
             "log_paths": { "type": "array", "items": { "type": "string" }, "description": "Absolute paths of files whose new lines to watch" },
             "contains": { "type": "string", "description": "Only log lines containing this (any case)" },
             "quiet_ms": { "type": "integer", "description": "How long the screen or window must stay unchanged to count as stable (default 1000)" },

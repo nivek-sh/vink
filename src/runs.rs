@@ -695,7 +695,7 @@ fn read_job_events(port: HANDLE) {
                     }
                     crate::events::EventBody::ProcessExited {
                         run_id,
-                        label,
+                        run_label: label,
                         pid,
                         process_name: p.name.clone(),
                         exit_code: p.exit_code,
@@ -709,7 +709,7 @@ fn read_job_events(port: HANDLE) {
                 let first = run.procs.first();
                 Some(crate::events::EventBody::RunEnded {
                     run_id,
-                    label,
+                    run_label: label,
                     process_name: first.map(|p| p.name.clone()),
                     exit_code: first.and_then(|p| p.exit_code),
                 })
@@ -1112,7 +1112,7 @@ pub fn settle_ended() {
             let first = run.procs.first();
             crate::events::EventBody::RunEnded {
                 run_id,
-                label: run.label.clone(),
+                run_label: run.label.clone(),
                 process_name: first.map(|p| p.name.clone()),
                 exit_code: first.and_then(|p| p.exit_code),
             }
@@ -1487,7 +1487,7 @@ pub fn record_crash(run_id: &str, mut report: crate::crash::CrashReport) {
     if should_publish {
         crate::events::publish(crate::events::EventBody::ProcessCrashed {
             run_id,
-            label,
+            run_label: label,
             pid: report.pid,
             process_name: report.process_name,
             exception_code: report.exception_code,
