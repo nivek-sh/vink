@@ -195,6 +195,16 @@ The tests (`src/shadow/tests.rs`) run two copies of a made-up app on the fake ag
 - **Whose fault it was.** `not_the_app` decides it for both, so `inconclusive` and `setup_failed` always go together. It looks at the kind of the replay's deviation (`Kind::is_of_the_setup`) and at whether a request from outside ended the run. An error before or between the steps is also of the setup.
 - **The loop knows no agent.** It gets its attempts, its clock and its folder from a `Stage`, so the tests give it attempts with known results.
 
+## The first build that fails
+
+`vink bisect` (`src/case/bisect.rs`) does the case with one generation after another. An attempt is one more turn of the loop of `vink repeat`, so each generation gets the same `summary.json`.
+
+- **Only counts are kept.** `Search::result` works out what a generation is from its attempts each time. When a good one fails later, or when the failure turns out to be less frequent, the answer changes by itself and the search goes on from there. No generation is crossed out for good.
+- **How many times is enough.** `needed` takes the failure rate of the bad generations, all together, and works out how many attempts must go well to miss the failure 5% of the times.
+- **Places in the code move.** `likeness` compares crashes by exception and module, without the offset, because each build has its code somewhere else.
+- **The order is when each was first made** (`created_ms`), which making the same one again does not change. One that came with a case has the time when it came, so it is left out unless it is an end or `--among` names it.
+- **The search knows no agent.** It gets its attempts and its clock from a `Lab`. One test does 1,200 searches with failures by chance, and checks how many blame the wrong build.
+
 ## Security boundaries
 
 See [SECURITY.md](../SECURITY.md). In short: the pipe admits only your account, an elevated agent limits what standard clients can do, and the elevated task runs from `%ProgramFiles%\vink`.

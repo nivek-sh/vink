@@ -109,6 +109,9 @@ pub struct Source {
     pub dirty: bool,
 }
 
+/// Starts the warning of a generation that was made on another computer.
+const FROM_ELSEWHERE: &str = "It was not built here";
+
 /// `generation.json`: what is worth knowing about a generation but does not
 /// identify it.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -133,6 +136,13 @@ pub struct Info {
     pub source: Option<Source>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
+}
+
+impl Info {
+    /// If not, `created_ms` is when it came, and not when it was made.
+    pub fn built_here(&self) -> bool {
+        !self.warnings.iter().any(|w| w.starts_with(FROM_ELSEWHERE))
+    }
 }
 
 /// A generation read from disk. Its files are not checked yet.
@@ -916,6 +926,40 @@ pub fn find_for(prof: &Profile, spec: &str) -> Result<Generation> {
     find(&app_dir(Path::new(&prof.app.launch_exe))?, spec)
 }
 
+/// The generations of the profile's app, the one that was made first at the
+/// start. Making one again does not move it.
+pub fn by_age(prof: &Profile) -> Result<Vec<Info>> {
+    let mut all = infos(&app_dir(Path::new(&prof.app.launch_exe))?);
+    all.sort_by(|a, b| (a.created_ms, &a.id).cmp(&(b.created_ms, &b.id)));
+    Ok(all)
+}
+
+/// What a generation has that is not as in another one.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct Changes {
+    #[serde(skip_serializing_if = "Sample::is_empty")]
+    pub added: Sample,
+    #[serde(skip_serializing_if = "Sample::is_empty")]
+    pub changed: Sample,
+    #[serde(skip_serializing_if = "Sample::is_empty")]
+    pub gone: Sample,
+}
+
+impl Changes {
+    /// A line for each kind.
+    pub fn lines(&self) -> Vec<String> {
+        [
+            ("Changed", &self.changed),
+            ("New", &self.added),
+            ("Gone", &self.gone),
+        ]
+        .into_iter()
+        .filter(|(_, files)| !files.is_empty())
+        .map(|(what, files)| format!("{what}: {}", files.text()))
+        .collect()
+    }
+}
+
 /// A generation as a case carries it.
 pub(crate) struct Carried {
     /// `manifest.json`, whose SHA-256 is the generation's.
@@ -925,6 +969,31 @@ pub(crate) struct Carried {
 }
 
 impl Generation {
+    /// What is in it, and which originals it hides.
+    fn contents(&self) -> BTreeMap<&str, &str> {
+        let files = self.manifest.files.iter();
+        let files = files.map(|f| (f.path.as_str(), f.sha256.as_str()));
+        let hidden = self.manifest.removed.iter().map(|p| (p.as_str(), ""));
+        files.chain(hidden).collect()
+    }
+
+    /// What changed from this one to `newer`.
+    pub fn changes_to(&self, newer: &Self) -> Changes {
+        let (was, now) = (self.contents(), newer.contents());
+        let only = |these: &BTreeMap<&str, &str>, not: &BTreeMap<&str, &str>| {
+            let only = these.keys().filter(|p| !not.contains_key(*p));
+            Sample::of(only.map(ToString::to_string).collect())
+        };
+        let changed = now
+            .iter()
+            .filter(|(p, v)| was.get(*p).is_some_and(|w| w != *v));
+        Changes {
+            added: only(&now, &was),
+            changed: Sample::of(changed.map(|(p, _)| p.to_string()).collect()),
+            gone: only(&was, &now),
+        }
+    }
+
     /// The original files it needs.
     pub(crate) fn base(&self) -> &[SavedFile] {
         &self.manifest.base
@@ -1026,7 +1095,7 @@ fn adopt_in(
             bytes: wanted.iter().map(|f| f.bytes).sum(),
             removed: manifest.removed.len() as u64,
             source: None,
-            warnings: vec![format!("It was not built here: it came with {origin}")],
+            warnings: vec![format!("{FROM_ELSEWHERE}: it came with {origin}")],
         };
         swap::write_whole(
             &staging.join(INFO_FILE),

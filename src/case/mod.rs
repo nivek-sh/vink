@@ -5,7 +5,8 @@
 //! keeps such a file here, and `vink case run` does it again and says
 //! whether it ended the same way.
 //!
-//! `vink repeat` does it several times and counts how each one went.
+//! `vink repeat` does it several times and counts how each one went, and
+//! `vink bisect` does it with several builds, to find the first that fails.
 //!
 //! A case comes from somebody else, so nothing in it runs by itself:
 //!
@@ -23,6 +24,7 @@
 //! Its build and its saved state go where the others are, next to those of
 //! the app: `<generations>` and `<states>`.
 
+mod bisect;
 mod export;
 mod package;
 mod places;
@@ -38,6 +40,9 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 
+pub use self::bisect::{
+    BisectOptions, DEFAULT_MAX_TIMES, DEFAULT_TIMES as DEFAULT_BISECT_TIMES, bisect,
+};
 pub use self::export::{DUMP, ExportOptions, Extra, FRAME, LOGS, OUTPUT, export, this_user};
 use self::package::{
     Case, Folder, GENERATION, ID_PREFIX, Package, STATE, Source, Zip, copy_checked, packed,

@@ -486,6 +486,9 @@ Conservar la numeración de E7. Antes de cada iniciativa comprobar qué se puede
 
 - [ ] **7.2a · Primera generación defectuosa (M, tras E6.5).** Revalidar los extremos bueno y malo con el mismo caso. Buscar por bisección si la secuencia admite una transición estable y confirmar las generaciones adyacentes. Si hay fallos intermitentes o evidencia de varias transiciones, ampliar las muestras o devolver candidatos y un resultado inconcluso.
   - **Prueba.** Localizar una regresión conocida, rechazar extremos inválidos y evitar un falso culpable en un caso intermitente.
+  - **Programado, falta la prueba en vivo.** `vink bisect CASO --good GEN [--bad GEN]` y la herramienta `vink_bisect`. Cada intento es uno de `vink repeat` con otra generación. Resultados: `found`, `not_between`, `came_and_went`, `too_rare`, `unsure`, `not_done` y `out_of_time`. Se guardan `bisect.json` y una carpeta por generación con su `summary.json`.
+  - **Decisiones.** Un intento con el fallo basta para dar por mala una generación. Para darla por buena hacen falta al menos tres limpios, o más según la frecuencia del fallo en las malas, y la última buena necesita el doble. El fallo se compara sin la posición dentro del módulo, que cambia en cada build. Una generación con otro fallo se aparta. El orden es el de creación; las que llegaron con un caso de otro equipo solo entran si son un extremo o se nombran con `--among`.
+  - **Comprobado.** Pruebas automáticas con resultados conocidos y 1200 búsquedas con fallos al azar (30, 50 y 80 %), con un 5 % de culpables equivocados como mucho.
 - [ ] **7.2b · Reducir los candidatos (L, ampliación opcional tras 7.2a).** Aplicar `ddmin` a grupos compatibles de archivos declarados en el perfil, en copias desechables. Distinguir una combinación inválida del fallo buscado.
   - **Prueba.** Aislar dos archivos que solo fallan juntos y reproducir el resultado. Evaluar después la integración con `git bisect`.
 

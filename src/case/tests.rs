@@ -92,7 +92,7 @@ to = "{{app_dir}}/mods"
         self.root.join(r"Space\game.exe")
     }
 
-    fn prof(&self) -> Profile {
+    pub fn prof(&self) -> Profile {
         load_profile(&self.spec()).unwrap().1
     }
 
@@ -104,6 +104,12 @@ to = "{{app_dir}}/mods"
 
     pub fn on<T>(&self, work: impl FnOnce() -> T) -> T {
         elsewhere::with(&self.root.join("vink"), work)
+    }
+
+    /// Makes a generation with this text as its mod, and answers its id.
+    pub fn build(&self, text: &str) -> String {
+        write(&self.root.join(r"build\mod.dll"), text);
+        generation::create(&self.spec(), None).unwrap().info.id
     }
 
     fn cases(&self) -> PathBuf {
@@ -238,7 +244,7 @@ impl Crash {
     }
 
     /// A case with the build, the state and the variables, in a file.
-    fn file(&self, on: &Computer) -> PathBuf {
+    pub fn file(&self, on: &Computer) -> PathBuf {
         let out = on.root.join("bug.zip");
         let all = [Extra::State, Extra::Generation, Extra::Env];
         self.make(on, &all).unwrap().write(&out, true).unwrap();
@@ -270,7 +276,7 @@ pub fn rezip(to: &Path, files: &Files) {
     zip.finish().unwrap();
 }
 
-fn said<T>(result: Result<T>) -> String {
+pub fn said<T>(result: Result<T>) -> String {
     format!("{:#}", result.err().expect("it should have failed"))
 }
 
@@ -467,15 +473,13 @@ fn every_attempt_has_the_build_that_the_first_one_had() {
     assert_ne!(again(&opts).unwrap().dir, out.dir);
 
     bob.on(|| {
-        write(&bob.root.join(r"build\mod.dll"), "a fix");
-        let fix = generation::create(&bob.spec(), None).unwrap().info.id;
+        let fix = bob.build("a fix");
         opts.run.generation = Some("latest".into());
         let kept = Kept::open(&find(&bob.cases(), &id).unwrap()).unwrap();
         let ready = Ready::of(kept, &opts.run).unwrap();
         assert!(ready.starts_anew().unwrap());
         // Another one is the latest now, and nobody can delete this one.
-        write(&bob.root.join(r"build\mod.dll"), "another try");
-        assert_ne!(generation::create(&bob.spec(), None).unwrap().info.id, fix);
+        assert_ne!(bob.build("another try"), fix);
         assert_eq!(ready.generation(), Some(fix.as_str()));
         assert!(generation::remove(&bob.spec(), &fix).is_err());
 

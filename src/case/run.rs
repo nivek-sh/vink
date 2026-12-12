@@ -29,7 +29,7 @@ const POLL: Duration = Duration::from_millis(250);
 /// How the limit begins that says that the app is not the one of the case.
 pub const OTHER_FILES: &str = "It ran with other files";
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct RunOptions {
     /// Open the session first if there is none.
     pub up: bool,
@@ -155,6 +155,11 @@ impl Ready {
             other_files: wrong,
             generation: other,
         })
+    }
+
+    /// The case's profile, for the app here.
+    pub(super) fn profile(&self) -> &Profile {
+        &self.prof
     }
 
     pub(super) fn package(&self) -> &Package {
