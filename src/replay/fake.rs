@@ -149,6 +149,7 @@ fn line(text: &str, x: i32, y: i32) -> Line {
 type Change = Box<dyn FnOnce(&mut Fake)>;
 /// What a window shows.
 type Paint = Rc<dyn Fn(&Fake, isize) -> Result<Image>>;
+type Perf = Rc<dyn Fn(&Fake, &str) -> Value>;
 /// What an app does with an input: the operation and its process.
 type React = Rc<dyn Fn(&mut Fake, &str, u32)>;
 type Launch = Box<dyn FnOnce(&mut Fake) -> String>;
@@ -184,6 +185,10 @@ pub struct Fake {
     pub stderr: HashMap<String, Vec<String>>,
     /// Controls have no action of their own: `ui_act` clicks them.
     pub plain_controls: bool,
+    /// What the agent says of the performance of a run.
+    pub perf: Option<Perf>,
+    /// The first picture of every window, in ms of the clock.
+    pub drawn_at_ms: u64,
 }
 
 impl Fake {
@@ -416,9 +421,25 @@ impl Fake {
                 self.front(w.hwnd);
                 json!(w)
             }
-            R::WaitVisual { hwnd, .. } => {
-                self.sleep(Duration::from_millis(50));
-                json!({ "met": true, "hwnd": hwnd })
+            R::WaitVisual {
+                hwnd, timeout_ms, ..
+            } => {
+                let drawn = Duration::from_millis(self.drawn_at_ms);
+                let left = drawn.saturating_sub(self.now);
+                let wait = Duration::from_millis(*timeout_ms).min(left);
+                self.sleep(wait.max(Duration::from_millis(50)));
+                let met = self.now >= drawn;
+                json!({ "met": met, "hwnd": hwnd, "content": f64::from(u8::from(met)) })
+            }
+            R::Runs { run_id, .. } => match run_id {
+                Some(id) => json!(self.world.run(id).ok_or("no such run")?),
+                None => json!({ "runs": self.world.runs }),
+            },
+            R::RunPerf { run_id, .. } => {
+                let perf = self.perf.clone().ok_or("not faked: perf")?;
+                let id = run_id.as_deref().unwrap_or_default();
+                let running = self.world.run(id).ok_or("no such run")?.running;
+                json!({ "run_id": id, "running": running, "perf": perf(self, id) })
             }
             R::Screenshot { hwnd, .. } => {
                 json!({ "frame": { "id": format!("f{}", hwnd.unwrap_or(0)) } })
@@ -508,6 +529,10 @@ impl Session for Fake {
 
     fn now(&self) -> Duration {
         self.now
+    }
+
+    fn unix_ms(&self) -> u64 {
+        self.now.as_millis() as u64
     }
 
     fn sleep(&mut self, time: Duration) {

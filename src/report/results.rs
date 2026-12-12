@@ -10,6 +10,7 @@ use serde_json::Value;
 use super::{Crash, State, evidence};
 use crate::bench::metric_delta;
 use crate::case::{self, Class, Places, RepeatReport, RunReport};
+use crate::limits::Judged;
 use crate::protocol::AgentRequest;
 
 /// More than this is not a result.
@@ -162,7 +163,17 @@ pub struct Bench {
     #[serde(default)]
     pub name: String,
     pub profile: Option<String>,
-    pub run_id: String,
+    /// Absent when it measured several runs.
+    pub run_id: Option<String>,
+    /// How many times it was asked to measure, and how many of them count.
+    /// The numbers are the middle ones.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub times: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub counted: Option<u32>,
+    /// What it says of the `[limits]` of the profile.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limits: Option<Judged>,
     pub duration_s: Option<f64>,
     pub warmup_s: Option<f64>,
     #[serde(default)]
@@ -254,6 +265,7 @@ pub fn side_by_side(benches: &[Value]) -> Vec<Metric> {
         }
     };
     [
+        ("Start, until its first picture", "ms", "/start_ms"),
         ("Frames measured", "", "/frames"),
         ("FPS, average", "", "/fps_avg"),
         ("FPS, slowest 1%", "", "/fps_1pct_low"),

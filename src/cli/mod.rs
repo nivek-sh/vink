@@ -530,6 +530,7 @@ fn dispatch(cli: Cli) -> Result<()> {
         C::Bench {
             profile,
             run,
+            times,
             seconds,
             warmup,
             deploy,
@@ -537,11 +538,11 @@ fn dispatch(cli: Cli) -> Result<()> {
             keep_running,
             out,
             compare,
-        } => print_json(&crate::bench::run(
-            port,
-            &crate::bench::BenchOptions {
+        } => {
+            let opts = crate::bench::BenchOptions {
                 profile,
                 run_id: run,
+                times,
                 seconds,
                 warmup,
                 deploy,
@@ -549,8 +550,23 @@ fn dispatch(cli: Cli) -> Result<()> {
                 keep_running,
                 out,
                 compare,
-            },
-        )?),
+            };
+            let mut progress = |m: &crate::limits::Measurement| {
+                eprintln!("{}  {}", m.measurement, m.progress());
+            };
+            let code = match crate::bench::run(port, &opts, &mut progress) {
+                Ok(report) => {
+                    output::print_with(&report, crate::bench::text)?;
+                    crate::bench::exit_code(&report)
+                }
+                // 1 says that the app is over a limit.
+                Err(e) => {
+                    eprintln!("Error: {e:#}");
+                    2
+                }
+            };
+            std::process::exit(code);
+        }
         C::State { action } => match action {
             StateCommand::Save {
                 name,

@@ -407,6 +407,28 @@ fn what_others_wrote_is_shown_and_never_obeyed() {
 }
 
 #[test]
+fn a_bench_with_limits_says_its_verdict() {
+    let made = Made::new("limits");
+    let mut slow = bench(30.0);
+    slow.as_object_mut().unwrap().remove("run_id");
+    (slow["times"], slow["counted"]) = (5.into(), 4.into());
+    slow["start_ms"] = 1200.into();
+    slow["measurements"] = json!([]);
+    slow["limits"] = json!({ "verdict": "over", "checks": [{
+        "limit": "min_fps", "value": 55.0, "verdict": "over", "measured": [30.0, null],
+        "why": "4 of 5 measurements are under it",
+    }] });
+    let page = html::page(&made.report(&[&made.save("slow", &slow)]));
+    for text in [
+        "the middle of 4 measurements of 5",
+        "It was over a limit. min_fps = 55: over. 4 of 5 measurements are under it",
+        "1200 ms",
+    ] {
+        assert!(page.contains(text), "{text}");
+    }
+}
+
+#[test]
 fn only_a_png_of_a_sane_size_gets_in() {
     let picture = scene(10);
     let good = encode_png(&picture).unwrap();

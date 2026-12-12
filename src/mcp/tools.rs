@@ -579,6 +579,7 @@ struct HealthArgs {
 struct BenchArgs {
     profile: Option<String>,
     run_id: Option<String>,
+    times: Option<u32>,
     seconds: Option<u64>,
     warmup: Option<u64>,
     deploy: Option<bool>,
@@ -1613,14 +1614,16 @@ fn bench(args: Value, ctx: &Ctx) -> Result<Value> {
         &crate::bench::BenchOptions {
             profile: a.profile,
             run_id: a.run_id,
-            seconds: a.seconds.unwrap_or(10),
-            warmup: a.warmup.unwrap_or(2),
+            times: a.times.map(|n| n.min(crate::limits::MOST_TIMES)),
+            seconds: a.seconds,
+            warmup: a.warmup,
             deploy: a.deploy.unwrap_or(false),
             force_deploy: a.force_deploy.unwrap_or(false),
             keep_running: a.keep_running.unwrap_or(false),
             out: a.out_path.map(std::path::PathBuf::from),
             compare: a.compare_path.map(std::path::PathBuf::from),
         },
+        &mut |_| {},
     )?;
     Ok(text_result(report))
 }
@@ -2679,13 +2682,14 @@ pub static TOOLS: &[Tool] = &[
         "vink_bench",
         BenchArgs,
         bench,
-        "Benchmark a profile (or an existing run_id) for N seconds and return average FPS, 1% low FPS, frametime p95/p99, stalls, and VRAM/GPU usage as JSON. Pass compare_path to compute FPS and VRAM deltas against a previous benchmark JSON.",
+        "Benchmark a profile (or an existing run_id) for N seconds and return average FPS, 1% low FPS, frametime p95/p99, stalls, start time, and VRAM/GPU usage as JSON. With times over 1, starts the app and measures it that many times, one after the other, and gives the middle value of each number next to every measurement. If the profile has [limits], it measures 5 times by default, and limits.verdict says whether the app is within them, over one, or inconclusive, with the reason for each limit in limits.checks. Pass compare_path to compute FPS and VRAM deltas against a previous benchmark JSON.",
         [],
         {
             "profile": { "type": "string", "description": "Profile name or path to launch and benchmark" },
             "run_id": { "type": "string", "description": "Existing run id to benchmark without launching or stopping it" },
-            "seconds": { "type": "integer", "description": "Measurement duration in seconds (default 10)" },
-            "warmup": { "type": "integer", "description": "Warmup seconds before measuring (default 2)" },
+            "times": { "type": "integer", "description": "How many times to start the profile and measure it, one after the other, 1 to 100 (default: the profile's [limits], or 1 without limits)" },
+            "seconds": { "type": "integer", "description": "How long each measurement takes, in seconds (default: the profile's [limits], or 10)" },
+            "warmup": { "type": "integer", "description": "Seconds to wait before each measurement (default: the profile's [limits], or 2)" },
             "deploy": { "type": "boolean", "description": "Run profile [[deploy]] steps before launching" },
             "force_deploy": { "type": "boolean", "description": "Like deploy, copying unchanged files too" },
             "keep_running": { "type": "boolean", "description": "Leave the launched profile running afterwards" },
