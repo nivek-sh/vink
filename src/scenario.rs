@@ -446,6 +446,7 @@ impl Runner<'_> {
                         log_files: Vec::new(),
                         crash_monitor: false,
                         handover_ms: None,
+                        context: None,
                     },
                 )?;
             }

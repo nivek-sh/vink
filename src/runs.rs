@@ -16,6 +16,9 @@
 //! One completion port receives the events of every job (new process,
 //! process exit, job empty). With `capture_output`, stdout and stderr go to
 //! ring buffers.
+//!
+//! Only the last runs stay here, and only while the agent lives. What every
+//! run was and how it ended is handed over to `history.rs`.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
@@ -44,6 +47,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::BOOL;
 
+use crate::history::{Evidence, Keep, LogSpan, Origin, RunResult};
+
 // Job notifications (winnt.h).
 const MSG_ACTIVE_PROCESS_ZERO: u32 = 4;
 const MSG_NEW_PROCESS: u32 = 6;
@@ -58,6 +63,11 @@ const KEEP_PROCESSES: usize = 256;
 const OUTPUT_CAP: usize = 256 * 1024;
 /// Exit code given to processes `stop` and `kill` terminate.
 const TERMINATED_EXIT_CODE: u32 = 1;
+/// How long a run has to be without processes before the watcher says it
+/// ended, so that the job, which knows more, says it first.
+const QUIET: Duration = Duration::from_secs(2);
+/// How long to wait for the last output of a run that ended.
+const LAST_OUTPUT: Duration = Duration::from_secs(1);
 
 /// An owned kernel handle.
 struct Handle(HANDLE);
@@ -106,7 +116,7 @@ pub struct RunProcess {
 }
 
 /// What `runs` reports about a run.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[cfg_attr(test, derive(schemars::JsonSchema))]
 pub struct RunInfo {
     pub run_id: String,
@@ -158,6 +168,21 @@ pub struct RunInfo {
     /// Absent in agents without the feature `control_turns`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub controller: Option<crate::turns::Controller>,
+    /// How it ended. Absent while it runs, and in agents without the feature
+    /// `run_history`, like the fields below.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result: Option<RunResult>,
+    /// Why the result is what it is, when it needs saying.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result_note: Option<String>,
+    /// What it was made of, to compare it with other runs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<Origin>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence: Option<Evidence>,
+    /// Read from the history, not from the agent.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub from_history: bool,
 }
 
 /// What a run wrote, newest last: its captured output and the lines its log
@@ -318,7 +343,19 @@ struct Run {
     last_frame: Option<crate::crash::StoredFrame>,
     /// Where the launch's log files ended before it started.
     logs: Vec<crate::profile::LogMark>,
+    /// The log files of a run taken back from an earlier agent.
+    past_logs: Vec<LogSpan>,
     warnings: Vec<String>,
+    origin: Origin,
+    keep: Vec<Keep>,
+    /// vink is ending it this way.
+    ending: Option<RunResult>,
+    result: Option<RunResult>,
+    result_note: Option<String>,
+    /// File its output goes to in the history.
+    output_file: Option<String>,
+    /// Processes that ran when its record was last written.
+    recorded: Vec<u32>,
     /// Attach the crash monitor to every process that joins the run (set
     /// when the launch could not start under the debugger).
     debug_children: bool,
@@ -336,6 +373,97 @@ impl Run {
 
     fn running(&self) -> bool {
         self.procs.iter().any(Proc::running)
+    }
+
+    /// No process is left, not even one the job has and no event told yet.
+    fn over(&self) -> bool {
+        !self.running() && self.job_pids().is_empty()
+    }
+
+    /// Processes that run now, and when each one started.
+    fn alive(&self) -> BTreeMap<u32, u64> {
+        self.procs
+            .iter()
+            .filter(|p| p.running())
+            .filter_map(|p| Some((p.pid, created(p.handle.as_ref()?)?)))
+            .collect()
+    }
+
+    /// How it ended, from what is known now.
+    fn outcome(&self) -> RunResult {
+        let exited = self.procs.first().is_some_and(|p| p.exit_code.is_some());
+        match self.ending {
+            _ if self.crash.is_some() => RunResult::Crashed,
+            Some(ending) => ending,
+            None if exited => RunResult::Exited,
+            None => RunResult::Unknown,
+        }
+    }
+
+    /// Writes down how the run ended, once.
+    fn settle(&mut self) {
+        if self.result.is_some() {
+            return;
+        }
+        self.refresh();
+        self.close_logs();
+        let result = self.outcome();
+        self.result = Some(result);
+        if result == RunResult::Unknown {
+            self.result_note
+                .get_or_insert("The launched process ended and nobody saw its exit code".into());
+        }
+        self.record();
+    }
+
+    /// Hands what is known of the run over to the history.
+    fn record(&mut self) {
+        let alive = self.alive();
+        self.recorded = alive.keys().copied().collect();
+        let captured = self.captured();
+        crate::history::save(self.info(), alive, self.keep.clone(), captured);
+    }
+
+    /// Its output for the history, once it ended and if there is any.
+    fn captured(&mut self) -> Option<crate::history::Captured> {
+        if self.result.is_none() || self.output_file.is_some() || !self.keep.contains(&Keep::Output)
+        {
+            return None;
+        }
+        let (output, debug) = (self.output.clone(), self.debug_output.clone());
+        let silent = debug
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .bytes
+            .is_empty();
+        if output.is_none() && silent {
+            return None;
+        }
+        let dir = crate::history::evidence_dir().ok()?;
+        let path = dir.join(format!("{}-output.json", self.id));
+        self.output_file = Some(path.display().to_string());
+        let id = self.id.clone();
+        Some(Box::new(move || {
+            // The threads that read the pipes may be a moment behind. Each
+            // one holds the output while it reads.
+            let deadline = Instant::now() + LAST_OUTPUT;
+            while output.as_ref().is_some_and(|o| Arc::strong_count(o) > 2)
+                && Instant::now() < deadline
+            {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            written(&id, output.as_deref(), &debug, &[], usize::MAX)
+        }))
+    }
+
+    fn evidence(&self) -> Option<Evidence> {
+        let logs = self.logs.iter().map(crate::profile::LogMark::span);
+        let evidence = Evidence {
+            output: self.output_file.clone(),
+            logs: self.past_logs.iter().cloned().chain(logs).collect(),
+            ..Default::default()
+        };
+        (evidence != Evidence::default()).then_some(evidence)
     }
 
     /// Marks where the log files ended, once no process of the run is left,
@@ -376,6 +504,11 @@ impl Run {
             covered_by: Vec::new(),
             own_input: Vec::new(),
             controller: None,
+            result: self.result,
+            result_note: self.result_note.clone(),
+            origin: Some(self.origin.clone()),
+            evidence: self.evidence(),
+            from_history: false,
         }
     }
 
@@ -417,17 +550,27 @@ impl Run {
                 return;
             }
         }
-        self.procs.push(Proc::open(pid, ownership));
+        let proc = Proc::open(pid, ownership);
+        if proc.running() {
+            // A launcher may be gone before the app it started joins.
+            (self.ended_ms, self.result, self.result_note) = (None, None, None);
+            self.output_file = None;
+        }
+        self.procs.push(proc);
     }
 }
 
 struct Registry {
+    /// Key of the next run in the completion port.
     next: usize,
+    /// Runs this agent has launched.
+    launched: usize,
     runs: Vec<Run>,
 }
 
 static REGISTRY: Mutex<Registry> = Mutex::new(Registry {
     next: 1,
+    launched: 0,
     runs: Vec::new(),
 });
 
@@ -442,7 +585,7 @@ impl Registry {
             .find(|r| r.id == id)
             .with_context(|| {
                 format!(
-                    "Run {id} is unknown to this agent (it was restarted, or the run is older than its last {KEEP_RUNS})"
+                    "Run {id} is unknown to this agent (it was restarted, or the run is older than its last {KEEP_RUNS}). `vink runs --history` shows the ones it no longer has"
                 )
             })
     }
@@ -454,13 +597,46 @@ impl Registry {
                 !r.running()
             });
             match finished {
-                Some(i) => {
-                    self.runs.remove(i);
-                }
+                Some(i) => self.runs.remove(i).settle(),
                 None => {
-                    self.runs.remove(0);
+                    let mut run = self.runs.remove(0);
+                    run.result = Some(RunResult::Unknown);
+                    run.result_note = Some(format!(
+                        "It was still running when the agent stopped following it: it follows {KEEP_RUNS} at most"
+                    ));
+                    run.record();
                 }
             }
+        }
+    }
+}
+
+/// What the ids of this agent's runs start with: when it made the first one,
+/// so that two agents never share one. It is only a name; the dates are in
+/// the run.
+fn id_prefix() -> &'static str {
+    static PREFIX: OnceLock<String> = OnceLock::new();
+    PREFIX.get_or_init(|| free_prefix(now_ms(), crate::history::knows_prefix))
+}
+
+fn free_prefix(mut started_ms: u64, taken: impl Fn(&str) -> bool) -> String {
+    loop {
+        let prefix = format!("r{}-", base36(started_ms));
+        // The clock may have been set back.
+        if !taken(&prefix) {
+            return prefix;
+        }
+        started_ms += 1;
+    }
+}
+
+fn base36(mut n: u64) -> String {
+    let mut digits = Vec::new();
+    loop {
+        digits.push(b"0123456789abcdefghijklmnopqrstuvwxyz"[(n % 36) as usize] as char);
+        n /= 36;
+        if n == 0 {
+            return digits.iter().rev().collect();
         }
     }
 }
@@ -506,7 +682,7 @@ fn read_job_events(port: HANDLE) {
                 None
             }
             MSG_EXIT_PROCESS | MSG_ABNORMAL_EXIT_PROCESS => {
-                let has_crash = run.crash.is_some();
+                let has_crash = run.crash.as_ref().is_some_and(knows_exception);
                 let all_pids: Vec<u32> = run.procs.iter().map(|p| p.pid).collect();
                 run.proc_mut(pid).map(|p| {
                     p.refresh();
@@ -540,14 +716,13 @@ fn read_job_events(port: HANDLE) {
             }
             _ => None,
         };
+        if msg == MSG_ACTIVE_PROCESS_ZERO && run.over() {
+            run.settle();
+        }
         drop(reg);
         if let Some((cid, cpid, cname, ccode, cpids)) = fallback_crash {
             // Snapshot any GPU-cached WGC frame before unpinning.
-            let frame = crate::crash::capture_last_frame(&cid, &cpids);
-            let frame_path = frame.as_ref().and_then(|f| f.saved_path.clone());
-            if let Some(frame) = frame {
-                record_last_frame(&cid, frame);
-            }
+            let frame_path = keep_last_frame(&cid, &cpids);
             let report = crate::crash::report_from_exit_code(cpid, cname, ccode, frame_path);
             record_crash(&cid, report);
         }
@@ -569,23 +744,42 @@ fn now_ms() -> u64 {
 
 /// Now as a FILETIME (100 ns ticks since 1601).
 fn filetime_now() -> u64 {
+    filetime_of(
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default(),
+    )
+}
+
+fn filetime_of(since_unix: Duration) -> u64 {
     const UNIX_EPOCH_AS_FILETIME: u64 = 116_444_736_000_000_000;
-    let since_unix = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos() as u64 / 100)
-        .unwrap_or(0);
-    UNIX_EPOCH_AS_FILETIME + since_unix
+    UNIX_EPOCH_AS_FILETIME + (since_unix.as_nanos() / 100) as u64
 }
 
 /// When a process started (FILETIME).
-fn process_start(pid: u32) -> Option<u64> {
-    unsafe {
-        let h = Handle(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?);
-        let mut t = [FILETIME::default(); 4];
-        let [c, e, k, u] = &mut t;
-        GetProcessTimes(h.0, c, e, k, u).ok()?;
-        Some(((t[0].dwHighDateTime as u64) << 32) | t[0].dwLowDateTime as u64)
-    }
+pub fn process_start(pid: u32) -> Option<u64> {
+    let h = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok()?;
+    created(&Handle(h))
+}
+
+fn created(process: &Handle) -> Option<u64> {
+    let mut t = [FILETIME::default(); 4];
+    let [c, e, k, u] = &mut t;
+    unsafe { GetProcessTimes(process.0, c, e, k, u) }.ok()?;
+    Some(((t[0].dwHighDateTime as u64) << 32) | t[0].dwLowDateTime as u64)
+}
+
+/// The process `pid` if it still runs and is the one that started then. The
+/// id alone says nothing: Windows uses it again.
+fn same_process(pid: u32, started: u64, ownership: Ownership) -> Option<Proc> {
+    let mut proc = Proc::open(pid, ownership);
+    proc.refresh();
+    let same = proc.running() && proc.handle.as_ref().and_then(created) == Some(started);
+    same.then_some(proc)
+}
+
+pub fn still_runs(pid: u32, started: u64) -> bool {
+    same_process(pid, started, Ownership::Inferred).is_some()
 }
 
 /// Reads a pipe into a ring until the writer closes it.
@@ -624,6 +818,8 @@ pub struct NewProcess<'a> {
     pub output: Option<(HANDLE, HANDLE)>,
     /// When the launch began (FILETIME).
     pub started_ft: u64,
+    pub origin: Origin,
+    pub keep: Vec<Keep>,
 }
 
 pub fn launch_time() -> u64 {
@@ -653,12 +849,13 @@ fn nest_breakaway_job(process: HANDLE) -> windows::core::Result<()> {
 /// ownership of `process` and the output pipes. Returns the run id; a job
 /// that could not be set up is a warning on the run, not an error.
 pub fn register(p: NewProcess) -> String {
-    let mut warnings = Vec::new();
+    let mut warnings: Vec<String> = crate::history::problem().into_iter().collect();
     let mut reg = registry();
     reg.make_room();
     let key = reg.next;
     reg.next += 1;
-    let id = format!("r{}-{key}", std::process::id());
+    reg.launched += 1;
+    let id = format!("{}{}", id_prefix(), reg.launched);
 
     let job = unsafe { CreateJobObjectW(None, None) }.ok().map(Handle);
     match &job {
@@ -705,7 +902,7 @@ pub fn register(p: NewProcess) -> String {
         ownership: Ownership::Job,
         exit_code: None,
     };
-    reg.runs.push(Run {
+    let mut run = Run {
         id: id.clone(),
         key,
         label: p.label,
@@ -723,14 +920,90 @@ pub fn register(p: NewProcess) -> String {
         crash: None,
         last_frame: None,
         logs: Vec::new(),
+        past_logs: Vec::new(),
         warnings,
+        origin: p.origin,
+        keep: p.keep,
+        ending: None,
+        result: None,
+        result_note: None,
+        output_file: None,
+        recorded: Vec::new(),
         debug_children: false,
-    });
+    };
+    run.record();
+    reg.runs.push(run);
     id
 }
 
-/// Remembers where the run's log files ended before it was launched, so its
-/// output holds only the lines this run wrote.
+/// Goes on with a run that an earlier agent launched, with the processes of
+/// `alive` that are still the same ones. It has no job: only the processes
+/// that agent knew are followed. A run of another session is left alone,
+/// because this agent could do nothing with it.
+pub fn take_back(was: &RunInfo, alive: &BTreeMap<u32, u64>, keep: Vec<Keep>) {
+    let mut procs = Vec::new();
+    for p in &was.processes {
+        let same = alive
+            .get(&p.pid)
+            .filter(|_| p.running)
+            .and_then(|&started| same_process(p.pid, started, p.ownership));
+        if same.is_some()
+            && crate::process::process_session_id(p.pid) != Some(crate::setup::current_session_id())
+        {
+            return;
+        }
+        procs.push(same.unwrap_or_else(|| Proc {
+            pid: p.pid,
+            name: p.name.clone(),
+            handle: None,
+            ownership: p.ownership,
+            exit_code: p.exit_code,
+        }));
+    }
+    let mut reg = registry();
+    if reg.runs.iter().any(|r| r.id == was.run_id) {
+        return;
+    }
+    reg.make_room();
+    let key = reg.next;
+    reg.next += 1;
+    let mut run = Run {
+        id: was.run_id.clone(),
+        key,
+        label: was.label.clone(),
+        instance: was.instance.clone(),
+        exe: was.exe.clone(),
+        args: was.args.clone(),
+        env: BTreeMap::new(),
+        started_ms: was.started_ms,
+        ended_ms: None,
+        started_ft: filetime_of(Duration::from_millis(was.started_ms)),
+        job: None,
+        procs,
+        output: None,
+        debug_output: Arc::new(Mutex::new(Ring::default())),
+        crash: was.crash.clone(),
+        last_frame: None,
+        logs: Vec::new(),
+        past_logs: was.evidence.clone().unwrap_or_default().logs,
+        warnings: was.warnings.clone(),
+        origin: was.origin.clone().unwrap_or_default(),
+        keep,
+        ending: None,
+        result: None,
+        result_note: None,
+        output_file: None,
+        recorded: Vec::new(),
+        debug_children: false,
+    };
+    let note = "The agent was restarted while it ran: only the processes it had then are followed, and its earlier output is gone";
+    if !run.warnings.iter().any(|w| w == note) {
+        run.warnings.push(note.into());
+    }
+    run.record();
+    reg.runs.push(run);
+}
+
 /// Watches every later process of the run for crashes too. A launch that
 /// attached the crash monitor after starting (because the shim had to be
 /// injected first) would otherwise miss the processes its launcher starts,
@@ -740,9 +1013,171 @@ pub fn debug_children(run_id: &str) -> Result<()> {
     Ok(())
 }
 
+/// Remembers where the run's log files ended before it was launched, so its
+/// output holds only the lines this run wrote.
 pub fn set_log_marks(run_id: &str, marks: Vec<crate::profile::LogMark>) -> Result<()> {
-    registry().get(run_id)?.logs = marks;
+    let mut reg = registry();
+    let run = reg.get(run_id)?;
+    run.logs = marks;
+    run.refresh();
+    run.close_logs();
+    run.record();
     Ok(())
+}
+
+/// Whether the run keeps files of that kind.
+pub fn keeps(run_id: &str, what: Keep) -> bool {
+    registry()
+        .get(run_id)
+        .is_ok_and(|run| run.keep.contains(&what))
+}
+
+/// Adds a warning to a run, if the agent still has it.
+pub fn warn(run_id: &str, text: String) {
+    if let Ok(run) = registry().get(run_id)
+        && !run.warnings.contains(&text)
+    {
+        run.warnings.push(text);
+    }
+}
+
+/// Forgets the runs deleted from the history.
+pub fn forget(run_ids: &[String]) {
+    registry()
+        .runs
+        .retain(|r| r.result.is_none() || !run_ids.contains(&r.id));
+}
+
+/// Writes down that the agent is told to end with these runs still going.
+/// Whatever happens to them next, nobody will see it.
+pub fn leaving() {
+    for run in &mut registry().runs {
+        run.refresh();
+        if run.result.is_none() && run.running() {
+            run.result_note = Some(
+                "The agent was told to shut down while it ran, so nobody saw how it ended".into(),
+            );
+            run.record();
+        }
+    }
+}
+
+/// Finds the runs that ended without their job saying so: those with
+/// processes outside it, and those taken back from an earlier agent. Also
+/// writes down which processes run, so that a later agent can find them.
+pub fn settle_ended() {
+    let mut reg = registry();
+    let mut ended = Vec::new();
+    for run in reg.runs.iter_mut().filter(|r| r.result.is_none()) {
+        run.refresh();
+        if !run.over() {
+            let mut now: Vec<u32> = run.alive().into_keys().collect();
+            now.sort_unstable();
+            if now != run.recorded {
+                run.record();
+            }
+            continue;
+        }
+        let quiet = now_ms().saturating_sub(run.ended_ms.unwrap_or(0));
+        if quiet < QUIET.as_millis() as u64 {
+            continue;
+        }
+        let crash = run
+            .procs
+            .iter()
+            .filter(|_| !run.crash.as_ref().is_some_and(knows_exception))
+            .find_map(|p| {
+                let code = p
+                    .exit_code
+                    .filter(|&c| crate::crash::is_crash_exit_code(c))?;
+                Some((p.pid, p.name.clone(), code))
+            });
+        if crash.is_none() {
+            run.settle();
+        }
+        ended.push((run.id.clone(), crash));
+    }
+    drop(reg);
+    for (run_id, crash) in ended {
+        if let Some((pid, name, code)) = crash {
+            let frame = keep_last_frame(&run_id, &pids_of(&run_id));
+            let report = crate::crash::report_from_exit_code(pid, name, code, frame);
+            record_crash(&run_id, report);
+        }
+        let mut reg = registry();
+        let Ok(run) = reg.get(&run_id) else { continue };
+        run.settle();
+        // The job of the others told it when its processes ended.
+        let event = run.job.is_none().then(|| {
+            let first = run.procs.first();
+            crate::events::EventBody::RunEnded {
+                run_id,
+                label: run.label.clone(),
+                process_name: first.map(|p| p.name.clone()),
+                exit_code: first.and_then(|p| p.exit_code),
+            }
+        });
+        drop(reg);
+        if let Some(event) = event {
+            crate::events::publish(event);
+        }
+    }
+}
+
+/// Keeps the last image of a run that failed, and says where it is.
+fn keep_last_frame(run_id: &str, pids: &[u32]) -> Option<String> {
+    let frame = crate::crash::capture_last_frame(run_id, pids)?;
+    let path = frame.saved_path.clone();
+    record_last_frame(run_id, frame);
+    path
+}
+
+fn knows_exception(crash: &crate::crash::CrashReport) -> bool {
+    crash.source != crate::crash::SOURCE_REPORTING
+}
+
+/// Writes the crash down when Windows is still reporting a failure of one of
+/// `pids`, before vink ends them and hides it.
+fn note_failure(run_id: &str, pids: &[u32]) {
+    let known = registry().get(run_id).is_ok_and(|r| r.crash.is_some());
+    if known {
+        return;
+    }
+    if let Some(pid) = crate::crash::being_reported(pids) {
+        let frame = keep_last_frame(run_id, pids);
+        let name = crate::process::process_name_for_pid(pid);
+        record_crash(run_id, crate::crash::report_from_windows(pid, name, frame));
+    }
+}
+
+/// Runs `kill`, which ends processes of `pids` and returns which ones, and
+/// remembers that it ended the runs they belong to.
+pub fn killing(pids: &[u32], kill: impl FnOnce() -> Vec<u32>) -> Vec<u32> {
+    let mut runs = Vec::new();
+    for run in &mut registry().runs {
+        let live = live_pids(run);
+        if !live.iter().any(|p| pids.contains(p)) {
+            continue;
+        }
+        let launched = run.procs.first().is_some_and(|p| pids.contains(&p.pid));
+        // Killing one of its helpers does not end a run.
+        if launched || live.iter().all(|p| pids.contains(p)) {
+            run.ending = Some(RunResult::Killed);
+        }
+        runs.push((run.id.clone(), live));
+    }
+    for (run_id, live) in &runs {
+        note_failure(run_id, live);
+    }
+    let killed = kill();
+    for (run_id, live) in &runs {
+        if !live.iter().any(|p| killed.contains(p))
+            && let Ok(run) = registry().get(run_id)
+        {
+            run.ending = None;
+        }
+    }
+    killed
 }
 
 /// Links `pid` (the window a launch waited for) to the run. Returns how it
@@ -1028,20 +1463,26 @@ pub fn pid_run_map() -> HashMap<u32, (String, Option<String>)> {
 
 /// Stores a crash report on `run_id` (keeping a debugger report over a fallback
 /// exit-code report) and publishes a `process_crashed` event.
-pub fn record_crash(run_id: &str, report: crate::crash::CrashReport) {
+pub fn record_crash(run_id: &str, mut report: crate::crash::CrashReport) {
     let (label, should_publish) = {
         let mut reg = registry();
         let Ok(run) = reg.get(run_id) else {
             return;
         };
-        let replace = match &run.crash {
-            None => true,
-            Some(existing) => existing.source != "debugger" && report.source == "debugger",
-        };
-        if replace {
+        let known = run.crash.as_ref();
+        let publish = known.is_none_or(|c| c.source != "debugger" && report.source == "debugger");
+        // The exception of a crash that was known without it.
+        let complete = known.is_some_and(|c| !knows_exception(c)) && knows_exception(&report);
+        if publish || complete {
+            let frame = known.and_then(|c| c.last_frame_path.clone());
+            report.last_frame_path = report.last_frame_path.or(frame);
             run.crash = Some(report.clone());
+            if run.result.is_some() {
+                (run.result, run.result_note) = (Some(RunResult::Crashed), None);
+            }
+            run.record();
         }
-        (run.label.clone(), replace)
+        (run.label.clone(), publish)
     };
     if should_publish {
         crate::events::publish(crate::events::EventBody::ProcessCrashed {
@@ -1125,44 +1566,13 @@ pub fn running_with_label(label: &str) -> Vec<String> {
 }
 
 pub fn output(run_id: &str, tail_lines: usize) -> Result<RunOutput> {
-    let mut reg = registry();
-    let run = reg.get(run_id)?;
-    run.refresh();
-    run.close_logs();
-    let (output, debug_output, marks) = (
-        run.output.clone(),
-        run.debug_output.clone(),
-        run.logs.clone(),
-    );
-    drop(reg);
-    let (dbg_lines, dbg_dropped) = {
-        let dbg = debug_output.lock().unwrap_or_else(|e| e.into_inner());
-        (dbg.tail(tail_lines), dbg.dropped)
-    };
-    if output.is_none() && marks.is_empty() && dbg_lines.is_empty() {
+    let out = output_best_effort(run_id, tail_lines)?;
+    if !out.output_captured && out.logs.is_empty() && out.debug_output.is_empty() {
         bail!(
             "Run {run_id} was launched without capture_output and without log files, and emitted no OutputDebugString output"
         );
     }
-    let mut res = RunOutput {
-        run_id: run_id.to_string(),
-        output_captured: output.is_some(),
-        debug_output: dbg_lines,
-        truncated: dbg_dropped,
-        logs: marks
-            .iter()
-            .map(|m| crate::profile::lines_since_mark(m, tail_lines))
-            .collect(),
-        ..Default::default()
-    };
-    if let Some(out) = output {
-        let stdout = out.stdout.lock().unwrap_or_else(|e| e.into_inner());
-        let stderr = out.stderr.lock().unwrap_or_else(|e| e.into_inner());
-        res.stdout = stdout.tail(tail_lines);
-        res.stderr = stderr.tail(tail_lines);
-        res.truncated = res.truncated || stdout.dropped || stderr.dropped;
-    }
-    Ok(res)
+    Ok(out)
 }
 
 /// Non-failing version of `output` used by `health` when a run has no captured
@@ -1178,6 +1588,23 @@ pub fn output_best_effort(run_id: &str, tail_lines: usize) -> Result<RunOutput> 
         run.logs.clone(),
     );
     drop(reg);
+    Ok(written(
+        run_id,
+        output.as_deref(),
+        &debug_output,
+        &marks,
+        tail_lines,
+    ))
+}
+
+/// The last `tail_lines` of everything a run wrote.
+fn written(
+    run_id: &str,
+    output: Option<&Output>,
+    debug_output: &Mutex<Ring>,
+    marks: &[crate::profile::LogMark],
+    tail_lines: usize,
+) -> RunOutput {
     let (dbg_lines, dbg_dropped) = {
         let dbg = debug_output.lock().unwrap_or_else(|e| e.into_inner());
         (dbg.tail(tail_lines), dbg.dropped)
@@ -1200,7 +1627,7 @@ pub fn output_best_effort(run_id: &str, tail_lines: usize) -> Result<RunOutput> 
         res.stderr = stderr.tail(tail_lines);
         res.truncated = res.truncated || stdout.dropped || stderr.dropped;
     }
-    Ok(res)
+    res
 }
 
 /// Exit code of `pid` when a run launched it: known even after the process
@@ -1253,9 +1680,23 @@ fn close_windows_of(pids: &[u32]) -> usize {
 /// that long, then terminates whatever is left (the job and the inferred
 /// processes). Never touches a process outside the run.
 pub fn stop(run_id: &str, grace: Duration) -> Result<StopResult> {
+    end(run_id, grace, RunResult::Stopped)
+}
+
+/// `stop` without asking first, for a `kill` request.
+pub fn kill(run_id: &str) -> Result<StopResult> {
+    end(run_id, Duration::ZERO, RunResult::Killed)
+}
+
+fn end(run_id: &str, grace: Duration, how: RunResult) -> Result<StopResult> {
     let before = {
         let mut reg = registry();
-        live_pids(reg.get(run_id)?)
+        let run = reg.get(run_id)?;
+        let before = live_pids(run);
+        if !before.is_empty() {
+            run.ending = Some(how);
+        }
+        before
     };
     let mut result = StopResult {
         run_id: run_id.to_string(),
@@ -1264,6 +1705,7 @@ pub fn stop(run_id: &str, grace: Duration) -> Result<StopResult> {
     if before.is_empty() {
         return Ok(result);
     }
+    note_failure(run_id, &before);
     if !grace.is_zero() && close_windows_of(&before) > 0 {
         let deadline = Instant::now() + grace;
         while Instant::now() < deadline {
@@ -1273,6 +1715,8 @@ pub fn stop(run_id: &str, grace: Duration) -> Result<StopResult> {
                 break;
             }
         }
+        // It may have failed while it closed.
+        note_failure(run_id, &before);
     }
     let mut reg = registry();
     let run = reg.get(run_id)?;
@@ -1288,8 +1732,10 @@ pub fn stop(run_id: &str, grace: Duration) -> Result<StopResult> {
     if let Some(job) = &run.job {
         let _ = unsafe { TerminateJobObject(job.0, TERMINATED_EXIT_CODE) };
     }
+    // A run taken back from an earlier agent has no job to end.
+    let without_job = run.job.is_none();
     for p in run.procs.iter().filter(|p| left.contains(&p.pid)) {
-        if p.ownership == Ownership::Inferred
+        if (p.ownership == Ownership::Inferred || without_job)
             && let Some(h) = &p.handle
         {
             let _ = unsafe { TerminateProcess(h.0, TERMINATED_EXIT_CODE) };
@@ -1310,6 +1756,7 @@ pub fn stop(run_id: &str, grace: Duration) -> Result<StopResult> {
         .filter(|p| !still.contains(p))
         .collect();
     if !still.is_empty() {
+        reg.get(run_id)?.ending = None;
         result.warnings.push(format!(
             "Processes {still:?} did not exit after being terminated"
         ));
@@ -1353,6 +1800,8 @@ mod tests {
                 instance: None,
                 output: None,
                 started_ft: launch_time(),
+                origin: Default::default(),
+                keep: Vec::new(),
             });
             (id, pid)
         };
@@ -1424,6 +1873,8 @@ mod tests {
             instance: None,
             output: None,
             started_ft: launch_time(),
+            origin: Default::default(),
+            keep: Vec::new(),
         });
         drop(in_job);
         let deadline = Instant::now() + Duration::from_secs(20);
@@ -1447,6 +1898,173 @@ mod tests {
         assert!(ping.running);
         assert_eq!(ping.ownership, Ownership::Job);
         assert!(stopped.terminated.contains(&ping.pid));
+    }
+
+    #[test]
+    fn run_ids_start_with_the_time_and_are_never_taken() {
+        assert_eq!(base36(0), "0");
+        assert_eq!(base36(35), "z");
+        assert_eq!(base36(36 * 36 + 1), "101");
+        assert_eq!(free_prefix(36, |_| false), "r10-");
+        // The clock went back to when an earlier agent started.
+        assert_eq!(free_prefix(36, |p| p == "r10-" || p == "r11-"), "r12-");
+        for id in [id_prefix().to_string() + "1", "r10-1".into()] {
+            crate::history::check_run_id(&id).unwrap();
+            assert!(id.len() < 16, "{id}");
+        }
+    }
+
+    /// Starts `exe args` as a run.
+    fn started(exe: &str, args: &[&str]) -> (String, u32) {
+        use std::os::windows::io::IntoRawHandle;
+        let child = std::process::Command::new(exe)
+            .args(args)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        let id = register(NewProcess {
+            process: HANDLE(child.into_raw_handle()),
+            pid,
+            exe,
+            args: &[],
+            env: &BTreeMap::new(),
+            label: None,
+            instance: None,
+            output: None,
+            started_ft: launch_time(),
+            origin: Default::default(),
+            keep: Vec::new(),
+        });
+        (id, pid)
+    }
+
+    fn ended(id: &str) -> RunInfo {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            let run = info(id).unwrap();
+            if run.result.is_some() {
+                return run;
+            }
+            assert!(Instant::now() < deadline, "no result: {run:?}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    const LASTING: &[&str] = &["-n", "60", "127.0.0.1"];
+
+    #[test]
+    fn every_run_says_how_it_ended() {
+        let (running, _) = started("ping", LASTING);
+        assert_eq!(info(&running).unwrap().result, None);
+        stop(&running, Duration::from_millis(200)).unwrap();
+        assert_eq!(ended(&running).result, Some(RunResult::Stopped));
+
+        let (by_run, _) = started("ping", LASTING);
+        kill(&by_run).unwrap();
+        assert_eq!(ended(&by_run).result, Some(RunResult::Killed));
+
+        let (by_pid, pid) = started("ping", LASTING);
+        crate::process::kill_process(Some(pid), None).unwrap();
+        assert_eq!(ended(&by_pid).result, Some(RunResult::Killed));
+
+        // A kill that did nothing is not how it ended.
+        let (spared, pid) = started("ping", LASTING);
+        assert!(killing(&[pid], Vec::new).is_empty());
+        stop(&spared, Duration::ZERO).unwrap();
+        assert_eq!(ended(&spared).result, Some(RunResult::Stopped));
+
+        // Stopping what already ended changes nothing.
+        let (exited, _) = started("cmd", &["/c", "exit 3"]);
+        let run = ended(&exited);
+        stop(&exited, Duration::ZERO).unwrap();
+        assert_eq!(
+            (run.result, run.exit_code),
+            (Some(RunResult::Exited), Some(3))
+        );
+        assert_eq!(info(&exited).unwrap().result, Some(RunResult::Exited));
+        assert!(run.ended_ms.is_some());
+
+        let (crashed, _) = started("cmd", &["/c", "exit -1073741819"]);
+        let run = ended(&crashed);
+        assert_eq!(run.result, Some(RunResult::Crashed));
+        assert_eq!(run.crash.unwrap().exception_code, "0xC0000005");
+    }
+
+    #[test]
+    fn a_run_that_had_failed_when_it_was_stopped_is_a_crash() {
+        let (id, pid) = started("ping", LASTING);
+        // What `note_failure` writes when Windows is reporting it.
+        let report = crate::crash::report_from_windows(pid, "ping.exe".into(), None);
+        record_crash(&id, report);
+        stop(&id, Duration::ZERO).unwrap();
+        let run = ended(&id);
+        assert_eq!(run.result, Some(RunResult::Crashed));
+        assert_eq!(run.crash.unwrap().exception_code, "unknown");
+        // The exception completes it if it is known later, and stays.
+        for code in [0xC000_0005, 0xC000_00FD] {
+            let report = crate::crash::report_from_exit_code(pid, "ping.exe".into(), code, None);
+            record_crash(&id, report);
+            let crash = info(&id).unwrap().crash.unwrap();
+            assert_eq!(crash.exception_code, "0xC0000005");
+        }
+    }
+
+    /// Set for the copy of this test program that fails for real.
+    const FAILING_ROLE: &str = "VINK_TEST_FAILING";
+
+    /// Not a test on its own: the app of the next one.
+    #[test]
+    fn failing_app() {
+        use windows::Win32::System::Diagnostics::Debug::{SetErrorMode, THREAD_ERROR_MODE};
+        if std::env::var_os(FAILING_ROLE).is_some() {
+            // Windows does not report the children of a test runner that
+            // turned it off.
+            unsafe {
+                SetErrorMode(THREAD_ERROR_MODE(0));
+                std::ptr::null_mut::<u8>().write_volatile(1);
+            }
+        }
+    }
+
+    /// Not run by default: Windows writes the failure in its event log, and
+    /// has to be set to report failures.
+    #[test]
+    #[ignore = "fails for real, which Windows reports"]
+    fn stopping_an_app_that_windows_is_reporting_is_a_crash() {
+        use std::os::windows::io::IntoRawHandle;
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "runs::tests::failing_app"])
+            .env(FAILING_ROLE, "1")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        let id = register(NewProcess {
+            process: HANDLE(child.into_raw_handle()),
+            pid,
+            exe: "failing_app",
+            args: &[],
+            env: &BTreeMap::new(),
+            label: None,
+            instance: None,
+            output: None,
+            started_ft: launch_time(),
+            origin: Default::default(),
+            keep: Vec::new(),
+        });
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while crate::crash::being_reported(&[pid]).is_none() {
+            assert!(Instant::now() < deadline, "Windows reports nothing");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        stop(&id, Duration::ZERO).unwrap();
+        let run = ended(&id);
+        assert_eq!(run.result, Some(RunResult::Crashed), "{run:?}");
+        assert_eq!(run.crash.unwrap().source, crate::crash::SOURCE_REPORTING);
+        assert_eq!(run.exit_code, Some(TERMINATED_EXIT_CODE));
     }
 
     #[test]

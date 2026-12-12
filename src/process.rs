@@ -40,6 +40,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{BOOL, PCWSTR, PWSTR};
 
+use crate::history::{LaunchContext, Origin};
 use crate::protocol::{
     ExecResult, ExecShell, InputSource, LaunchResult, ProcessStatusResult, WindowInfo,
 };
@@ -346,10 +347,30 @@ fn try_focus_window(hwnd: HWND) {
 
 pub fn find_pids_by_name(name: &str) -> Vec<u32> {
     let target = name.to_lowercase();
-    let mut pids = Vec::new();
+    processes()
+        .into_iter()
+        .filter(|p| {
+            let exe = p.name.to_lowercase();
+            exe == target || exe.strip_suffix(".exe") == Some(target.as_str())
+        })
+        .map(|p| p.pid)
+        .collect()
+}
+
+pub(crate) struct ProcessEntry {
+    pub pid: u32,
+    /// The process that started it, which may be gone.
+    pub parent: u32,
+    /// File name of its executable.
+    pub name: String,
+}
+
+/// Every process of every session.
+pub(crate) fn processes() -> Vec<ProcessEntry> {
+    let mut out = Vec::new();
     unsafe {
         let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else {
-            return pids;
+            return out;
         };
         let mut entry = PROCESSENTRY32W {
             dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
@@ -362,10 +383,11 @@ pub fn find_pids_by_name(name: &str) -> Vec<u32> {
                     .iter()
                     .position(|&c| c == 0)
                     .unwrap_or(entry.szExeFile.len());
-                let exe = String::from_utf16_lossy(&entry.szExeFile[..len]).to_lowercase();
-                if exe == target || exe.strip_suffix(".exe") == Some(target.as_str()) {
-                    pids.push(entry.th32ProcessID);
-                }
+                out.push(ProcessEntry {
+                    pid: entry.th32ProcessID,
+                    parent: entry.th32ParentProcessID,
+                    name: String::from_utf16_lossy(&entry.szExeFile[..len]),
+                });
                 if Process32NextW(snap, &mut entry).is_err() {
                     break;
                 }
@@ -373,7 +395,7 @@ pub fn find_pids_by_name(name: &str) -> Vec<u32> {
         }
         let _ = CloseHandle(snap);
     }
-    pids
+    out
 }
 
 /// `(pid, session)` for every process. WTS reports the session without
@@ -618,6 +640,7 @@ fn spawn_run(
     program: Option<&Path>,
     extra_env: &[(String, String)],
     recorded_env: &BTreeMap<String, String>,
+    context: &LaunchContext,
 ) -> Result<Spawned> {
     let started_ft = crate::runs::launch_time();
     // Backslashes in the program's own name: cmd.exe reads switches anywhere
@@ -913,6 +936,8 @@ fn spawn_run(
         instance,
         output: pipes.map(|((out_r, _), (err_r, _), _)| (out_r, err_r)),
         started_ft,
+        origin: Origin::of(context, recorded_env),
+        keep: crate::history::keep(context.keep.as_ref()),
     });
     if let Some(tx) = dbg_start_tx {
         let _ = tx.send(run_id.clone());
@@ -1041,6 +1066,8 @@ pub struct LaunchSpec<'a> {
     pub label: Option<String>,
     pub crash_monitor: bool,
     pub handover_ms: Option<u64>,
+    /// What the client knows of the launch, for its history.
+    pub context: LaunchContext,
 }
 
 pub fn launch_app(spec: LaunchSpec) -> Result<LaunchResult> {
@@ -1062,6 +1089,7 @@ pub fn launch_app(spec: LaunchSpec) -> Result<LaunchResult> {
         label,
         crash_monitor,
         handover_ms,
+        context,
     } = spec;
     let exe_path = Path::new(exe);
     let files = match instance {
@@ -1167,6 +1195,7 @@ pub fn launch_app(spec: LaunchSpec) -> Result<LaunchResult> {
         program.as_deref(),
         &env,
         user_env,
+        &context,
     )?;
     if !input.is_session() && !crate::app_input::has_own_input(spawned.pid) {
         warnings.push(format!(
@@ -1405,8 +1434,13 @@ pub fn kill_process(pid: Option<u32>, process_name: Option<&str>) -> Result<Vec<
         bail!("No matching processes found to terminate");
     }
 
+    Ok(crate::runs::killing(&targets, || terminate(&targets)))
+}
+
+/// Ends each of `pids` and returns the ones it could end.
+fn terminate(pids: &[u32]) -> Vec<u32> {
     let mut killed = Vec::new();
-    for p in targets {
+    for &p in pids {
         unsafe {
             if let Ok(handle) = OpenProcess(PROCESS_TERMINATE, false, p) {
                 if TerminateProcess(handle, 1).is_ok() {
@@ -1416,7 +1450,7 @@ pub fn kill_process(pid: Option<u32>, process_name: Option<&str>) -> Result<Vec<
             }
         }
     }
-    Ok(killed)
+    killed
 }
 
 pub fn wait_for_window(
@@ -1736,6 +1770,7 @@ mod tests {
             label: Some("env-launch-test".into()),
             crash_monitor: false,
             handover_ms: None,
+            context: Default::default(),
         })
         .unwrap();
 
@@ -1838,6 +1873,7 @@ mod tests {
                 label: None,
                 crash_monitor: false,
                 handover_ms: None,
+                context: Default::default(),
             })
             .unwrap();
             let run_id = launch.run_id.clone().unwrap();

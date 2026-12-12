@@ -44,6 +44,7 @@ pub const FEATURES: &[&str] = &[
     "mouse_x_buttons",
     "control_turns",
     "instance_programs",
+    crate::history::FEATURE,
 ];
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

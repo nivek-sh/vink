@@ -11,11 +11,13 @@ use windows::Win32::System::Console::{
 };
 
 use crate::agent::{send_request, send_request_with_timeout};
+use crate::history::{InitialState, LaunchContext, StartedFrom};
 use crate::host::{find_running_host_hwnd, stop_running_host};
 use crate::profile::{Profile, SessionSection, load_profile};
 use crate::protocol::{AgentRequest, AgentResponse, VisualCondition};
 use crate::setup::{find_user_child_sessions, logoff_child_session_safe};
 use serde_json::json;
+use sha2::Digest;
 
 const DETACHED_PROCESS_FLAG: u32 = 0x0000_0008;
 const CREATE_NEW_PROCESS_GROUP_FLAG: u32 = 0x0000_0200;
@@ -575,6 +577,26 @@ pub fn run_profile(default_port: u16, spec: &str, opts: &RunOptions) -> Result<s
             .with_context(|| format!("Could not create instance directory {dir}"))?;
     }
 
+    let context = LaunchContext {
+        profile: Some(prof.app.name.clone()),
+        profile_sha256: Some(applied_profile_sha256(&prof, opts)?),
+        generation: placed
+            .as_ref()
+            .and_then(|p| p["id"].as_str())
+            .map(str::to_string),
+        generation_changed: placed
+            .as_ref()
+            .is_some_and(|p| p["changed"]["count"].as_u64().unwrap_or(0) > 0),
+        initial_state: Some(match &restored {
+            Some(state) => InitialState::saved(&state.name, state.id.clone()),
+            None if cleaned.is_some() || opts.fresh => InitialState::of(StartedFrom::Empty),
+            None if own_files.is_some() || resolved.instance_dir.is_some() => {
+                InitialState::of(StartedFrom::Inherited)
+            }
+            None => InitialState::of(StartedFrom::Unknown),
+        }),
+        keep: prof.history.keep.clone(),
+    };
     let launch = match send_request(
         port,
         &AgentRequest::Launch {
@@ -595,6 +617,7 @@ pub fn run_profile(default_port: u16, spec: &str, opts: &RunOptions) -> Result<s
             log_files: prof.logs.files.clone(),
             crash_monitor: prof.app.crash_monitor,
             handover_ms: opts.handover_ms.or(prof.instances.handover_ms),
+            context: Some(Box::new(context)),
         },
     )? {
         AgentResponse::Ok { data } => data,
@@ -653,6 +676,17 @@ fn no_own_programs(port: u16) -> Option<crate::generation::NoPrograms> {
         return Some(NoPrograms::Restricted);
     }
     (!crate::client::has_feature(port, "instance_programs")).then_some(NoPrograms::Older)
+}
+
+/// SHA-256 of the profile with its defaults and what `opts` change of it, as
+/// a generation's is made. Two runs with the same one were told the same.
+fn applied_profile_sha256(prof: &Profile, opts: &RunOptions) -> Result<String> {
+    let mut applied = prof.clone();
+    applied.app.hide_rdp &= !opts.no_hide_rdp;
+    applied.instances.vram = opts.vram.unwrap_or(applied.instances.vram);
+    applied.instances.handover_ms = opts.handover_ms.or(applied.instances.handover_ms);
+    let text = serde_json::to_string_pretty(&applied)?;
+    Ok(crate::state::hex(sha2::Sha256::digest(text)))
 }
 
 fn check_fresh_allowed(
@@ -1896,28 +1930,48 @@ mod tests {
     }
     use crate::runs::RunInfo;
 
+    #[test]
+    fn the_profile_hash_is_of_what_was_applied() {
+        let profile = |extra: &str| -> Profile {
+            toml::from_str(&format!(
+                "[app]\nname = 'game'\nlaunch_exe = 'C:/Game/game.exe'\nhide_rdp = true\n{extra}"
+            ))
+            .unwrap()
+        };
+        let options = |no_hide_rdp, handover_ms| RunOptions {
+            no_hide_rdp,
+            handover_ms,
+            ..Default::default()
+        };
+        let hash = |p: &Profile, o: &RunOptions| applied_profile_sha256(p, o).unwrap();
+        let plain = hash(&profile(""), &options(false, None));
+        assert_eq!(plain.len(), 64);
+        // The default written down is the same profile.
+        assert_eq!(
+            hash(&profile("wait_timeout_ms = 30000"), &options(false, None)),
+            plain
+        );
+        assert_ne!(hash(&profile(""), &options(true, None)), plain);
+        assert_ne!(hash(&profile(""), &options(false, Some(1))), plain);
+
+        // `keep = []` is not the same as saying nothing.
+        assert_eq!(profile("").history.keep, None);
+        assert_eq!(profile("[history]\nkeep = []").history.keep, Some(vec![]));
+        assert_eq!(
+            profile("[history]\nkeep = ['output']").history.keep,
+            Some(vec![crate::history::Keep::Output])
+        );
+    }
+
     fn run_info(id: &str, label: Option<&str>, running: bool) -> RunInfo {
         RunInfo {
             run_id: id.into(),
             label: label.map(str::to_string),
             instance: None,
             exe: "game.exe".into(),
-            args: Vec::new(),
-            env: Default::default(),
-            started_ms: 0,
-            ended_ms: None,
             running,
             exit_code: (!running).then_some(0),
-            processes: Vec::new(),
-            output_captured: false,
-            log_files: Vec::new(),
-            warnings: Vec::new(),
-            crash: None,
-            hung: false,
-            hung_windows: Vec::new(),
-            covered_by: Vec::new(),
-            own_input: Vec::new(),
-            controller: None,
+            ..Default::default()
         }
     }
 

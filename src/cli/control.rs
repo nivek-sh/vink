@@ -141,6 +141,7 @@ pub fn run(port: u16, command: Commands) -> Result<()> {
                     log_files,
                     crash_monitor,
                     handover_ms: None,
+                    context: None,
                 },
             )
         }

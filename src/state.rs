@@ -10,7 +10,9 @@
 //! A crash leaves its state in the instance, and nothing changes it until
 //! the instance is touched again. So before `vink run` or `vink state
 //! restore` touch it, the state of a crashed run is kept as
-//! `failed-<run>`.
+//! `failed-<run>`. The agent tells about that run, or the history of runs
+//! (`history.rs`) when the agent was restarted since. Each crash is kept
+//! once: `.failures.json` remembers them after their states are deleted.
 //!
 //! A saved state is complete or it is not saved: a file that cannot be read
 //! fails the save. `files.json` lists its files with their SHA-256, and a
@@ -46,6 +48,10 @@ const SHOWN_DIFFERENCES: usize = 5;
 pub const FAILED_PREFIX: &str = "failed-";
 /// States left by crashes kept per app when `[state] keep_failures` is unset.
 pub const DEFAULT_KEEP_FAILURES: usize = 5;
+/// The crashes whose state was kept, next to the states of an app.
+const FAILURES_FILE: &str = ".failures.json";
+/// Crashes remembered there per app.
+const KNOWN_FAILURES: usize = 256;
 /// Subfolder of a store used for `{instance_dir}` (see `instances.rs`).
 const DATA: &str = "data";
 
@@ -75,8 +81,8 @@ pub fn check_state_name(name: &str) -> Result<()> {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Failure {
     pub run_id: String,
-    /// When the run started (ms since the Unix epoch): run ids repeat after
-    /// the agent restarts.
+    /// When the run started (ms since the Unix epoch): agents without a
+    /// history of runs use the same ids again after they restart.
     pub started_ms: u64,
     /// What the crash was, as the agent summed it up.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -608,6 +614,10 @@ pub struct RestoreReport {
     pub instance: String,
     /// The instance it was saved from.
     pub saved_from: String,
+    /// What it holds: the same id means the same files. States saved before
+    /// they had a list of files have none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
     pub paths: Vec<String>,
     #[serde(flatten)]
     pub copied: Copied,
@@ -640,6 +650,7 @@ fn restore_in(dir: &Path, store: &Path, instance: &str) -> Result<RestoreReport>
         name: info.name,
         instance: instance.to_string(),
         saved_from: info.instance,
+        id: info.files_sha256.map(|sha| format!("s-{sha}")),
         paths: info.paths,
         copied,
     })
@@ -725,23 +736,65 @@ fn failure_name(app_dir: &Path, failure: &Failure) -> Result<Option<String>> {
     let root = app_dir.parent().context("No states folder")?;
     let key = app_dir.file_name().unwrap_or_default().to_string_lossy();
     let kept = list_in(root, Some(&key));
-    if kept.iter().any(|s| {
-        s.info
-            .failure
-            .as_ref()
-            .is_some_and(|f| f.run_id == failure.run_id && f.started_ms == failure.started_ms)
-    }) {
+    if kept
+        .iter()
+        .any(|s| s.info.failure.as_ref().is_some_and(|f| f.is(failure)))
+    {
         return Ok(None);
     }
     let plain = format!("{FAILED_PREFIX}{}", failure.run_id);
     // Another agent's run with the same id, or one that cannot be read.
     let name = if std::fs::symlink_metadata(app_dir.join(&plain)).is_ok() {
         format!("{plain}-{}", failure.started_ms)
+    } else if kept_before(app_dir).iter().any(|f| f.is(failure)) {
+        // It was deleted since, and the instance may hold something else.
+        return Ok(None);
     } else {
         plain
     };
     check_state_name(&name)?;
     Ok(Some(name))
+}
+
+impl Failure {
+    fn is(&self, other: &Self) -> bool {
+        (&self.run_id, self.started_ms) == (&other.run_id, other.started_ms)
+    }
+}
+
+/// The crashes whose state was kept once, oldest first.
+fn kept_before(app_dir: &Path) -> Vec<Failure> {
+    std::fs::read_to_string(app_dir.join(FAILURES_FILE))
+        .ok()
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or_default()
+}
+
+fn remember_kept(app_dir: &Path, failure: &Failure) -> Result<()> {
+    let _lock = swap::Lock::wait(app_dir)?;
+    let mut known = kept_before(app_dir);
+    known.push(Failure {
+        summary: None,
+        ..failure.clone()
+    });
+    let old = known.len().saturating_sub(KNOWN_FAILURES);
+    swap::write_whole(
+        &app_dir.join(FAILURES_FILE),
+        &serde_json::to_string(&known[old..])?,
+    )
+}
+
+/// Where the state that each crash left is kept, for the history of runs.
+pub fn failed_states() -> crate::history::FailedStates {
+    let states = states_root().map(|root| list_in(&root, None));
+    states
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|s| {
+            let failure = s.info.failure?;
+            Some(((failure.run_id, failure.started_ms), s.info.name))
+        })
+        .collect()
 }
 
 /// What this needs to know of a run, so that an agent of another version can
@@ -768,7 +821,7 @@ struct PastCrash {
 }
 
 /// The crash that ended the last run of `instance`, or `None` when it did not
-/// crash or no agent is there to know. Not being able to tell is an error.
+/// crash or nobody knows. Not being able to ask is an error.
 fn last_failure(port: u16, prof: &Profile, instance: &str) -> Result<Option<Failure>> {
     let request = crate::protocol::AgentRequest::Runs {
         run_id: None,
@@ -777,12 +830,15 @@ fn last_failure(port: u16, prof: &Profile, instance: &str) -> Result<Option<Fail
     let reply =
         crate::agent::send_request_with_timeout(port, &request, std::time::Duration::from_secs(3));
     let key = instances::app_key(Path::new(&prof.app.launch_exe))?;
-    failure_in(reply, &prof.app.name, &key, instance)
+    crate::history::past()
+        .and_then(|past| failure_in(reply, past.runs, &prof.app.name, &key, instance))
         .context("Could not tell whether its last run crashed")
 }
 
+/// `past` are the runs of the history. What the agent says of one wins.
 fn failure_in(
     reply: Result<crate::protocol::AgentResponse>,
+    past: Vec<crate::runs::RunInfo>,
     profile: &str,
     app_key: &str,
     instance: &str,
@@ -792,11 +848,16 @@ fn failure_in(
         Ok(crate::protocol::AgentResponse::Error { message, .. }) => {
             bail!("the agent said: {message}")
         }
-        Err(e) if instances::no_agent(&e) => return Ok(None),
+        Err(e) if instances::no_agent(&e) => serde_json::json!({ "runs": [] }),
         Err(e) => return Err(e).context("the agent did not answer"),
     };
-    let runs: Vec<PastRun> =
+    let mut runs: Vec<PastRun> =
         serde_json::from_value(data["runs"].clone()).context("the agent's list is not valid")?;
+    for run in past {
+        if !runs.iter().any(|r| r.run_id == run.run_id) {
+            runs.push(serde_json::from_value(serde_json::to_value(run)?)?);
+        }
+    }
     Ok(crashed_last(runs, profile, app_key, instance))
 }
 
@@ -844,6 +905,10 @@ pub fn keep_failure(port: u16, prof: &Profile, instance: &str) -> Result<Option<
             return Ok(None);
         };
         let scope = Scope::of_profile(prof, instance)?;
+        if !scope.store.exists() {
+            // Its files were deleted since, and with them what it left.
+            return Ok(None);
+        }
         keep_failure_in(&app_states(&scope.exe)?, &scope, failure, keep)
     };
     kept().with_context(|| {
@@ -863,7 +928,10 @@ fn keep_failure_in(
     let Some(name) = failure_name(app_dir, &failure)? else {
         return Ok(None);
     };
-    let report = save_in(app_dir, scope, &name, false, Some(failure))?;
+    let mut report = save_in(app_dir, scope, &name, false, Some(failure.clone()))?;
+    if let Err(e) = remember_kept(app_dir, &failure) {
+        report.warning = Some(format!("It may be kept again if it is deleted: {e:#}"));
+    }
     prune_failures_in(app_dir, keep);
     Ok(Some(report))
 }
@@ -1596,14 +1664,17 @@ mod tests {
             let failed = keep_failure_in(&app, &scope, failure("r1-2", 20), 1).unwrap_err();
             assert!(format!("{failed:#}").contains(locked), "{failed:#}");
             // Nor does it push out the crash it already had.
-            assert_eq!(names(&app), ["failed-r1-1"]);
+            assert_eq!(names(&app), [FAILURES_FILE, "failed-r1-1"]);
             drop(held);
         }
         let kept = keep_failure_in(&app, &scope, failure("r1-2", 20), 1).unwrap();
         assert_eq!(kept.unwrap().copied.files, 2);
         let again = keep_failure_in(&app, &scope, failure("r1-2", 20), 1).unwrap();
         assert!(again.is_none());
-        assert_eq!(names(&app), ["failed-r1-2"]);
+        assert_eq!(names(&app), [FAILURES_FILE, "failed-r1-2"]);
+        // Nor once it is deleted: the instance may hold something else.
+        let gone = keep_failure_in(&app, &scope, failure("r1-1", 10), 1).unwrap();
+        assert!(gone.is_none());
         let kept = app.join("failed-r1-2");
         check_saved_in(&kept).unwrap();
         assert_eq!(
@@ -1622,7 +1693,7 @@ mod tests {
         use crate::protocol::AgentResponse;
         let exe = r"C:\Game\game.exe";
         let key = instances::app_key(Path::new(exe)).unwrap();
-        let ask = |reply| failure_in(reply, "game", &key, "b");
+        let ask = |reply| failure_in(reply, Vec::new(), "game", &key, "b");
         let ok = |runs: serde_json::Value| {
             Ok(AgentResponse::Ok {
                 data: serde_json::json!({ "runs": runs }),
@@ -1646,7 +1717,31 @@ mod tests {
         let nobody = windows::core::Error::from_hresult(
             windows::Win32::Foundation::ERROR_FILE_NOT_FOUND.to_hresult(),
         );
-        assert_eq!(ask(Err(nobody.into())).unwrap(), None);
+        assert_eq!(ask(Err(nobody.clone().into())).unwrap(), None);
+
+        // The history knows what a restarted agent does not.
+        let past = |crashed: bool| {
+            let crash =
+                crate::crash::report_from_exit_code(7, "game.exe".into(), 0xC000_0005, None);
+            crate::runs::RunInfo {
+                run_id: "r1-2".into(),
+                label: Some("game@b".into()),
+                started_ms: 2,
+                crash: crashed.then_some(crash),
+                ..Default::default()
+            }
+        };
+        let ask = |reply, crashed| failure_in(reply, vec![past(crashed)], "game", &key, "b");
+        let crashed = ask(ok(serde_json::json!([])), true).unwrap().unwrap();
+        assert_eq!((&*crashed.run_id, crashed.started_ms), ("r1-2", 2));
+        assert!(ask(Err(nobody.into()), true).unwrap().is_some());
+        // One that nobody saw end is not a crash.
+        assert_eq!(ask(ok(serde_json::json!([])), false).unwrap(), None);
+        // And the agent knows better than what was written down.
+        let newer = serde_json::json!([
+            { "run_id": "r1-2", "label": "game@b", "started_ms": 2, "running": true },
+        ]);
+        assert_eq!(ask(ok(newer), true).unwrap(), None);
     }
 
     #[test]

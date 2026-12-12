@@ -816,6 +816,7 @@ fn launch(args: Value, ctx: &Ctx) -> Result<Value> {
             log_files: a.log_files,
             crash_monitor: a.crash_monitor.unwrap_or(false),
             handover_ms: None,
+            context: None,
         },
     )
 }

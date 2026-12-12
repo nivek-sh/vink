@@ -18,8 +18,8 @@
 //! - Passes every first-chance exception (`DBG_EXCEPTION_NOT_HANDLED`) straight
 //!   back to the app's own SEH/VEH/C++ handlers.
 //! - Resolves `<module>+0x<offset>` directly from the live process, snapshots
-//!   the last WGC GPU frame, writes a standard `.dmp` under
-//!   `%LOCALAPPDATA%\vink\dumps\`, and calls `DebugSetProcessKillOnExit(FALSE)`
+//!   the last WGC GPU frame, writes a standard `.dmp` next to the history of
+//!   runs (`history.rs`), and calls `DebugSetProcessKillOnExit(FALSE)`
 //!   so an agent restart never kills target apps.
 //! - Also captures `OUTPUT_DEBUG_STRING_EVENT` (Windows routes
 //!   `OutputDebugString` to the debugger instead of `DBWIN_BUFFER` whenever a
@@ -31,14 +31,19 @@
 //! ignored without a debugger but fatal with one (`0xC000041D`): FL 2027
 //! died that way in `sider.dll`. Without it, vink still detects crashes from
 //! NTSTATUS exit codes and saves the last WGC frame.
+//!
+//! Windows takes some seconds to end an app that failed: it reports the
+//! failure first, with the app still there. vink stopping it meanwhile would
+//! hide the crash behind the exit code of the stop, so `being_reported` asks
+//! whether Windows is doing that.
 
 use std::collections::{HashMap, HashSet};
 use std::os::windows::io::AsRawHandle;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use windows::Win32::Foundation::{
     CloseHandle, DBG_CONTINUE, DBG_EXCEPTION_NOT_HANDLED, HANDLE, HMODULE, HWND, NTSTATUS,
@@ -62,7 +67,10 @@ use windows::Win32::System::Threading::{
     INFINITE, OpenProcess, OpenThread, PROCESS_QUERY_INFORMATION, PROCESS_VM_READ,
     THREAD_GET_CONTEXT, THREAD_QUERY_INFORMATION,
 };
+use windows::Win32::UI::Shell::FOLDERID_Windows;
 use windows::Win32::UI::WindowsAndMessaging::IsHungAppWindow;
+
+use crate::history::Keep;
 
 /// `STATUS_BREAKPOINT` — initial loader breakpoint on process attach.
 const STATUS_BREAKPOINT: u32 = 0x8000_0003;
@@ -70,8 +78,9 @@ const STATUS_BREAKPOINT: u32 = 0x8000_0003;
 const STATUS_WX86_BREAKPOINT: u32 = 0x4000_001F;
 /// `EXCEPTION_ACCESS_VIOLATION`.
 const STATUS_ACCESS_VIOLATION: u32 = 0xC000_0005;
-/// Maximum number of dump/frame files kept under `%LOCALAPPDATA%\vink\dumps`.
-const MAX_DUMP_FILES: usize = 64;
+/// `source` of a crash that Windows was still reporting when vink stopped the
+/// app, whose exception is not known.
+pub const SOURCE_REPORTING: &str = "error_reporting";
 
 /// `dbghelp.dll` (`MiniDumpWriteDump`) is not thread-safe across concurrent calls.
 static DBGHELP_LOCK: Mutex<()> = Mutex::new(());
@@ -84,7 +93,8 @@ pub struct CrashReport {
     pub process_name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thread_id: Option<u32>,
-    /// Hex exception code, e.g. `"0xC0000005"`.
+    /// Hex exception code, e.g. `"0xC0000005"`. `"unknown"` when the app was
+    /// stopped while Windows reported its failure.
     pub exception_code: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exception_name: Option<String>,
@@ -115,7 +125,8 @@ pub struct CrashReport {
     pub last_frame_path: Option<String>,
     /// Human-readable one-line summary, e.g. `"exception 0xC0000005 (EXCEPTION_ACCESS_VIOLATION) in crash_mod.dll+0x1040"`.
     pub summary: String,
-    /// How the crash was captured: `"debugger"` or `"exit_code"`.
+    /// How the crash was captured: `"debugger"`, `"exit_code"` or
+    /// `"error_reporting"` (Windows was reporting it when vink stopped the app).
     pub source: String,
     /// Unix timestamp in milliseconds when the crash was recorded.
     pub at_ms: u64,
@@ -240,35 +251,57 @@ pub fn report_from_exit_code(
     }
 }
 
-/// Directory where vink stores crash minidumps and pre-crash frames.
-pub fn dumps_dir() -> PathBuf {
-    let base = std::env::var_os("LOCALAPPDATA")
-        .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir);
-    base.join("vink").join("dumps")
+/// Builds the report of a crash that Windows is still reporting.
+pub fn report_from_windows(
+    pid: u32,
+    process_name: String,
+    last_frame_path: Option<String>,
+) -> CrashReport {
+    CrashReport {
+        exception_code: "unknown".into(),
+        exception_name: None,
+        minidump_error: Some(
+            "vink stopped the app before Windows finished reporting its failure".into(),
+        ),
+        summary: "it had failed: Windows was reporting it when vink stopped it".into(),
+        source: SOURCE_REPORTING.into(),
+        ..report_from_exit_code(pid, process_name, 0, last_frame_path)
+    }
 }
 
-/// Removes the oldest dump/frame files when `dir` holds more than `max_files`.
-fn prune_dumps(dir: &Path, max_files: usize) {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
-    };
-    let mut files: Vec<(PathBuf, SystemTime)> = entries
-        .flatten()
-        .filter_map(|e| {
-            let meta = e.metadata().ok()?;
-            meta.is_file()
-                .then(|| (e.path(), meta.modified().unwrap_or(SystemTime::UNIX_EPOCH)))
+/// The process of `pids` that failed and Windows is reporting, if any.
+/// Windows starts `WerFault.exe` as a child of the process that failed.
+pub fn being_reported(pids: &[u32]) -> Option<u32> {
+    reported(&crate::process::processes(), pids, |pid| {
+        crate::process::process_image_path_for_pid(pid)
+            .is_some_and(|path| is_windows_reporter(&path))
+    })
+}
+
+fn reported(
+    processes: &[crate::process::ProcessEntry],
+    pids: &[u32],
+    is_reporter: impl Fn(u32) -> bool,
+) -> Option<u32> {
+    processes
+        .iter()
+        .find(|p| {
+            p.name.eq_ignore_ascii_case("WerFault.exe")
+                && pids.contains(&p.parent)
+                && is_reporter(p.pid)
         })
-        .collect();
-    if files.len() <= max_files {
-        return;
-    }
-    files.sort_by_key(|(_, m)| *m);
-    let drop_count = files.len() - max_files;
-    for (path, _) in files.into_iter().take(drop_count) {
-        let _ = std::fs::remove_file(path);
-    }
+        .map(|p| p.parent)
+}
+
+/// Any program can have that name; the one of Windows is in its folders.
+fn is_windows_reporter(path: &Path) -> bool {
+    let Ok(windows) = crate::history::system_folder(&FOLDERID_Windows) else {
+        return false;
+    };
+    let folder = path.parent().unwrap_or(path);
+    ["System32", "SysWOW64"]
+        .iter()
+        .any(|name| folder.as_os_str().eq_ignore_ascii_case(windows.join(name)))
 }
 
 /// Returns every visible top-level window of `pids` that Windows reports as
@@ -292,8 +325,8 @@ pub fn hung_windows_for_pids(pids: &[u32]) -> Vec<HungWindow> {
 
 /// Snapshots the last WGC GPU frame for `pids` (falling back to a direct
 /// window capture if WGC has not delivered a frame yet while the faulting
-/// window is still alive), encodes it to PNG, and saves it to
-/// `%LOCALAPPDATA%\vink\dumps\<run_id>-last-frame.png`.
+/// window is still alive), encodes it to PNG, and saves it as
+/// `<run_id>-last-frame.png` when the run keeps frames.
 pub fn capture_last_frame(run_id: &str, pids: &[u32]) -> Option<StoredFrame> {
     if let Some(raw) = crate::wgc::snapshot_last_frame_for_pids(pids)
         && let Ok(png) = crate::capture::encode_png(raw.width, raw.height, &raw.rgba)
@@ -334,9 +367,10 @@ pub fn capture_last_frame(run_id: &str, pids: &[u32]) -> Option<StoredFrame> {
 }
 
 fn save_last_frame_png(run_id: &str, png: &[u8]) -> Option<String> {
-    let dir = dumps_dir();
-    std::fs::create_dir_all(&dir).ok()?;
-    prune_dumps(&dir, MAX_DUMP_FILES);
+    if !crate::runs::keeps(run_id, Keep::Frame) {
+        return None;
+    }
+    let dir = crate::history::evidence_dir().ok()?;
     let path = dir.join(format!("{run_id}-last-frame.png"));
     std::fs::write(&path, png).ok()?;
     Some(path.to_string_lossy().into_owned())
@@ -468,8 +502,8 @@ fn describe_access_violation(record: &EXCEPTION_RECORD) -> Option<String> {
 #[repr(C, align(16))]
 struct AlignedContext(CONTEXT);
 
-/// Writes a Windows minidump for the faulting process/thread into
-/// `%LOCALAPPDATA%\vink\dumps\<run_id>-pid<pid>.dmp`.
+/// Writes a Windows minidump for the faulting process/thread as
+/// `<run_id>-pid<pid>.dmp`, next to the history of runs.
 fn write_minidump(
     run_id: &str,
     pid: u32,
@@ -477,9 +511,11 @@ fn write_minidump(
     thread_id: u32,
     record: &EXCEPTION_RECORD,
 ) -> Result<(String, u64)> {
-    let dir = dumps_dir();
-    std::fs::create_dir_all(&dir).context("Creating dumps directory failed")?;
-    prune_dumps(&dir, MAX_DUMP_FILES);
+    ensure!(
+        crate::runs::keeps(run_id, Keep::Dump),
+        "The run was told not to keep dumps"
+    );
+    let dir = crate::history::evidence_dir().context("There is nowhere to keep it")?;
     let path = dir.join(format!("{run_id}-pid{pid}.dmp"));
     let file = std::fs::File::create(&path)
         .with_context(|| format!("Creating minidump file {}", path.display()))?;
@@ -864,6 +900,38 @@ mod tests {
     }
 
     #[test]
+    fn a_failure_that_windows_reports_is_the_parent_of_its_reporter() {
+        let process = |pid, parent, name: &str| crate::process::ProcessEntry {
+            pid,
+            parent,
+            name: name.into(),
+        };
+        let processes = [
+            process(10, 1, "game.exe"),
+            process(11, 10, "helper.exe"),
+            process(20, 11, "WerFault.exe"),
+            process(21, 99, "werfault.exe"),
+        ];
+        assert_eq!(reported(&processes, &[10, 11], |_| true), Some(11));
+        assert_eq!(reported(&processes, &[10], |_| true), None);
+        // Another program with that name says nothing.
+        assert_eq!(reported(&processes, &[10, 11], |_| false), None);
+
+        let windows = crate::history::system_folder(&FOLDERID_Windows).unwrap();
+        assert!(is_windows_reporter(&windows.join(r"System32\WerFault.exe")));
+        assert!(is_windows_reporter(&windows.join(r"SysWOW64\WerFault.exe")));
+        // As Windows itself writes it.
+        let shouted = windows.display().to_string().to_uppercase();
+        assert!(is_windows_reporter(
+            &Path::new(&shouted).join(r"system32\WerFault.exe")
+        ));
+        assert!(!is_windows_reporter(Path::new(
+            r"C:\Game\System32\WerFault.exe"
+        )));
+        assert!(!is_windows_reporter(&windows.join("WerFault.exe")));
+    }
+
+    #[test]
     fn module_map_resolves_highest_base_below_address() {
         let mut map = ModuleMap::default();
         map.insert(0x7FF6_0000_0000, "dx11-spin.exe".into());
@@ -900,6 +968,7 @@ mod tests {
             label: Some("dbg-clean-test".into()),
             crash_monitor: true,
             handover_ms: None,
+            context: Default::default(),
         })
         .unwrap();
         let run_id = res.run_id.unwrap();

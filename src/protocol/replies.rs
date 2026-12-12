@@ -79,6 +79,7 @@ pub enum ReplyData<'a> {
         runs: &'a [crate::runs::RunInfo],
     },
     RunsOne(&'a crate::runs::RunInfo),
+    RunsForget(&'a crate::history::Forgotten),
     RunOutput(&'a crate::runs::RunOutput),
     UiTree(&'a crate::uia::TreeResult),
     UiAct(&'a crate::uia::ActResult),

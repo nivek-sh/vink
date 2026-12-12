@@ -504,6 +504,9 @@ pub fn run_agent_server(config: AgentConfig) -> Result<()> {
     crate::events::start();
     crate::dbwin::start();
     crate::perf::start();
+    // Only once this agent owns the pipe: the runs an earlier one left open
+    // are nobody's then.
+    crate::history::start(config.port);
 
     let status = build_agent_status();
     eprintln!(
@@ -762,6 +765,8 @@ fn serve_requests(conn: &Arc<Connection>, state: &Arc<AgentState>) -> Result<()>
                 crate::keys::release_all();
                 crate::gamepad::release_all();
                 conn.pipe.flush();
+                crate::runs::leaving();
+                crate::history::flush();
                 eprintln!("[vink-agent] Shutting down.");
                 std::process::exit(0);
             }
@@ -1162,6 +1167,7 @@ fn act(req: AgentRequest, config: &AgentConfig, conn_id: u64) -> AgentResponse {
             log_files,
             crash_monitor,
             handover_ms,
+            context,
         } => {
             if config.restrict_launch && !env.is_empty() {
                 return AgentResponse::err(
@@ -1227,6 +1233,7 @@ fn act(req: AgentRequest, config: &AgentConfig, conn_id: u64) -> AgentResponse {
                 label,
                 crash_monitor,
                 handover_ms,
+                context: context.map(|c| *c).unwrap_or_default(),
             }) {
                 Ok(res) => {
                     if let Some(run_id) = &res.run_id
@@ -1593,7 +1600,7 @@ fn act(req: AgentRequest, config: &AgentConfig, conn_id: u64) -> AgentResponse {
         AgentRequest::Kill {
             run_id: Some(run_id),
             ..
-        } => match crate::runs::stop(&run_id, Duration::ZERO) {
+        } => match crate::runs::kill(&run_id) {
             Ok(res) => AgentResponse::ok(ReplyData::KillRun(&res)),
             Err(e) => AgentResponse::err(format!("{e:#}")),
         },
@@ -1631,6 +1638,16 @@ fn act(req: AgentRequest, config: &AgentConfig, conn_id: u64) -> AgentResponse {
             None => AgentResponse::ok(ReplyData::Runs {
                 runs: &crate::runs::list(label.as_deref()),
             }),
+        },
+        AgentRequest::RunsForget {
+            run_ids,
+            older_than_days,
+            all,
+        } => match crate::history::Selector::new(run_ids, older_than_days, all)
+            .and_then(|what| crate::history::forget_here(&what))
+        {
+            Ok(done) => AgentResponse::ok(ReplyData::RunsForget(&done)),
+            Err(e) => AgentResponse::err(format!("{e:#}")),
         },
         AgentRequest::RunOutput { run_id, tail_lines } => {
             match crate::runs::output(&run_id, tail_lines) {
@@ -2146,6 +2163,7 @@ mod policy_tests {
                 log_files: vec![],
                 crash_monitor: false,
                 handover_ms: None,
+                context: None,
             },
             &c,
             0,

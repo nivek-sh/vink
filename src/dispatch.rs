@@ -83,6 +83,7 @@ pub fn lane_of(req: &AgentRequest) -> Lane {
         | R::Kill { .. }
         | R::Stop { .. }
         | R::Runs { .. }
+        | R::RunsForget { .. }
         | R::RunOutput { .. }
         | R::UiTree { .. }
         | R::Subscribe(_)
@@ -104,7 +105,11 @@ pub fn is_action(req: &AgentRequest) -> bool {
     if matches!(req, R::LiveInput { .. }) {
         return false;
     }
-    lane_of(req) != Lane::Free || matches!(req, R::Launch { .. } | R::Kill { .. } | R::Stop { .. })
+    lane_of(req) != Lane::Free
+        || matches!(
+            req,
+            R::Launch { .. } | R::Kill { .. } | R::Stop { .. } | R::RunsForget { .. }
+        )
 }
 
 pub fn op_name(req: &AgentRequest) -> String {
