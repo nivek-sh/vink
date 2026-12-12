@@ -10,7 +10,7 @@
 - Casi todo se resuelve con campos nuevos y cambios de nombre. Nada exige el protocolo 4.
 - Lo más importante no está en la lista del plan: **las herramientas MCP ignoran en silencio los argumentos que no conocen**. `vink_kill` con `process` e `instance` termina todas las copias. Corregirlo después de 0.1.0 rompería llamadas que hoy pasan.
 - Hay dos errores que corregir antes de congelar:
-  - `vink_bench` con un perfil cierra al terminar todas las copias de la app, no solo la suya.
+  - `vink_bench` con un perfil cierra al terminar todas las copias de la app, no solo la suya. *Corregido con E7.9.*
   - `vink_verify_change`, `vink_act` y `vink_wait_visual` devuelven dos textos cuando adjuntan la captura, y los dos SDK pierden entonces los datos.
 
 ## Decisiones tomadas
@@ -385,7 +385,7 @@ Además, muchas herramientas leen campos que no anuncian y luego los descartan. 
 
 1. **Base de pruebas.** Transcripciones de alpha.16, valores por defecto en el contrato y arreglo del comparador. Sin cambios de comportamiento.
 2. **Un solo texto por respuesta**, con pruebas en los dos SDK (8).
-3. **`bench` cierra solo su run** (2). Es un error y puede salir antes que el resto.
+3. **`bench` cierra solo su run** (2). Es un error y puede salir antes que el resto. *Hecho con E7.9, al medir varias veces seguidas.*
 4. **Argumentos estrictos** (9 y 11). Corrige antes `click_text` y `clickText`.
 5. **Nombres**: `timeout_ms`, `image_path` y `action` opcional (1, 4 y 6).
 6. **`instance` y la regla de `profile`** (2).

@@ -315,7 +315,58 @@ vink bench --profile fl27 --seconds 15 --warmup 3 --out baseline.json
 vink bench --profile fl27 --seconds 15 --warmup 3 --out after.json --compare baseline.json
 ```
 
+With `--times 5`, vink starts the app and measures it five times, one after the other, and gives the middle value of each number. `measurements` has all five. With `--profile`, vink closes only the copy that it started. Frame times cover at most the last 4096 frames of each measurement.
+
 MCP clients have `vink_health` (which also attaches the last pre-crash or current frame as an inline image) and `vink_bench`.
+
+### Performance limits
+
+Write down what your app has to keep, next to your code, and let vink say whether it does. Put `[limits]` in a profile, for `vink bench`:
+
+```toml
+[limits]
+max_start_ms = 5000          # from the launch until its window shows a picture
+min_fps = 55                 # average
+min_fps_1pct_low = 40        # average of the slowest 1% of the frames
+max_frametime_p99_ms = 25    # 99 of 100 frames take at most this
+max_vram_mb = 2000           # highest dedicated VRAM
+max_crashes = 0              # measurements in which it may crash, hang or end with an error code (default 0)
+times = 5                    # how many times to start the app and measure it (default 5)
+seconds = 10                 # how long each time (default 10)
+warmup = 2                   # seconds to wait before measuring (default 2)
+# timing_source = "etw_dxgi" # only frame times from this source count (or "wgc_frame_timing")
+```
+
+```powershell
+vink bench --profile mygame --out result.json     # 5 measurements, because the profile has limits
+vink bench --profile mygame --times 3 --seconds 20
+```
+
+```text
+mygame: over a limit
+  within        max_start_ms = 5000: 1830, 1790, 2100, 1810, 1805
+                5 of 5 measurements are within it
+  over          min_fps = 55: 31.2, 30.8, 59.7, 31, 30.9
+                4 of 5 measurements are under it
+  within        max_crashes = 0: 0, 0, 0, 0, 0
+                It failed in 0 of 5 measurements
+Measured 5 of 5 times for 10.0 s, after 2 s of warmup. Frame times from etw_dxgi.
+On Professional, build 26100, NVIDIA GeForce RTX 4060, 1280x720
+```
+
+All limits are optional. Each one is judged by itself, and a person can check it by counting:
+
+- **Over** when more than half of the measurements asked for break it, and **within** when more than half keep it. So with 5, one slow run or two change nothing. Anything else is **inconclusive**, such as 2 against 2.
+- **What was not measured counts for neither side.** It never makes a limit pass. The reason is always given: no frame times, no VRAM reported by Windows, an app that stopped drawing or was minimized, or fewer than 100 frames for the two limits about the slowest ones.
+- **Frame times from different sources are not compared.** `etw_dxgi` counts the frames that the app makes, and needs an agent with permission (see above). `wgc_frame_timing` counts those that reach the screen, so it never sees more than the refresh rate. If the limit asks for more than that, it cannot tell, unless the app does not get to half of it. Set `timing_source` when your limits are for one of them.
+- **A crash, a hang or an error code** counts for `max_crashes`, and the numbers of that measurement do not count. If the app is not drawing when the time is over, vink waits up to 7 seconds to see whether it crashed or hung. Every measurement matters here: one is enough to go over 0.
+- **What could not be done is not the app's fault**: no agent, somebody who closed the app, or a person with control of it. It is tried again, and vink gives up after three, or at once if a person took the app: starting it again would take it from them. Then `max_crashes` is inconclusive if the missing ones could change it.
+
+The verdict of the app is the worst of them: over, then inconclusive, then within. The exit code is 0 within the limits, 1 over one, and 2 if it is inconclusive or could not be done. The JSON has the verdict in `limits`, and in `measurements` the numbers of each run with its frame time source, its environment (Windows, GPU, screen) and the other apps that were open in the session, which share the GPU.
+
+The start counts when the window shows something that is not all of one color, so a splash screen counts too. vink may notice it a few tenths of a second late. The first launch after Windows starts is slower than the next ones, and `crash_monitor = true` also makes the start slower: a small test app took 1.1 seconds instead of 0.3. Measure with the same GPU, screen size and power settings that the limits are for.
+
+To measure at a certain point of the app, such as inside a level, put the same `[limits]` in a scenario of [`vink test`](#automated-tests).
 
 ### Events
 
@@ -690,7 +741,7 @@ vink also offers MCP resources, which a client can read or watch instead of poll
 
 A client that opens `subscriptions/listen` with `resourceSubscriptions` gets `notifications/resources/updated` when one changes. Window changes come from the agent's events, a run's logs from new lines in its log files, and the status from runs ending or the session going down. Changes closer together than 250 ms are announced once.
 
-To cut tool calls, `vink_act` runs a plan of input and waits in one call, `vink_wait_visual` replaces fixed sleeps, `vink_clipboard` pastes long text, `vink_verify_change` restarts, deploys, launches and checks an app in one call, `vink_health` summarizes run status, crash forensics, FPS/VRAM, logs and the last frame, `vink_bench` exports and compares JSON performance reports, and `vink_compare` captures and compares two running copies side by side with pixel diff, FPS/VRAM deltas and one-sided log errors. `vink_shadow` (experimental) does a recording's steps in two copies and finds where they part ways, and `vink_report` writes a page about a case for somebody without vink (see the sections above).
+To cut tool calls, `vink_act` runs a plan of input and waits in one call, `vink_wait_visual` replaces fixed sleeps, `vink_clipboard` pastes long text, `vink_verify_change` restarts, deploys, launches and checks an app in one call, `vink_health` summarizes run status, crash forensics, FPS/VRAM, logs and the last frame, `vink_bench` exports and compares JSON performance reports and checks the profile's `[limits]`, and `vink_compare` captures and compares two running copies side by side with pixel diff, FPS/VRAM deltas and one-sided log errors. `vink_shadow` (experimental) does a recording's steps in two copies and finds where they part ways, and `vink_report` writes a page about a case for somebody without vink (see the sections above).
 
 ## Automated tests
 
@@ -725,7 +776,34 @@ With `settle_ms` in `[options]`, vink waits before each input until the window h
 vink test examples/scenarios --junit vink-junit.xml
 ```
 
-`vink test` exits with 1 when a scenario fails, writes JUnit XML with `--junit`, and saves the last frames before the failure plus a final screenshot under `--artifacts` (default `vink-artifacts`). The first run of an `expect_screenshot` step, or a run with `--update-baselines`, writes the baseline.
+A scenario with [`[limits]`](#performance-limits) does its steps several times, and measures the app after the last one each time:
+
+```toml
+name = "Level 1 stays fast"
+
+[target]
+profile = "mygame"
+
+[limits]
+min_fps = 55
+max_vram_mb = 2000
+
+[[steps]]
+do = "run"
+restart = true
+
+[[steps]]
+do = "click"
+on = { text = "Play level" }
+
+[[steps]]
+do = "expect_text"
+text = "Level 1"
+```
+
+It measures the app that the last `run` or `launch` step started, and closes it after each measurement. The limits of the profile are not used here. A step that fails still fails the scenario, unless the app crashed: that counts for `max_crashes`. Without `max_start_ms`, vink does not wait for the first picture.
+
+`vink test` exits with 1 when a scenario fails or is over a limit, and with 2 when nothing failed but a limit is inconclusive. It writes JUnit XML with `--junit`, and saves the last frames before the failure plus a final screenshot under `--artifacts` (default `vink-artifacts`). The first run of an `expect_screenshot` step, or a run with `--update-baselines`, writes the baseline.
 
 For CI, the repository is also a GitHub Action. Child Sessions need Windows 11 Pro, Enterprise or Education, so use a self-hosted runner where `vink doctor` passes:
 
@@ -976,7 +1054,7 @@ vink report c-4f0c --with broken.json --with fixed.json --out report.html
 `c-4f0c` can also be the file of a case that you did not import. Without `--with`, the report is about the original run only.
 
 - **What it shows.** The result of each run at the top, then the first difference, the steps side by side, the crash, the pictures, and the output and logs that the case has. At the end it says what is missing. vink never estimates a number that nobody measured.
-- **Other results.** `--with` also takes the `report.json` in the folder that `vink shadow` keeps, with its pictures, the file of `vink bench --out`, and the `summary.json` in the folder of a [`vink repeat`](#repeat-a-case), with how many attempts failed. Two benchmarks are put side by side, with the change. Each kind is recognized by its content. A result of another case is refused.
+- **Other results.** `--with` also takes the `report.json` in the folder that `vink shadow` keeps, with its pictures, the file of `vink bench --out`, with the verdict of its `[limits]` if it has them, and the `summary.json` in the folder of a [`vink repeat`](#repeat-a-case), with how many attempts failed. Two benchmarks are put side by side, with the change. Each kind is recognized by its content. A result of another case is refused.
 - **The same as data.** `--json report.json` writes the same content for a program to read, with a `format` number.
 - **The page is safe to open.** It has no scripts and loads nothing, and the browser is told to block both. Titles, logs and file names are shown as text. Pictures are checked and written again, and anything that is not a PNG is left out.
 

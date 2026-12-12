@@ -1006,7 +1006,7 @@ pub enum Commands {
         find: Option<String>,
     },
 
-    /// Run scenario files (TOML) against the Child Session; exits with 1 if any fails
+    /// Run scenario files (TOML) against the Child Session; exits with 1 if any fails, and with 2 if the [limits] of one could not be checked
     Test {
         /// Scenario files or folders of *.toml scenarios
         #[arg(required = true)]
@@ -1310,7 +1310,9 @@ pub enum Commands {
         max_width: Option<u32>,
     },
 
-    /// Benchmark a profile (or running run) for N seconds and export average FPS, 1% low and VRAM as JSON
+    /// Measure a profile (or an open run) and export FPS, 1% low, frame times and VRAM as JSON. Checks the [limits] of the profile
+    ///
+    /// Exit code: 0 within the limits (or no limits), 1 over a limit, 2 if it cannot tell or could not measure.
     #[command(group(clap::ArgGroup::new("bench_what").required(true).args(["profile", "run"])))]
     Bench {
         /// Profile name or path to launch and benchmark
@@ -1319,12 +1321,15 @@ pub enum Commands {
         /// Existing run id to benchmark without launching or stopping it
         #[arg(long = "run", value_name = "RUN_ID")]
         run: Option<String>,
-        /// Measurement duration in seconds
-        #[arg(short = 'd', long, default_value_t = 10)]
-        seconds: u64,
-        /// Warmup seconds before measuring
-        #[arg(long, default_value_t = 2)]
-        warmup: u64,
+        /// How many times to start the app and measure it, one after the other. Default: what the profile's [limits] say (5), or 1 without limits
+        #[arg(short = 'n', long, value_parser = clap::value_parser!(u32).range(1..=crate::limits::MOST_TIMES as i64), conflicts_with = "run")]
+        times: Option<u32>,
+        /// How long each measurement takes, in seconds [default: the profile's [limits], or 10]
+        #[arg(short = 'd', long)]
+        seconds: Option<u64>,
+        /// Seconds to wait before each measurement [default: the profile's [limits], or 2]
+        #[arg(long)]
+        warmup: Option<u64>,
         /// Run the profile's [[deploy]] steps before launching
         #[arg(long)]
         deploy: bool,
@@ -2138,6 +2143,15 @@ mod tests {
     #[test]
     fn the_cli_definition_is_consistent() {
         Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn only_an_app_that_bench_starts_is_measured_several_times() {
+        let parse = |args: &str| Cli::try_parse_from(args.split(' ')).is_ok();
+        assert!(parse("vink bench -P game --times 5 --seconds 3 --warmup 0"));
+        assert!(parse("vink bench --run r1-1 --seconds 3"));
+        assert!(!parse("vink bench --run r1-1 --times 5"));
+        assert!(!parse("vink bench -P game --times 0"));
     }
 
     #[test]

@@ -160,7 +160,7 @@ fn dispatch(cli: Cli) -> Result<()> {
                 let report = crate::scenario::run_file(&file, &opts)?;
                 eprintln!(
                     "[{}] {} ({} ms)",
-                    if report.passed { "PASS" } else { "FAIL" },
+                    report.outcome(),
                     report.name,
                     report.duration_ms
                 );
@@ -169,17 +169,20 @@ fn dispatch(cli: Cli) -> Result<()> {
             if let Some(path) = junit {
                 std::fs::write(&path, crate::scenario::junit(&reports))?;
             }
-            let failed = reports.iter().filter(|r| !r.passed).count();
+            let inconclusive = reports.iter().filter(|r| r.inconclusive()).count();
+            let failed = reports.iter().filter(|r| !r.passed).count() - inconclusive;
             print_json(&serde_json::json!({
-                "passed": failed == 0,
+                "passed": failed + inconclusive == 0,
                 "scenarios": reports.len(),
                 "failed": failed,
+                "inconclusive": inconclusive,
                 "reports": reports,
             }))?;
-            if failed > 0 {
-                std::process::exit(1);
+            match (failed, inconclusive) {
+                (0, 0) => Ok(()),
+                (0, _) => std::process::exit(2),
+                _ => std::process::exit(1),
             }
-            Ok(())
         }
         C::Record { action } => print_json(&match action {
             RecordCommand::Start { file, force } => crate::recorder::start(&file, force)?,
@@ -530,6 +533,7 @@ fn dispatch(cli: Cli) -> Result<()> {
         C::Bench {
             profile,
             run,
+            times,
             seconds,
             warmup,
             deploy,
@@ -537,11 +541,11 @@ fn dispatch(cli: Cli) -> Result<()> {
             keep_running,
             out,
             compare,
-        } => print_json(&crate::bench::run(
-            port,
-            &crate::bench::BenchOptions {
+        } => {
+            let opts = crate::bench::BenchOptions {
                 profile,
                 run_id: run,
+                times,
                 seconds,
                 warmup,
                 deploy,
@@ -549,8 +553,23 @@ fn dispatch(cli: Cli) -> Result<()> {
                 keep_running,
                 out,
                 compare,
-            },
-        )?),
+            };
+            let mut progress = |m: &crate::limits::Measurement| {
+                eprintln!("{}  {}", m.measurement, m.progress());
+            };
+            let code = match crate::bench::run(port, &opts, &mut progress) {
+                Ok(report) => {
+                    output::print_with(&report, crate::bench::text)?;
+                    crate::bench::exit_code(&report)
+                }
+                // 1 says that the app is over a limit.
+                Err(e) => {
+                    eprintln!("Error: {e:#}");
+                    2
+                }
+            };
+            std::process::exit(code);
+        }
         C::State { action } => match action {
             StateCommand::Save {
                 name,

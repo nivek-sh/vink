@@ -109,6 +109,10 @@ pub trait Session {
     fn text(&mut self, port: u16, hwnd: isize, lang: Option<&str>) -> Result<OcrOutput>;
     fn now(&self) -> Duration;
     fn sleep(&mut self, time: Duration);
+    /// The clock of the computer, which the agent has too.
+    fn unix_ms(&self) -> u64 {
+        crate::instances::now_ms()
+    }
 }
 
 /// The running agent.

@@ -28,6 +28,9 @@ pub struct Profile {
     pub history: HistorySection,
     #[serde(default, skip_serializing_if = "ShadowSection::is_empty")]
     pub shadow: ShadowSection,
+    /// What `vink bench` checks (`[limits]`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limits: Option<crate::limits::Limits>,
     #[serde(default)]
     pub deploy: Vec<DeployEntry>,
 }
@@ -1386,6 +1389,7 @@ files = ["C:\\Games\\sider.log"]
             state: Default::default(),
             history: Default::default(),
             shadow: Default::default(),
+            limits: None,
             generations: Default::default(),
             deploy: vec![DeployEntry {
                 from: Some(src_dir.display().to_string()),
@@ -1677,6 +1681,7 @@ files = ["C:\\Games\\sider.log"]
             state: Default::default(),
             history: Default::default(),
             shadow: Default::default(),
+            limits: None,
             generations: Default::default(),
             logs: LogsSection {
                 files: vec![tmp.display().to_string(), r"C:\does\not\exist.log".into()],

@@ -85,6 +85,15 @@ The CLI and MCP server keep the connection for the life of the process and open 
 - **Hidden text.** `Privacy` in `learn.rs` decides what may be written from the last click before a hidden text on: no OCR text, no picture, and no window title that was not there before. The names of controls are compared with the hidden texts, which the user gives in environment variables to learn, and so is what OCR reads in the windows before that: the app may still show the text from when it was recorded. Nothing found is told from nothing looked at: the comment is the same.
 - **The file.** `cast.rs` names apps and windows as briefly as the recording allows, and fails when two copies cannot be told apart. `compile.rs` writes the steps in order, without dates or ids, so the same recording gives the same bytes. It reads its own result back with the strict parser before it writes anything.
 
+### Performance limits
+
+`vink bench` and `vink test` measure with the same function, `bench::measure`, and `src/limits.rs` judges. They are clients: the agent and the protocol have nothing new.
+
+- **One after the other.** A `Series` says which measurement comes next. Each one starts the app, waits for the warmup, measures and closes the run it started, because two copies would share the GPU.
+- **The start** is from `started_ms` of the run, which the agent writes down, until `wait_visual` sees a picture. Both use the clock of the same computer. An app that is already open cannot be measured like that.
+- **The verdict** needs more than half of the measurements that were asked for, not of those that worked. So what is missing can never turn it around. `Limits::read` and `Limits::trust` are the only places that decide that a number does not count, and both give a reason.
+- **Crashing looks like not drawing.** Windows takes seconds to end an app that crashed, and five to say that one hangs. If the app is not drawing at the end, `measure` waits until it draws again, fails, or 7 seconds pass. Then it closes it and asks again how the run ended, because the agent sees then that Windows was reporting a failure.
+
 ### Turns between a person and the agent
 
 The agent process decides who controls each app (`src/turns.rs`, feature `control_turns`). An app is a run with all its processes, or a process that no run owns. It is the agent's, which means everyone's, until a `live_input` with `control_lease_ms` presses, types, turns the wheel or moves a captured mouse. From then on the app belongs to that connection.

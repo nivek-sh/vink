@@ -1,5 +1,6 @@
 //! Runs a scenario file: brings the session up, does its steps (`steps.rs`)
-//! and reports.
+//! and reports. With `[limits]` it does them several times, and measures the
+//! app after each.
 //!
 //! While a scenario runs, a background thread keeps the last few frames of
 //! the target. When a step fails, those frames and a final screenshot are
@@ -14,12 +15,15 @@ use std::time::{Duration, Instant};
 
 use anyhow::Result;
 
-use super::load;
 use super::report::{ScenarioReport, StepReport, TestOptions};
 use super::steps::{Context, run_steps};
+use super::{Scenario, load};
+use crate::bench::{self, Started};
 use crate::frames::{Shot, capture};
+use crate::limits::{Judged, Limits, Measurement, Series, Verdict};
 use crate::ops::{ResolvedTarget, UpOptions, WindowTarget};
 use crate::protocol::CaptureMethod;
+use crate::replay::Session;
 
 fn safe_name(s: &str) -> String {
     s.chars()
@@ -166,32 +170,21 @@ pub fn run_file(path: &Path, opts: &TestOptions) -> Result<ScenarioReport> {
                     message: Some(format!("{e:#}")),
                     artifacts: Vec::new(),
                 }],
+                limits: None,
+                measurements: Vec::new(),
             });
         }
     }
 
-    let ring = FrameRing::start(
-        target.clone(),
-        opts.port,
-        scenario.options.frames_on_failure,
-        Duration::from_millis(scenario.options.frame_interval_ms.max(100)),
-    );
-    let (mut steps, passed) = run_steps(&mut crate::replay::live(), &scenario, &cx);
-    if let Some(failed) = steps.last_mut().filter(|_| !passed) {
-        let dir = cx.artifacts.join(format!("step_{:02}", failed.index));
-        if let Some(r) = &ring {
-            failed.artifacts = r.save(&dir.join("frames"));
-        }
-        let last = dir.join("failure.png");
-        let _ = fs::create_dir_all(&dir);
-        if let Ok(t) = target.clone().resolve(opts.port)
-            && capture(&shot(&t, None), Some(last.to_string_lossy().into_owned())).is_ok()
-        {
-            failed.artifacts.push(last.display().to_string());
-        }
+    let mut live = crate::replay::live();
+    let mut once = |s: &mut dyn Session| once(s, &scenario, &cx);
+    let ((steps, mut passed, _), limits, measurements) = match &scenario.limits {
+        None => (once(&mut live), None, Vec::new()),
+        Some(limits) => with_limits(&mut live, port, limits, &mut once),
+    };
+    if let Some(limits) = &limits {
+        passed = limits.verdict == Verdict::Within;
     }
-    drop(ring);
-
     Ok(ScenarioReport {
         name,
         file: path.display().to_string(),
@@ -199,5 +192,72 @@ pub fn run_file(path: &Path, opts: &TestOptions) -> Result<ScenarioReport> {
         duration_ms: started.elapsed().as_millis() as u64,
         skipped: scenario.steps.len() - steps.len(),
         steps,
+        limits,
+        measurements,
     })
+}
+
+/// What `run_steps` answers.
+type Steps = (Vec<StepReport>, bool, Option<Started>);
+
+/// Does the steps once, and keeps what the target showed if one fails.
+fn once(s: &mut dyn Session, scenario: &Scenario, cx: &Context) -> Steps {
+    let (target, port) = (&scenario.target, cx.opts.port);
+    let ring = FrameRing::start(
+        target.clone(),
+        port,
+        scenario.options.frames_on_failure,
+        Duration::from_millis(scenario.options.frame_interval_ms.max(100)),
+    );
+    let (mut steps, passed, app) = run_steps(s, scenario, cx);
+    if let Some(failed) = steps.last_mut().filter(|_| !passed) {
+        let dir = cx.artifacts.join(format!("step_{:02}", failed.index));
+        if let Some(r) = &ring {
+            failed.artifacts = r.save(&dir.join("frames"));
+        }
+        let last = dir.join("failure.png");
+        let _ = fs::create_dir_all(&dir);
+        if let Ok(t) = target.clone().resolve(port)
+            && capture(&shot(&t, None), Some(last.to_string_lossy().into_owned())).is_ok()
+        {
+            failed.artifacts.push(last.display().to_string());
+        }
+    }
+    (steps, passed, app)
+}
+
+/// Does the steps and measures the app, as many times as the limits ask for.
+/// Without a verdict, a step failed and the app did not: there is nothing to
+/// judge.
+pub(super) fn with_limits(
+    s: &mut dyn Session,
+    port: u16,
+    limits: &Limits,
+    once: &mut dyn FnMut(&mut dyn Session) -> Steps,
+) -> (Steps, Option<Judged>, Vec<Measurement>) {
+    let plan = Limits::plan(Some(limits), None, None, None);
+    let mut series = Series::new(plan.times);
+    let mut kept: Option<Steps> = None;
+    while series.next().is_some() {
+        // Nothing but the app may be busy while it is measured, so the
+        // frames for the report are kept only until here.
+        let done = once(s);
+        let passed = done.1;
+        let result = match &done.2 {
+            Some(app) if passed => bench::measure(s, port, app, plan, true),
+            Some(app) => match bench::failed(s, port, app) {
+                Ok(Some(failed)) => Ok(failed),
+                Ok(None) | Err(_) => return (done, None, series.measurements),
+            },
+            None => return (done, None, series.measurements),
+        };
+        let added = series.add(result);
+        eprintln!("{}  {}", added.measurement, added.progress());
+        // A crash may be within the limits, and then no step failed.
+        if passed || kept.is_none() {
+            kept = Some(done);
+        }
+    }
+    let judged = limits.judge(&series);
+    (kept.unwrap_or_default(), Some(judged), series.measurements)
 }

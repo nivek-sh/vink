@@ -513,11 +513,17 @@ impl Writer<'_> {
         p.raw("</tbody></table></div>\n<dl>\n");
         for bench in &report.measured {
             let seconds = |s: Option<f64>| s.map_or("an unknown time".into(), |s| format!("{s} s"));
+            let of = match (&bench.run_id, bench.times, bench.counted) {
+                (Some(run), ..) => format!("in run {run}"),
+                (None, Some(times), Some(counted)) => {
+                    format!("the middle of {counted} measurements of {times}")
+                }
+                _ => "in an unknown run".into(),
+            };
             let mut says = format!(
-                "{} after {} of warmup, in run {}, with frame times from {}",
+                "{} after {} of warmup, {of}, with frame times from {}",
                 seconds(bench.duration_s),
                 seconds(bench.warmup_s),
-                bench.run_id,
                 bench.timing_source.as_deref().unwrap_or("nowhere"),
             );
             if let Some(note) = &bench.etw_note {
@@ -528,6 +534,16 @@ impl Writer<'_> {
             }
             if bench.hung {
                 says.push_str(". The app did not respond at the end");
+            }
+            if let Some(limits) = &bench.limits {
+                says.push_str(&format!(". It was {}", limits.headline()));
+                for c in &limits.checks {
+                    let verdict = c.verdict.text();
+                    says.push_str(&format!(
+                        ". {} = {}: {verdict}. {}",
+                        c.limit, c.value, c.why
+                    ));
+                }
             }
             p.fact(&bench.name, &says);
         }

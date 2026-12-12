@@ -1,5 +1,11 @@
+use std::rc::Rc;
+
 use super::report::{ScenarioReport, StepReport};
+use super::steps::{Context, run_steps};
 use super::*;
+use crate::limits::{Check, Judged, Verdict};
+use crate::replay::Session;
+use crate::replay::fake::{Fake, PORT, run, window, world};
 
 const SAMPLE: &str = r#"
 name = "Notepad smoke"
@@ -107,6 +113,8 @@ fn junit_reports_failures_and_skips() {
         file: "a.toml".into(),
         passed: false,
         duration_ms: 1500,
+        limits: None,
+        measurements: vec![],
         skipped: 2,
         steps: vec![
             StepReport {
@@ -192,4 +200,127 @@ fn unknown_fields_are_refused_everywhere() {
     assert!(error("do = \"click\"").contains("t.toml: step 1 (click)"));
     let bad = parse("steps = []\n[target]\nproces = \"a.exe\"", "t.toml").unwrap_err();
     assert!(format!("{bad:#}").contains("proces"), "{bad:#}");
+}
+
+/// The steps of a scenario with limits, over a simulated app that draws at
+/// each of `fps` in turn. With 0 it crashes as soon as it opens.
+fn with_limits(text: &str, fps: &[f64]) -> (Option<Judged>, usize, Vec<StepReport>) {
+    let scenario = parse(text, "demo").unwrap();
+    let mut s = Fake::new(world(vec![], vec![]));
+    for (i, &fps) in fps.iter().enumerate() {
+        s.launches.push_back(Box::new(move |s| {
+            let (id, pid) = (format!("r{i}"), 10 + i as u32);
+            let mut app = run(&id, Some("game"), pid);
+            app.started_ms = s.unix_ms();
+            s.world.runs.push(app);
+            s.open(window(1 + i as isize, pid, "Game"));
+            s.perf = Some(Rc::new(move |_, _| crate::bench::tests::drawing(fps)));
+            if fps == 0.0 {
+                s.end_run(&id);
+                let run = s.world.runs.last_mut().unwrap();
+                run.result = Some(crate::history::RunResult::Crashed);
+            }
+            id
+        }));
+    }
+    let opts = TestOptions {
+        port: PORT,
+        update_baselines: false,
+        artifacts: PathBuf::new(),
+    };
+    let cx = Context {
+        opts: &opts,
+        port: PORT,
+        folder: PathBuf::new(),
+        artifacts: PathBuf::new(),
+        env: &|_| None,
+    };
+    let limits = scenario.limits.as_ref().unwrap();
+    let mut once = |s: &mut dyn Session| run_steps(s, &scenario, &cx);
+    let (steps, judged, measured) = super::run::with_limits(&mut s, PORT, limits, &mut once);
+    // Each one is closed before the next one starts.
+    assert!(s.world.runs.iter().all(|r| !r.running) || judged.is_none());
+    (judged, measured.len(), steps.0)
+}
+
+const LIMITED: &str = r#"
+[target]
+process = "game.exe"
+[limits]
+times = 3
+min_fps = 55
+max_crashes = 1
+max_start_ms = 5000
+[[steps]]
+do = "launch"
+exe = "game.exe"
+[[steps]]
+do = "key"
+keys = ["Return"]
+"#;
+
+#[test]
+fn a_scenario_is_measured_after_its_last_step() {
+    let verdict = |fps: &[f64]| {
+        let (judged, count, steps) = with_limits(LIMITED, fps);
+        assert_eq!((count, steps.len()), (fps.len(), 2));
+        judged.unwrap().verdict
+    };
+    assert_eq!(verdict(&[60.0, 20.0, 60.0]), Verdict::Within);
+    assert_eq!(verdict(&[20.0, 20.0, 60.0]), Verdict::Over);
+    // A step that fails because the app crashed is for the limit of crashes.
+    assert_eq!(verdict(&[60.0, 0.0, 60.0]), Verdict::Within);
+    assert_eq!(verdict(&[0.0, 0.0, 60.0]), Verdict::Over);
+
+    // Another one fails the scenario, as without limits.
+    let fails = format!("{LIMITED}[[steps]]\ndo = \"todo\"\nwhat = \"the rest\"\n");
+    let (judged, count, steps) = with_limits(&fails, &[60.0, 60.0, 60.0]);
+    assert_eq!((judged, count), (None, 0));
+    assert!(!steps.last().unwrap().ok);
+}
+
+#[test]
+fn limits_need_an_app_to_start() {
+    let text = "steps = []\n[limits]\nmin_fps = 5";
+    assert!(parse(text, "demo").is_err());
+    let wrong = LIMITED.replace("min_fps = 55", "min_fps = -1");
+    assert!(parse(&wrong, "demo").is_err());
+}
+
+#[test]
+fn junit_has_a_case_for_each_limit() {
+    let check = |verdict| Check {
+        limit: "min_fps".into(),
+        value: 55.0,
+        verdict,
+        why: "2 of 3 <are> under it".into(),
+        median: None,
+        measured: vec![],
+    };
+    let mut report = ScenarioReport {
+        name: "a".into(),
+        file: "a.toml".into(),
+        passed: false,
+        duration_ms: 1,
+        steps: vec![],
+        skipped: 0,
+        limits: Some(Judged {
+            verdict: Verdict::Over,
+            checks: [Verdict::Within, Verdict::Over, Verdict::Inconclusive]
+                .map(check)
+                .into(),
+        }),
+        measurements: vec![],
+    };
+    assert_eq!(report.outcome(), "FAIL");
+    let xml = junit(std::slice::from_ref(&report));
+    assert!(
+        xml.contains("tests=\"3\" failures=\"1\" errors=\"1\""),
+        "{xml}"
+    );
+    assert!(xml.contains("name=\"limit min_fps 55\" />"), "{xml}");
+    assert!(xml.contains("<failure message=\"2 of 3 &lt;are&gt; under it\">"));
+    assert!(xml.contains("<error message="));
+    report.limits.as_mut().unwrap().verdict = Verdict::Inconclusive;
+    assert_eq!(report.outcome(), "INCONCLUSIVE");
 }

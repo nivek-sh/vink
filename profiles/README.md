@@ -87,6 +87,19 @@ env = {}                        # extra environment variables for --instance (sa
 # settle_ms = 500               # how long both must stay the same before the next step (default 500)
 # any_title = false             # the window titles may differ
 
+# What the app has to keep, for `vink bench`: see "Performance limits" in the README. Leave out what does not matter.
+# [limits]
+# max_start_ms = 5000           # from the launch until its window shows a picture
+# min_fps = 55                  # average
+# min_fps_1pct_low = 40         # average of the slowest 1% of the frames
+# max_frametime_p99_ms = 25
+# max_vram_mb = 2000            # highest dedicated VRAM
+# max_crashes = 0               # measurements in which it may crash, hang or end with an error code (default 0)
+# times = 5                     # measurements, one after the other (default 5)
+# seconds = 10                  # of each measurement (default 10)
+# warmup = 2                    # seconds before it (default 2)
+# timing_source = "etw_dxgi"    # only frame times from this source count, or from "wgc_frame_timing" (unset: any, but the same in all)
+
 # Optional steps for `vink run --deploy`, in order. Each copies a file or runs a command on your desktop session.
 # [[deploy]]
 # run = '& "C:\path\to\build.ps1"'   # add an argument with "{app_dir}" if it installs files, so `--instance` works
