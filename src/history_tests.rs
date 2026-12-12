@@ -151,6 +151,41 @@ fn a_run_without_an_end_is_unknown_once_its_agent_is_gone() {
 }
 
 #[test]
+fn what_waits_is_written_before_the_history_is_tidied() {
+    let temp = Temp::new("backlog");
+    let store = temp.store();
+    let (tx, rx) = channel();
+    let send = |n: u32, warning: &str, captured: Option<Captured>| {
+        let mut record = record(&format!("r1-{n}"), 5);
+        record.run.warnings = vec![warning.into()];
+        tx.send(Job::Write(Box::new(record), captured)).unwrap();
+    };
+    (0..10).for_each(|n| send(n, "old", None));
+    (0..9).for_each(|n| send(n, "new", None));
+    let (done, flushed) = channel();
+    tx.send(Job::Flush(done)).unwrap();
+    send(10, "after", None);
+    drop(tx);
+    let mut tidied = Vec::new();
+    write_records(&store, &rx, || {
+        tidied.push((flushed.try_iter().count(), names(&store.runs).len()));
+        assert_eq!(
+            flushed.try_recv(),
+            Err(std::sync::mpsc::TryRecvError::Disconnected)
+        );
+    });
+    // Once for all, each run was written once, and the last one was after
+    // what the flush waited for.
+    assert_eq!(tidied, [(10, 11)]);
+    let runs = runs_in(&temp.0);
+    let warning = |n: u32| runs[&format!("r1-{n}")].warnings[0].as_str();
+    assert_eq!(
+        [warning(0), warning(9), warning(10)],
+        ["new", "old", "after"]
+    );
+}
+
+#[test]
 fn old_runs_go_first_and_open_ones_stay() {
     let temp = Temp::new("age");
     let store = temp.store();
