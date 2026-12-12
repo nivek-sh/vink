@@ -137,6 +137,9 @@ impl Connection {
         if matches!(req, AgentRequest::Control { .. }) {
             self.require("control_turns")?;
         }
+        if matches!(req, AgentRequest::RunsForget { .. }) {
+            self.require(crate::history::FEATURE)?;
+        }
         Ok(())
     }
 

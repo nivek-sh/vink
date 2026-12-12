@@ -244,27 +244,66 @@ The report holds the time each phase took, the deploy summary, the lines the pro
 Every `launch` and `run` returns a `run_id`. The agent puts the process in a Windows Job Object, so the run knows every process the app starts, their exit codes, and when they exit. Commands that take `--run` act on that run and on nothing else:
 
 ```powershell
-vink launch "C:\Tools\build.exe" --capture-output --label build   # returns run_id, e.g. r1234-1
+vink launch "C:\Tools\build.exe" --capture-output --label build   # returns run_id, e.g. rmlq2z8f1-1
 vink runs                                   # every run: state, exit code, process tree with memory and CPU
-vink process-status --run r1234-1
-vink logs --run r1234-1 --tail 50           # stdout/stderr (--capture-output) and new lines of each --log-file
-vink stop --run r1234-1                     # WM_CLOSE first, then terminate after --grace-ms (default 3000)
-vink kill --run r1234-1                     # terminate right away
+vink process-status --run rmlq2z8f1-1
+vink logs --run rmlq2z8f1-1 --tail 50           # stdout/stderr (--capture-output) and new lines of each --log-file
+vink stop --run rmlq2z8f1-1                     # WM_CLOSE first, then terminate after --grace-ms (default 3000)
+vink kill --run rmlq2z8f1-1                     # terminate right away
 ```
 
 `vink stop --profile` stops the runs that profile launched. A process started some other way keeps running, even when it has the same name. When the agent knows no run for the profile (for example, after a `vink shutdown`), it falls back to stopping the profile's `stop_processes` by name and says so. `vink stop`, and `vink run` with `--restart`, `--fresh`, `--state` or `--clean-state`, wait until what they stopped has ended (`[app] stop_timeout_ms`, default 10000). When the agent refuses, does not answer, or the app is still running by then, they fail before changing any file.
 
 Launchers that hand off to another process, such as a game launcher that starts the game and exits, put the game outside the job. vink then links the `--wait-process` process to the run when it started in the same session after the launch. The result shows `"target_ownership": "inferred"` and a warning, because vink cannot prove the launch started it. `stop` and `kill` still stop it.
 
-`--capture-output` gives the process no console window, and its stdin reads as empty. The agent keeps the last 256 KB of each stream, plus a 256 KB buffer of `OutputDebugString` output per run (captured from both the crash monitor and the session's `DBWIN_BUFFER`). `--log-file <path>` (repeatable) names a log the app writes, so `logs --run` returns only the lines this launch added; `vink run` passes the profile's `[logs]` files. Pass `--crash-monitor` (or `crash_monitor = true` in a profile) to run the app under the in-agent mini-debugger, which adds a minidump and the faulting `module+offset` to a crash report. It is off by default because a debugger changes how some apps behave: anti-debug checks notice it, and on x64 an exception that escapes a window procedure, which Windows ignores without a debugger, becomes fatal (`0xC000041D`). FL 2027 dies that way in `sider.dll`. Without it, a crash still reports the exit code and the last frame. The agent remembers the last 64 runs until it restarts. MCP clients pass `run_id` to `vink_stop`, `vink_kill`, `vink_logs` and `vink_process_status` (with no arguments, it lists the runs).
+`--capture-output` gives the process no console window, and its stdin reads as empty. The agent keeps the last 256 KB of each stream, plus a 256 KB buffer of `OutputDebugString` output per run (captured from both the crash monitor and the session's `DBWIN_BUFFER`). `--log-file <path>` (repeatable) names a log the app writes, so `logs --run` returns only the lines this launch added; `vink run` passes the profile's `[logs]` files. Pass `--crash-monitor` (or `crash_monitor = true` in a profile) to run the app under the in-agent mini-debugger, which adds a minidump and the faulting `module+offset` to a crash report. It is off by default because a debugger changes how some apps behave: anti-debug checks notice it, and on x64 an exception that escapes a window procedure, which Windows ignores without a debugger, becomes fatal (`0xC000041D`). FL 2027 dies that way in `sider.dll`. Without it, a crash still reports the exit code and the last frame. The agent has the last 64 runs at hand until it restarts; the history below keeps the rest. MCP clients pass `run_id` to `vink_stop`, `vink_kill`, `vink_logs` and `vink_process_status` (with no arguments, it lists the runs).
+
+#### History
+
+Every run leaves a record that outlives the agent, and no two runs share an id:
+
+```powershell
+vink runs --history                         # the last 50, newest last; works without a session (--limit, --label)
+vink runs --run rmlq2z8f1-1                 # one run, also after its agent is gone
+vink runs rm rmlq2z8f1-1                    # delete it, with its dump and image
+vink runs rm --older-than 7                 # or every run that ended 7 days ago or more; --all for all
+```
+
+A record says how the run ended (`result`):
+
+| Result | Meaning |
+|---|---|
+| `exited` | By itself, with `exit_code`. |
+| `crashed` | A process of the run failed. Also when vink stopped the app while Windows was still reporting the failure, which takes it some seconds: `exception_code` is then `unknown`. |
+| `stopped`, `killed` | `vink stop` or `vink kill` ended it. |
+| `unknown` | Nobody saw it end, because the agent ended first. It may have gone well or not. |
+
+An app that goes on after its agent ends keeps its run and its id: the next agent on the same port takes it back, and follows the processes the first one knew.
+
+`origin` says what the run was made of, to compare it with another one: the profile and its SHA-256 with your options applied, the generation (`null` when the files came from elsewhere), the vink version, Windows, the GPU, the screen, and `initial_state`. That is `saved` with the `id` of what the state holds (`--state`), `empty` (`--clean-state` or `--fresh`), `inherited` (whatever the instance had) or `unknown`. Two runs started from the same state only if both say `empty`, or both say `saved` with the same `id`. A state saved before vink listed its files has no id, and the record says so.
+
+`evidence` and `crash` say where the rest is: the dump, the last image, the part of each log file that the run wrote, and the state a crash left (`failed_state`). These are paths, not copies, and `missing` names the files that are gone.
+
+Records hold the command line, so do not pass secrets there. Of the environment variables that the launch sets, they hold only the names. Everything stays on your PC: in `%LOCALAPPDATA%\vink\history` and `%LOCALAPPDATA%\vink\dumps`, or for the elevated agent in `%ProgramFiles%\vink\history`, which you can read and only administrators can change.
+
+Choose what to keep with environment variables of your account. They apply from the next `vink up`:
+
+| Variable | Default | |
+|---|---|---|
+| `VINK_HISTORY_DAYS` | `30` | Days a run is kept. `0`: no limit. |
+| `VINK_HISTORY_MB` | `512` | Size of all runs with their dumps, images and output. The oldest go first. `0`: no limit. |
+| `VINK_HISTORY_KEEP` | `dump,frame` | Files to keep: `dump` (with `crash_monitor`), `frame` (the last image before a crash), `output` (stdout, stderr and debug output), or `none`. |
+| `VINK_HISTORY` | | `off` keeps no records. |
+
+A profile can choose its own files with `[history] keep = ["dump", "frame", "output"]`, or `keep = []` for none. If a record cannot be written, the run goes on, and its `warnings` say so. MCP clients have `vink_history` (`action: "list"` or `"remove"`).
 
 ### Run health, crash forensics and benchmarks
 
-`vink health` returns a single diagnostic snapshot of a run: whether it is alive, hung (`IsHungAppWindow`), or crashed; crash forensics (exception code, `<module>+0x<offset>`, minidump path under `%LOCALAPPDATA%\vink\dumps`, and the last frame captured before the crash); FPS, frametime percentiles, stalls, per-process VRAM and GPU usage plus adapter total and free VRAM (DXGI + PDH); present-vs-capture correlation (`presenting`, `app_hung`, `app_stopped_presenting`, `capture_stalled`); and the last stdout/stderr/`OutputDebugString`/log lines.
+`vink health` returns a single diagnostic snapshot of a run: whether it is alive, hung (`IsHungAppWindow`), or crashed; crash forensics (exception code, `<module>+0x<offset>`, minidump path, and the last frame captured before the crash); FPS, frametime percentiles, stalls, per-process VRAM and GPU usage plus adapter total and free VRAM (DXGI + PDH); present-vs-capture correlation (`presenting`, `app_hung`, `app_stopped_presenting`, `capture_stalled`); and the last stdout/stderr/`OutputDebugString`/log lines.
 
 ```powershell
 vink health --profile fl27 --out last-frame.png
-vink health --run r1234-1 --tail 40
+vink health --run rmlq2z8f1-1 --tail 40
 ```
 
 Crash monitoring runs inside the standard, non-elevated agent via a Win32 mini-debugger rather than `HKLM` WER `LocalDumps`, so no administrator rights are required. For frame timing, the agent opens a real-time `Microsoft-Windows-DXGI` ETW session when it has permission (Administrator or *Performance Log Users*) and otherwise falls back cleanly to WGC frame timestamps and DWM composition timing.
@@ -284,7 +323,7 @@ MCP clients have `vink_health` (which also attaches the last pre-crash or curren
 
 ```powershell
 vink events --process notepad.exe                          # windows shown, closed, brought to the front; run processes exiting
-vink events --run r1234-1 --type run_ended --count 1       # wait until a run ends
+vink events --run rmlq2z8f1-1 --type run_ended --count 1       # wait until a run ends
 vink events --log C:\Game\game.log --contains ready --count 1 --timeout-ms 60000
 vink events --process game.exe --quiet-ms 1500 --type screen_stable --count 1   # wait until the window stops changing
 ```
@@ -410,7 +449,7 @@ Each copy is its own run (`vink windows` reports each window's `run_id` and `run
 ```powershell
 vink key --profile mygame --instance b Return
 vink screenshot --profile mygame --instance b --out copy-b.png
-vink screenshot --run r1234-2 --out copy-b.png
+vink screenshot --run rmlq2z8f1-2 --out copy-b.png
 vink verify --profile mygame --instance b --out copy-b.png
 ```
 
@@ -443,7 +482,7 @@ vink run --profile mygame                        # the installed build
 vink run --profile mygame --instance b --deploy  # build b, next to it
 vink compare --profile mygame --instance b --out side-by-side.png --highlight
 vink compare --profile mygame --instance a --instance b --seconds 5
-vink compare --run r1234-1 --run r1234-2 --no-image
+vink compare --run rmlq2z8f1-1 --run rmlq2z8f1-2 --no-image
 ```
 
 `vink compare` (MCP tool `vink_compare`) checks two running copies in one call: it captures both windows back to back, computes the pixel diff and changed region when their sizes match (or reports both sizes and skips pixel diffing without scaling), saves or returns a side-by-side image (`--highlight` adds a third panel with changed pixels in red), and compares health state, FPS/VRAM deltas (`--seconds <n>` samples over a window instead of taking an instantaneous snapshot), and error-like log lines that appear on one side only. Pass `--no-image` (`image: false` in MCP) for the numbers only.
@@ -452,7 +491,7 @@ To watch the copies yourself, open a live view of them on your own desktop:
 
 ```powershell
 vink view --profile mygame --instance a --instance b
-vink view --run r1234-1 --fps 60 --format png
+vink view --run rmlq2z8f1-1 --fps 60 --format png
 ```
 
 `vink view` shows one app in a window, or several in a grid. It plays no sound. It asks for up to 30 frames per second (`--fps`, 1 to 60), skips images for unchanged windows, and pauses requests while the view is minimized. The app's own title bar and borders are hidden; `--window-frame` shows them. Apps that draw their own title bar, such as browsers, keep it. `--max-width` sends smaller images, and `--format png` sends exact pixels instead of JPEG. By default, the view tries Windows Graphics Capture first and falls back to PrintWindow. Use `--method wgc` or `--method print-window` to pick one. The tray menu opens the same views.
@@ -460,7 +499,7 @@ vink view --run r1234-1 --fps 60 --format png
 To drive the app from the view, start it with `--control`, or turn on **Control with mouse and keyboard** in the menu of the view's title bar (right-click it):
 
 ```powershell
-vink view --run r1234-1 --control
+vink view --run rmlq2z8f1-1 --control
 vink view --profile mygame --instance a --instance b --control --pointer free
 ```
 
@@ -474,8 +513,8 @@ Give it back with **Give control back to the agent** in the menu of the view's t
 
 ```powershell
 vink control                                  # the apps that a person controls
-vink control status --run r1234-1 --wait 60000  # wait until the person gives it back
-vink control release --run r1234-1            # give it back from a terminal
+vink control status --run rmlq2z8f1-1 --wait 60000  # wait until the person gives it back
+vink control release --run rmlq2z8f1-1            # give it back from a terminal
 ```
 
 The agent sees it as `controller` (`agent` or `person`) in `vink_process_status`, `vink_windows`, `vink_health` and `vink_control`, whose `wait_ms` waits for its turn. A refused input has the code `person_in_control`, or `control_changed` when you took control and gave it back before the input could run: old orders never run later. When two people watch the same app, the last one to click has control.
@@ -518,7 +557,7 @@ Without `[state] paths`, the state is all of the instance's own files, so `--cle
 
 A state is saved whole or not at all: if a file cannot be read, because the app has it locked for example, the save fails, and with `--force` the state it was going to replace stays. Links are the exception: they are never followed, and the save lists them as skipped. Each state keeps a list of its files with their SHA-256, and vink checks it before it stops or deletes anything, so a damaged state is never restored. Restoring and `--clean-state` change all the parts or none. If vink is killed halfway, the next `vink run`, `vink launch` or `vink state save|restore` with that instance puts back what it had. States saved by earlier versions still work, and are checked by their number of files and bytes.
 
-When a run of an instance crashes, what it left stays in the instance until something touches it again. So before `vink run` or `vink state restore` change the instance, vink keeps that state as `failed-<run>`, and `vink state list` shows the crash next to it. If it cannot keep it, because a file is locked for example, or cannot ask the agent about the crash, it stops there and leaves the instance as it is: run the same command again once that is solved, or set `keep_failures = 0` to go on without keeping it. It only knows about crashes the running agent saw, so not after the agent restarted, nor when the app was stopped before Windows finished closing it. MCP clients have `vink_state` (`action: "save"`, `"restore"`, `"list"` or `"remove"`), and `vink_run` takes `state` and `clean_state`. Registry keys are not part of the state yet.
+When a run of an instance crashes, what it left stays in the instance until something touches it again. So before `vink run` or `vink state restore` change the instance, vink keeps that state as `failed-<run>`, and `vink state list` shows the crash next to it. That works after the agent restarts too, and each crash is kept once, even if you delete its state later. If vink cannot keep it, because a file is locked for example, or the agent does not answer, it stops there and leaves the instance as it is: run the same command again once that is solved, or set `keep_failures = 0` to go on without keeping it. It only knows about crashes that an agent saw: a run that ended with no agent to see it is `unknown`, not a crash, and its state is not kept. MCP clients have `vink_state` (`action: "save"`, `"restore"`, `"list"` or `"remove"`), and `vink_run` takes `state` and `clean_state`. Registry keys are not part of the state yet.
 
 #### Generations
 

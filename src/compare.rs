@@ -1317,22 +1317,9 @@ mod tests {
                 .and_then(|l| l.rsplit_once('@'))
                 .map(|(_, i)| i.to_string()),
             exe: "game.exe".into(),
-            args: Vec::new(),
-            env: Default::default(),
-            started_ms: 0,
-            ended_ms: None,
             running,
             exit_code: (!running).then_some(0),
-            processes: Vec::new(),
-            output_captured: false,
-            log_files: Vec::new(),
-            warnings: Vec::new(),
-            crash: None,
-            hung: false,
-            hung_windows: Vec::new(),
-            covered_by: Vec::new(),
-            own_input: Vec::new(),
-            controller: None,
+            ..Default::default()
         }
     }
 

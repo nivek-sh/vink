@@ -15,13 +15,13 @@ Esta sección fija la secuencia. Los identificadores E0–E8 y 2c.x siguen siend
 | Referencia | Alcance comprobado |
 |---|---|
 | Publicado hasta `v0.1.0-alpha.16` | Plan v1, E0–E5 y bloque A. La última alpha incorpora 2c.1–2c.5, `compare`, menú, espejo y mosaico, entrada por proceso y control desde la vista, E6.1, el inicio del agente estándar por tarea (8.9) y los botones X1/X2 (8.10). Dos FL27 y dos Big Ambitions recibieron órdenes independientes. El control desde la vista se probó con un script. |
-| En `main`, pendiente de publicar | Las generaciones de E6.2a y E6.2b. El replay por condiciones de E6.3a. Los turnos entre persona y agente de E7.8. El aviso de `vink update` sobre los procesos que siguen con la versión anterior. |
+| En `main`, pendiente de publicar | Las generaciones de E6.2a y E6.2b. El replay por condiciones de E6.3a. El historial de ejecuciones de E6.4. Los turnos entre persona y agente de E7.8. El aviso de `vink update` sobre los procesos que siguen con la versión anterior. |
 | Límites comprobados | Sigue habiendo una sola Child Session conectada. Comparte la cuenta y sus permisos. El registro sigue compartido entre copias, y también los ejecutables de 32 bits y todos los que arranca el agente elevado. La protección frente al inicio de otras apps se probó con agente elevado. Faltan las [pruebas de 2c.6](PLAN-SESSION-BACKENDS.md#para-cerrarla-en-este-orden), el uso físico de la vista y E6.1 con un juego y `{instance_dir}`. |
 | Medición de referencia | En [cuatro tareas locales](../benchmarks/baseline.md#e3-bucle-de-agente-2026-12-10), las llamadas MCP bajaron de 24 a 7 y los tokens de imagen estimados de 5259 a 2277. Conservar por tarea los tiempos y las condiciones de espera. En dos tareas la comprobación tardó más. |
 
 ### Orden de trabajo
 
-**Siguiente · bloque B.** El bloque A se cerró el 11-dic-2026 con `alpha.16`. E6.2a, E6.2b, E6.3a y E7.8 están hechas. Sigue E6.4, programada a falta de la prueba en vivo. Después, E6.3b. En paralelo: las decisiones de la [propuesta de 8.8a](../proposals/interface-freeze.md).
+**Siguiente · bloque B.** El bloque A se cerró el 11-dic-2026 con `alpha.16`. E6.2a, E6.2b, E6.3a, E6.4 y E7.8 están hechas. Sigue E6.3b. En paralelo: E6.2c, E7.7, E7.1a y las decisiones de la [propuesta de 8.8a](../proposals/interface-freeze.md).
 
 | Bloque | Orden y dependencias | Criterio de cierre |
 |---|---|---|
@@ -413,8 +413,13 @@ Instalación base comprobada
 
 ### E6.4 · Historial local
 
-- [ ] **6.4 · Conservar ejecuciones al reiniciar (M).** Separar el registro de procesos vivos del historial persistente. Guardar un identificador estable, generación, estado inicial, resultado, entorno y referencias a la evidencia. Registrar el cierre inesperado sin depender de que un cliente siga conectado. Distinguir también una app que ya había fallado cuando se la paró (límite de A3). Limitar por edad y espacio, permitir borrar y decidir qué imágenes o logs conservar.
+- [x] **6.4 · Conservar ejecuciones al reiniciar (M).** Separar el registro de procesos vivos del historial persistente. Guardar un identificador estable, generación, estado inicial, resultado, entorno y referencias a la evidencia. Registrar el cierre inesperado sin depender de que un cliente siga conectado. Distinguir también una app que ya había fallado cuando se la paró (límite de A3). Limitar por edad y espacio, permitir borrar y decidir qué imágenes o logs conservar.
   - **Prueba.** Superar las 64 ejecuciones en memoria, reiniciar el agente y recuperar un crash sin confundirlo con una ejecución nueva ni duplicar el snapshot. Una ejecución interrumpida sin diagnóstico queda como desconocida.
+  - **Hecho.** Un archivo por ejecución, escrito por el agente: cómo terminó, generación, estado inicial, perfil, entorno y dónde quedó la evidencia. `vink runs --history`, `vink runs rm` y la herramienta MCP `vink_history`. Los identificadores ya no se repiten al reiniciar. `[history] keep` en el perfil y `VINK_HISTORY*` en el agente eligen qué se guarda y cuánto: 30 días y 512 MB por defecto.
+  - **Decisiones.** El agente elevado guarda su historial y sus volcados en `%ProgramFiles%\vink\history`, que el usuario puede leer y no cambiar: antes escribía los volcados en una carpeta del usuario. Los argumentos se guardan tal cual. De las variables de entorno, solo los nombres. Un crash se guarda como `failed-<run>` una sola vez, aunque se borre.
+  - **Comprobado en vivo el 12-dic-2026**, con `dx11-spin` y un agente estándar: 73 ejecuciones seguidas con identificadores distintos, 64 en memoria y todas en el historial. Al matar el agente, el crash anterior se recuperó una sola vez, la app abierta siguió con el mismo identificador y se pudo parar, y la interrumpida quedó como desconocida. Una app que Windows estaba dando por fallida contó como crash en cinco de cinco paradas. También el estado inicial con y sin generación, los volcados, el borrado, la consulta sin agente y por MCP.
+  - **Sin comprobar.** El agente elevado con su carpeta en Archivos de programa, que exige instalar la próxima alpha. En vivo, los límites y `VINK_HISTORY=off`: los cubren las pruebas automáticas. Un juego real.
+  - **Límites.** Una ejecución recuperada tras reiniciar el agente pierde la salida anterior y solo se siguen los procesos que ya tenía. Si se para la app antes de que Windows empiece a informar del fallo (entre 0,1 y 1,4 s), cuenta como parada.
 
 ### E6.3 · Caso reproducible
 

@@ -135,13 +135,13 @@ pub fn pipe_sddl(access: PipeAccess, user_sid: &str) -> String {
     }
 }
 
-struct SecurityDescriptor(PSECURITY_DESCRIPTOR);
+pub(crate) struct SecurityDescriptor(PSECURITY_DESCRIPTOR);
 
 // SAFETY: the descriptor is a private LocalAlloc allocation that is only read.
 unsafe impl Send for SecurityDescriptor {}
 
 impl SecurityDescriptor {
-    fn from_sddl(sddl: &str) -> Result<Self> {
+    pub(crate) fn from_sddl(sddl: &str) -> Result<Self> {
         let mut sd = PSECURITY_DESCRIPTOR::default();
         unsafe {
             ConvertStringSecurityDescriptorToSecurityDescriptorW(
@@ -150,9 +150,18 @@ impl SecurityDescriptor {
                 &mut sd,
                 None,
             )
-            .with_context(|| format!("Invalid pipe security descriptor: {sddl}"))?;
+            .with_context(|| format!("Invalid security descriptor: {sddl}"))?;
         }
         Ok(Self(sd))
+    }
+
+    /// For the object to create, while `self` lives.
+    pub(crate) fn attributes(&self) -> SECURITY_ATTRIBUTES {
+        SECURITY_ATTRIBUTES {
+            nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: self.0.0,
+            bInheritHandle: false.into(),
+        }
     }
 }
 
@@ -187,11 +196,7 @@ impl PipeListener {
     }
 
     fn create_instance(&self, first: bool) -> Result<OwnedHandle> {
-        let sa = SECURITY_ATTRIBUTES {
-            nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
-            lpSecurityDescriptor: self.security.0.0,
-            bInheritHandle: false.into(),
-        };
+        let sa = self.security.attributes();
         // Overlapped, so one thread can wait for a request while another
         // writes an answer on the same connection.
         let mut open_mode = PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED;

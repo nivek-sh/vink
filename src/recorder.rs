@@ -551,6 +551,7 @@ pub fn is_recordable(req: &AgentRequest) -> bool {
             | AgentRequest::ProcessStatus { .. }
             | AgentRequest::Screenshot { .. }
             | AgentRequest::Runs { .. }
+            | AgentRequest::RunsForget { .. }
             | AgentRequest::RunOutput { .. }
             | AgentRequest::UiTree { .. }
             | AgentRequest::ClipboardGet { .. }

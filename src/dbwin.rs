@@ -177,6 +177,7 @@ mod tests {
             label: Some("dbwin-test".into()),
             crash_monitor: false,
             handover_ms: None,
+            context: Default::default(),
         })
         .unwrap();
         let run_id = res.run_id.unwrap();

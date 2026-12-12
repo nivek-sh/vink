@@ -2,8 +2,10 @@
 
 use anyhow::{Context, Result, bail};
 
-use super::Commands;
+use super::args::RunsCommand;
+use super::{Commands, output};
 use crate::agent::send_request;
+use crate::history;
 use crate::ops::WindowTarget;
 use crate::protocol::{AgentRequest, AgentResponse, ControlAction};
 
@@ -141,10 +143,40 @@ pub fn run(port: u16, command: Commands) -> Result<()> {
                     log_files,
                     crash_monitor,
                     handover_ms: None,
+                    context: None,
                 },
             )
         }
-        C::Runs { run, label } => send(port, AgentRequest::Runs { run_id: run, label }),
+        C::Runs {
+            action:
+                Some(RunsCommand::Rm {
+                    runs,
+                    older_than,
+                    all,
+                }),
+            ..
+        } => {
+            let what = history::Selector::new(runs, older_than, all)?;
+            let report = history::forget(port, &what)?;
+            output::print_with(&report, |_| Some(history::render_forgotten_text(&report)))
+        }
+        C::Runs { run: Some(run), .. } => super::print_json(&history::show(port, &run)?),
+        C::Runs {
+            label,
+            history: true,
+            limit,
+            ..
+        } => output::print_with(
+            &history::list(port, label.as_deref(), limit)?,
+            history::render_list_text,
+        ),
+        C::Runs { label, .. } => send(
+            port,
+            AgentRequest::Runs {
+                run_id: None,
+                label,
+            },
+        ),
         C::Exec {
             command,
             shell,

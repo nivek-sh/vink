@@ -27,6 +27,7 @@ mod frames;
 mod gamepad;
 mod generation;
 mod health;
+mod history;
 #[cfg(test)]
 #[allow(non_snake_case, non_camel_case_types, clippy::upper_case_acronyms)]
 #[path = "../crates/vink-shim/src/hook.rs"]

@@ -221,6 +221,14 @@
       "run_id": "string",
       "tail": "integer"
     },
+    "vink_history": {
+      "action": "\"list\"|\"remove\"!",
+      "all": "boolean",
+      "label": "string",
+      "limit": "integer",
+      "older_than_days": "integer",
+      "run_ids": "[string]"
+    },
     "vink_instances": {
       "action": "\"list\"|\"remove\"!",
       "all": "boolean",

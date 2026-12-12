@@ -381,7 +381,9 @@ vink creates files and settings in these locations on your PC. Screenshots, repo
 | `%LOCALAPPDATA%\Programs\vink\` | `vink.exe`, `vinkw.exe`, `vink_shim.dll`, bundled profiles | Running `install.ps1` |
 | `%ProgramFiles%\vink\` | Administrator-protected copies and elevated allow list | Only if you ran `vink init --elevated` or `vink autostart install --elevated` |
 | `%APPDATA%\vink\profiles\` | Your `.toml` profiles | Running `install.ps1` or `vink profile new` |
-| `%LOCALAPPDATA%\vink\dumps\` | Crash minidumps and pre-crash PNGs | Only when `crash_monitor = true` / `--crash-monitor` catches a crash |
+| `%LOCALAPPDATA%\vink\history\` | A record of each run: command line, times, result, names (not values) of the variables set | Launching an app, for 30 days (`VINK_HISTORY_DAYS`). `vink runs rm --all` deletes them |
+| `%LOCALAPPDATA%\vink\dumps\` | Minidumps (with `crash_monitor`) and the last image before a crash; the output of the runs that keep it | When an app crashes, or with `output` in `VINK_HISTORY_KEEP` |
+| `%ProgramFiles%\vink\history\` | The same two, for the runs of the elevated agent | Launching an app with the elevated agent. `vink autostart remove` deletes it too |
 | `%LOCALAPPDATA%\vink\instances\` | Per-instance copy-on-write files | Only when using `--instance` with `[instances] folders` or `{instance_dir}` |
 | `%LOCALAPPDATA%\vink\states\` | Saved instance states | When using `vink state`, or when a run of an instance crashes |
 | `%LOCALAPPDATA%\vink\generations\` | Copies of the builds a profile deploys | Only when using `vink generation create` |

@@ -153,6 +153,10 @@ pub enum AgentRequest {
         /// `None` uses the default; `Some(0)` disables the check.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         handover_ms: Option<u64>,
+        /// What the client knows of the launch, for the history of runs. The
+        /// agent only writes it down (feature `run_history`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        context: Option<Box<crate::history::LaunchContext>>,
     },
     Exec {
         command: String,
@@ -414,6 +418,17 @@ pub enum AgentRequest {
         run_id: Option<String>,
         #[serde(default)]
         label: Option<String>,
+    },
+    /// Deletes runs from the agent's history with what was kept of them:
+    /// the ones named, the ones that ended so many days ago, or all. Runs
+    /// that have not ended stay (feature `run_history`).
+    RunsForget {
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        run_ids: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        older_than_days: Option<u64>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        all: bool,
     },
     /// What a run wrote: its stdout and stderr (with `capture_output`) and
     /// the lines its `log_files` gained since the launch.
@@ -1199,6 +1214,7 @@ mod tests {
                 log_files: vec![r"C:\Temp\np.log".into()],
                 crash_monitor: false,
                 handover_ms: Some(5_000),
+                context: Some(Default::default()),
             },
             AgentRequest::Exec {
                 command: "echo hi".into(),

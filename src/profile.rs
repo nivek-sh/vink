@@ -24,6 +24,8 @@ pub struct Profile {
     pub state: StateSection,
     #[serde(default, skip_serializing_if = "GenerationsSection::is_empty")]
     pub generations: GenerationsSection,
+    #[serde(default, skip_serializing_if = "HistorySection::is_empty")]
+    pub history: HistorySection,
     #[serde(default)]
     pub deploy: Vec<DeployEntry>,
 }
@@ -209,6 +211,21 @@ pub struct StateSection {
     /// How many states left by crashes to keep per app (default 5; 0 keeps none).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub keep_failures: Option<usize>,
+}
+
+/// What the history keeps of the app's runs (`vink runs --history`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct HistorySection {
+    /// Files to keep besides the record of each run: `dump`, `frame`,
+    /// `output`. Empty keeps none. Unset: what the agent keeps by default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keep: Option<Vec<crate::history::Keep>>,
+}
+
+impl HistorySection {
+    pub fn is_empty(&self) -> bool {
+        self.keep.is_none()
+    }
 }
 
 impl StateSection {
@@ -501,6 +518,15 @@ impl LogMark {
             self.start = Pos::default();
         }
         self.end = Some(Pos::end_of(&mut f).unwrap_or_default());
+    }
+
+    /// Where the run's part is, for its history.
+    pub fn span(&self) -> crate::history::LogSpan {
+        crate::history::LogSpan {
+            path: self.path.clone(),
+            from: self.start.offset,
+            to: self.end.as_ref().map(|end| end.offset),
+        }
     }
 }
 
@@ -1318,6 +1344,7 @@ files = ["C:\\Games\\sider.log"]
             logs: LogsSection::default(),
             instances: Default::default(),
             state: Default::default(),
+            history: Default::default(),
             generations: Default::default(),
             deploy: vec![DeployEntry {
                 from: Some(src_dir.display().to_string()),
@@ -1607,6 +1634,7 @@ files = ["C:\\Games\\sider.log"]
             capture: CaptureSection::default(),
             instances: Default::default(),
             state: Default::default(),
+            history: Default::default(),
             generations: Default::default(),
             logs: LogsSection {
                 files: vec![tmp.display().to_string(), r"C:\does\not\exist.log".into()],
