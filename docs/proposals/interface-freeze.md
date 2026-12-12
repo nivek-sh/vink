@@ -1,18 +1,27 @@
 # Propuesta: congelar la interfaz (8.8a)
 
-> **Estado.** Propuesta sin aprobar. No cambia el plan, el contrato ni el código.
+> **Estado.** Aprobada el 12-dic-2026 con un cambio: los nombres antiguos se quitan sin alias. Ver [Decisiones tomadas](#decisiones-tomadas). Falta programarla.
 > **Punto del plan.** [E8.8, 8.8a](../plans/ROADMAP-V2.md#e88--salida-de-010).
 > **Base.** Código de `0.1.0-alpha.16` (`d38935f`). Las líneas citadas son de esa versión.
 > **Cómo se comprobó.** Leyendo el código, comparando las etiquetas alpha.11 a alpha.16 y con pruebas locales del parseo. No se probó contra un agente en marcha. Ver [Sin verificar](#sin-verificar).
 
 ## En breve
 
-- Casi todo se resuelve con campos nuevos y alias. Nada exige el protocolo 4.
+- Casi todo se resuelve con campos nuevos y cambios de nombre. Nada exige el protocolo 4.
 - Lo más importante no está en la lista del plan: **las herramientas MCP ignoran en silencio los argumentos que no conocen**. `vink_kill` con `process` e `instance` termina todas las copias. Corregirlo después de 0.1.0 rompería llamadas que hoy pasan.
 - Hay dos errores que corregir antes de congelar:
   - `vink_bench` con un perfil cierra al terminar todas las copias de la app, no solo la suya.
   - `vink_verify_change`, `vink_act` y `vink_wait_visual` devuelven dos textos cuando adjuntan la captura, y los dos SDK pierden entonces los datos.
-- Quedan cinco decisiones para el responsable del proyecto. Están [al final](#decisiones-para-el-responsable-del-proyecto).
+
+## Decisiones tomadas
+
+**Mientras vink esté en alpha, se pueden romper los nombres antiguos.** Al cambiar un comando, una opción, una herramienta MCP o un campo, se elige el mejor nombre y se quita el anterior. No se añaden alias ni código de compatibilidad, y no hay periodo de aviso. El cambio se anota en las notas de la versión. La compatibilidad se promete a partir de `0.1.0`, no antes.
+
+1. **Los argumentos MCP desconocidos se rechazan**, y el error propone el nombre correcto. Así, quien use un nombre antiguo recibe un error claro y no un resultado equivocado.
+2. **No hay alias para los nombres antiguos.** La propuesta recomendaba mantenerlos durante toda la serie 0.x.
+3. **La garantía de `0.1.0`** cubre los perfiles y los escenarios. En el JSON de la CLI, las claves no desaparecen. Las grabaciones siguen al protocolo.
+4. **El tiempo agotado** sigue siendo un error en unas herramientas y un resultado en otras, y se documenta.
+5. **El agente más antiguo admitido es `alpha.16`.** Por eso los nombres de los campos del protocolo no cambian: un agente anterior ignoraría el campo nuevo y actuaría en otro sitio (decisión 5).
 
 ## Reglas propuestas
 
@@ -21,10 +30,12 @@
 | Capa | Desde 0.1.0 | Cambio permitido después |
 |---|---|---|
 | Protocolo 3 | Ops, campos, tipos, códigos de error, eventos y features | Campos opcionales, ops y features nuevos |
-| Entradas MCP | Nombres, tipos, enums, obligatorios, valores por defecto y alias | Argumentos opcionales, herramientas y valores nuevos |
+| Entradas MCP | Nombres, tipos, enums, obligatorios y valores por defecto | Argumentos opcionales, herramientas y valores nuevos |
 | Respuestas MCP | Las garantías de la [decisión 8](#8-qué-no-cubren-las-pruebas-del-contrato) | Claves nuevas en el JSON |
-| CLI | Comandos y opciones | Opciones nuevas y alias |
-| JSON de la CLI, escenarios, perfiles y grabaciones | Lo decide el responsable | Claves opcionales |
+| CLI | Comandos y opciones | Opciones nuevas |
+| Perfiles y escenarios | Claves y significado | Claves opcionales |
+| JSON de la CLI | Las claves no desaparecen | Claves nuevas |
+| Grabaciones | Siguen al protocolo | Claves opcionales |
 | Textos de error, ayudas y descripciones | No se congelan | Libre |
 
 ### Quién puede encontrarse con quién
@@ -35,15 +46,12 @@
 
 En cada decisión, **cliente** es la CLI o el servidor MCP, y **agente** es `vink-agent`.
 
-### Alias y avisos
+### Cambios de nombre
 
-1. El nombre nuevo aparece en el esquema y en la ayuda. El antiguo se acepta, pero no se anuncia.
-2. Si llegan los dos a la vez, la llamada falla.
-3. El uso del antiguo se avisa en `stderr` (CLI) o en `_meta["vink/deprecations"]` (MCP). **No** puede ir como segundo texto: los SDK unen todos los textos y los leen como un solo JSON (`sdk/python/vink_sdk/_client.py:130-136`, `sdk/typescript/src/index.ts:136-147`).
-4. Los alias se aceptan durante toda la serie 0.x. Se retiran como pronto en 1.0, y siempre después de una versión que lo haya avisado.
-5. Los campos del protocolo no se retiran antes del protocolo 4.
-
-`_meta` tiene un límite: muchos clientes no lo enseñan al modelo. Los SDK deben mostrarlo como aviso, y por eso los alias no tienen prisa por desaparecer.
+1. En alpha, el nombre nuevo sustituye al antiguo en el esquema, la ayuda, los SDK y la documentación. El antiguo deja de aceptarse y falla como cualquier argumento desconocido.
+2. Los campos de las **solicitudes** del protocolo no cambian de nombre, porque un agente `alpha.16` ignoraría el nuevo.
+3. Un campo de una **respuesta** puede cambiar. Si el agente es anterior, el cliente lo traduce.
+4. Desde `0.1.0`, un cambio de nombre es una ruptura y habrá que decidir entonces cómo avisarla.
 
 ### Negociación
 
@@ -74,11 +82,11 @@ El plan habla de cuatro significados y nombra tres clases. El cuarto es real: en
 
 **Recomendación: B.** En MCP, `image` dice si la respuesta trae la imagen. Un archivo se llama `*_path`, como ya hacen `image_path`, `out_path` y `compare_path`. La ayuda de `vink_compare` debe decir que `false` omite la comparación visual. En la CLI no cambia nada: allí `--image PATH` siempre es una ruta.
 
-- **Migración.** `vink_ocr` anuncia `image_path` y acepta `image` como alias.
-- **Cliente anterior, agente nuevo.** Sin efecto: `vink_ocr` no cambia en el agente. Un script que envía `image` sigue funcionando.
+- **Migración.** `vink_ocr` pasa a `image_path`. `image` falla como argumento desconocido.
+- **Cliente anterior, agente nuevo.** Sin efecto: `vink_ocr` no cambia en el agente. Un script que envía `image` recibe un error con el nombre nuevo.
 - **Cliente nuevo, agente anterior.** Sin efecto. Un script nuevo con un servidor anterior a 0.1.0 sí falla en silencio: `image_path` se ignora y el OCR lee la pantalla.
 - **Negociación.** Ninguna en el protocolo. El script mira `tools/list`.
-- **Prueba.** Las dos claves dan los mismos argumentos; juntas fallan; el esquema solo anuncia `image_path`; el alias deja un aviso en `_meta`.
+- **Prueba.** `image_path` funciona, `image` falla y el error nombra `image_path`.
 
 ### 2. `instance` en `health`, `logs`, `bench` y `kill`
 
@@ -135,13 +143,13 @@ La ayuda de `types` no nombra `process_crashed` (`src/mcp/tools.rs:1948`); el RE
 - **B. Añadir `run_label` y mantener `label`.** Un campo repetido.
 - **C. No tocar.** Los nombres distintos quedan fijos.
 
-**Recomendación: B.** Regla: un run tiene `label`; lo que pertenece a un run lleva `run_label`. Además, la lista de tipos sale de una sola fuente, se publica como `enum` y un tipo desconocido se rechaza con la lista. Esto último **hay que hacerlo antes de congelar**, porque añadir un `enum` a un texto libre es un cambio incompatible.
+**Decidido: A**, porque en alpha se puede romper. Regla: un run tiene `label`; lo que pertenece a un run lleva `run_label`. Además, la lista de tipos sale de una sola fuente, se publica como `enum` y un tipo desconocido se rechaza con la lista. Esto último **hay que hacerlo antes de congelar**, porque añadir un `enum` a un texto libre es un cambio incompatible.
 
-- **Migración.** `label` se mantiene en todo el protocolo 3 y se documenta como nombre anterior. No hace falta avisar: es una respuesta.
-- **Cliente anterior, agente nuevo.** Ignora `run_label`.
+- **Migración.** Los tres eventos llevan `run_label` en vez de `label`.
+- **Cliente anterior, agente nuevo.** Deja de ver la etiqueta en esos tres eventos. Se corrige al actualizar.
 - **Cliente nuevo, agente anterior.** Lee `run_label` y, si falta, `label`. El servidor MCP completa el campo antes de responder.
 - **Negociación.** Ninguna para el campo. `process_crashed` existe desde alpha.13: con un agente anterior simplemente no llega.
-- **Prueba.** Los tres eventos llevan los dos campos con el mismo valor. Un evento grabado de alpha.16 sale de MCP con `run_label`. Otra prueba compara el `enum` publicado con las variantes de `EventBody`.
+- **Prueba.** Los tres eventos llevan `run_label` y no `label`. Un evento grabado de alpha.16 sale de MCP con `run_label`. Otra prueba compara el `enum` publicado con las variantes de `EventBody`.
 
 ### 4. `wait_ms` en `vink_up`
 
@@ -153,12 +161,12 @@ La ayuda de `types` no nombra `process_crashed` (`src/mcp/tools.rs:1948`); el RE
 - **B. Anunciar `timeout_ms` y aceptar `wait_ms`.** Un alias en MCP y otro en la CLI.
 - **C. Cambiarlo sin alias.** Con argumentos ignorados en silencio, los scripts perderían su límite sin saberlo.
 
-**Recomendación: B.**
+**Decidido: C.** El riesgo que tenía desaparece al rechazar los argumentos desconocidos, que se hace antes.
 
-- **Migración.** MCP: alias según las reglas comunes. CLI: `--timeout-ms` visible y `--wait-ms` oculto e incompatible con él, con aviso en `stderr`. Actualizar `tests/e2e.rs`, que usa el nombre anterior.
+- **Migración.** `timeout_ms` en MCP y `--timeout-ms` en la CLI. Los nombres anteriores fallan. Actualizar `tests/e2e.rs`.
 - **Cliente anterior, agente nuevo** y **cliente nuevo, agente anterior.** Sin efecto: no viaja por el protocolo.
-- **Negociación.** Ninguna. Un servidor anterior ignora `timeout_ms` y espera 25 s.
-- **Prueba.** Los dos nombres dan el mismo valor en MCP y en la CLI, los dos juntos fallan, y solo el antiguo avisa.
+- **Negociación.** Ninguna.
+- **Prueba.** `timeout_ms` da el valor esperado en MCP y en la CLI, y `wait_ms` falla en ambos.
 
 ### 5. `process` y `title` frente a los nombres del agente
 
@@ -216,10 +224,10 @@ El plan no nombra `relative_to_hwnd`. También difieren `cwd` y `working_dir`, `
 **Recomendación: B para `kill` y `stop`, C para `runs`.**
 
 - `kill` siempre incluye `killed_pids`. Por run son los PID de `closed` y `terminated`.
-- `vink_stop` siempre incluye `stopped`, vacío si no había runs. Conserva `runs` y `results`.
+- `vink_stop` siempre responde con `stopped`, vacío si no había runs.
 - `runs` mantiene sus dos formas. Repetir el run dentro de `runs` duplicaría una respuesta que puede ser larga.
 
-- **Migración.** Los campos actuales se quedan. `runs` dentro de la respuesta de `stop` se documenta como nombre anterior.
+- **Migración.** `killed_pids` se añade. En `stop`, `stopped` sustituye a `runs` y `results`, que se quitan.
 - **Cliente anterior, agente nuevo.** Ignora el campo nuevo.
 - **Cliente nuevo, agente anterior.** El cliente calcula `killed_pids` con `closed` y `terminated`.
 - **Negociación.** Ninguna.
@@ -231,7 +239,7 @@ El plan no nombra `relative_to_hwnd`. También difieren `cwd` y `working_dir`, `
 
 - Valores por defecto, validación ni comportamiento. El plan ya lo dice.
 - Respuestas de MCP: claves, número de textos e `isError`.
-- Alias y argumentos desconocidos.
+- Argumentos desconocidos.
 - Los recursos MCP (`src/mcp/resources.rs`) y la revisión admitida, que hoy es solo `2026-07-28` (`src/mcp/mod.rs:15`).
 - Opciones y JSON de la CLI, y los formatos de perfil, escenario y grabación.
 - Campos que cambian el resultado sin una feature que los proteja.
@@ -248,7 +256,7 @@ El propio comparador tiene dos huecos. `VINK_UPDATE_CONTRACT=1` escribe el archi
 **Recomendación: B en 8.8a, y una pasada manual de C en 8.8b.**
 
 1. **Base fija.** Copias `0.1` de los dos archivos. La variable no las reescribe, y siempre se compara contra ellas.
-2. **Valores por defecto y alias** en el archivo de MCP.
+2. **Valores por defecto** en el archivo de MCP.
 3. **Transcripciones de alpha.16.** El agente nuevo lee sus solicitudes y el cliente nuevo lee su hello, sus respuestas y sus eventos. Se puede usar el agente falso de `src/client.rs:503`.
 4. **Respuestas MCP**, con estas garantías:
    - Un solo elemento `text`, que es un JSON completo. Las imágenes van en elementos `image`. El orden no se garantiza.
@@ -282,12 +290,12 @@ Además, muchas herramientas leen campos que no anuncian y luego los descartan. 
 - **B. Avisar en `_meta`.** No rompe nada, pero la acción equivocada ya ocurrió y el aviso quizá no se vea.
 - **C. Documentar.** Deja el riesgo fijo en la versión estable.
 
-**Recomendación: A, antes de congelar.** Una comprobación central en `tools::call` compara las claves, también las de `steps[]`, con el esquema y los alias. El error propone el nombre correcto. Los alias de las decisiones 1 y 4 se resuelven en el mismo sitio. No se anuncia `additionalProperties: false`, porque un cliente que valide el esquema rechazaría los alias.
+**Recomendación: A, antes de congelar.** Una comprobación central en `tools::call` compara las claves, también las de `steps[]`, con el esquema. El error propone el nombre correcto, también cuando la clave es un nombre antiguo. Sin alias, el esquema puede anunciar `additionalProperties: false`.
 
 - **Migración.** Sin periodo de aviso: 0.1.0 es el momento. Corregir antes los dos SDK. Añadir `title` o `hwnd` a las herramientas de input puede venir después.
 - **Cliente anterior, agente nuevo** y **cliente nuevo, agente anterior.** Sin efecto en el protocolo.
 - **Negociación.** Ninguna. Desde 0.1.0, un script nuevo con un servidor anterior recibirá un error claro en vez de un resultado equivocado.
-- **Prueba.** Una clave inventada falla en las 43 herramientas. Todo campo que un tipo lee está en su esquema o en sus alias.
+- **Prueba.** Una clave inventada falla en las 43 herramientas. Todo campo que un tipo lee está en su esquema.
 
 ### 10. Campos de `launch` sin comprobar en el agente
 
@@ -360,13 +368,13 @@ Además, muchas herramientas leen campos que no anuncian y luego los descartan. 
 
 | # | Tema | Recomendación | ¿Compatible? | ¿Antes de congelar? |
 |---|---|---|---|---|
-| 1 | `image` | `image_path` en `vink_ocr`, con alias | Sí | Conviene |
+| 1 | `image` | `image_path` en `vink_ocr`, sin alias | No | **Sí** |
 | 2 | `instance` | Añadirlo a las cuatro; reglas únicas para `profile`; `bench` cierra solo su run | Sí, salvo qué copia elige `logs` | **Sí** |
-| 3 | `label` | Añadir `run_label` a los eventos de proceso; `enum` de tipos | El campo sí; el `enum` no | **Sí**, el `enum` |
-| 4 | `wait_ms` | `timeout_ms`, con alias | Sí | Conviene |
+| 3 | `label` | `run_label` en los eventos de proceso, en vez de `label`; `enum` de tipos | No | **Sí** |
+| 4 | `wait_ms` | `timeout_ms`, sin alias | No | **Sí** |
 | 5 | Nombres MCP y agente | No cambiar; publicar la tabla | Sí | Documentar |
 | 6 | `vink_preview` | `action` opcional, `status` por defecto | Sí | Conviene |
-| 7 | `kill`, `stop`, `runs` | Añadir `killed_pids` y `stopped`; documentar `runs` | Sí | Conviene |
+| 7 | `kill`, `stop`, `runs` | Añadir `killed_pids`; `stopped` en vez de `runs` y `results`; documentar `runs` | No, en `stop` | **Sí** |
 | 8 | Pruebas | Base fija, transcripciones, valores por defecto y garantías de respuesta | Sí, salvo el segundo texto | **Sí** |
 | 9 | Argumentos desconocidos | Rechazarlos | No | **Sí** |
 | 10 | Campos de `launch` | Comprobarlos con las features actuales | Sí | **Sí** |
@@ -378,8 +386,8 @@ Además, muchas herramientas leen campos que no anuncian y luego los descartan. 
 1. **Base de pruebas.** Transcripciones de alpha.16, valores por defecto en el contrato y arreglo del comparador. Sin cambios de comportamiento.
 2. **Un solo texto por respuesta**, con pruebas en los dos SDK (8).
 3. **`bench` cierra solo su run** (2). Es un error y puede salir antes que el resto.
-4. **Argumentos estrictos y alias** (9 y 11). Corrige antes `click_text` y `clickText`.
-5. **Nombres**: `timeout_ms`, `image_path` y `action` opcional (1, 4 y 6). Usa los alias del PR 4.
+4. **Argumentos estrictos** (9 y 11). Corrige antes `click_text` y `clickText`.
+5. **Nombres**: `timeout_ms`, `image_path` y `action` opcional (1, 4 y 6).
 6. **`instance` y la regla de `profile`** (2).
 7. **Eventos** (3).
 8. **Respuestas y errores**: `killed_pids`, `stopped` y `_meta` (7 y 12).
@@ -396,21 +404,14 @@ Los PR 1, 2 y 3 son independientes. La base fija se graba al final, cuando las i
 - Cerrar qué significa `profile` sin `instance`.
 - Corregir el cierre de `bench` y el segundo texto.
 - Publicar los tipos de evento como `enum`.
+- Los cambios de nombre de 1, 3, 4 y 7: después ya serían una ruptura.
 - Comprobar los campos de `launch`.
 - Fijar la regla de `isError` y las garantías de respuesta.
 - Grabar la base fija.
 
-**Conviene antes, pero es compatible.** Los alias de 1 y 4, `action` opcional, `run_label`, `killed_pids` y `stopped`. Si entran ahora, la referencia nace con los nombres buenos.
+**Conviene antes, pero es compatible.** `action` opcional y `killed_pids`. Si entran ahora, la referencia nace con los nombres buenos.
 
-**Puede esperar.** `structuredContent`, `title` y `hwnd` en más herramientas de input, `stop --label`, más opciones en los SDK, alias entre CLI y MCP, y que el agente informe de los campos que ignora.
-
-## Decisiones para el responsable del proyecto
-
-1. **¿Rechazar los argumentos MCP desconocidos, o solo avisar?** Recomendado: rechazar. Algún script que hoy pasa dejará de hacerlo.
-2. **¿Cuánto duran los alias?** Recomendado: toda la serie 0.x, con retirada en 1.0 como pronto.
-3. **¿Entran en la garantía de 0.1.0 el JSON de la CLI y los formatos de escenario, perfil y grabación?** Recomendado: perfiles y escenarios sí, porque la gente los guarda. El JSON de la CLI, solo con claves que no desaparecen. Las grabaciones siguen al protocolo.
-4. **¿Se acepta que el tiempo agotado sea error en unas herramientas y resultado en otras?** Recomendado: sí, documentado. Unificarlo rompe a una de las dos partes.
-5. **¿Cuál es el agente más antiguo que 0.1.0 admite?** Recomendado: alpha.16. Con uno anterior, lo que se pueda comprobar falla con la orden de actualizar, y el resto no se prueba.
+**Puede esperar.** `structuredContent`, `title` y `hwnd` en más herramientas de input, `stop --label`, más opciones en los SDK, y que el agente informe de los campos que ignora.
 
 ## Sin verificar
 

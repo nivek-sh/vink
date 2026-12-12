@@ -713,6 +713,14 @@ fn dispatch(cli: Cli) -> Result<()> {
                 Some(crate::compare::render_text(&outcome.report))
             })
         }
+        C::Repeat(args) => {
+            let code = case::repeat(port, *args).unwrap_or_else(|e| {
+                // 1 says that the attempts went in another way.
+                eprintln!("Error: {e:#}");
+                2
+            });
+            std::process::exit(code);
+        }
         C::Shadow(opts) => {
             crate::shadow::stop_on_ctrl_c();
             let code = match crate::shadow::run(port, &opts) {

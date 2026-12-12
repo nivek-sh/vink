@@ -36,6 +36,11 @@
 //! - `--respond-after-ms <N>`: show what an input did that much later.
 //! - `--differ-from-input <N>`: draw a blue block from the N-th input on, as a
 //!   build with a bug would.
+//!
+//! To fail only sometimes (`vink repeat`):
+//! - `--fail-on-starts <LIST>` (`--starts-file <PATH>`): crash or hang only in
+//!   these starts, such as `2,5`. The file counts them, so keep it where no
+//!   instance has its own.
 
 #![windows_subsystem = "windows"]
 
@@ -447,13 +452,26 @@ impl Gpu {
     }
 }
 
+/// Whether this start is one of `--fail-on-starts`. Without it, all are.
+fn fails_this_time() -> bool {
+    let Some(list) = opt_str("--fail-on-starts") else {
+        return true;
+    };
+    let file = opt_str("--starts-file").unwrap_or_else(|| "dx11-spin-starts.txt".into());
+    let before = std::fs::read_to_string(&file).unwrap_or_default();
+    let start = before.trim().parse::<u32>().unwrap_or(0) + 1;
+    let _ = std::fs::write(&file, start.to_string());
+    list.split(',').any(|n| n.trim().parse() == Ok(start))
+}
+
 fn main() -> Result<()> {
     let (w, h) = (arg("--width", 1280), arg("--height", 720));
-    let crash_after_ms = opt_u64("--crash-after-ms");
-    let crash_after_frames = opt_u64("--crash-after-frames");
+    let fails = fails_this_time();
+    let crash_after_ms = opt_u64("--crash-after-ms").filter(|_| fails);
+    let crash_after_frames = opt_u64("--crash-after-frames").filter(|_| fails);
     let crash_dll = opt_str("--crash-dll");
     let crash_addr = opt_u64("--crash-addr").unwrap_or(0) as usize;
-    let hang_after_ms = opt_u64("--hang-after-ms");
+    let hang_after_ms = opt_u64("--hang-after-ms").filter(|_| fails);
     let hang_duration_ms = opt_u64("--hang-duration-ms").unwrap_or(60_000);
     let debug_tag = opt_str("--debug-log");
     let debug_every_frames = opt_u64("--debug-every-frames").unwrap_or(60).max(1);

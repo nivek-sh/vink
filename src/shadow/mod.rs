@@ -18,7 +18,7 @@
 //! - `report`: the result, as JSON and as text.
 //! - `evidence`: the folder that keeps the first difference.
 
-mod evidence;
+pub(crate) mod evidence;
 mod guard;
 mod look;
 mod pair;
