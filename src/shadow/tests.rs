@@ -267,6 +267,16 @@ fn a_change_in_one_copy_is_found_at_its_step() {
     }
 }
 
+/// The folder in `root` of two copies that differ after the third click.
+pub fn keep_a_difference(root: &Path) -> PathBuf {
+    let (mut on, app) = three();
+    app.borrow_mut().odd = Some((B, 3));
+    let out = shadow(&mut on, &four_clicks(), &options());
+    let mut report = out.report(&on);
+    evidence::keep(root, &mut report, &out.plan, &out.rules, &out.trace);
+    PathBuf::from(report["evidence"]["folder"].as_str().expect("a folder"))
+}
+
 #[test]
 fn the_first_difference_is_kept_in_a_new_folder() {
     let root = std::env::temp_dir().join(format!("vink-shadow-test-{}", std::process::id()));

@@ -569,6 +569,26 @@ fn dispatch(cli: Cli) -> Result<()> {
             }
         },
         C::Case { action } => case::run(port, action),
+        C::Report {
+            case,
+            with,
+            out,
+            json,
+            no_pictures,
+            force,
+            max_mb,
+        } => {
+            let written = crate::report::write(&crate::report::Options {
+                case,
+                with,
+                out,
+                json,
+                no_pictures,
+                force,
+                max_mb,
+            })?;
+            output::print_with(&written, |_| Some(written.text()))
+        }
         C::Generation { action } => match action {
             GenerationCommand::Create { profile, alias } => {
                 let report = generation::create(&profile, alias.as_deref())?;
