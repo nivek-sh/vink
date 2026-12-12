@@ -356,7 +356,7 @@ pub(crate) fn app_key(exe: &Path) -> Result<String> {
 /// so a multi-character name never collides with them and `vink_shim.dll`'s
 /// file hook ignores it even when a parent folder such as `{localappdata}` is
 /// separated.
-const INSTANCE_DATA_SUBDIR: &str = "data";
+pub(crate) const INSTANCE_DATA_SUBDIR: &str = "data";
 
 /// Where `%LOCALAPPDATA%\vink\instances` lives.
 fn store_in(base: &Path, exe: &Path, name: &str) -> Result<PathBuf> {
@@ -547,6 +547,13 @@ impl Files {
     /// Creates the separated folders in the store, and returns the
     /// environment that tells the shim about them.
     pub fn prepare(&self) -> Result<[(&'static str, String); 2]> {
+        // The client puts it right before it asks for a launch. This side
+        // may be the elevated agent, which moves nothing in here.
+        ensure!(
+            !crate::swap::interrupted(&self.store),
+            "A change to the files in {} was interrupted. `vink run` and `vink launch` with this instance undo it before they start the app: update vink if yours does not",
+            self.store.display()
+        );
         let mut lines = Vec::new();
         for folder in &self.folders {
             let stored = self.stored(folder).context("Not a separated folder")?;
@@ -1439,6 +1446,24 @@ mod tests {
             objects: Vec::new(),
             folders: folders.iter().map(|f| f.to_string()).collect(),
         }
+    }
+
+    #[test]
+    fn an_interrupted_change_keeps_the_app_from_starting() {
+        let store = std::env::temp_dir().join(format!("vink-prepare-{}", std::process::id()));
+        let files = Files {
+            store: store.clone(),
+            folders: vec![PathBuf::from(r"C:\Saves")],
+        };
+        let journal = store.join(r".vink-swap\journal.json");
+        std::fs::create_dir_all(journal.parent().unwrap()).unwrap();
+        files.prepare().unwrap();
+        std::fs::remove_dir_all(store.join("C")).unwrap();
+        std::fs::write(&journal, "[]").unwrap();
+        let refused = files.prepare().unwrap_err();
+        assert!(refused.to_string().contains("interrupted"), "{refused}");
+        assert!(!store.join("C").exists());
+        remove_store(&store).unwrap();
     }
 
     #[test]

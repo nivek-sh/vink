@@ -990,6 +990,10 @@ pub fn run_deploy(
     let launch = if dry_run {
         Some(profile.resolve_launch(instance.map(|i| i.name.as_str()))?)
     } else {
+        // Undoing it later would take what this copies with it.
+        if let Some(files) = instance.and_then(|i| i.files.as_ref()) {
+            crate::swap::recover(&files.store)?;
+        }
         None
     };
     let mut report = DeployReport {

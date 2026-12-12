@@ -21,7 +21,7 @@ Esta sección fija la secuencia. Los identificadores E0–E8 y 2c.x siguen siend
 
 ### Orden de trabajo
 
-**Siguiente PR · A2.** Restaurar sin perder datos (A1 hecho el 11-dic-2026). En paralelo se pueden preparar la matriz, los pilotos y la solicitud de firma del bloque D.
+**Siguiente PR · A3.** Proteger la evidencia del crash (A1 y A2 hechos el 11-dic-2026). En paralelo se pueden preparar la matriz, los pilotos y la solicitud de firma del bloque D.
 
 | Bloque | Orden y dependencias | Criterio de cierre |
 |---|---|---|
@@ -63,8 +63,29 @@ Los riesgos A1–A3 se identificaron al revisar el código. Las pruebas deben re
       - `run --instance y --fresh --deploy` tardó 535 ms. `x` siguió en marcha y las huellas SHA-256 de sus archivos no cambiaron.
       - Con un pipe falso que acepta la conexión y nunca responde, `run --instance x --fresh` falló a los 6 s con «Could not tell whether spinstate@x is running», y los archivos de `x` siguieron iguales. `vink stop` falló igual.
   - *Sin probar en vivo:* una parada rechazada por el agente y una app que tarda en salir más que el plazo. Solo se probaron en las pruebas unitarias, porque dx11-spin sale enseguida y el agente real no rechaza.
-- [ ] **A2 · Restaurar sin perder datos (M, tras A1).** En [`state.rs`](../../src/state.rs), validar el inventario y preparar todas las rutas en una zona temporal. Conservar la versión anterior y registrar cómo recuperar una sustitución interrumpida, incluido `save --force`. Distinguir borrados intencionales, archivos omitidos y errores de copia. Mantener la copia en el cliente sin seguir enlaces.
+- [x] **A2 · Restaurar sin perder datos (M, tras A1).** En [`state.rs`](../../src/state.rs), validar el inventario y preparar todas las rutas en una zona temporal. Conservar la versión anterior y registrar cómo recuperar una sustitución interrumpida, incluido `save --force`. Distinguir borrados intencionales, archivos omitidos y errores de copia. Mantener la copia en el cliente sin seguir enlaces.
   - **Prueba.** Simular archivos bloqueados o ausentes, espacio agotado, fallo a mitad del reemplazo y reinicio. Debe recuperarse la versión completa anterior o la nueva, incluso con varias rutas. Un estado incompleto nunca se presenta como restaurado.
+  - *Hecho (11-dic-2026):*
+    - **Guardar es todo o nada.** Un archivo que no se puede copiar es un error, y con `--force` queda el estado anterior. Solo los enlaces se omiten, y se listan. Los borrados siguen como marcas `.vink-deleted`.
+    - **Inventario.** Cada estado lleva `files.json` con tamaño y SHA-256 de sus archivos, y `state.json` guarda la huella de esa lista. Se comprueba antes de parar o borrar nada, y otra vez en lo ya copiado. Los estados anteriores se comprueban por número de archivos y bytes.
+    - **Sustitución (`src/swap.rs`).** `--state`, `state restore` y `--clean-state` preparan todas las rutas en `.vink-swap` dentro de la instancia, escriben un diario y solo renombran. Si algo falla, se deshace en el momento. Si vink muere, lo deshace la siguiente orden que use la instancia.
+    - **`save --force`** conserva el estado anterior hasta que el nuevo está en su sitio.
+    - Un bloqueo evita que dos vink cambien a la vez la misma instancia o los mismos estados. El agente se niega a lanzar una instancia a medias, y no mueve nada él mismo.
+    - Encontrado al probar: `run --fresh`, `--clean-state` y `--state` solo paraban los runs del perfil. Si `vink launch` había abierto otra copia con la misma instancia, le cambiaban los archivos en marcha. Ahora se niegan.
+  - *Probado:*
+    - **Pruebas unitarias:**
+      - un fallo y un corte en cada paso de una sustitución con varias rutas;
+      - un archivo en uso al guardar, al restaurar y al limpiar;
+      - un estado con un archivo cambiado, ausente o añadido, o con la lista cambiada;
+      - un estado sin inventario;
+      - un corte al reemplazar un estado;
+      - enlaces, rutas solapadas y el bloqueo.
+    - **En vivo** (agente elevado, dx11-spin `x` con carpetas propias):
+      - Con 1501 archivos, se mató `state restore` en 40 momentos distintos y `state save --force` en 30. La instancia quedó siempre con la versión anterior completa o la nueva, y el estado siempre se pudo restaurar.
+      - Un cambio a medias preparado a mano se deshizo con `vink run` y con `vink launch`.
+      - `--fresh --state` con un estado dañado falló sin parar la app ni cambiar sus archivos.
+      - Guardar con un archivo bloqueado falló y dejó el estado anterior.
+  - *Sin probar en vivo:* el disco lleno (sigue el mismo camino que cualquier error de copia), un corte de luz, y la negativa del agente a lanzar una instancia a medias (solo en las pruebas unitarias, porque el agente instalado es anterior).
 - [ ] **A3 · Proteger la evidencia del crash (S, tras A2).** Si está activa la conservación de fallos, distinguir «sin crash» de «no se pudo consultar o guardar». Ante un fallo de protección, conservar la instancia y explicar cómo reintentar. Respetar `keep_failures = 0`.
   - **Prueba.** Provocar el fallo de copia, reintentar y obtener un único `failed-<run>` íntegro antes de limpiar. Verificar retención y repetir con `{instance_dir}`. La persistencia tras reiniciar el agente corresponde a E6.4.
 - [ ] **A4 · Instalación verificable (M).** Alinear [el instalador](../../install.ps1), [el actualizador](../../src/update.rs) y [la publicación](../../.github/workflows/release.yml). Distribuir un instalador versionado y documentar cómo comprobarlo desde una referencia de confianza independiente antes de ejecutarlo. Verificar la firma minisign de las sumas y el SHA-256 del ZIP antes de sustituir archivos. Conservar las atestaciones y revisar las instrucciones de Defender con E8.7.
