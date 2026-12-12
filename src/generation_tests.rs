@@ -1,9 +1,9 @@
 use super::*;
 
-struct Temp(PathBuf);
+pub(super) struct Temp(pub PathBuf);
 
 impl Temp {
-    fn new(tag: &str) -> Self {
+    pub fn new(tag: &str) -> Self {
         let dir = std::env::temp_dir().join(format!(
             "vink-generation-{tag}-{}-{}",
             std::process::id(),
@@ -20,24 +20,24 @@ impl Drop for Temp {
     }
 }
 
-fn write(path: &Path, text: &str) {
+pub(super) fn write(path: &Path, text: &str) {
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     std::fs::write(path, text).unwrap();
 }
 
 /// An installed app, a build of it, and two instances.
-struct App {
-    root: PathBuf,
-    prof: Profile,
+pub(super) struct App {
+    pub root: PathBuf,
+    pub prof: Profile,
     _temp: Temp,
 }
 
 impl App {
-    fn new(tag: &str) -> Self {
+    pub fn new(tag: &str) -> Self {
         Self::with(tag, "")
     }
 
-    fn with(tag: &str, more: &str) -> Self {
+    pub fn with(tag: &str, more: &str) -> Self {
         let temp = Temp::new(tag);
         let root = temp.0.clone();
         write(&root.join(r"app\game.exe"), "the game");
@@ -68,19 +68,27 @@ to = "{{app_dir}}/mods"
         }
     }
 
-    fn exe(&self) -> PathBuf {
+    pub fn exe(&self) -> PathBuf {
         self.root.join(r"app\game.exe")
     }
 
-    fn shelf(&self) -> PathBuf {
-        self.root.join("generations")
+    pub fn shelf(&self) -> PathBuf {
+        self.root.join(r"generations\game")
     }
 
-    fn create(&self) -> Result<CreateReport> {
-        create_in(&self.shelf(), &self.prof, None)
+    pub fn places(&self) -> Places {
+        Places {
+            generations: self.shelf(),
+            instances: self.root.join("stores"),
+            states: self.root.join("states"),
+        }
     }
 
-    fn files(&self, instance: &str) -> Files {
+    pub fn create(&self) -> Result<CreateReport> {
+        create_in(&self.shelf(), &self.prof, None, &Quota::default())
+    }
+
+    pub fn files(&self, instance: &str) -> Files {
         Files::in_store(
             &self.root.join("stores").join(instance),
             &self.exe(),
@@ -90,7 +98,7 @@ to = "{{app_dir}}/mods"
         .unwrap()
     }
 
-    fn give(&self, instance: &str, id: &str) -> Result<UseReport> {
+    pub fn give(&self, instance: &str, id: &str) -> Result<UseReport> {
         let generation = find(&self.shelf(), id)?;
         generation.check_files()?;
         place_in(&self.files(instance), &self.exe(), &[], &generation, None)
@@ -108,13 +116,13 @@ to = "{{app_dir}}/mods"
     }
 
     /// The instance's version of a file of the app.
-    fn own(&self, instance: &str, name: &str) -> PathBuf {
+    pub fn own(&self, instance: &str, name: &str) -> PathBuf {
         self.files(instance)
             .stored(&self.root.join("app").join(name))
             .unwrap()
     }
 
-    fn read(&self, instance: &str, name: &str) -> Option<String> {
+    pub fn read(&self, instance: &str, name: &str) -> Option<String> {
         std::fs::read_to_string(self.own(instance, name)).ok()
     }
 }
@@ -271,7 +279,10 @@ fn a_removed_original_is_hidden_and_comes_back() {
 
     let mut plain = app.prof.clone();
     plain.deploy.truncate(1);
-    let other = create_in(&app.shelf(), &plain, None).unwrap().info.id;
+    let other = create_in(&app.shelf(), &plain, None, &Quota::default())
+        .unwrap()
+        .info
+        .id;
     app.give("a", &other).unwrap();
     assert!(!mark("intro.mp4").exists() && !mark(r"mods\mod.dll").exists());
     assert_eq!(app.read("a", r"mods\mod.dll").unwrap(), "build 1");
@@ -311,6 +322,7 @@ fn a_damaged_generation_changes_nothing() {
     assert_eq!(app.read("a", r"mods\mod.dll").unwrap(), "build 1");
     let have = app.status("a").unwrap();
     assert_eq!(have.id, one.info.id);
+    drop(generation);
     // The same deploy repairs it.
     assert!(!app.create().unwrap().existed);
     app.give("a", &two.info.id).unwrap();
@@ -389,7 +401,7 @@ fn a_deploy_must_stay_in_the_folders_and_out_of_the_state() {
 #[test]
 fn names_choose_one_generation_or_none() {
     let app = App::new("names");
-    let one = create_in(&app.shelf(), &app.prof, Some("stable"))
+    let one = create_in(&app.shelf(), &app.prof, Some("stable"), &Quota::default())
         .unwrap()
         .info;
     write(&app.root.join(r"build\mod.dll"), "build 2");
@@ -415,26 +427,20 @@ fn names_choose_one_generation_or_none() {
         assert!(check_alias(bad).is_err(), "{bad}");
     }
 
-    let stores = app.root.join("stores");
+    let places = app.places();
     app.give("a", &two.id).unwrap();
-    let error = format!(
-        "{:#}",
-        remove_in(&app.shelf(), &stores, &two.id).unwrap_err()
-    );
+    let error = format!("{:#}", remove_in(&places, &two.id).unwrap_err());
     assert!(error.contains("Instance a has"), "{error}");
-    let error = format!(
-        "{:#}",
-        remove_in(&app.shelf(), &stores, "stable").unwrap_err()
-    );
+    let error = format!("{:#}", remove_in(&places, "stable").unwrap_err());
     assert!(error.contains("is stable"), "{error}");
     set_alias(&app.shelf(), "stable", &two.id).unwrap();
-    let listed = entries(&app.shelf(), &stores).unwrap();
+    let listed = entries(&places, &Holders::of(&places));
     let newer = listed.iter().find(|e| e.info.id == two.id).unwrap();
     assert_eq!(
         (&*newer.aliases, &*newer.used_by),
         (&["stable".to_string()][..], &["a".to_string()][..])
     );
-    remove_in(&app.shelf(), &stores, &one.id).unwrap();
+    remove_in(&places, &one.id).unwrap();
     assert_eq!(infos(&app.shelf()).len(), 1);
     // Forgetting a name leaves the generation.
     assert_eq!(unname_in(&app.shelf(), "stable").unwrap().id, two.id);

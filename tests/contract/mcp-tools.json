@@ -207,10 +207,13 @@
       "title": "string"
     },
     "vink_generation": {
-      "action": "\"alias\"|\"create\"|\"list\"|\"remove\"|\"rollback\"|\"use\"!",
+      "action": "\"alias\"|\"clean\"|\"create\"|\"list\"|\"remove\"|\"rollback\"|\"use\"!",
       "alias": "string",
+      "dry_run": "boolean",
       "generation": "string",
       "instance": "string",
+      "keep": "integer",
+      "older_than_days": "integer",
       "profile": "string"
     },
     "vink_health": {

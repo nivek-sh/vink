@@ -99,6 +99,10 @@ pub struct StateInfo {
     pub profile: Option<String>,
     /// The instance it was saved from.
     pub instance: String,
+    /// The generation that instance had, which is not deleted while the
+    /// state is there (E6.2c).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generation: Option<String>,
     /// Milliseconds since the Unix epoch.
     pub created_ms: u64,
     /// The parts of the store it holds, relative to the store
@@ -500,6 +504,37 @@ fn read_info(dir: &Path) -> Option<StateInfo> {
     serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()
 }
 
+/// The name of every saved state in `app_dir` and the generation it was saved
+/// with, also of one that an interrupted save is about to put back.
+pub fn generations_of(app_dir: &Path) -> Result<Vec<(String, String)>> {
+    let entries = match std::fs::read_dir(app_dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e).with_context(|| format!("Could not list {}", app_dir.display())),
+    };
+    let mut out = Vec::new();
+    for entry in entries {
+        let name = entry?.file_name().to_string_lossy().into_owned();
+        let path = app_dir.join(&name).join(STATE_FILE);
+        let state = name.strip_prefix(REPLACED).unwrap_or(&name);
+        if state.starts_with('.') {
+            continue;
+        }
+        let text = match std::fs::read_to_string(&path) {
+            Ok(text) => text,
+            // Deleted since, or not a state.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e).with_context(|| format!("Could not read {}", path.display())),
+        };
+        // One that says something else cannot be restored either.
+        let info = serde_json::from_str::<StateInfo>(&text);
+        if let Some(generation) = info.ok().and_then(|i| i.generation) {
+            out.push((state.to_string(), generation));
+        }
+    }
+    Ok(out)
+}
+
 /// `vink state save`.
 #[derive(Debug, Clone, Serialize)]
 pub struct SaveReport {
@@ -553,6 +588,7 @@ fn save_in(
             exe: instances::plain(&scope.exe)?.display().to_string(),
             profile: scope.profile.clone(),
             instance: scope.instance.clone(),
+            generation: crate::generation::of_store(&scope.store),
             created_ms: instances::now_ms(),
             parts: scope
                 .parts
@@ -1292,6 +1328,36 @@ mod tests {
             .iter()
             .map(|p| p.rel.display().to_string())
             .collect()
+    }
+
+    #[test]
+    fn a_state_says_which_generation_it_was_made_with() {
+        let temp = Temp::new("generation");
+        let (store, app) = (temp.0.join("store"), temp.0.join("states"));
+        let scope = scope(&store, &[r"C:\Saves"], false).unwrap();
+        write(&store.join(r"C\Saves\a.sav"), "level 3");
+        save_in(&app, &scope, "plain", false, None).unwrap();
+        write(
+            &store.join(crate::generation::RECORD_FILE),
+            r#"{"id":"g-1","sha256":"1","since_ms":1,"files":[]}"#,
+        );
+        save_in(&app, &scope, "made", false, None).unwrap();
+        let made = [("made".to_string(), "g-1".to_string())];
+        assert_eq!(generations_of(&app).unwrap(), made);
+        // A save that was cut puts this one back.
+        std::fs::rename(app.join("made"), app.join(".replaced-made")).unwrap();
+        assert_eq!(generations_of(&app).unwrap(), made);
+        assert!(generations_of(&temp.0.join("none")).unwrap().is_empty());
+        // A record that is damaged does not stop what a crash left from
+        // being kept.
+        write(&store.join(crate::generation::RECORD_FILE), "{ half");
+        save_in(&app, &scope, "failed-r1-1", false, None).unwrap();
+        assert!(
+            read_info(&app.join("failed-r1-1"))
+                .unwrap()
+                .generation
+                .is_none()
+        );
     }
 
     #[test]

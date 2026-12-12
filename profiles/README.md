@@ -72,6 +72,12 @@ env = {}                        # extra environment variables for --instance (sa
 # paths = ["{documents}/My Game/Saves"]   # inside [instances] folders or {instance_dir} (unset: all the instance's own files)
 # keep_failures = 5             # states kept as failed-<run> after a crash, per app (0 keeps none)
 
+# Complete copies of what the [[deploy]] steps below produce, for `vink generation` and `vink run --generation`.
+# [generations]
+# base = ["{app_dir}/data.pak"] # originals the build needs as they are now, besides the app's .exe
+# source = "C:/src/my_app"      # git folder the build comes from: its commit is noted down
+# max_mb = 20000                # space this app's generations may take, in MiB: one that does not fit is not created (unset: no limit but VINK_GENERATIONS_MB)
+
 # Optional steps for `vink run --deploy`, in order. Each copies a file or runs a command on your desktop session.
 # [[deploy]]
 # run = '& "C:\path\to\build.ps1"'   # add an argument with "{app_dir}" if it installs files, so `--instance` works

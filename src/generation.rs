@@ -23,8 +23,13 @@
 //! An instance gets its own copy of the files, put in place all at once by
 //! `swap.rs`, with a record of where they came from. Like the saved states,
 //! all of this runs in the client with the user's own rights.
+//!
+//! `storage.rs` keeps the space in check: files that generations share, the
+//! quota, what may not be deleted and why, and the cleanup.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fs::{File, OpenOptions};
+use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Component, Path, PathBuf};
 use std::time::SystemTime;
 
@@ -37,6 +42,11 @@ use crate::instances::{self, DELETED_MARK, Files, TemplateVars};
 use crate::profile::{DeployInstance, DeployReport, Profile, load_profile};
 use crate::state::{self, SavedFile, Scope, hex, inside, inventory};
 use crate::swap;
+
+mod storage;
+
+pub use storage::{Cleaning, clean, render_clean_text};
+use storage::{Holder, Holders, Places, Quota};
 
 /// In an instance's store: the generation its files came from.
 pub const RECORD_FILE: &str = ".vink-generation.json";
@@ -61,6 +71,8 @@ const FORMAT: u32 = 1;
 const KEEP_PREVIOUS: usize = 20;
 /// Bigger files are not searched for the folder the deploy wrote in.
 const SEARCHED_BYTES: u64 = 64 * 1024 * 1024;
+/// Lets others open a file to read it, and not to delete it.
+const FILE_SHARE_READ: u32 = 1;
 /// Files named in a report that only counts the rest.
 const SHOWN: usize = 5;
 /// Folders that are not in the same place everywhere. The first one wins when
@@ -129,6 +141,10 @@ pub struct Generation {
     dir: PathBuf,
     pub info: Info,
     manifest: Manifest,
+    /// Its manifest, open. Windows does not move a folder with an open file,
+    /// so nobody can delete the generation between the moment it is chosen
+    /// and the one when an instance has it.
+    _held: File,
 }
 
 /// One file of a generation in an instance.
@@ -355,19 +371,36 @@ pub struct CreateReport {
     pub existed: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub alias: Option<String>,
+    /// The part of `bytes` that takes no more space, because a generation
+    /// already had the same files.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub shared_bytes: u64,
+    /// Generations take more space than `VINK_GENERATIONS_WARN_MB`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub storage_warning: Option<String>,
     /// What may make it behave differently somewhere else, `warnings` too.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub limits: Vec<String>,
     pub deploy: DeployReport,
 }
 
+fn is_zero(n: &u64) -> bool {
+    *n == 0
+}
+
 /// `vink generation create`.
 pub fn create(spec: &str, alias: Option<&str>) -> Result<CreateReport> {
     let (_, prof) = load_profile(spec)?;
-    create_in(&app_dir(Path::new(&prof.app.launch_exe))?, &prof, alias)
+    let app_dir = app_dir(Path::new(&prof.app.launch_exe))?;
+    create_in(&app_dir, &prof, alias, &Quota::of(&prof)?)
 }
 
-fn create_in(app_dir: &Path, prof: &Profile, alias: Option<&str>) -> Result<CreateReport> {
+fn create_in(
+    app_dir: &Path,
+    prof: &Profile,
+    alias: Option<&str>,
+    quota: &Quota,
+) -> Result<CreateReport> {
     if let Some(alias) = alias {
         check_alias(alias)?;
     }
@@ -393,13 +426,16 @@ fn create_in(app_dir: &Path, prof: &Profile, alias: Option<&str>) -> Result<Crea
     let built = build(&staging, exe, prof);
     let lock = swap::Lock::wait(app_dir);
     drop(held);
-    let published = built.and_then(|(info, deploy)| {
-        let _lock = lock?;
-        let (info, existed) = publish(app_dir, &staging, info)?;
+    let published = built.and_then(|(info, deploy, shared_bytes)| {
+        let lock = lock?;
+        let (info, existed) = publish(app_dir, &staging, info, quota)?;
         if let Some(alias) = alias {
             set_alias(app_dir, alias, &info.id)?;
         }
+        drop(lock);
         Ok(CreateReport {
+            shared_bytes: if existed { 0 } else { shared_bytes },
+            storage_warning: quota.warning(app_dir),
             dir: app_dir.join(&info.id).display().to_string(),
             limits: limits(&info, prof),
             info,
@@ -414,8 +450,9 @@ fn create_in(app_dir: &Path, prof: &Profile, alias: Option<&str>) -> Result<Crea
     published.context("No generation was created")
 }
 
-/// Runs the deploy in `staging` and describes the result there.
-fn build(staging: &Path, exe: &Path, prof: &Profile) -> Result<(Info, DeployReport)> {
+/// Runs the deploy in `staging` and describes the result there. Also returns
+/// how many of its bytes other generations already had.
+fn build(staging: &Path, exe: &Path, prof: &Profile) -> Result<(Info, DeployReport, u64)> {
     let work = staging.join(WORK);
     std::fs::create_dir(&work).with_context(|| format!("Could not create {}", work.display()))?;
     let files = Files::in_store(&work, exe, &prof.instances.folders)?.context(
@@ -466,6 +503,8 @@ fn build(staging: &Path, exe: &Path, prof: &Profile) -> Result<(Info, DeployRepo
         );
     }
 
+    let aside = work.join(storage::ASIDE);
+    storage::own_copies(&kept, &aside)?;
     let manifest = describe(&kept, base)?;
     let parts = parts_of(&manifest, &files, exe)?;
     check_not_state(&parts, &state_parts(prof, "any")?)?;
@@ -490,6 +529,7 @@ fn build(staging: &Path, exe: &Path, prof: &Profile) -> Result<(Info, DeployRepo
         ));
     }
 
+    let shared = storage::share(staging, &kept, &aside, &manifest.files)?;
     let text = serde_json::to_string_pretty(&manifest)?;
     let sha256 = hex(Sha256::digest(text.as_bytes()));
     swap::write_whole(&staging.join(MANIFEST_FILE), &text)?;
@@ -516,7 +556,7 @@ fn build(staging: &Path, exe: &Path, prof: &Profile) -> Result<(Info, DeployRepo
         &serde_json::to_string_pretty(&info)?,
     )?;
     instances::remove_store(&work)?;
-    Ok((info, deploy))
+    Ok((info, deploy, shared))
 }
 
 fn is_program(name: &str) -> bool {
@@ -628,8 +668,9 @@ fn describe(kept: &Path, base: Vec<SavedFile>) -> Result<Manifest> {
     })
 }
 
-/// Gives the generation in `staging` its name. The caller holds the lock.
-fn publish(app_dir: &Path, staging: &Path, mut info: Info) -> Result<(Info, bool)> {
+/// Gives the generation in `staging` its name, if the quota has room for it.
+/// The caller holds the lock.
+fn publish(app_dir: &Path, staging: &Path, mut info: Info, quota: &Quota) -> Result<(Info, bool)> {
     let dir = app_dir.join(&info.id);
     if let Ok(there) = open(&dir) {
         ensure!(
@@ -646,22 +687,32 @@ fn publish(app_dir: &Path, staging: &Path, mut info: Info) -> Result<(Info, bool
             return Ok((info, true));
         }
     }
-    // What is there is damaged, and this is what it should have been.
-    instances::remove_store(&dir)?;
+    let _room = quota.check(app_dir, staging, &info.id)?;
+    if dir.exists() {
+        // It is damaged, and this is what it should have been.
+        let damaged = storage::set_aside(app_dir, &info.id)?;
+        let _ = instances::remove_store(&damaged);
+    }
     swap::rename(staging, &dir)?;
     Ok((info, false))
 }
 
-/// Removes what interrupted deploys left. The caller holds the lock.
+/// What interrupted deploys and deletions left, and nobody is using. The
+/// caller holds the lock.
+fn leftovers(app_dir: &Path) -> Vec<PathBuf> {
+    names_in(app_dir)
+        .unwrap_or_default()
+        .iter()
+        .filter(|name| name.to_string_lossy().starts_with(PARTIAL))
+        .map(|name| app_dir.join(name))
+        .filter(|path| matches!(swap::Lock::now(path), Ok(Some(_))))
+        .collect()
+}
+
+/// Removes the leftovers. The caller holds the lock.
 fn tidy(app_dir: &Path) {
-    for name in names_in(app_dir).unwrap_or_default() {
-        let path = app_dir.join(&name);
-        if name.to_string_lossy().starts_with(PARTIAL)
-            && let Ok(Some(lock)) = swap::Lock::now(&path)
-        {
-            drop(lock);
-            let _ = instances::remove_store(&path);
-        }
+    for path in leftovers(app_dir) {
+        let _ = instances::remove_store(&path);
     }
 }
 
@@ -755,6 +806,12 @@ fn open(dir: &Path) -> Result<Generation> {
         std::fs::read_to_string(&path).with_context(|| format!("Could not read {}", path.display()))
     };
     let opened = || -> Result<Generation> {
+        let manifest = dir.join(MANIFEST_FILE);
+        let held = OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ)
+            .open(&manifest)
+            .with_context(|| format!("Could not read {}", manifest.display()))?;
         let info: Info = serde_json::from_str(&read(INFO_FILE)?)?;
         let text = read(MANIFEST_FILE)?;
         ensure!(
@@ -770,6 +827,7 @@ fn open(dir: &Path) -> Result<Generation> {
             dir: dir.to_path_buf(),
             info,
             manifest,
+            _held: held,
         })
     };
     opened().with_context(|| format!("Generation {name} cannot be used"))
@@ -863,7 +921,9 @@ fn infos(app_dir: &Path) -> Vec<Info> {
         .filter(|n| n.to_string_lossy().starts_with(ID_PREFIX))
         .filter_map(|n| {
             let text = std::fs::read_to_string(app_dir.join(n).join(INFO_FILE)).ok()?;
-            serde_json::from_str(&text).ok()
+            let info: Info = serde_json::from_str(&text).ok()?;
+            // Or a changed description would lead to another folder.
+            (Path::new(&info.id) == n).then_some(info)
         })
         .collect()
 }
@@ -1015,6 +1075,12 @@ fn placed(root: &Path, part: &Path) -> Result<Placed> {
         bytes: meta.len(),
         modified_ms: modified.map_or(0, |d| d.as_millis() as u64),
     })
+}
+
+/// The generation that the instance kept in `store` has, as far as it can be
+/// read.
+pub fn of_store(store: &Path) -> Option<String> {
+    Some(read_record(store).ok()??.id)
 }
 
 /// The files of `record` that are no longer as they were put there, going by
@@ -1463,72 +1529,53 @@ pub struct Entry {
     /// Instances that have it now.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub used_by: Vec<String>,
+    /// Saved states of instances that had it.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub states: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
 pub struct ListReport {
     pub generations_dir: String,
     pub generations: Vec<Entry>,
+    /// What could not be read, so the generation it uses is not shown.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
-/// Which generation each instance in `stores` (`<instances>\<app>`) has.
-fn users(stores: &Path) -> Vec<(String, String)> {
-    names_in(stores)
-        .unwrap_or_default()
-        .into_iter()
-        .filter_map(|name| {
-            let record = read_record(&stores.join(&name)).ok()??;
-            Some((record.id, name.to_string_lossy().into_owned()))
-        })
-        .collect()
-}
-
-/// The names paired with `id` in `pairs`.
-fn names_of<'a>(
-    id: &str,
-    pairs: impl IntoIterator<Item = (&'a String, &'a String)>,
-) -> Vec<String> {
-    pairs
-        .into_iter()
-        .filter(|(of, _)| *of == id)
-        .map(|(_, name)| name.clone())
-        .collect()
-}
-
-fn entries(app_dir: &Path, stores: &Path) -> Result<Vec<Entry>> {
-    let (aliases, users) = (read_aliases(app_dir)?, users(stores));
+fn entries(places: &Places, holders: &Holders) -> Vec<Entry> {
+    let app_dir = &places.generations;
     let app_key = app_dir.file_name().unwrap_or_default().to_string_lossy();
-    Ok(infos(app_dir)
+    infos(app_dir)
         .into_iter()
         .map(|info| Entry {
             app_key: app_key.clone().into_owned(),
             dir: app_dir.join(&info.id).display().to_string(),
-            aliases: names_of(&info.id, aliases.iter().map(|(alias, id)| (id, alias))),
-            used_by: names_of(&info.id, users.iter().map(|(id, name)| (id, name))),
+            aliases: holders.aliases(&info.id),
+            used_by: holders.instances(&info.id),
+            states: holders.states(&info.id),
             info,
         })
-        .collect())
+        .collect()
 }
 
 /// `vink generation list`, only a profile's app's when given.
 pub fn list(spec: Option<&str>) -> Result<ListReport> {
-    let (root, stores) = (generations_root()?, instances::stores_root()?);
-    let apps = match spec {
-        Some(spec) => {
-            let (_, prof) = load_profile(spec)?;
-            vec![instances::app_key(Path::new(&prof.app.launch_exe))?.into()]
-        }
-        None => names_in(&root)?,
+    let roots = Places::roots()?;
+    let mut report = ListReport {
+        generations_dir: roots.generations.display().to_string(),
+        generations: Vec::new(),
+        warnings: Vec::new(),
     };
-    let mut generations = Vec::new();
-    for app in apps {
-        generations.extend(entries(&root.join(&app), &stores.join(&app))?);
+    for app in roots.apps(storage::key_of(spec)?.as_deref())? {
+        let holders = Holders::of(&app);
+        report.generations.extend(entries(&app, &holders));
+        report.warnings.extend(holders.unreadable);
     }
-    generations.sort_by_key(|g| std::cmp::Reverse(g.info.built_ms));
-    Ok(ListReport {
-        generations_dir: root.display().to_string(),
-        generations,
-    })
+    report
+        .generations
+        .sort_by_key(|g| std::cmp::Reverse(g.info.built_ms));
+    Ok(report)
 }
 
 /// `vink generation rm`.
@@ -1540,12 +1587,12 @@ pub struct RemoveReport {
 
 pub fn remove(spec: &str, generation: &str) -> Result<RemoveReport> {
     let (_, prof) = load_profile(spec)?;
-    let exe = Path::new(&prof.app.launch_exe);
-    let stores = instances::stores_root()?.join(instances::app_key(exe)?);
-    remove_in(&app_dir(exe)?, &stores, generation)
+    let key = instances::app_key(Path::new(&prof.app.launch_exe))?;
+    remove_in(&Places::roots()?.app(&key), generation)
 }
 
-fn remove_in(app_dir: &Path, stores: &Path, generation: &str) -> Result<RemoveReport> {
+fn remove_in(places: &Places, generation: &str) -> Result<RemoveReport> {
+    let app_dir = &places.generations;
     let id = match find(app_dir, generation) {
         Ok(found) => found.info.id,
         // A damaged one can be removed too, by its whole id.
@@ -1558,24 +1605,11 @@ fn remove_in(app_dir: &Path, stores: &Path, generation: &str) -> Result<RemoveRe
         Err(e) => return Err(e),
     };
     let _lock = swap::Lock::wait(app_dir)?;
-    let users = names_of(&id, users(stores).iter().map(|(id, name)| (id, name)));
-    ensure!(
-        users.is_empty(),
-        "Instance {} has generation {id}: give it another one first, or delete the instance with `vink instances rm`",
-        users.join(", ")
-    );
-    let aliases = read_aliases(app_dir)?;
-    let aliases = names_of(&id, aliases.iter().map(|(alias, id)| (id, alias)));
-    ensure!(
-        aliases.is_empty(),
-        "Generation {id} is {}: give that alias to another one first, or remove it with `vink generation rm --alias`",
-        aliases.join(", ")
-    );
-    let dir = app_dir.join(&id);
-    instances::remove_store(&dir)?;
+    // Whoever names one to delete may give up going back to it.
+    storage::discard(places, &id, |h| !matches!(h, Holder::WayBack(_)))?;
     Ok(RemoveReport {
+        dir: app_dir.join(&id).display().to_string(),
         removed: id,
-        dir: dir.display().to_string(),
     })
 }
 
@@ -1598,6 +1632,12 @@ pub fn render_create_text(report: &CreateReport) -> String {
         alias.unwrap_or_default(),
         size(info.files, info.bytes)
     );
+    if report.shared_bytes > 0 {
+        out.push_str(&format!(
+            "{} of them were already in other generations and take no more space.\n",
+            instances::format_bytes(report.shared_bytes)
+        ));
+    }
     if let Some(source) = &info.source {
         let dirty = if source.dirty {
             ", with changes that are not in it"
@@ -1607,6 +1647,9 @@ pub fn render_create_text(report: &CreateReport) -> String {
         out.push_str(&format!("From commit {}{dirty}.\n", source.commit));
     }
     push_limits(&mut out, &report.limits);
+    if let Some(warning) = &report.storage_warning {
+        out.push_str(&format!("Warning: {warning}\n"));
+    }
     out
 }
 
@@ -1657,11 +1700,16 @@ pub fn render_use_text(report: &UseReport) -> String {
 }
 
 pub fn render_list_text(report: &ListReport) -> String {
+    let warnings = report.warnings.iter().map(|w| format!("Warning: {w}.\n"));
+    let warnings: String = warnings.collect();
     if report.generations.is_empty() {
-        return format!("No generations in {}.\n", report.generations_dir);
+        let dir = &report.generations_dir;
+        return format!("No generations in {dir}.\n{warnings}");
     }
     let dash = |text: String| if text.is_empty() { "-".into() } else { text };
     let rows = report.generations.iter().map(|g| {
+        let states = g.states.iter().map(|s| format!("state {s}"));
+        let users: Vec<String> = g.used_by.iter().cloned().chain(states).collect();
         [
             g.info.id.clone(),
             dash(g.aliases.join(",")),
@@ -1669,7 +1717,7 @@ pub fn render_list_text(report: &ListReport) -> String {
             instances::format_timestamp_utc(g.info.built_ms),
             g.info.files.to_string(),
             instances::format_bytes(g.info.bytes),
-            dash(g.used_by.join(",")),
+            dash(users.join(",")),
         ]
     });
     state::table(
@@ -1677,7 +1725,7 @@ pub fn render_list_text(report: &ListReport) -> String {
             "ID", "ALIAS", "PROFILE", "BUILT", "FILES", "SIZE", "USED BY",
         ],
         rows.collect(),
-    )
+    ) + &warnings
 }
 
 #[cfg(test)]

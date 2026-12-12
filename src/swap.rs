@@ -194,6 +194,12 @@ pub fn interrupted(store: &Path) -> bool {
     store.join(SWAP).join(JOURNAL).exists()
 }
 
+/// Where the version of `part` that a change of `store` takes away is until
+/// the change is done.
+pub fn version_before(store: &Path, part: &str) -> PathBuf {
+    store.join(SWAP).join(OLD).join(part)
+}
+
 /// Undoes a change of `store` that was interrupted. True when there was one.
 pub fn recover(store: &Path) -> Result<bool> {
     if !exists(&store.join(SWAP))? {
