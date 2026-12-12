@@ -410,7 +410,20 @@ pub fn play<'a>(
     })
 }
 
-/// The run once it ended, when it should, or as it is after `wait`.
+/// Whether there is more to wait for before `run` can be compared with
+/// `expected`.
+pub(super) fn goes_on(expected: &Outcome, run: &RunInfo) -> bool {
+    if !run.running && run.result.is_some() {
+        return false;
+    }
+    let ends = matches!(
+        expected.result,
+        Some(RunResult::Crashed | RunResult::Exited)
+    );
+    ends || (expected.hung && !run.hung)
+}
+
+/// The run once it ended or hung, when it should, or as it is after `wait`.
 fn wait_for_end(
     port: u16,
     run_id: &str,
@@ -418,17 +431,13 @@ fn wait_for_end(
     replay: &Value,
     wait: Duration,
 ) -> Result<RunInfo> {
-    let ends = matches!(
-        expected.result,
-        Some(RunResult::Crashed | RunResult::Exited)
-    );
     let until = std::time::Instant::now() + wait;
     loop {
         let run: RunInfo = serde_json::from_value(crate::history::show(port, run_id)?)?;
-        let over = !run.running && run.result.is_some();
         // After another difference there is nothing to wait for.
         let stopped_early = replay.get("deviation").is_some() && run.running;
-        if over || !ends || stopped_early || std::time::Instant::now() >= until {
+        let late = std::time::Instant::now() >= until;
+        if !goes_on(expected, &run) || stopped_early || late {
             return Ok(run);
         }
         std::thread::sleep(POLL);
@@ -472,9 +481,10 @@ pub(super) fn not_the_app(expected: &Outcome, found: &Outcome, replay: &Value) -
     if deviation_kind(replay).is_some_and(Kind::is_of_the_setup) {
         return deviation;
     }
-    // After every step, it only matters if the app had to end by itself.
+    // After every step, it only matters if the app had to end or hang by itself.
     let closed = matches!(found.result, Some(Stopped | Killed | Unknown));
-    let too_early = deviation.is_some() || matches!(expected.result, Some(Exited | Crashed));
+    let too_early =
+        deviation.is_some() || expected.hung || matches!(expected.result, Some(Exited | Crashed));
     (closed && too_early).then(|| {
         let when = deviation.map_or_else(String::new, |d| format!(". {d}"));
         format!(
@@ -538,7 +548,7 @@ pub fn judge(expected: &Outcome, found: &Outcome, replay: &Value) -> (Verdict, S
         (
             Verdict::Different,
             format!(
-                "Every step went as recorded, but the app {}, and here it {}",
+                "Every step went as recorded, but the app did not end as in the case. There it {}. Here it {}",
                 expected.text(),
                 found.text()
             ),

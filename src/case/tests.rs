@@ -5,7 +5,7 @@ use serde_json::{Value, json};
 
 use super::export::{Made, make};
 use super::package::{CASE_FILE, Outcome};
-use super::run::{Ready, judge, play};
+use super::run::{Ready, goes_on, judge, play};
 use super::*;
 use crate::history::{LaunchContext, RunResult};
 use crate::instances::elsewhere;
@@ -792,6 +792,10 @@ fn the_verdict_tells_the_same_failure_from_another() {
     let failure = crash("mod.dll", "0x1040");
     let open = ended(None, None);
     let killed = ended(Some(RunResult::Killed), None);
+    let hung = Outcome {
+        hung: true,
+        ..Default::default()
+    };
     let exited = |code| ended(Some(RunResult::Exited), Some(code));
     use Verdict::*;
     for (was, now, replay, verdict) in [
@@ -815,6 +819,9 @@ fn the_verdict_tells_the_same_failure_from_another() {
         (&failure, &killed, &clean, Inconclusive),
         (&open, &killed, &stopped_at("run_ended"), Inconclusive),
         (&open, &killed, &clean, Same),
+        (&hung, &hung, &clean, Same),
+        (&hung, &open, &clean, Different),
+        (&hung, &killed, &clean, Inconclusive),
         (&exited(3), &exited(3), &clean, Same),
         (&exited(3), &exited(0), &clean, Different),
         (&exited(0), &open, &clean, Different),
@@ -832,6 +839,35 @@ fn the_verdict_tells_the_same_failure_from_another() {
     }
     let (got, why) = judge(&vague, &failure, &clean);
     assert!(got == Same && why.contains("Only the exception"), "{why}");
+}
+
+#[test]
+fn a_case_waits_until_the_app_ends_or_hangs_as_it_had() {
+    let case = |result: Option<RunResult>, hung: bool| Outcome {
+        result,
+        hung,
+        ..Default::default()
+    };
+    let now = |result: Option<RunResult>, hung: bool| RunInfo {
+        running: result.is_none(),
+        result,
+        hung,
+        ..Default::default()
+    };
+    let (open, hangs) = (now(None, false), now(None, true));
+    let crashed = now(Some(RunResult::Crashed), false);
+    for (was, run, waits) in [
+        (case(Some(RunResult::Crashed), false), &open, true),
+        (case(Some(RunResult::Crashed), false), &hangs, true),
+        (case(Some(RunResult::Crashed), false), &crashed, false),
+        (case(None, true), &open, true),
+        (case(None, true), &hangs, false),
+        (case(None, true), &crashed, false),
+        (case(None, false), &open, false),
+        (case(Some(RunResult::Stopped), false), &open, false),
+    ] {
+        assert_eq!(goes_on(&was, run), waits, "{was:?} {run:?}");
+    }
 }
 
 #[test]
