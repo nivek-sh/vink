@@ -377,6 +377,19 @@ Instalación base comprobada
   └─ generación 13 + estado «partido» → instancia B → cambios de B
 ```
 
+**Identidades (definidas el 11-dic-2026; las comparten 6.2, 6.3b, 6.4, 6.5 y 6.6).** Los nombres y alias son para las personas. Lo que se guarda y se compara son estos identificadores:
+
+| Qué | Identificador | Qué lo determina |
+|---|---|---|
+| Generación | `g-` + SHA-256 del manifiesto canónico (se muestra abreviado) | Rutas relativas, tamaño y SHA-256 de cada archivo desplegado, eliminaciones y base requerida. No entran la fecha, el alias, el perfil ni la revisión de origen: se anotan aparte. |
+| Estado | `s-` + SHA-256 de su lista de archivos (`files_sha256`, que ya existe) | El contenido guardado, no su nombre. Los estados sin esa lista no tienen identificador, y se dice. |
+| Ejecución | `run_id`, único también tras reiniciar el agente | Arranque del agente y contador. Hoy usa el PID del agente y puede repetirse. Para los clientes es texto opaco. |
+
+- Cada ejecución anota la generación, el estado inicial, el SHA-256 del perfil efectivo y la versión de vink.
+- El estado inicial es uno de estos: un estado guardado, vacío (`--clean-state`), heredado de lo que ya tenía la instancia, o desconocido. Solo los dos primeros permiten afirmar que dos ejecuciones partieron de lo mismo.
+- Sin generaciones, la ejecución lo indica y sigue funcionando como hasta ahora.
+- Un identificador abreviado que coincide con varios se rechaza.
+
 - [ ] **6.2a · Crear y elegir una generación (M).** Preparar el despliegue aparte. Publicar el manifiesto y su identificador solo al completar la copia y verificar los SHA-256 de binarios, recursos y configuración declarados. Registrar la base requerida, las eliminaciones, el perfil efectivo y la revisión de origen si existe. Proponer `run --generation` y `rollback` para seleccionar una generación anterior. Mantener el flujo actual de perfiles sin generaciones.
   - **Prueba.** Interrumpir un deploy y verificar que sigue disponible la última generación completa.
 - [ ] **6.2b · Separar las escrituras (M).** Definir qué rutas pertenecen al deploy y cuáles al estado. Rechazar solapamientos ambiguos, incluidos los perfiles cuyo estado abarca toda la instancia. Detectar cambios de base, ejecutables que sigan compartidos y scripts que escriban fuera del destino preparado. Explicar qué impide reproducir el caso.
