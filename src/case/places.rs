@@ -23,7 +23,15 @@ const INSTANCE_DIR: &str = "instance_dir";
 const DATA: &str = crate::instances::INSTANCE_DATA_SUBDIR;
 
 /// The known folders of this computer for one app, the deepest first.
-pub struct Places(Vec<(&'static str, String)>);
+pub struct Places(Vec<Known>);
+
+struct Known {
+    name: &'static str,
+    folder: String,
+    /// Each part of it, with its long and its short name (`RUNNER~1`):
+    /// programs write either.
+    parts: Vec<[String; 2]>,
+}
 
 impl Places {
     pub fn of(exe: &Path, instance_dir: Option<&Path>) -> Self {
@@ -41,13 +49,27 @@ impl Places {
     pub fn new(mut all: Vec<(&'static str, String)>) -> Self {
         // The app may be in `C:\`, which is in every other path too.
         all.retain(|(_, folder)| folder.len() > 3);
-        all.sort_by_key(|(_, folder)| std::cmp::Reverse(folder.len()));
+        let mut all: Vec<Known> = all
+            .into_iter()
+            .map(|(name, folder)| Known {
+                name,
+                parts: parts(&folder),
+                folder,
+            })
+            .collect();
+        let length = |k: &Known| {
+            k.parts
+                .iter()
+                .map(|[long, _]| long.len() + 1)
+                .sum::<usize>()
+        };
+        all.sort_by_key(|k| std::cmp::Reverse(length(k)));
         Self(all)
     }
 
     /// Without the folder of the app, to say where the app itself was.
     pub fn without_app(mut self) -> Self {
-        self.0.retain(|(name, _)| *name != ROOTS[0]);
+        self.0.retain(|k| k.name != ROOTS[0]);
         self
     }
 
@@ -64,7 +86,7 @@ impl Places {
             let found = self
                 .0
                 .iter()
-                .find_map(|(name, folder)| Some((name, after_folder(rest, folder)?)));
+                .find_map(|k| Some((k.name, after_folder(rest, &k.parts)?)));
             if let Some((name, after)) = found {
                 out.push_str(&format!("{OPEN}{name}>"));
                 rest = after;
@@ -90,10 +112,10 @@ impl Places {
             if name == LITERAL {
                 out.push_str(OPEN);
             } else {
-                let place = self.0.iter().find(|(n, _)| *n == name);
-                let (_, folder) = place
+                let place = self.0.iter().find(|k| k.name == name);
+                let place = place
                     .with_context(|| format!("There is no {name} folder here for {text:?}"))?;
-                out.push_str(folder);
+                out.push_str(&place.folder);
             }
             rest = &after[end + 1..];
         }
@@ -110,23 +132,63 @@ impl Places {
     }
 }
 
-/// What follows `folder` at the start of `text`, or `None` when it does not
-/// start with it. `/` is as good as `\`.
-fn after_folder<'a>(text: &'a str, folder: &str) -> Option<&'a str> {
-    let same = |a: char, b: char| {
-        let slash = |c| if c == '/' { '\\' } else { c };
-        slash(a) == slash(b) || a.to_lowercase().eq(b.to_lowercase())
+/// The parts of `folder`, each with the long and the short name that Windows
+/// has for it. Both are the one it has here when there is no other.
+fn parts(folder: &str) -> Vec<[String; 2]> {
+    use windows::Win32::Storage::FileSystem::{GetLongPathNameW, GetShortPathNameW};
+    use windows::core::HSTRING;
+    let path = HSTRING::from(folder);
+    // Paths are longer than `MAX_PATH` only where a program asks for it.
+    let mut buffer = vec![0u16; 32 * 1024];
+    let mut read = |ask: &dyn Fn(&mut [u16]) -> u32| {
+        let written = ask(&mut buffer) as usize;
+        // 0: the folder is not there, so it has no other name.
+        let text = buffer.get(..written).filter(|text| !text.is_empty());
+        text.and_then(|text| String::from_utf16(text).ok())
+            .unwrap_or_else(|| folder.to_string())
     };
+    // SAFETY: both write at most the length of the buffer they are given.
+    let long = read(&|to| unsafe { GetLongPathNameW(&path, Some(to)) });
+    let short = read(&|to| unsafe { GetShortPathNameW(&path, Some(to)) });
+    let split = |path: &str| -> Vec<String> {
+        let path = path.trim_end_matches(SLASHES);
+        path.split(SLASHES).map(str::to_string).collect()
+    };
+    let (long, short) = (split(&long), split(&short));
+    if long.len() != short.len() {
+        return split(folder).into_iter().map(|p| [p.clone(), p]).collect();
+    }
+    std::iter::zip(long, short).map(|(l, s)| [l, s]).collect()
+}
+
+const SLASHES: [char; 2] = ['\\', '/'];
+
+/// What follows the folder with these parts at the start of `text`, or `None`
+/// when it does not start with it.
+fn after_folder<'a>(text: &'a str, parts: &[[String; 2]]) -> Option<&'a str> {
+    let (last, above) = parts.split_last()?;
+    let mut rest = text;
+    for names in above {
+        let after = |name: &String| after_name(rest, name)?.strip_prefix(SLASHES);
+        rest = names.iter().find_map(after)?;
+    }
+    // `C:\Users\ann` is not in `C:\Users\anna`.
+    let goes_on = |c: char| c.is_alphanumeric() || matches!(c, '_' | '-' | '~');
+    last.iter()
+        .filter_map(|name| after_name(rest, name))
+        .find(|after| !after.starts_with(goes_on))
+}
+
+/// What follows `name` at the start of `text`, in any case.
+fn after_name<'a>(text: &'a str, name: &str) -> Option<&'a str> {
     let mut rest = text.chars();
-    for wanted in folder.chars() {
-        if !same(rest.next()?, wanted) {
+    for wanted in name.chars() {
+        let c = rest.next()?;
+        if c != wanted && !c.to_lowercase().eq(wanted.to_lowercase()) {
             return None;
         }
     }
-    let rest = rest.as_str();
-    // `C:\Users\ann` is not in `C:\Users\anna`.
-    let goes_on = |c: char| c.is_alphanumeric() || matches!(c, '_' | '-');
-    (!rest.starts_with(goes_on)).then_some(rest)
+    Some(rest.as_str())
 }
 
 fn each_text(value: &mut Value, change: &mut dyn FnMut(&str) -> Result<String>) -> Result<()> {
@@ -223,6 +285,36 @@ mod tests {
         }
         assert!(there.show("<vink:moon>").is_err());
         assert!(there.show("<vink:user").is_err());
+    }
+
+    #[test]
+    fn a_folder_is_hidden_by_any_of_its_names() {
+        let above = std::env::temp_dir().join(format!("vink places {}", std::process::id()));
+        let folder = above.join("a long name");
+        std::fs::create_dir_all(&folder).unwrap();
+        let known = parts(&folder.display().to_string());
+        std::fs::remove_dir_all(&above).unwrap();
+        let join = |pick: &dyn Fn(usize) -> usize| {
+            let parts: Vec<&str> = (0..known.len()).map(|i| &*known[i][pick(i)]).collect();
+            parts.join(r"\")
+        };
+        let (long, short) = (join(&|_| 0), join(&|_| 1));
+        assert!(long.ends_with("a long name"), "{long}");
+        // Some disks have no short names, and then these are all the same.
+        let here = Places(vec![Known {
+            name: "user",
+            folder: long.clone(),
+            parts: known.clone(),
+        }]);
+        for written in [long, short, join(&|i| i % 2), join(&|i| (i + 1) % 2)] {
+            let hidden = here.hide(&format!(r"in {written}\a.txt"));
+            assert_eq!(hidden, r"in <vink:user>\a.txt", "{written}");
+        }
+        let gone = parts(r"Z:\not\there");
+        assert_eq!(
+            gone,
+            ["Z:", "not", "there"].map(|p| [p.to_string(), p.into()])
+        );
     }
 
     #[test]
