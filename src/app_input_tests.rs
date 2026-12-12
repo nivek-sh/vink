@@ -22,18 +22,19 @@ use windows::Win32::Devices::HumanInterfaceDevice::{
 use windows::Win32::Foundation::LRESULT;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, GetFocus, GetKeyState, GetKeyboardState, VK_LEFT, VK_RIGHT, VK_XBUTTON1,
-    VK_XBUTTON2,
+    GetAsyncKeyState, GetFocus, GetKeyState, GetKeyboardState, VK_ESCAPE, VK_LEFT, VK_RIGHT,
+    VK_XBUTTON1, VK_XBUTTON2,
 };
 use windows::Win32::UI::Input::{
     GetRawInputBuffer, GetRawInputData, HRAWINPUT, RAWINPUT, RAWINPUTDEVICE, RAWINPUTHEADER,
     RID_INPUT, RIDEV_INPUTSINK, RIM_TYPEMOUSE, RegisterRawInputDevices,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    ClipCursor, CreateWindowExW, DefWindowProcW, DispatchMessageW, GetCursorPos, HWND_MESSAGE, MSG,
-    MsgWaitForMultipleObjects, PM_REMOVE, PeekMessageW, QS_RAWINPUT, RegisterClassW, SendMessageW,
-    SetCursorPos, ShowCursor, TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE, WM_ACTIVATE,
-    WM_ACTIVATEAPP, WM_CLOSE, WM_KILLFOCUS, WM_SETFOCUS, WNDCLASSW, WS_OVERLAPPEDWINDOW,
+    ClipCursor, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetCursorPos,
+    HWND_MESSAGE, MSG, MsgWaitForMultipleObjects, PM_REMOVE, PeekMessageW, QS_RAWINPUT,
+    RegisterClassW, SendMessageW, SetCursorPos, ShowCursor, TranslateMessage, WINDOW_EX_STYLE,
+    WINDOW_STYLE, WM_ACTIVATE, WM_ACTIVATEAPP, WM_CLOSE, WM_KILLFOCUS, WM_SETFOCUS, WNDCLASSW,
+    WS_OVERLAPPEDWINDOW,
 };
 use windows::core::{Interface, w};
 
@@ -184,6 +185,10 @@ unsafe extern "system" fn window_proc(
         _ => {}
     });
     if message == WM_CLOSE {
+        return LRESULT(0);
+    }
+    if message == WM_KEYDOWN && wparam.0 as u16 == VK_ESCAPE.0 {
+        unsafe { DestroyWindow(hwnd) }.unwrap();
         return LRESULT(0);
     }
     if matches!(message, WM_XBUTTONDOWN | WM_XBUTTONUP | WM_XBUTTONDBLCLK) {
@@ -621,6 +626,15 @@ fn an_app_keeps_the_focus_it_believes_to_have() {
         "told once that it is in front, never that it is not"
     );
     assert!(seen.foreground && seen.focus);
+}
+
+#[test]
+fn a_key_that_closes_the_window_worked() {
+    let app = App::start(BY_MESSAGE);
+    let input = app.input();
+    input.key_sequence(&["Escape".into()], 50, 0).unwrap();
+    let after = input.key_sequence(&["A".into()], 0, 0).unwrap_err();
+    assert!(format!("{after:#}").contains("closed"), "{after:#}");
 }
 
 #[test]

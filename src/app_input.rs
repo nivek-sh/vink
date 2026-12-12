@@ -25,7 +25,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::WindowsAndMessaging::{
     CS_DBLCLKS, CWP_SKIPDISABLED, CWP_SKIPINVISIBLE, CWP_SKIPTRANSPARENT, ChildWindowFromPointEx,
     GA_ROOT, GCL_STYLE, GUITHREADINFO, GetAncestor, GetClassLongPtrW, GetForegroundWindow,
-    GetGUIThreadInfo, GetSystemMetrics, GetWindowThreadProcessId, IsIconic, PostMessageW,
+    GetGUIThreadInfo, GetSystemMetrics, GetWindowThreadProcessId, IsIconic, IsWindow, PostMessageW,
     SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
     SW_SHOWNOACTIVATE, ShowWindow, WM_CHAR, WM_INPUT, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDBLCLK,
     WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDBLCLK, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL,
@@ -409,8 +409,17 @@ impl AppInput {
         if down {
             turns::send(|| self.send_key(key, true))
         } else {
-            self.send_key(key, false)
+            self.unless_closed(self.send_key(key, false))
         }
+    }
+
+    /// What was sent on the way up. A key or button may close the window as
+    /// soon as it goes down, and then nothing is left to let go of.
+    fn unless_closed(&self, released: Result<()>) -> Result<()> {
+        released.or_else(|e| match unsafe { IsWindow(Some(self.window)) }.as_bool() {
+            true => Err(e),
+            false => Ok(()),
+        })
     }
 
     fn send_key(&self, key: ScancodeKey, down: bool) -> Result<()> {
@@ -584,7 +593,7 @@ impl AppInput {
         if down {
             turns::send(|| self.send_button(button, true, double))
         } else {
-            self.send_button(button, false, double)
+            self.unless_closed(self.send_button(button, false, double))
         }
     }
 
