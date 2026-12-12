@@ -21,7 +21,7 @@ Esta sección fija la secuencia. Los identificadores E0–E8 y 2c.x siguen siend
 
 ### Orden de trabajo
 
-**Siguiente · bloque B.** El bloque A se cerró el 11-dic-2026 con `alpha.16`. E6.2, E6.3, E6.4 y E7.8 están hechas. E7.7 y E7.1a también. Siguen E6.5, E6.6 y las decisiones de la [propuesta de 8.8a](../proposals/interface-freeze.md).
+**Siguiente · bloque B.** El bloque A se cerró el 11-dic-2026 con `alpha.16`. E6.2, E6.3, E6.4 y E7.8 están hechas. E7.7 y E7.1a también. De E7.1b falta la prueba en vivo. Siguen E6.5, E6.6 y las decisiones de la [propuesta de 8.8a](../proposals/interface-freeze.md).
 
 | Bloque | Orden y dependencias | Criterio de cierre |
 |---|---|---|
@@ -511,6 +511,19 @@ Conservar la numeración de E7. Antes de cada iniciativa comprobar qué se puede
   - **Límites.** La traza no arranca la app. Un arrastre se reproduce en línea recta. No se guarda pasar el cursor sin pulsar. No se detecta un PIN pulsado en un teclado en pantalla ni lo privado que se vea en una imagen. No funciona con `--window-frame`.
 - [ ] **7.1b · `vink compile-trace` (M, tras E6.3a y E7.1a).** Generar un escenario editable con anclas UIA, OCR o visuales y aserciones. Ejecutarlo con `vink test` sin modelo.
   - **Prueba.** Repetir con otra posición de ventana y fallar en el paso esperado si cambia la interfaz. Una futura reparación asistida (`--heal`) propondrá cambios para revisión sin modificar silenciosamente la expectativa.
+  - **Hecho, a falta de la prueba en vivo.** `vink record to-scenario GRABACION [--learn]` escribe un escenario TOML y sus imágenes al lado. Sirve para las grabaciones de `vink record` y de `vink view`. Las comprobaciones de la grabación pasan a ser pasos. `vink test` gana los pasos que faltaban: clic, arrastre, rueda y cursor sobre un control, un texto o una imagen (`on`), teclas mantenidas, mando, ratón relativo, portapapeles, esperas, `expect_ui`, `expect_health`, `stop`, `todo` y texto desde una variable de entorno (`text_env`).
+  - **Decisiones.**
+    - **El nombre.** `to-scenario` dentro de `vink record`: quien usa vink conoce «grabación» y «escenario», y «traza» no aparece en ningún otro sitio. No hay herramienta MCP, como tampoco la hay para grabar, reproducir o ejecutar escenarios.
+    - **De dónde salen las anclas.** La grabación solo tiene el punto y la ventana. Mirar la app mientras se graba llegaría tarde en la vista, que se entera del clic cuando el agente ya lo aceptó, y retrasaría cada orden en `vink record`. Además leería la pantalla de quien solo pidió grabar sus acciones. Por eso `--learn` repite los pasos con el motor de `replay` y mira la ventana justo antes de cada clic. No cambia el formato y de paso comprueba que la grabación se puede repetir. Sin `--learn` los clics van por posición, y un comentario lo dice.
+    - **Orden.** Control con nombre, texto de OCR, imagen de 48 a 192 píxeles alrededor del punto y, si nada es único en la ventana, posición. Una posición exige el mismo tamaño de ventana.
+    - **Un solo motor.** `vink test` envía la entrada con el `Replayer` y busca con `replay/spot.rs`, que también usan el replay y la vista. Si el paso falla, dice qué esperaba y qué encontró, y suelta lo que tenía pulsado.
+    - **Texto oculto.** Se escribe desde una variable de entorno, que `--learn` también necesita. Desde el último clic anterior no se guardan textos ni imágenes, los nombres de controles se comparan con lo escrito y los títulos de ventanas nuevas quedan por rellenar. `--include-private` lo guarda todo. Las comprobaciones que añadió la persona se conservan siempre.
+    - **Lo que falta en la grabación** (gestos, pausas, pasos sin app) es un paso `todo` que falla hasta que alguien lo escribe.
+    - El archivo no lleva fechas ni identificadores: la misma grabación da el mismo archivo. No se sobrescribe sin `--force`.
+    - Cambia un detalle de `vink test`: los pasos de entrada esperan hasta 10 s a su ventana, y `expect_screenshot` también espera a que coincida. Los escenarios anteriores siguen sirviendo.
+  - **Comprobado con pruebas automáticas** sobre el agente simulado: grabar, aprender, escribir y ejecutar con la ventana y su contenido en otro sitio, y fallar en el paso esperado si cambia un botón, un dibujo o un texto. El texto oculto no aparece en el archivo, en las imágenes ni en el resultado aunque la app lo muestre en su título, en un botón, en un texto o desde antes. También la variable que falta, los pasos por rellenar, teclas mantenidas, diálogos, dos copias, perfiles, el mismo archivo dos veces y campos desconocidos.
+  - **Sin comprobar.** Todo con un agente y una app reales: los nombres que da UIA, el OCR, las imágenes con el cursor encima, el tiempo de cada búsqueda y un perfil que arranca la app. Para probarlo, `dx11-spin --form` abre una ventana con un campo, un botón, un texto pintado y un dibujo.
+  - **Límites.** Si el OCR no reconoce el texto oculto en la ventana, una imagen de un clic anterior podría mostrarlo: el README pide revisar las imágenes. Una imagen deja de coincidir si cambian el tema, la escala o la letra. En una app que nunca deja de moverse, cada paso espera 3 s si no se quita `settle_ms`. Un control deslizante se busca por imagen o posición. Los estados y generaciones no se restauran: un comentario lo avisa.
 
 ## D. Producto y distribución
 
