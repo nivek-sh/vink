@@ -545,6 +545,8 @@ The agent sees it as `controller` (`agent` or `person`) in `vink_process_status`
 
 Apps launched with `--input shim` get your input next to whatever an AI agent does in other apps. The rest share the session's one mouse, keyboard and focus. Your view brings the app to the front, input the agent sends to another of these apps brings that one to the front, and each waits for the other to finish.
 
+To keep what you do as steps that vink can repeat, see [Record what you do yourself](#record-what-you-do-yourself).
+
 Nothing is copied up front, whatever the size of the game. The instance reads the original files, and those it changes, creates or deletes are kept in `%LOCALAPPDATA%\vink\instances` (`instance_files` in the output). The originals never change. An instance keeps its files between runs; `--fresh` starts it from the originals again. Without a profile, use `--instance-folder` (repeatable). Folders can start with `{app_dir}`, `{documents}`, `{appdata}`, `{localappdata}`, `{locallow}`, `{saved_games}` or `{user}`.
 
 To see what stores are on disk and clean up old ones:
@@ -739,6 +741,42 @@ vink replay session.jsonl
 - Recordings made by 0.1.0-alpha.16 or older do not say which run and window each step was for. They still play, at their recorded times (`--speed` as before), and the result says so in `limits`: a slower load, a moved window or another result goes unnoticed. The replay stops if two copies of the app are open, or if a step names a run id, a pid, a window handle or a screenshot of the recorded session, because the same id may belong to another app now. For a run id, say which run it is with `--link RECORDED=RUN_ID`. Record them again to get the rest.
 
 A recording holds what you typed, the titles of the windows and, with `--image`, what they showed. Look through it before you share it.
+
+### Record what you do yourself
+
+`vink view` can write down what you do in an app with your own mouse and keyboard, as steps for `vink replay`:
+
+```powershell
+vink view --run rmlq2z8f1-1 --control --record demo.jsonl
+# in the menu of the view's title bar: Record > Start recording what I do
+vink replay demo.jsonl
+```
+
+**Nothing is recorded until you say so.** `--record` only names the file. The recording starts when you choose **Record > Start recording what I do** in the menu of the view's title bar (right-click it), and no command or MCP tool can start it. While it runs, a red bar at the top of the view and `[RECORDING]` in its title say so, with the app, the file and what happens to your typing. The bar is amber during a pause. In a grid, the app that is recorded also has a red border. Pause, go on and stop from the same menu. The next recording in the same view goes to `demo.2.jsonl`. An existing file is only overwritten with `--force`.
+
+**Only what the view sent to that app is recorded.** In a grid that is the app you clicked last when you started. What you do in other apps, in other windows and on your desktop is not in the file, nor are the keys that the view keeps for itself (Alt+Tab, the Windows key, `--release-key`) or what the agent does meanwhile. Ctrl+V is recorded as that shortcut, never with what it pasted.
+
+**What you type is left out by default.** vink cannot tell reliably when a password box has the focus: browsers, games and apps that draw their own controls do not always say so. So every key that writes something is left out, and the recording only says that there was text. Its characters never reach the disk, nor does how many there were. Enter, Tab, arrows, function keys and shortcuts with Ctrl or Alt are kept. Change it in the Record menu at any time, or start with `--record-typing`:
+
+| `--record-typing` | In the menu | For |
+|---|---|---|
+| `hide` (default) | Leave out what I type | Anything that may be private |
+| `text` | Write down the text I type | Filling in forms |
+| `keys` | Write down the keys I press (games) | Games, where W is a movement: keeps each key and how long it was down |
+
+vink does not notice other private things: a PIN that you click on an on-screen keypad, or what an image check shows.
+
+**Say what you expect.** With the same menu, the recording notes what must be true at that point: the app looks as it does now, it shows a text or a control (click it), or it is running. These are the checks of `vink record expect`, and the replay waits for them. Change their tolerances or time limits in the file.
+
+**If something goes wrong**, every step up to then is already in the file. Its last line says why it ended: you stopped it, the view closed, the app ended, the connection was lost, or the input failed. If the view itself was killed there is no such line, and the replay says that too.
+
+**What such a recording cannot do:**
+
+- It does not start the app. Start it before the replay.
+- The replay stops at text that was left out. Write the text in that line of the file and remove `blocked` and `unlinked`, or skip it with `--keep-going`.
+- A drag goes straight from where it started to where it ended, so drawings and curves are lost. Moving the cursor over something without clicking is not recorded.
+- Turning the camera, the wheel, a key or a second button while a mouse button is down has no step that does the same. The recording marks the place and the replay stops there.
+- It does not work with `--window-frame`.
 
 ### Share a run as a case
 
