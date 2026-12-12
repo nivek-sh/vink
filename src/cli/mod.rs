@@ -186,6 +186,23 @@ fn dispatch(cli: Cli) -> Result<()> {
             RecordCommand::Expect(args) => record_expect(port, *args)?,
             RecordCommand::Stop => crate::recorder::stop()?,
             RecordCommand::Status => crate::recorder::status(),
+            RecordCommand::ToScenario {
+                recording,
+                out,
+                learn,
+                profile,
+                include_private,
+                force,
+            } => crate::scenario::compile::to_scenario(
+                &recording,
+                &crate::scenario::compile::Options {
+                    out,
+                    learn,
+                    profile,
+                    include_private,
+                    force,
+                },
+            )?,
         }),
         C::Replay {
             file,

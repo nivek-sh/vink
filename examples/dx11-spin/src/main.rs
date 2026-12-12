@@ -41,8 +41,12 @@
 //! - `--fail-on-starts <LIST>` (`--starts-file <PATH>`): crash or hang only in
 //!   these starts, such as `2,5`. The file counts them, so keep it where no
 //!   instance has its own.
+//!
+//! `--form` opens a window with controls and text instead (see `form.rs`).
 
 #![windows_subsystem = "windows"]
+
+mod form;
 
 use std::cell::RefCell;
 use std::collections::HashSet;
@@ -465,6 +469,9 @@ fn fails_this_time() -> bool {
 }
 
 fn main() -> Result<()> {
+    if flag("--form") {
+        return form::run();
+    }
     let (w, h) = (arg("--width", 1280), arg("--height", 720));
     let fails = fails_this_time();
     let crash_after_ms = opt_u64("--crash-after-ms").filter(|_| fails);

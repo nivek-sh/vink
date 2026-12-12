@@ -1,6 +1,7 @@
 //! Pixel comparison of two screenshots: `vink diff`, visual checks in
 //! `vink test`, and the `diff` option of screenshots.
 
+use std::collections::HashMap;
 use std::fs::File;
 use std::io::BufReader;
 use std::path::Path;
@@ -214,6 +215,82 @@ pub fn highlight(a: &Image, b: &Image, opts: &DiffOptions) -> Image {
     }
 }
 
+/// Whether every pixel of an image is the same color, up to `threshold`.
+pub fn is_flat(img: &Image, threshold: u8) -> bool {
+    let Some((first, rest)) = img.rgba.as_chunks::<4>().0.split_first() else {
+        return true;
+    };
+    rest.iter()
+        .all(|p| (0..4).all(|c| p[c].abs_diff(first[c]) <= threshold))
+}
+
+/// Where `part` is in `img`, the best match first: the places where at most
+/// `max_ratio` of its pixels differ by more than `threshold`, and most of
+/// those that are least like its background do not: an icon is not found where
+/// only its background is. Matches that overlap by more than half count as one.
+pub fn find(img: &Image, part: &Image, threshold: u8, max_ratio: f64) -> Vec<Rect> {
+    /// A part that is in so many places is in no place of its own.
+    const ENOUGH: usize = 1_000;
+    /// How many pixels have to say that it is there.
+    const TELLING: usize = 64;
+    let (w, h) = (part.width, part.height);
+    if w == 0 || h == 0 || w > img.width || h > img.height {
+        return Vec::new();
+    }
+    let pixels = part.rgba.as_chunks::<4>().0;
+    let window = img.rgba.as_chunks::<4>().0;
+    let mut count: HashMap<[u8; 4], usize> = HashMap::new();
+    for p in pixels {
+        *count.entry(*p).or_default() += 1;
+    }
+    let common = count.iter().max_by_key(|(color, n)| (**n, **color));
+    let common = common.map_or([0; 4], |(color, _)| *color);
+    // Those pixels go first: a wrong place is given up after a few of them.
+    let mut order: Vec<usize> = (0..pixels.len()).collect();
+    let stands_out = |p: &[u8; 4]| (0..4).map(|c| u32::from(p[c].abs_diff(common[c]))).sum();
+    order.sort_by_key(|&i| std::cmp::Reverse::<u32>(stands_out(&pixels[i])));
+    let allowed = (max_ratio * pixels.len() as f64) as usize;
+    let telling = TELLING.min(pixels.len());
+
+    let mut found: Vec<(usize, Rect)> = Vec::new();
+    'rows: for y in 0..=img.height - h {
+        'places: for x in 0..=img.width - w {
+            let start = (y * img.width + x) as usize;
+            let mut wrong = 0;
+            for (n, &i) in order.iter().enumerate() {
+                let (row, column) = (i / w as usize, i % w as usize);
+                let here = &window[start + row * img.width as usize + column];
+                if (0..4).any(|c| here[c].abs_diff(pixels[i][c]) > threshold) {
+                    wrong += 1;
+                    if wrong > allowed || (n < telling && wrong > telling / 2) {
+                        continue 'places;
+                    }
+                }
+            }
+            let place = Rect {
+                x,
+                y,
+                width: w,
+                height: h,
+            };
+            found.push((wrong, place));
+            if found.len() >= ENOUGH {
+                break 'rows;
+            }
+        }
+    }
+    found.sort_by_key(|f| f.0);
+    let mut out: Vec<Rect> = Vec::new();
+    for (_, r) in found {
+        let same =
+            |o: &Rect| o.x.abs_diff(r.x) < w.div_ceil(2) && o.y.abs_diff(r.y) < h.div_ceil(2);
+        if !out.iter().any(same) {
+            out.push(r);
+        }
+    }
+    out
+}
+
 /// Copies a region out of an image.
 pub fn crop(img: &Image, r: Rect) -> Result<Image> {
     if r.x + r.width > img.width || r.y + r.height > img.height {
@@ -344,6 +421,37 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.to_string().contains("differ in size"));
+    }
+
+    #[test]
+    fn finds_a_part_where_it_is_now() {
+        let mark = |img: &mut Image, (x, y): (u32, u32)| {
+            for i in 0..4 {
+                set(img, x + i, y + i, [200, 40, 40, 255]);
+            }
+        };
+        let mut was = solid(60, 40, [20, 20, 20, 255]);
+        mark(&mut was, (8, 8));
+        let part = crop(&was, "4,4,12,12".parse().unwrap()).unwrap();
+        assert!(!is_flat(&part, 8));
+        let places = |img: &Image, max_ratio| {
+            let found = find(img, &part, 8, max_ratio);
+            found.iter().map(|r| (r.x, r.y)).collect::<Vec<_>>()
+        };
+        assert_eq!(places(&was, 0.0), [(4, 4)]);
+
+        let mut now = solid(60, 40, [22, 20, 20, 255]);
+        mark(&mut now, (41, 23));
+        assert_eq!(places(&now, 0.0), [(37, 19)]);
+        // Places next to the best one are not others.
+        assert_eq!(places(&now, 0.05)[0], (37, 19));
+        assert_eq!(places(&now, 0.02), [(37, 19)]);
+        // Two of them: the caller decides what that means.
+        mark(&mut now, (10, 10));
+        assert_eq!(places(&now, 0.0).len(), 2);
+        assert!(places(&solid(60, 40, [20, 20, 20, 255]), 0.02).is_empty());
+        assert!(places(&solid(5, 5, [20, 20, 20, 255]), 0.0).is_empty());
+        assert!(is_flat(&solid(4, 4, [9, 9, 9, 255]), 0));
     }
 
     #[test]

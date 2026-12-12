@@ -22,18 +22,19 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 
 use self::steps::{Mark, Sent, Step, Steps, Typing};
 use super::ViewState;
 use super::control::Queued;
 use super::layout::CellStatus;
-use crate::protocol::{AgentRequest, AgentResponse, LiveEvent};
+use crate::protocol::{AgentRequest, LiveEvent};
 use crate::recorder::{
     self, Check, DEFAULT_MAX_RATIO, DEFAULT_THRESHOLD, EndedBy, Expect, Note, Recorded, RunState,
     Target, World, selector,
 };
 use crate::replay::Session;
+use crate::replay::spot::{Node, controls};
 
 const TICK: Duration = Duration::from_millis(250);
 /// How old the list of runs and windows may get.
@@ -373,42 +374,16 @@ fn text_at(s: &mut dyn Session, port: u16, hwnd: isize, at: (i32, i32)) -> Resul
 }
 
 fn control_at(s: &mut dyn Session, port: u16, hwnd: isize, at: (i32, i32)) -> Result<Expect> {
-    #[derive(Deserialize)]
-    struct Node {
-        depth: u32,
-        name: String,
-        #[serde(rename = "type")]
-        control_type: String,
-        x: i32,
-        y: i32,
-        width: i32,
-        height: i32,
-    }
-    let request = AgentRequest::UiTree {
-        hwnd: Some(hwnd),
-        process_name: None,
-        title_contains: None,
-        run_id: None,
-        name: None,
-        control_type: None,
-        max_depth: 64,
-        max_nodes: 5_000,
-    };
-    let data = match s.send(port, &request)? {
-        AgentResponse::Ok { data } => data,
-        AgentResponse::Error { message, .. } => bail!("Not added: {message}"),
-    };
-    let nodes: Vec<Node> = serde_json::from_value(data["nodes"].clone())
-        .context("Not added: vink cannot read the app's controls")?;
+    let nodes = controls(s, port, hwnd, None, None, false);
     let node = nodes
+        .map_err(|e| anyhow::anyhow!("Not added: {e}"))?
         .into_iter()
-        .filter(|n| n.depth > 0 && !n.name.trim().is_empty())
-        .filter(|n| (n.x..n.x + n.width).contains(&at.0) && (n.y..n.y + n.height).contains(&at.1))
-        .min_by_key(|n| i64::from(n.width) * i64::from(n.height))
+        .filter(|n| !n.control.name.trim().is_empty() && n.has(at))
+        .min_by_key(Node::area)
         .context("Not added: the app shows no control with a name there")?;
     Ok(Expect::Ui {
-        name: Some(node.name),
-        control_type: Some(node.control_type),
+        name: Some(node.control.name),
+        control_type: Some(node.control.control_type),
         exact: true,
     })
 }

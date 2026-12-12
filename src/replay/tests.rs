@@ -1,6 +1,8 @@
 use super::fake::{Fake, Got, PORT, Recording, move_to, req, run as game, window, world};
 use super::*;
+use crate::imagediff;
 use crate::recorder::{FORMAT, RunState};
+use serde::Deserialize;
 
 fn replay(on: &mut Fake, rec: &Recording, opts: &ReplayOptions) -> Value {
     run(on, &rec.0, Path::new(""), opts).unwrap()
