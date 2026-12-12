@@ -15,13 +15,13 @@ Esta sección fija la secuencia. Los identificadores E0–E8 y 2c.x siguen siend
 | Referencia | Alcance comprobado |
 |---|---|
 | Publicado hasta `v0.1.0-alpha.16` | Plan v1, E0–E5 y bloque A. La última alpha incorpora 2c.1–2c.5, `compare`, menú, espejo y mosaico, entrada por proceso y control desde la vista, E6.1, el inicio del agente estándar por tarea (8.9) y los botones X1/X2 (8.10). Dos FL27 y dos Big Ambitions recibieron órdenes independientes. El control desde la vista se probó con un script. |
-| En `main`, pendiente de publicar | Las generaciones de E6.2a. El aviso de `vink update` sobre los procesos que siguen con la versión anterior. |
+| En `main`, pendiente de publicar | Las generaciones de E6.2a. El replay por condiciones de E6.3a. El aviso de `vink update` sobre los procesos que siguen con la versión anterior. |
 | Límites comprobados | Sigue habiendo una sola Child Session conectada. Comparte la cuenta y sus permisos. Los ejecutables y el registro siguen compartidos entre copias. La protección frente al inicio de otras apps se probó con agente elevado. Faltan las [pruebas de 2c.6](PLAN-SESSION-BACKENDS.md#para-cerrarla-en-este-orden), el uso físico de la vista y E6.1 con un juego y `{instance_dir}`. |
 | Medición de referencia | En [cuatro tareas locales](../benchmarks/baseline.md#e3-bucle-de-agente-2026-12-10), las llamadas MCP bajaron de 24 a 7 y los tokens de imagen estimados de 5259 a 2277. Conservar por tarea los tiempos y las condiciones de espera. En dos tareas la comprobación tardó más. |
 
 ### Orden de trabajo
 
-**Siguiente · bloque B.** El bloque A se cerró el 11-dic-2026 con `alpha.16`. E6.2a está hecha. Sigue E6.2b. En paralelo: E6.4, y las revisiones de E6.3a, E7.8 y la propuesta de 8.8a.
+**Siguiente · bloque B.** El bloque A se cerró el 11-dic-2026 con `alpha.16`. E6.2a y E6.3a están hechas. Sigue E6.2b. En paralelo: E6.4, la prueba en vivo de E7.8 y las decisiones de la propuesta de 8.8a.
 
 | Bloque | Orden y dependencias | Criterio de cierre |
 |---|---|---|
