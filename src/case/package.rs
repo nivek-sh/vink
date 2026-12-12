@@ -158,6 +158,27 @@ impl Outcome {
         crash.is_some_and(|c| c.faulting_module.is_some() && c.faulting_offset.is_some())
     }
 
+    /// The same text for the same failure, or `None` if the app did not fail:
+    /// it did not crash, hang or end with an error code. Two crashes are the same one as `case run` sees it.
+    pub fn failure(&self) -> Option<String> {
+        if let Some(crash) = &self.crash {
+            let place = match (&crash.faulting_module, &crash.faulting_offset) {
+                (Some(module), Some(offset)) => {
+                    format!(" {}+{}", module.to_lowercase(), offset.to_lowercase())
+                }
+                (Some(module), None) => format!(" {}", module.to_lowercase()),
+                _ => String::new(),
+            };
+            return Some(format!("crash {}{place}", crash.exception_code));
+        }
+        let code = self.exit_code.filter(|c| *c != 0);
+        match self.result {
+            Some(RunResult::Crashed) => Some("crash".into()),
+            Some(RunResult::Exited) => code.map(|c| format!("exit code {c}")),
+            _ => self.hung.then(|| "hung".into()),
+        }
+    }
+
     pub fn text(&self) -> String {
         if let Some(crash) = &self.crash {
             return format!("crashed: {}", crash.summary);

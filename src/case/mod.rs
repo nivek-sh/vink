@@ -44,7 +44,9 @@ use self::package::{
 };
 pub use self::package::{DEFAULT_MAX_MB, EVIDENCE, IMAGES, Outcome};
 pub use self::places::Places;
-pub use self::repeat::{DEFAULT_SETUP_FAILURES, DEFAULT_TIMES, Expect, RepeatOptions, repeat};
+pub use self::repeat::{
+    Class, DEFAULT_SETUP_FAILURES, DEFAULT_TIMES, Expect, RepeatOptions, RepeatReport, repeat,
+};
 #[cfg(test)]
 pub use self::run::judge;
 pub use self::run::{OTHER_FILES, RunOptions, RunReport, Verdict, run};

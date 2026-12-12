@@ -27,7 +27,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use self::evidence::{Picture, Text};
-use self::results::{Bench, Metric, Shadow};
+use self::results::{Bench, Metric, Repeated, Shadow};
 use crate::case::{self, Verdict};
 use crate::crash::CrashReport;
 use crate::history::Environment;
@@ -76,6 +76,8 @@ pub struct Report {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub results_part: Option<String>,
     pub steps: Vec<Step>,
+    /// Results of `vink repeat`.
+    pub repeated: Vec<Repeated>,
     /// Results of `vink shadow`.
     pub comparisons: Vec<Shadow>,
     /// Results of `vink bench`, and their numbers side by side.

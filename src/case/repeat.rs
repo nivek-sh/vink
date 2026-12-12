@@ -11,7 +11,6 @@ use std::time::Duration;
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 
-use super::package::Outcome;
 use super::run::{Ready, RunOptions, RunReport, Verdict, deviation_kind, not_the_app};
 use crate::history::RunResult;
 use crate::replay::Kind;
@@ -61,7 +60,7 @@ impl Default for RepeatOptions {
 }
 
 /// How an attempt went, whatever the case expects.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Class {
     /// Every step went as recorded, and the app did not fail.
@@ -85,7 +84,7 @@ impl Class {
         Self::SetupFailed,
     ];
 
-    fn text(self) -> &'static str {
+    pub fn text(self) -> &'static str {
         match self {
             Self::Passed => "passed",
             Self::AppFailed => "app failed",
@@ -97,7 +96,7 @@ impl Class {
 }
 
 /// Why there are no more attempts.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Ended {
     AllDone,
@@ -109,30 +108,30 @@ pub enum Ended {
     OutOfTime,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Attempt {
     pub attempt: u32,
     pub class: Class,
     /// The same text for the same failure. Absent when it passed.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub signature: Option<String>,
     /// Compared with how the case ended.
     pub verdict: Verdict,
     pub why: String,
     /// The step that did not go as recorded.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub step: Option<u64>,
     /// `vink runs --run` shows it. Absent when the app did not start.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run_id: Option<String>,
     pub took_ms: u64,
     /// The file with everything `vink case run` says of it.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub report: Option<String>,
 }
 
 /// The attempts that failed in the same way.
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Failure {
     pub class: Class,
     pub signature: String,
@@ -140,7 +139,7 @@ pub struct Failure {
     pub of_the_case: bool,
     pub count: usize,
     /// Of the attempts that count. Absent when these do not.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rate: Option<f64>,
     pub attempts: Vec<u32>,
     pub run_ids: Vec<String>,
@@ -148,66 +147,45 @@ pub struct Failure {
     pub why: String,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RepeatReport {
     pub case: String,
     /// The one that every attempt had.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub generation: Option<String>,
     pub expect: Expect,
     /// Every attempt that counts did what was expected, and all of them do.
     pub as_expected: bool,
     /// How the case ended, as the signature of a failure. Absent: it did not
     /// fail.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub case_failure: Option<String>,
     pub asked: u32,
     pub done: usize,
     /// Those that could be done. The rates are of these.
     pub counted: usize,
     /// Absent while it goes on, or if it was interrupted.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ended: Option<Ended>,
     /// How many ended as the case did.
     pub same: usize,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub same_rate: Option<f64>,
     /// How many there are of each class.
     pub classes: BTreeMap<Class, usize>,
     /// Of `app_failed`.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub app_failure_rate: Option<f64>,
     /// The most frequent first.
     pub failures: Vec<Failure>,
     pub attempts: Vec<Attempt>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub differences: Vec<String>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub limits: Vec<String>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
     pub dir: String,
-}
-
-/// The same text for the same failure of the app, or `None` if it did not
-/// fail. Two crashes are the same one as `case run` sees it.
-fn failure_of(outcome: &Outcome) -> Option<String> {
-    if let Some(crash) = &outcome.crash {
-        let place = match (&crash.faulting_module, &crash.faulting_offset) {
-            (Some(module), Some(offset)) => {
-                format!(" {}+{}", module.to_lowercase(), offset.to_lowercase())
-            }
-            (Some(module), None) => format!(" {}", module.to_lowercase()),
-            _ => String::new(),
-        };
-        return Some(format!("crash {}{place}", crash.exception_code));
-    }
-    let code = outcome.exit_code.filter(|c| *c != 0);
-    match outcome.result {
-        Some(RunResult::Crashed) => Some("crash".into()),
-        Some(RunResult::Exited) => code.map(|c| format!("exit code {c}")),
-        _ => outcome.hung.then(|| "hung".into()),
-    }
 }
 
 /// How an attempt went, and the signature of what went wrong.
@@ -227,7 +205,7 @@ fn classify(run: &RunReport) -> (Class, Option<String>) {
         let what = what.map_or_else(|| "closed from outside".into(), name);
         return (Class::SetupFailed, Some(what + &step()));
     }
-    if let Some(failure) = failure_of(found) {
+    if let Some(failure) = found.failure() {
         return (Class::AppFailed, Some(failure));
     }
     let ended = found.result == Some(RunResult::Exited);
@@ -477,7 +455,7 @@ pub fn repeat(
         generation: ready.generation().map(str::to_string),
         expect: opts.expect,
         as_expected: false,
-        case_failure: failure_of(&package.case.outcome),
+        case_failure: package.case.outcome.failure(),
         asked: opts.times,
         done: 0,
         counted: 0,
@@ -619,6 +597,7 @@ impl RepeatReport {
 mod tests {
     use serde_json::{Value, json};
 
+    use super::super::package::Outcome;
     use super::super::run::judge;
     use super::*;
 
@@ -827,7 +806,9 @@ mod tests {
             generation: None,
             expect: opts.expect,
             as_expected: false,
-            case_failure: failure_of(&serde_json::from_value(crash("0x1040")).unwrap()),
+            case_failure: serde_json::from_value::<Outcome>(crash("0x1040"))
+                .unwrap()
+                .failure(),
             asked: opts.times,
             done: 0,
             counted: 0,

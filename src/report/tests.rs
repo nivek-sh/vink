@@ -539,6 +539,91 @@ fn a_log_without_the_imported_app_still_hides_the_users_folder() {
     assert_eq!(value, r"open <vink:user>\a.txt and <vink:user>");
 }
 
+/// What `vink repeat` keeps: some attempts crashed, and one was not done.
+fn repeated(case: &str) -> Value {
+    json!({
+        "case": case, "generation": "g-again", "expect": "same", "as_expected": false,
+        "case_failure": "crash 0xC0000005 mod.dll+0x1040",
+        "asked": 5, "done": 4, "counted": 3, "ended": "out_of_time",
+        "same": 2, "same_rate": 0.6666, "app_failure_rate": 0.6666,
+        "classes": {
+            "passed": 1, "app_failed": 2, "timed_out": 0, "deviated": 0, "setup_failed": 1
+        },
+        "failures": [
+            {
+                "class": "app_failed", "signature": "crash 0xC0000005 mod.dll+0x1040",
+                "of_the_case": true, "count": 2, "rate": 0.6666, "attempts": [1, 4],
+                "run_ids": ["r5-1", "r5-4"], "why": HOSTILE,
+            },
+            {
+                "class": "setup_failed", "signature": HOSTILE, "of_the_case": false,
+                "count": 1, "attempts": [3], "run_ids": [], "why": "No agent",
+            },
+        ],
+        "attempts": [
+            { "attempt": 1, "class": "app_failed", "signature": "crash", "verdict": "same",
+              "why": HOSTILE, "step": 4, "run_id": "r5-1", "took_ms": 2100,
+              "report": "attempt-0001.json" },
+            { "attempt": 2, "class": "passed", "verdict": "different", "why": "It is open",
+              "run_id": "r5-2", "took_ms": 900 },
+            { "attempt": 3, "class": "setup_failed", "signature": HOSTILE,
+              "verdict": "inconclusive", "why": "No agent", "took_ms": 5 },
+            { "attempt": 4, "class": "app_failed", "signature": "crash", "verdict": "same",
+              "why": "The same crash", "run_id": "r5-4", "took_ms": 2000 },
+        ],
+        "limits": ["A limit of its own"], "dir": r"C:\somewhere",
+    })
+}
+
+#[test]
+fn a_repeated_case_says_how_many_times_it_failed() {
+    let made = Made::new("repeated");
+    let case = again(&made.file, true).case;
+    let (mut never, mut none) = (repeated(&case), repeated(&case));
+    never["classes"] = json!({ "passed": 3, "setup_failed": 1 });
+    never["failures"] = json!([]);
+    none["classes"] = json!({ "setup_failed": 3 });
+    none["counted"] = 0.into();
+    // Each one is kept as this file, in a folder of its own.
+    let files = [("often", repeated(&case)), ("fixed", never), ("away", none)];
+    let files = files.map(|(name, value)| {
+        let file = made.temp.0.join(name).join("summary.json");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, value.to_string()).unwrap();
+        file
+    });
+    let opts = made.opts(&files.each_ref());
+    let written = made.ann.on(|| write(&opts)).unwrap();
+    assert_eq!(
+        written.headline,
+        "game fails in often (2 of 3 attempts), and cannot be judged in away (0 attempts), and does not fail in fixed (3 attempts)"
+    );
+    let page = std::fs::read_to_string(&opts.out).unwrap();
+    tags(&page);
+    let json = std::fs::read_to_string(opts.json.as_ref().unwrap()).unwrap();
+    assert_eq!(
+        html::page(&serde_json::from_str::<Report>(&json).unwrap()),
+        page
+    );
+    for text in [
+        "4 of 5 that were asked for",
+        "<dd>2 (67%)</dd>",
+        "1 (not the app&#39;s fault, so not in the shares)",
+        "As in the original run",
+        "<td>1, 4</td>",
+        "g-again",
+        "A limit of its own",
+        "may still come in another one",
+    ] {
+        assert!(page.contains(text), "{text}");
+    }
+    assert!(!page.contains("<script"));
+    assert!(!written.missing.iter().any(|m| m.contains("still happens")));
+
+    let other = made.save("other", &repeated("c-0123456789abcdef"));
+    assert!(said(made.try_build(&made.opts(&[&other]))).contains("result of the case"));
+}
+
 #[test]
 fn only_results_of_this_case_are_taken() {
     let made = Made::new("results");
@@ -646,7 +731,9 @@ fn a_verdict_is_told_as_what_it_means_for_the_failure() {
         (&failure, &open, Different, None, Clean),
         (&failure, &stopped, Different, None, Clean),
         (&failure, &exited(0), Different, None, Clean),
-        (&failure, &exited(3), Different, None, Other),
+        (&failure, &exited(3), Different, None, Fails),
+        (&exited(3), &exited(3), Same, None, Fails),
+        (&exited(3), &exited(0), Different, None, Clean),
         (&failure, &killed, Different, None, Unknown),
         // Not crashing is not enough to say that it is fixed.
         (&failure, &open, Different, at, Other),

@@ -8,7 +8,7 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use super::evidence::{self, Gallery};
-use super::results::{self, Bench, Found};
+use super::results::{self, Bench, Found, Repeated};
 use super::{About, Crash, FORMAT, Options, Report, Run, State, Step, Stop, Went};
 use crate::case::{self, Opened, Outcome, RunReport, Verdict};
 use crate::history::RunResult;
@@ -33,24 +33,34 @@ pub fn build(opened: &mut Opened, opts: &Options) -> Result<Report> {
         ..original(&case.outcome, &recorded, case.started_ms)
     }];
     let mut went = Vec::new();
+    let mut repeated = Vec::new();
     let mut comparisons = Vec::new();
     let mut measured = Vec::new();
     let mut numbers = Vec::new();
     let mut names = BTreeSet::new();
     for path in &opts.with {
         let name = name_for(path, &mut names);
+        let of_this_case = |case: &String| {
+            ensure!(
+                *case == view.id,
+                "{} is a result of the case {case}, and this is {}",
+                path.display(),
+                view.id
+            );
+            Ok(())
+        };
         match results::read(path, &places)? {
             Found::Case(result) => {
-                ensure!(
-                    result.case == view.id,
-                    "{} is a result of the case {}, and this is {}",
-                    path.display(),
-                    result.case,
-                    view.id
-                );
+                of_this_case(&result.case)?;
                 let (run, steps) = again(name, &case.outcome, &result, recorded.len())?;
                 runs.push(run);
                 went.push(steps);
+            }
+            Found::Repeat(mut result) => {
+                of_this_case(&result.case)?;
+                // Those of the case are told once.
+                result.limits.retain(|limit| !view.limits.contains(limit));
+                repeated.push(Repeated::of(name, *result));
             }
             Found::Shadow(mut shadow) => {
                 shadow.name = name;
@@ -89,6 +99,7 @@ pub fn build(opened: &mut Opened, opts: &Options) -> Result<Report> {
         runs,
         results_part: None,
         steps: steps.collect(),
+        repeated,
         comparisons,
         performance: results::side_by_side(&numbers),
         measured,
@@ -110,8 +121,8 @@ pub fn build(opened: &mut Opened, opts: &Options) -> Result<Report> {
 /// What a result is called: its file, which the person named.
 fn name_for(path: &Path, taken: &mut BTreeSet<String>) -> String {
     let mut stem = path.file_stem().unwrap_or_default();
-    // Every comparison is kept as this file, in a folder of its own.
-    if stem == "report" {
+    // `vink shadow` and `vink repeat` give each result a folder of its own.
+    if stem == "report" || stem == "summary" {
         stem = path.parent().and_then(Path::file_name).unwrap_or(stem);
     }
     let stem = stem.to_string_lossy();
@@ -124,12 +135,8 @@ fn name_for(path: &Path, taken: &mut BTreeSet<String>) -> String {
     name
 }
 
-fn failed(outcome: &Outcome) -> bool {
-    outcome.crash.is_some() || outcome.result == Some(RunResult::Crashed) || outcome.hung
-}
-
 fn original(outcome: &Outcome, recorded: &[Recorded], started_ms: u64) -> Run {
-    let failed = failed(outcome);
+    let failed = outcome.failure().is_some();
     let crash = outcome.crash.as_ref();
     Run {
         name: "Original run".into(),
@@ -137,7 +144,7 @@ fn original(outcome: &Outcome, recorded: &[Recorded], started_ms: u64) -> Run {
         says: if failed {
             "This is the failure that the case is about".into()
         } else {
-            "It did not crash or hang: the case is about what its steps check".into()
+            "It did not fail: the case is about what its steps check".into()
         },
         verdict: None,
         why: None,
@@ -228,7 +235,7 @@ fn again(
 /// says whether it ended the same: a fix and another failure are both
 /// `different` for it.
 pub fn meaning(was: &Outcome, now: &RunReport, stop: Option<&Stop>) -> (State, String) {
-    let (failed, found) = (failed(was), &now.found);
+    let (failed, found) = (was.failure().is_some(), &now.found);
     let crashed = found.crash.is_some() || found.result == Some(RunResult::Crashed);
     let says = |state, text: &str| (state, text.to_string());
     if now.verdict == Verdict::Same {
@@ -246,6 +253,9 @@ pub fn meaning(was: &Outcome, now: &RunReport, stop: Option<&Stop>) -> (State, S
     }
     if found.hung {
         return says(State::Fails, "It stops responding");
+    }
+    if found.failure().is_some() {
+        return says(State::Fails, "It ends with an error, in another way");
     }
     if now.verdict == Verdict::Inconclusive {
         return says(
@@ -268,12 +278,10 @@ pub fn meaning(was: &Outcome, now: &RunReport, stop: Option<&Stop>) -> (State, S
             "Every step went as recorded, and nobody saw how the app ended",
         ),
         // Still open, closed by vink, or closed by itself without an error.
-        result if failed && (result != Some(RunResult::Exited) || found.exit_code == Some(0)) => {
-            says(
-                State::Clean,
-                "The failure does not happen: every step went as recorded",
-            )
-        }
+        _ if failed => says(
+            State::Clean,
+            "The failure does not happen: every step went as recorded",
+        ),
         _ => (
             State::Other,
             format!("Every step went as recorded, but the app {}", found.text()),
@@ -297,7 +305,9 @@ fn headline(report: &Report) -> String {
         (State::Clean, clean),
     ] {
         let of = report.results().iter().filter(|r| r.state == state);
-        let names: Vec<&str> = of.map(|r| r.name.as_str()).collect();
+        let mut names: Vec<String> = of.map(|r| r.name.clone()).collect();
+        let of = report.repeated.iter().filter(|r| r.state == state);
+        names.extend(of.map(Repeated::title));
         if !names.is_empty() {
             parts.push(format!("{says} {}", names.join(" and ")));
         }
@@ -340,8 +350,8 @@ fn not_known(report: &Report, outcome: &Outcome, left_out: &[String]) -> Vec<Str
     let results = !report.results().is_empty();
     for (lacks, what) in [
         (
-            !results,
-            "Whether it still happens: there is no result of `vink case run` here",
+            !results && report.repeated.is_empty(),
+            "Whether it still happens: there is no result of `vink case run` or `vink repeat` here",
         ),
         (
             report.measured.is_empty(),
@@ -392,6 +402,9 @@ fn limits(report: &Report) -> Vec<String> {
     let mut out = Vec::new();
     if !report.results().is_empty() {
         out.push("Each result is one run. A failure that depends on timing may stay away once, also without a fix".into());
+    }
+    if report.repeated.iter().any(|r| r.state == State::Clean) {
+        out.push("A failure that came in no attempt may still come in another one. The more attempts, the less likely that is".into());
     }
     if !report.comparisons.is_empty() {
         out.push("vink does not know whether a comparison of two copies used the steps and the builds of this case".into());

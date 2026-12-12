@@ -7,11 +7,11 @@ use std::sync::LazyLock;
 use sha2::{Digest, Sha256};
 
 use super::evidence::Picture;
-use super::results::{Shadow, after};
-use super::{Report, Run, State, Step, Went};
+use super::results::{Repeated, Shadow, after};
+use super::{Report, State, Step, Went};
 use crate::base64;
 use crate::bench::round2;
-use crate::case::{OTHER_FILES, plain};
+use crate::case::{Class, OTHER_FILES, plain};
 use crate::instances::format_bytes;
 
 /// With the line ends that a browser sees: the policy names its hash, and a
@@ -110,6 +110,7 @@ pub fn page(report: &Report) -> String {
     w.head();
     w.verdict();
     w.difference();
+    w.repeated();
     w.steps();
     w.evidence();
     w.the_rest();
@@ -125,8 +126,8 @@ fn time(ms: u64) -> String {
 }
 
 /// A state as its CSS class, and in words: color is not the only sign.
-fn mark(run: &Run, failed: bool) -> (&'static str, &'static str) {
-    match run.state {
+fn mark(state: State, failed: bool) -> (&'static str, &'static str) {
+    match state {
         State::Fails => ("fails", "Fails"),
         State::Other => ("other", "Another result"),
         State::Unknown => ("unknown", "Does not tell"),
@@ -158,7 +159,7 @@ impl Writer<'_> {
         p.text(&report.headline)
             .raw("</h1></header>\n<div class=\"runs\">\n");
         for (i, run) in report.runs.iter().enumerate() {
-            let (class, word) = mark(run, failed);
+            let (class, word) = mark(run.state, failed);
             let word = if i == 0 && !failed {
                 "Did not fail"
             } else {
@@ -187,6 +188,24 @@ impl Writer<'_> {
                 p.fact("It ran for", &time(ms));
             }
             p.raw("</dl></section>\n");
+        }
+        for repeated in &report.repeated {
+            let (class, word) = mark(repeated.state, failed);
+            let result = &repeated.result;
+            p.raw("<section class=\"run ").raw(class);
+            p.raw("\"><h2>").text(&repeated.name);
+            p.raw("</h2>\n<p class=\"mark\">").raw(word).raw("</p>\n");
+            p.p(&repeated.says).raw("<dl>\n");
+            let same = format!("{} of {}", result.same, result.counted);
+            p.fact("Ended as the original run", &same);
+            let build = match &result.generation {
+                Some(_) if result.generation == report.case.generation => {
+                    "The same as the original run"
+                }
+                Some(generation) => generation,
+                None => "Not known: it had no generation",
+            };
+            p.fact("Build", build).raw("</dl></section>\n");
         }
         p.raw("</div>\n");
     }
@@ -252,6 +271,68 @@ impl Writer<'_> {
         }
         for shadow in &report.comparisons {
             self.comparison(shadow);
+        }
+    }
+
+    /// How each attempt of a repeated case went.
+    fn repeated(&mut self) {
+        let p = &mut self.page;
+        for Repeated {
+            name, says, result, ..
+        } in &self.report.repeated
+        {
+            p.raw("<h2>The attempts of ").text(name).raw("</h2>\n");
+            p.p(&format!("{says}."));
+            let share = |rate: Option<f64>| {
+                rate.map_or_else(String::new, |r| format!(" ({:.0}%)", r * 100.0))
+            };
+            p.raw("<dl>\n");
+            let asked = format!("{} of {} that were asked for", result.done, result.asked);
+            p.fact("Attempts", &asked);
+            for (class, count) in result.classes.iter().filter(|(_, n)| **n > 0) {
+                let rate = match class {
+                    Class::SetupFailed => " (not the app's fault, so not in the shares)".into(),
+                    _ => share(Some(*count as f64 / result.counted.max(1) as f64)),
+                };
+                p.fact(class.text(), &format!("{count}{rate}"));
+            }
+            p.raw("</dl>\n");
+            if !result.failures.is_empty() {
+                p.raw("<div class=\"wide\" tabindex=\"0\" role=\"region\" aria-label=\"What went wrong\"><table>\n<thead><tr><th scope=\"col\">What went wrong</th><th scope=\"col\">How often</th><th scope=\"col\">Attempts</th><th scope=\"col\">The first time</th></tr></thead>\n<tbody>\n");
+                for f in &result.failures {
+                    p.raw("<tr><th scope=\"row\">").text(f.class.text());
+                    p.raw(": <code>").text(&f.signature).raw("</code>");
+                    if f.of_the_case {
+                        p.raw("<br><strong>As in the original run</strong>");
+                    }
+                    let list: Vec<String> = f.attempts.iter().map(u32::to_string).collect();
+                    p.raw("</th><td>");
+                    p.text(&format!("{}{}", f.count, share(f.rate)));
+                    p.raw("</td><td>").text(&list.join(", "));
+                    p.raw("</td><td>").text(&f.why).raw("</td></tr>\n");
+                }
+                p.raw("</tbody></table></div>\n");
+            }
+            p.raw("<details><summary>Every attempt of ").text(name);
+            p.raw("</summary>\n<div class=\"wide\" tabindex=\"0\" role=\"region\" aria-label=\"Attempts\"><table>\n<thead><tr><th scope=\"col\">Attempt</th><th scope=\"col\">How it went</th><th scope=\"col\">Why</th><th scope=\"col\">It took</th><th scope=\"col\">Run</th></tr></thead>\n<tbody>\n");
+            for a in &result.attempts {
+                p.raw("<tr><th scope=\"row\">").text(&a.attempt.to_string());
+                p.raw("</th><td>").text(a.class.text());
+                p.raw("</td><td>").text(&a.why);
+                p.raw("</td><td>").text(&time(a.took_ms));
+                p.raw("</td><td>").text(a.run_id.as_deref().unwrap_or("-"));
+                p.raw("</td></tr>\n");
+            }
+            p.raw("</tbody></table></div></details>\n");
+            for (title, items) in [
+                ("Its computer was not the same", &result.differences),
+                ("Notes of the attempts", &result.warnings),
+                ("Limits", &result.limits),
+            ] {
+                if !items.is_empty() {
+                    p.raw("<h3>").raw(title).raw("</h3>\n").list(items);
+                }
+            }
         }
     }
 

@@ -1364,7 +1364,7 @@ pub enum Commands {
     Report {
         /// The file of the case, or the id of one that was imported
         case: String,
-        /// Also put in this result: the output of `vink case run --output json` saved to a file, the report.json that `vink shadow` keeps, or a file of `vink bench --out`. The report calls it by the name of its file, or of the folder of a report.json (repeatable)
+        /// Also put in this result: the output of `vink case run --output json` saved to a file, the summary.json that `vink repeat` keeps, the report.json of `vink shadow`, or a file of `vink bench --out`. The report calls it by the name of its file, or of the folder of a summary.json or report.json (repeatable)
         #[arg(long, value_name = "FILE")]
         with: Vec<std::path::PathBuf>,
         /// Page to write (HTML)

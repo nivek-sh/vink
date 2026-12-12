@@ -875,13 +875,13 @@ vink report c-4f0c --with broken.json --with fixed.json --out report.html
 `c-4f0c` can also be the file of a case that you did not import. Without `--with`, the report is about the original run only.
 
 - **What it shows.** The result of each run at the top, then the first difference, the steps side by side, the crash, the pictures, and the output and logs that the case has. At the end it says what is missing. vink never estimates a number that nobody measured.
-- **Other results.** `--with` also takes the `report.json` in the folder that `vink shadow` keeps, with its pictures, and the file of `vink bench --out`. Two benchmarks are put side by side, with the change. Each kind is recognized by its content. A result of another case is refused.
+- **Other results.** `--with` also takes the `report.json` in the folder that `vink shadow` keeps, with its pictures, the file of `vink bench --out`, and the `summary.json` in the folder of a [`vink repeat`](#repeat-a-case), with how many attempts failed. Two benchmarks are put side by side, with the change. Each kind is recognized by its content. A result of another case is refused.
 - **The same as data.** `--json report.json` writes the same content for a program to read, with a `format` number.
 - **The page is safe to open.** It has no scripts and loads nothing, and the browser is told to block both. Titles, logs and file names are shown as text. Pictures are checked and written again, and anything that is not a PNG is left out.
 
 **Read it before you share it.** The folders that vink knows are written as `<vink:user>` or `<vink:app_dir>`, also in the results and the logs, and the command warns when your account or computer name is still in the text. The crash dump never goes in. Typed text, commands, window titles, logs and pictures go as they are. `--no-pictures` leaves out every picture.
 
-Some limits: each picture may have up to 40 million pixels, only the last 256 KB of each log go in, and `vink case run` keeps no pictures or logs of its own, so those are from the original run. "Does not fail" is about one run: a crash that depends on timing may stay away without a fix. MCP clients have `vink_report`.
+Some limits: each picture may have up to 40 million pixels, only the last 256 KB of each log go in, and `vink case run` keeps no pictures or logs of its own, so those are from the original run. A result of `vink case run` is about one run: a crash that depends on timing may stay away without a fix, so give the report a `vink repeat` too. MCP clients have `vink_report`.
 
 ## Python and TypeScript SDKs
 

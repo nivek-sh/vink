@@ -7,9 +7,9 @@ use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use super::{Crash, evidence};
+use super::{Crash, State, evidence};
 use crate::bench::metric_delta;
-use crate::case::{self, Places, RunReport};
+use crate::case::{self, Class, Places, RepeatReport, RunReport};
 use crate::protocol::AgentRequest;
 
 /// More than this is not a result.
@@ -19,8 +19,56 @@ pub enum Found {
     Case(Box<RunReport>),
     Shadow(Box<Shadow>),
     Bench(Box<Bench>, Value),
-    // The summary of a case that was repeated (6.5) goes here, and has a
-    // field of its own in the report.
+    Repeat(Box<RepeatReport>),
+}
+
+/// What a report says of a `vink repeat`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Repeated {
+    pub name: String,
+    pub state: State,
+    /// What that means, in a sentence.
+    pub says: String,
+    pub result: RepeatReport,
+}
+
+impl Repeated {
+    pub fn of(name: String, result: RepeatReport) -> Self {
+        let count = |class| result.classes.get(&class).copied().unwrap_or(0);
+        let (counted, failed) = (result.counted, count(Class::AppFailed));
+        let other = count(Class::TimedOut) + count(Class::Deviated);
+        let (state, says) = if counted == 0 {
+            let says = "No attempt could be done, so this says nothing about the app";
+            (State::Unknown, says.into())
+        } else if failed > 0 {
+            let says = format!("The app failed in {failed} of {counted} attempts");
+            (State::Fails, says)
+        } else if other > 0 {
+            let says = format!(
+                "The app never failed, but {other} of {counted} attempts did not go as recorded"
+            );
+            (State::Other, says)
+        } else {
+            let says = format!("All {counted} attempts went well");
+            (State::Clean, says)
+        };
+        Self {
+            name,
+            state,
+            says,
+            result,
+        }
+    }
+
+    /// Its name, and how many attempts that is about.
+    pub fn title(&self) -> String {
+        let failed = self.result.classes.get(&Class::AppFailed).copied();
+        let of = self.result.counted;
+        match self.state {
+            State::Fails => format!("{} ({} of {of} attempts)", self.name, failed.unwrap_or(0)),
+            _ => format!("{} ({of} attempts)", self.name),
+        }
+    }
 }
 
 /// What a report says of a `vink shadow`.
@@ -155,13 +203,16 @@ fn parse(value: Value) -> Result<Found> {
     if has("verdict") && has("replay") {
         return Ok(Found::Case(serde_json::from_value(value)?));
     }
+    if has("attempts") && has("as_expected") {
+        return Ok(Found::Repeat(serde_json::from_value(value)?));
+    }
     if has("fps_avg") && has("timing_source") {
         let bench = serde_json::from_value(value.clone())?;
         return Ok(Found::Bench(Box::new(bench), value));
     }
     if !(has("outcome") && has("copies")) {
         bail!(
-            "It is not what `vink case run --output json` or `vink bench --out` write, nor the report.json that `vink shadow` keeps"
+            "It is not what `vink case run --output json` or `vink bench --out` write, nor the summary.json that `vink repeat` keeps or the report.json of `vink shadow`"
         );
     }
     let action = value["difference"]["action"].clone();

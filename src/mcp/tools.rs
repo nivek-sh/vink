@@ -2792,7 +2792,7 @@ pub static TOOLS: &[Tool] = &[
         ["case", "out"],
         {
             "case": { "type": "string", "description": "File of the case (a ZIP), or the id of an imported one, or its start (c-...)" },
-            "with": { "type": "array", "items": { "type": "string" }, "description": "Files with results, named as the report should call them (broken.json, fixed.json): what vink_case run returned, the report.json in the folder vink_shadow kept, or what vink_bench wrote to out_path" },
+            "with": { "type": "array", "items": { "type": "string" }, "description": "Files with results, named as the report should call them (broken.json, fixed.json): what vink_case run returned, the summary.json in the folder vink_repeat kept, the report.json in the one of vink_shadow, or what vink_bench wrote to out_path" },
             "out": { "type": "string", "description": "HTML file to write" },
             "json": { "type": "string", "description": "Also write the same content as JSON to this file" },
             "no_pictures": { "type": "boolean", "description": "Leave out every picture" },
