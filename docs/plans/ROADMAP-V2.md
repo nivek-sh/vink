@@ -21,7 +21,7 @@ Esta sección fija la secuencia. Los identificadores E0–E8 y 2c.x siguen siend
 
 ### Orden de trabajo
 
-**Siguiente · bloque B.** El bloque A se cerró el 11-dic-2026 con `alpha.16`. E6.2, E6.3, E6.4 y E7.8 están hechas. E6.5, E6.6, E7.7, E7.1a, E7.1b, E7.2a y E7.9 también. [E8.8a](#e88--salida-de-010) está programada y falta probarla en vivo. Después sigue `alpha.17`.
+**Siguiente · bloque B.** El bloque A se cerró el 11-dic-2026 con `alpha.16`. E6.2, E6.3, E6.4 y E7.8 están hechas. E6.5, E6.6, E7.7, E7.1a, E7.1b, E7.2a y E7.9 también. [E8.8a](#e88--salida-de-010) también. Sigue `alpha.17`.
 
 | Bloque | Orden y dependencias | Criterio de cierre |
 |---|---|---|
@@ -618,7 +618,7 @@ La autenticidad de la descarga (A4), el editor verificado por Windows y las dete
 ### E8.8 · Salida de 0.1.0
 
 - [x] **Contrato bajo prueba.** `cargo test` comprueba el protocolo 3, incluidas solicitudes, respuestas, errores y eventos, y los nombres y entradas de MCP. Ver [PROTOCOL.md](../PROTOCOL.md).
-- [ ] **8.8a · Congelar la interfaz (M).** Programar las [decisiones aprobadas](../proposals/interface-freeze.md#decisiones-tomadas), en el orden de PR que propone. Probar cliente anterior con agente nuevo y a la inversa. Publicar la referencia del protocolo 3 y los nombres MCP una vez aprobadas las interfaces estables.
+- [x] **8.8a · Congelar la interfaz (M).** Programar las [decisiones aprobadas](../proposals/interface-freeze.md#decisiones-tomadas), en el orden de PR que propone. Probar cliente anterior con agente nuevo y a la inversa. Publicar la referencia del protocolo 3 y los nombres MCP una vez aprobadas las interfaces estables.
   - **Decidido el 12-dic-2026.** Los argumentos MCP desconocidos se rechazan. Los nombres antiguos se quitan sin alias. `0.1.0` garantiza los perfiles, los escenarios y que no desaparezcan claves del JSON de la CLI. El tiempo agotado se queda como está y se documenta. El agente más antiguo admitido es `alpha.16`.
   - **Fallos que corregir con esto.** `vink_kill` con `process` e `instance` termina todas las copias. `vink_bench` con un perfil cierra todas las copias al terminar. `vink_act`, `vink_wait_visual` y `vink_verify_change` devuelven dos textos, y los SDK pierden los datos.
   - **Lo que se vio y la propuesta resuelve**
@@ -639,7 +639,9 @@ La autenticidad de la descarga (A4), el editor verificado por Windows y las dete
     - `vink logs --profile` lee la copia sin nombre, no el run más reciente de cualquiera.
   - **Corregido por el camino.** Un plan de `vink_act` que solo nombraba la ventana por su título hacía click desde la esquina de la pantalla, y una tecla iba a la ventana que estuviera delante. Ahora se rechaza.
   - **Comprobado** con pruebas automáticas, contra un agente simulado: lo que manda y responde `alpha.16`, escrito con sus propios tipos; las funciones que anuncian alpha.11, 13, 15 y 16; qué copia elige cada comando; las mismas contradicciones por MCP y por la CLI; y los dos SDK.
-  - **Sin comprobar.** Nada de esto se ha probado aún en una Child Session, ni con los ejecutables de `alpha.16` y de esta versión mezclados. Tampoco con el agente elevado.
+  - **Comprobado en vivo el 12-dic-2026** con `dx11-spin` y un agente estándar, por MCP, la CLI y los dos SDK. Con tres copias abiertas, cada comando acertó la suya, y `kill` y `bench` de una no tocaron las otras. Con la copia sin nombre caída y `b` abierta, `health` habló del crash. También los eventos, los códigos `timeout` y `stale_frame`, las capturas en un solo texto y un click por OCR dando solo el título.
+  - **Versiones mezcladas, en vivo.** El cliente y el servidor MCP de `alpha.16` con el agente nuevo, y los nuevos con el agente de `alpha.16`: lanzar, ver, teclado, ratón, planes, eventos, crash y parada. La versión nueva tradujo `label` y completó `killed_pids`. Lo que el agente anterior no tiene, como los turnos, falla con la orden de actualizar.
+  - **Sin comprobar.** El agente elevado, que se probará con `alpha.17`. Agentes anteriores a `alpha.16`, que solo cubren las pruebas automáticas. Un juego real.
   - **Por decidir antes de `0.1.0`.** Una clave mal escrita en un perfil se ignora sin avisar. Los escenarios la rechazan. Hacerlo después rompería perfiles que hoy cargan.
 - [ ] **8.8b · Validar la candidata (M).** Repetir las pruebas de A5 con una instalación limpia y una actualización desde la última alpha. Adjuntar evidencia de A1–A4, el caso de B, el diagnóstico y la corrección de C, la demo, la matriz, ambos pilotos y las pruebas de inicio y vista. Resolver cualquier pérdida de datos, intervención en el escritorio principal o instalación no verificable. Publicar los límites y el estado de firma. Mantener las ampliaciones experimentales fuera del contrato estable.
 - [ ] **8.8c · Distribuir (S).** Publicar `0.1.0` después de validar la candidata. A partir del artefacto publicado, comprobar los manifiestos de Scoop y winget, tramitar su publicación y verificar instalación, actualización y desinstalación en ambos canales.

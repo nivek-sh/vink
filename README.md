@@ -388,7 +388,7 @@ vink events --process game.exe --quiet-ms 1500 --type screen_stable --count 1   
 | `log_line` | A new line in a file given with `--log`, from the file's end when you start |
 | `screen_stable`, `screen_changed` | The screen, or the `--process`/`--title` window, stayed unchanged for `--quiet-ms`, or changed after that |
 
-An event of a run has its `run_id` and `run_label`. `--type` alone also picks the kinds to stream, and a type that cannot come, such as `log_line` without `--log`, is refused.
+An event of a run has its `run_id` and `run_label`. `vink kill` ends the whole run at once, so only `run_ended` comes, without a `process_exited` for each process. `--type` alone also picks the kinds to stream, and a type that cannot come, such as `log_line` without `--log`, is refused.
 
 Every event has a `seq`. The agent keeps the last 1024 window, foreground and process events, and `--after <seq>` replays the ones after it first, so a script that starts listening after it launched an app still sees the window appear. MCP clients call `vink_wait_event` with the same filters. It returns the first matching event and an `after_seq` to pass to the next call.
 
