@@ -711,10 +711,10 @@ fn prune_failures_in(app_dir: &Path, keep: usize) -> Vec<String> {
         .collect()
 }
 
-/// The name for the state a crashed run left, unless it is already kept.
-fn failure_name(app_dir: &Path, failure: &Failure) -> Option<String> {
-    let root = app_dir.parent()?;
-    let key = app_dir.file_name()?.to_string_lossy().into_owned();
+/// The name for the state `failure` left, or `None` when it is kept already.
+fn failure_name(app_dir: &Path, failure: &Failure) -> Result<Option<String>> {
+    let root = app_dir.parent().context("No states folder")?;
+    let key = app_dir.file_name().unwrap_or_default().to_string_lossy();
     let kept = list_in(root, Some(&key));
     if kept.iter().any(|s| {
         s.info
@@ -722,42 +722,93 @@ fn failure_name(app_dir: &Path, failure: &Failure) -> Option<String> {
             .as_ref()
             .is_some_and(|f| f.run_id == failure.run_id && f.started_ms == failure.started_ms)
     }) {
-        return None;
+        return Ok(None);
     }
     let plain = format!("{FAILED_PREFIX}{}", failure.run_id);
-    let name = if kept.iter().any(|s| s.info.name == plain) {
+    // Another agent's run with the same id, or one that cannot be read.
+    let name = if std::fs::symlink_metadata(app_dir.join(&plain)).is_ok() {
         format!("{plain}-{}", failure.started_ms)
     } else {
         plain
     };
-    check_state_name(&name).ok().map(|_| name)
+    check_state_name(&name)?;
+    Ok(Some(name))
 }
 
-/// The last run of `instance` of the profile, if it ended in a crash.
-fn last_failure(port: u16, prof: &Profile, instance: &str) -> Option<Failure> {
-    let label = format!("{}@{instance}", prof.app.name);
+/// What this needs to know of a run, so that an agent of another version can
+/// still tell.
+#[derive(Deserialize)]
+struct PastRun {
+    run_id: String,
+    #[serde(default)]
+    label: Option<String>,
+    #[serde(default)]
+    instance: Option<String>,
+    #[serde(default)]
+    exe: String,
+    started_ms: u64,
+    running: bool,
+    #[serde(default)]
+    crash: Option<PastCrash>,
+}
+
+#[derive(Deserialize)]
+struct PastCrash {
+    #[serde(default)]
+    summary: Option<String>,
+}
+
+/// The crash that ended the last run of `instance`, or `None` when it did not
+/// crash or no agent is there to know. Not being able to tell is an error.
+fn last_failure(port: u16, prof: &Profile, instance: &str) -> Result<Option<Failure>> {
     let request = crate::protocol::AgentRequest::Runs {
         run_id: None,
         label: None,
     };
     let reply =
-        crate::agent::send_request_with_timeout(port, &request, std::time::Duration::from_secs(3))
-            .ok()?;
-    let crate::protocol::AgentResponse::Ok { data } = reply else {
-        return None;
-    };
-    let runs: Vec<crate::runs::RunInfo> = serde_json::from_value(data["runs"].clone()).ok()?;
-    crashed_last(runs, &label)
+        crate::agent::send_request_with_timeout(port, &request, std::time::Duration::from_secs(3));
+    let key = instances::app_key(Path::new(&prof.app.launch_exe))?;
+    failure_in(reply, &prof.app.name, &key, instance)
+        .context("Could not tell whether its last run crashed")
 }
 
-/// The failure of the newest run labelled `label`, if it ended in a crash.
-fn crashed_last(runs: Vec<crate::runs::RunInfo>, label: &str) -> Option<Failure> {
+fn failure_in(
+    reply: Result<crate::protocol::AgentResponse>,
+    profile: &str,
+    app_key: &str,
+    instance: &str,
+) -> Result<Option<Failure>> {
+    let data = match reply {
+        Ok(crate::protocol::AgentResponse::Ok { data }) => data,
+        Ok(crate::protocol::AgentResponse::Error { message, .. }) => {
+            bail!("the agent said: {message}")
+        }
+        Err(e) if instances::no_agent(&e) => return Ok(None),
+        Err(e) => return Err(e).context("the agent did not answer"),
+    };
+    let runs: Vec<PastRun> =
+        serde_json::from_value(data["runs"].clone()).context("the agent's list is not valid")?;
+    Ok(crashed_last(runs, profile, app_key, instance))
+}
+
+/// The crash of the newest run of `instance`, started by the profile or by
+/// `vink launch`, when it ended with one.
+fn crashed_last(
+    runs: Vec<PastRun>,
+    profile: &str,
+    app_key: &str,
+    instance: &str,
+) -> Option<Failure> {
+    let label = format!("{profile}@{instance}");
     let last = runs
         .into_iter()
         .filter(|r| {
-            r.label
-                .as_deref()
-                .is_some_and(|l| l.eq_ignore_ascii_case(label))
+            let same = |a: &Option<String>, b: &str| {
+                a.as_deref().is_some_and(|a| a.eq_ignore_ascii_case(b))
+            };
+            same(&r.label, &label)
+                || same(&r.instance, instance)
+                    && instances::app_key(Path::new(&r.exe)).is_ok_and(|k| k == app_key)
         })
         .max_by_key(|r| r.started_ms)?;
     if last.running {
@@ -767,27 +818,44 @@ fn crashed_last(runs: Vec<crate::runs::RunInfo>, label: &str) -> Option<Failure>
     Some(Failure {
         run_id: last.run_id,
         started_ms: last.started_ms,
-        summary: Some(crash.summary),
+        summary: crash.summary,
     })
 }
 
-/// Keeps the state the last run of `instance` left if it crashed, before
-/// anything changes it. `None` when there is nothing to keep.
+/// Keeps what the last run of `instance` left, if it crashed and that is not
+/// kept already. Call it before anything changes the instance, and change
+/// nothing if it fails: that would be the only copy.
 pub fn keep_failure(port: u16, prof: &Profile, instance: &str) -> Result<Option<SaveReport>> {
     let keep = prof.state.keep_failures.unwrap_or(DEFAULT_KEEP_FAILURES);
     if keep == 0 {
         return Ok(None);
     }
-    let Some(failure) = last_failure(port, prof, instance) else {
+    let kept = || {
+        let Some(failure) = last_failure(port, prof, instance)? else {
+            return Ok(None);
+        };
+        let scope = Scope::of_profile(prof, instance)?;
+        keep_failure_in(&app_states(&scope.exe)?, &scope, failure, keep)
+    };
+    kept().with_context(|| {
+        format!(
+            "Instance {instance} of {} was left as it is, because what a crash may have left in it could not be kept. Run the same command again once the cause below is solved. To go on without keeping it, set `keep_failures = 0` under [state] in the profile",
+            prof.app.name
+        )
+    })
+}
+
+fn keep_failure_in(
+    app_dir: &Path,
+    scope: &Scope,
+    failure: Failure,
+    keep: usize,
+) -> Result<Option<SaveReport>> {
+    let Some(name) = failure_name(app_dir, &failure)? else {
         return Ok(None);
     };
-    let scope = Scope::of_profile(prof, instance)?;
-    let app_dir = app_states(&scope.exe)?;
-    let Some(name) = failure_name(&app_dir, &failure) else {
-        return Ok(None);
-    };
-    let report = save_in(&app_dir, &scope, &name, false, Some(failure))?;
-    prune_failures_in(&app_dir, keep);
+    let report = save_in(app_dir, scope, &name, false, Some(failure))?;
+    prune_failures_in(app_dir, keep);
     Ok(Some(report))
 }
 
@@ -1250,13 +1318,13 @@ mod tests {
         };
 
         let first = failure("r1-1", 10);
-        let name = failure_name(&app, &first).unwrap();
+        let name = failure_name(&app, &first).unwrap().unwrap();
         assert_eq!(name, "failed-r1-1");
         save_in(&app, &scope, &name, false, Some(first.clone())).unwrap();
-        assert_eq!(failure_name(&app, &first), None);
+        assert_eq!(failure_name(&app, &first).unwrap(), None);
         // The same run id from an agent that restarted is another run.
         assert_eq!(
-            failure_name(&app, &failure("r1-1", 99)).as_deref(),
+            failure_name(&app, &failure("r1-1", 99)).unwrap().as_deref(),
             Some("failed-r1-1-99")
         );
 
@@ -1267,7 +1335,7 @@ mod tests {
             save_in(
                 &app,
                 &scope,
-                &failure_name(&app, &f).unwrap(),
+                &failure_name(&app, &f).unwrap().unwrap(),
                 false,
                 Some(f),
             )
@@ -1306,7 +1374,7 @@ mod tests {
             }
             run
         };
-        let runs = |list: Vec<serde_json::Value>| -> Vec<crate::runs::RunInfo> {
+        let runs = |list: Vec<serde_json::Value>| -> Vec<PastRun> {
             serde_json::from_value(serde_json::Value::Array(list)).unwrap()
         };
         let crashed = runs(vec![
@@ -1315,7 +1383,7 @@ mod tests {
             run("r1-3", "game@a", 30, false, false),
         ]);
         assert_eq!(
-            crashed_last(crashed, "Game@B"),
+            crashed_last(crashed, "Game", "other-1", "B"),
             Some(Failure {
                 run_id: "r1-2".into(),
                 started_ms: 20,
@@ -1327,11 +1395,11 @@ mod tests {
             run("r1-2", "game@b", 20, false, true),
             run("r1-4", "game@b", 40, false, false),
         ]);
-        assert_eq!(crashed_last(later, "game@b"), None);
+        assert_eq!(crashed_last(later, "game", "other-1", "b"), None);
         let live = runs(vec![run("r1-5", "game@b", 50, true, true)]);
-        assert_eq!(crashed_last(live, "game@b"), None);
+        assert_eq!(crashed_last(live, "game", "other-1", "b"), None);
         let other = runs(vec![run("r1-6", "game@a", 60, false, true)]);
-        assert_eq!(crashed_last(other, "game@b"), None);
+        assert_eq!(crashed_last(other, "game", "other-1", "b"), None);
     }
 
     /// A store with one save and one of its states, `good`.
@@ -1482,6 +1550,81 @@ mod tests {
         tidy_saved(&app).unwrap();
         assert_eq!(names(&app), ["good"]);
         check_saved_in(&good).unwrap();
+    }
+
+    #[test]
+    fn a_crash_that_could_not_be_kept_is_kept_once_on_the_next_try() {
+        let temp = Temp::new("retry");
+        let store = temp.0.join("store");
+        let app = temp.0.join("states").join("game-1234");
+        write(&store.join(r"C\Saves\slot1.sav"), "broken");
+        write(&store.join(r"data\cache.bin"), "cache");
+        let scope = scope(&store, &[], true).unwrap();
+        let failure = |run: &str, started_ms| Failure {
+            run_id: run.into(),
+            started_ms,
+            summary: None,
+        };
+        keep_failure_in(&app, &scope, failure("r1-1", 10), 1).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+
+        // In the instance's folders and in {instance_dir}.
+        for locked in [r"C\Saves\slot1.sav", r"data\cache.bin"] {
+            let held = hold(&store.join(locked));
+            let failed = keep_failure_in(&app, &scope, failure("r1-2", 20), 1).unwrap_err();
+            assert!(format!("{failed:#}").contains(locked), "{failed:#}");
+            // Nor does it push out the crash it already had.
+            assert_eq!(names(&app), ["failed-r1-1"]);
+            drop(held);
+        }
+        let kept = keep_failure_in(&app, &scope, failure("r1-2", 20), 1).unwrap();
+        assert_eq!(kept.unwrap().copied.files, 2);
+        let again = keep_failure_in(&app, &scope, failure("r1-2", 20), 1).unwrap();
+        assert!(again.is_none());
+        assert_eq!(names(&app), ["failed-r1-2"]);
+        let kept = app.join("failed-r1-2");
+        check_saved_in(&kept).unwrap();
+        assert_eq!(
+            read(&kept.join(r"data\cache.bin")).as_deref(),
+            Some("cache")
+        );
+
+        // One that cannot be read anymore does not stand in the way.
+        write(&kept.join(STATE_FILE), "not json");
+        let other = failure_name(&app, &failure("r1-2", 20)).unwrap();
+        assert_eq!(other.as_deref(), Some("failed-r1-2-20"));
+    }
+
+    #[test]
+    fn not_knowing_about_a_crash_is_not_the_same_as_no_crash() {
+        use crate::protocol::AgentResponse;
+        let exe = r"C:\Game\game.exe";
+        let key = instances::app_key(Path::new(exe)).unwrap();
+        let ask = |reply| failure_in(reply, "game", &key, "b");
+        let ok = |runs: serde_json::Value| {
+            Ok(AgentResponse::Ok {
+                data: serde_json::json!({ "runs": runs }),
+            })
+        };
+        assert_eq!(ask(ok(serde_json::json!([]))).unwrap(), None);
+        // Started by `vink launch`, so without the profile's label.
+        let launched = serde_json::json!([{
+            "run_id": "r1-1", "instance": "b", "exe": exe, "started_ms": 1,
+            "running": false, "crash": { "summary": "exception" },
+        }]);
+        assert_eq!(ask(ok(launched)).unwrap().unwrap().run_id, "r1-1");
+
+        assert!(ask(Err(anyhow::anyhow!("timed out"))).is_err());
+        assert!(ask(ok(serde_json::json!("?"))).is_err());
+        let refused = AgentResponse::Error {
+            message: "busy".into(),
+            code: None,
+        };
+        assert!(ask(Ok(refused)).is_err());
+        let nobody = windows::core::Error::from_hresult(
+            windows::Win32::Foundation::ERROR_FILE_NOT_FOUND.to_hresult(),
+        );
+        assert_eq!(ask(Err(nobody.into())).unwrap(), None);
     }
 
     #[test]
