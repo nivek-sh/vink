@@ -32,10 +32,22 @@ export interface Target {
   client_area?: boolean;
 }
 
+/** The app that keys go to: its window is focused first. */
+export type KeyTarget = Pick<Target, "profile" | "instance" | "run_id" | "process">;
+
+/** What vink_click takes next to the point. */
+export interface ClickOptions {
+  button?: "left" | "right" | "middle" | "x1" | "x2";
+  double?: boolean;
+  hold_ms?: number;
+  observe?: boolean;
+  observe_ms?: number;
+}
+
 export interface ToolResult {
   /** Text parts joined. */
   text: string;
-  /** The text parsed as JSON, when it is JSON. */
+  /** What the tool answered, parsed as JSON. */
   data: unknown;
   /** Images returned by the tool (PNG or JPEG). */
   images: Buffer[];
@@ -43,10 +55,16 @@ export interface ToolResult {
 
 export class VinkError extends Error {
   readonly tool: string;
-  constructor(tool: string, message: string) {
+  /** Such as `timeout`, `stale_frame` or `person_in_control`. Most errors have none. */
+  readonly code?: string;
+  /** What vink says of the error for a program, such as `after_seq` of vink_wait_event. */
+  readonly details: { code?: string; after_seq?: number };
+  constructor(tool: string, message: string, details: { code?: string; after_seq?: number } = {}) {
     super(`${tool}: ${message}`);
     this.name = "VinkError";
     this.tool = tool;
+    this.details = details;
+    this.code = details.code;
   }
 }
 
@@ -134,14 +152,13 @@ export class Vink {
   async call(tool: string, args: object = {}): Promise<ToolResult> {
     const result = await this.request("tools/call", { name: tool, arguments: args });
     const content: any[] = result.content ?? [];
-    const text = content
-      .filter((c) => c.type === "text")
-      .map((c) => c.text)
-      .join("\n");
-    if (result.isError) throw new VinkError(tool, text);
+    const texts: string[] = content.filter((c) => c.type === "text").map((c) => c.text);
+    const text = texts.join("\n");
+    if (result.isError) throw new VinkError(tool, text, result._meta?.["vink/error"]);
     let data: unknown = undefined;
     try {
-      data = JSON.parse(text);
+      // One text is all there is; vink before 0.1.0-alpha.17 could add another.
+      data = JSON.parse(texts[0] ?? "");
     } catch {
       data = undefined;
     }
@@ -189,25 +206,25 @@ export class Vink {
   screenshot(target: Target & { diff?: boolean; max_width?: number; out_path?: string } = {}) {
     return this.call("vink_screenshot", target);
   }
-  click(x: number, y: number, target: Target & { button?: "left" | "right" | "middle" | "x1" | "x2"; double?: boolean; observe?: boolean } = {}) {
+  click(x: number, y: number, target: Omit<Target, "title"> & ClickOptions & { frame_id?: string } = {}) {
     return this.call("vink_click", { x, y, ...target });
   }
-  key(keys: string[], target: Target & { observe?: boolean } = {}) {
+  key(keys: string[], target: KeyTarget & { observe?: boolean } = {}) {
     return this.call("vink_key", { keys, ...target });
   }
-  type(text: string, target: Target & { observe?: boolean } = {}) {
+  type(text: string, target: KeyTarget & { observe?: boolean } = {}) {
     return this.call("vink_type", { text, ...target });
   }
-  scroll(delta: number, target: Target & { x?: number; y?: number } = {}) {
+  scroll(delta: number, target: Omit<Target, "title"> & { x?: number; y?: number } = {}) {
     return this.call("vink_scroll", { delta, ...target });
   }
-  ocr(target: Target & { find?: string; lang?: string; image?: string } = {}) {
+  ocr(target: Target & { find?: string; lang?: string; image_path?: string } = {}) {
     return this.call("vink_ocr", target);
   }
-  uiTree(target: Target & { name?: string; control_type?: string } = {}) {
+  uiTree(target: Omit<Target, "client_area"> & { name?: string; control_type?: string } = {}) {
     return this.call("vink_ui_tree", target);
   }
-  uiAct(target: Target & { name?: string; control_type?: string; action?: "invoke" | "click" | "focus" | "set_value"; value?: string }) {
+  uiAct(target: Omit<Target, "client_area"> & { name?: string; control_type?: string; action?: "invoke" | "click" | "focus" | "set_value"; value?: string }) {
     return this.call("vink_ui_act", target);
   }
   diff(expected: string, actual: string, args: { threshold?: number; masks?: string[]; max_ratio?: number } = {}) {
@@ -215,12 +232,15 @@ export class Vink {
   }
 
   /** Finds `text` with OCR and clicks its center. Throws when it is not on screen. */
-  async clickText(text: string, target: Target = {}): Promise<ToolResult> {
-    const t = { ...target, client_area: target.client_area ?? true };
-    const found: any = (await this.ocr({ ...t, find: text })).data;
+  async clickText(text: string, args: Target & ClickOptions & { lang?: string } = {}): Promise<ToolResult> {
+    const { title, lang, button, double, hold_ms, observe, observe_ms, ...rest } = args;
+    const target = { ...rest, client_area: args.client_area ?? true };
+    const found: any = (await this.ocr({ ...target, title, lang, find: text })).data;
     const m = found?.matches?.[0];
     if (!m) throw new VinkError("clickText", `'${text}' is not on screen`);
-    return this.click(m.center_x, m.center_y, t);
+    // The frame says which window was read, also when a title chose it.
+    const how = { button, double, hold_ms, observe, observe_ms, frame_id: found.frame_id };
+    return this.click(m.center_x, m.center_y, { ...target, ...how });
   }
 
   /** Stops the `vink mcp` process. The session keeps running. */

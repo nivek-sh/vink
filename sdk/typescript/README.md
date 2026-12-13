@@ -16,6 +16,6 @@ await vink.clickText("File", { process: "notepad.exe" });
 await vink.close();
 ```
 
-Every tool is also available through `vink.call("vink_<tool>", args)`; `vink.tools()` lists them with their schemas. A tool error throws `VinkError`.
+Every tool is also available through `vink.call("vink_<tool>", args)`; `vink.tools()` lists them with their schemas. A tool error throws `VinkError`; its `code` (`timeout`, `stale_frame`, `person_in_control`...) tells some of them apart.
 
 Requires Node.js 18 or later and vink installed. Build with `npm run build`; `npm test` runs against `VINK_EXE` (default `vink`) without needing a Child Session.

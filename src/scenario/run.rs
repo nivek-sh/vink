@@ -150,7 +150,7 @@ pub fn run_file(path: &Path, opts: &TestOptions) -> Result<ScenarioReport> {
             opts.port,
             &UpOptions {
                 profile: target.profile.clone(),
-                wait_ms: 60_000,
+                timeout_ms: 60_000,
                 ..Default::default()
             },
         );

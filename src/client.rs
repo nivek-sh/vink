@@ -140,6 +140,17 @@ impl Connection {
         if matches!(req, AgentRequest::RunsForget { .. }) {
             self.require(crate::history::FEATURE)?;
         }
+        if let Some(uses) = LaunchUses::of(req) {
+            self.check_launch(&uses)?;
+        }
+        Ok(())
+    }
+
+    fn check_launch(&self, uses: &LaunchUses) -> Result<()> {
+        for (what, feature) in uses.features() {
+            self.require(feature)
+                .with_context(|| format!("Cannot launch with {what}"))?;
+        }
         Ok(())
     }
 
@@ -233,6 +244,70 @@ impl Connection {
     }
 }
 
+/// What a launch asks for that an older agent leaves out without a word: it
+/// would start the app in another way than it was told.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct LaunchUses {
+    pub env: bool,
+    /// Input of its own, not the session's.
+    pub own_input: bool,
+    pub gamepad: bool,
+    pub crash_monitor: bool,
+    pub steam: bool,
+    pub instance: bool,
+}
+
+impl LaunchUses {
+    fn of(req: &AgentRequest) -> Option<Self> {
+        let AgentRequest::Launch {
+            env,
+            input,
+            gamepad,
+            crash_monitor,
+            steam,
+            instance,
+            ..
+        } = req
+        else {
+            return None;
+        };
+        Some(Self {
+            env: !env.is_empty(),
+            own_input: !input.is_session(),
+            gamepad: *gamepad,
+            crash_monitor: *crash_monitor,
+            steam: *steam,
+            instance: instance.is_some(),
+        })
+    }
+
+    /// What it uses, and a feature of every agent that has it. Some came
+    /// without a feature of their own: an agent of the version in between is
+    /// refused too, rather than asked for something it may not do.
+    fn features(&self) -> impl Iterator<Item = (&'static str, &'static str)> {
+        [
+            (self.env, "environment variables", "launch_env"),
+            (self.own_input, "its own input", "app_input"),
+            (self.gamepad, "a gamepad", "oracles"),
+            (self.crash_monitor, "the crash monitor", "oracles"),
+            (self.steam, "Steam", "launch_env"),
+            (self.instance, "an instance name", "launch_env"),
+        ]
+        .into_iter()
+        .filter_map(|(used, what, feature)| used.then_some((what, feature)))
+    }
+}
+
+/// Fails if the agent at `port` would leave out something of a launch. To
+/// know it before anything is stopped or copied for it.
+pub fn check_launch(port: u16, uses: &LaunchUses) -> Result<()> {
+    if uses.features().next().is_none() {
+        return Ok(());
+    }
+    let (conn, _) = connection(port, Duration::from_secs(3))?;
+    conn.check_launch(uses)
+}
+
 /// Events a `subscribe` streams, until dropped.
 pub struct EventStream {
     conn: Arc<Connection>,
@@ -246,7 +321,7 @@ impl EventStream {
     /// The next event, or `None` when none came within `timeout`.
     pub fn next(&self, timeout: Duration) -> Result<Option<Value>> {
         match self.events.recv_timeout(timeout) {
-            Ok(event) => Ok(Some(event)),
+            Ok(event) => Ok(Some(crate::events::modern(event))),
             Err(RecvTimeoutError::Timeout) => Ok(None),
             Err(RecvTimeoutError::Disconnected) => {
                 bail!("vink-agent closed the connection; the event stream ended")
@@ -299,9 +374,9 @@ pub fn subscribe(port: u16, filter: crate::protocol::EventFilter) -> Result<Even
             sub,
             events,
         }),
-        Ok(AgentResponse::Error { message, .. }) => {
+        Ok(refused) => {
             lock(&conn.streams).remove(&sub);
-            bail!("Agent error: {message}")
+            Err(refused.into_data().unwrap_err())
         }
         Err(e) => {
             lock(&conn.streams).remove(&sub);
@@ -509,6 +584,67 @@ pub fn request_with(
 mod tests {
     use super::*;
     use crate::transport::{PipeAccess, PipeListener};
+
+    /// Each agent takes what it has and is not even asked for the rest: it
+    /// would start the app without it, and say that all went well.
+    #[test]
+    fn a_launch_asks_an_older_agent_only_for_what_it_has() {
+        use crate::fake_agent::{Answer, FakeAgent, alpha_16};
+        let alpha_11 = ["receipts", "lanes", "attachments", "events"];
+        let alpha_13 = [&alpha_11[..], &["game_input", "oracles"]].concat();
+        let alpha_16: wire::Hello =
+            serde_json::from_value(alpha_16()["hello"]["hello"].clone()).unwrap();
+        let alpha_16: Vec<&str> = alpha_16.features.iter().map(String::as_str).collect();
+        let all = [
+            ("env", serde_json::json!({ "A": "b" })),
+            ("input", "shim".into()),
+            ("gamepad", true.into()),
+            ("crash_monitor", true.into()),
+            ("steam", true.into()),
+            ("instance", serde_json::json!({ "name": "b" })),
+        ];
+        for (version, features, takes) in [
+            ("0.1.0-alpha.11", &alpha_11[..], &[][..]),
+            ("0.1.0-alpha.13", &alpha_13, &["gamepad", "crash_monitor"]),
+            // It has the last two, but does not say so.
+            ("0.1.0-alpha.15", &alpha_13, &["gamepad", "crash_monitor"]),
+            (
+                "0.1.0-alpha.16",
+                &alpha_16,
+                &all.each_ref().map(|(k, _)| *k),
+            ),
+        ] {
+            let hello = wire::Hello {
+                protocol: crate::protocol::PROTOCOL_VERSION,
+                vink_version: version.into(),
+                features: features.iter().map(|f| f.to_string()).collect(),
+            };
+            let agent = FakeAgent::of(&hello, |_| Answer::ok(serde_json::json!({})));
+            let launch = |key: Option<&(&str, Value)>| {
+                let mut req = serde_json::json!({ "op": "launch", "exe": "x.exe" });
+                if let Some((key, value)) = key {
+                    req[key] = value.clone();
+                }
+                send_request(agent.port, &serde_json::from_value(req).unwrap())
+            };
+            launch(None).unwrap();
+            assert_eq!(agent.requests().len(), 1);
+            for field in &all {
+                let sent = launch(Some(field));
+                assert_eq!(
+                    sent.is_ok(),
+                    takes.contains(&field.0),
+                    "{version} {field:?}"
+                );
+                assert_eq!(agent.requests().len(), usize::from(sent.is_ok()));
+                if let Err(e) = sent {
+                    let why = format!("{e:#}");
+                    assert!(why.contains("Cannot launch with"), "{why}");
+                    assert!(why.contains(version), "{why}");
+                }
+            }
+        }
+    }
 
     #[test]
     fn missing_feature_in_agent_hello_fails_with_update_message() {

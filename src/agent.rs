@@ -14,6 +14,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use crate::app_input::AppInput;
 use crate::capture::{CaptureRequest, capture_frame};
+use crate::failure::Failure;
 use crate::input::{
     resolve_screen_xy, send_key_sequence, send_mouse_click, send_mouse_drag, send_mouse_move,
     send_mouse_move_relative, send_mouse_scroll, send_unicode_text,
@@ -421,14 +422,18 @@ fn focus_for_keys(
 }
 
 /// A failed action. A stale frame carries the `stale_frame` code, and an app
-/// that someone else controls the one of `turns::Refusal`.
+/// that someone else controls the one of `turns::Refusal`. A wait that ended
+/// with nothing has `timeout`.
 fn action_error(e: anyhow::Error) -> AgentResponse {
     if let Some(refusal) = e.downcast_ref::<turns::Refusal>() {
         AgentResponse::err_code(refusal.code(), format!("{e:#}"))
     } else if e.downcast_ref::<provenance::StaleFrame>().is_some() {
         AgentResponse::err_code(ErrorCode::StaleFrame, format!("{e:#}"))
     } else {
-        AgentResponse::err(format!("{e:#}"))
+        AgentResponse::Error {
+            message: format!("{e:#}"),
+            code: Failure::details(&e).map(|d| d.code.clone()),
+        }
     }
 }
 

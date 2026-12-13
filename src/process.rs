@@ -1513,11 +1513,11 @@ pub fn wait_for_window(
         }
 
         if Instant::now() >= deadline {
-            if gone {
-                bail!("Timed out after {timeout_ms}ms waiting for window to disappear");
-            } else {
-                bail!("Timed out after {timeout_ms}ms waiting for window to appear");
-            }
+            let what = if gone { "disappear" } else { "appear" };
+            return Err(crate::failure::Failure::timeout(format!(
+                "Timed out after {timeout_ms}ms waiting for window to {what}"
+            ))
+            .into());
         }
         // Inside a batch, ends when a person takes control.
         crate::turns::pause(Duration::from_millis(150))?;

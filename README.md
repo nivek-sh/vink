@@ -184,7 +184,7 @@ vink logs --profile fl27 --tail 40
 vink stop --profile fl27
 ```
 
-`vink logs --profile` shows only what the profile's newest run wrote to its `[logs]` files, not lines from earlier runs. vink notes where each file ended at launch and where it ended when the run stopped. A log the app rewrites on start counts as all new. Add `--history` for the end of each file instead.
+`vink logs --profile` shows only what the profile's newest run wrote to its `[logs]` files, not lines from earlier runs. With [several copies](#two-copies-of-the-same-app) open it reads the one without a name; `--instance b` reads another, and the answer says which run it is (`run_id`, `label`). vink notes where each file ended at launch and where it ended when the run stopped. A log the app rewrites on start counts as all new. Add `--history` for the end of each file instead.
 
 For another app, create a profile with `vink profile new`:
 
@@ -303,6 +303,7 @@ A profile can choose its own files with `[history] keep = ["dump", "frame", "out
 
 ```powershell
 vink health --profile fl27 --out last-frame.png
+vink health --profile mygame --instance b      # that copy
 vink health --run rmlq2z8f1-1 --tail 40
 ```
 
@@ -387,6 +388,8 @@ vink events --process game.exe --quiet-ms 1500 --type screen_stable --count 1   
 | `log_line` | A new line in a file given with `--log`, from the file's end when you start |
 | `screen_stable`, `screen_changed` | The screen, or the `--process`/`--title` window, stayed unchanged for `--quiet-ms`, or changed after that |
 
+An event of a run has its `run_id` and `run_label`. `vink kill` ends the whole run at once, so only `run_ended` comes, without a `process_exited` for each process. `--type` alone also picks the kinds to stream, and a type that cannot come, such as `log_line` without `--log`, is refused.
+
 Every event has a `seq`. The agent keeps the last 1024 window, foreground and process events, and `--after <seq>` replays the ones after it first, so a script that starts listening after it launched an app still sees the window appear. MCP clients call `vink_wait_event` with the same filters. It returns the first matching event and an `after_seq` to pass to the next call.
 
 Watching the screen captures a small thumbnail five times a second while the subscription lasts. It does not register frames, so frame ids from `vink_screenshot` stay valid.
@@ -429,7 +432,7 @@ vink act --profile fl27 @plan.json --continue-on-error
 | `focus`, `ui` | `ui` acts on a control by `name`/`control_type` with `action` and `value` |
 | `wait`, `wait_window` | `until`: `stable`, `changed` or `non_black` (with `quiet_ms`, `threshold`, `timeout_ms`); `gone` |
 
-The answer lists each step with how long it took, `completed` and `failed_step`. MCP clients call `vink_act`, which reports only what the waits saw and why a step failed, and with `screenshot: true` also returns the final frame. A plan that used to take one tool call per action takes one.
+The answer lists each step with how long it took, `completed` and `failed_step`. A step that could reach another window than the one you named is refused: a click with only `--title`, or a key with only `--title` or `--hwnd` and no `focus` step before it. MCP clients call `vink_act`, which reports only what the waits saw and why a step failed, and with `screenshot: true` also returns the final frame. A plan that used to take one tool call per action takes one.
 
 ### Clipboard
 
@@ -504,7 +507,11 @@ vink screenshot --run rmlq2z8f1-2 --out copy-b.png
 vink verify --profile mygame --instance b --out copy-b.png
 ```
 
-When you pass `--profile` alone and the agent knows running copies of that profile: one running copy → vink uses it; several → vink uses the copy without an instance name; if only named instances are running, vink fails and lists them so you can pass `--instance` (it never picks one silently). When no run of that profile is known (the app was started outside vink), vink falls back to matching by process name. `vink run --instance b --restart` restarts only that copy, `vink stop --profile mygame --instance b` stops only that copy, and `vink stop --profile mygame` stops them all.
+When you pass `--profile` alone and the agent knows running copies of that profile: one running copy → vink uses it; several → vink uses the copy without an instance name; if only named instances are running, vink fails and lists them so you can pass `--instance` (it never picks one silently). When no run of that profile is known (the app was started outside vink), vink falls back to matching by process name. `vink run --instance b --restart` restarts only that copy, `vink stop --profile mygame --instance b` stops only that copy, and `vink stop --profile mygame` stops them all. `vink kill --profile mygame --instance b` and `vink bench --profile mygame --instance b` are for that copy too.
+
+`vink health` and `vink logs` also answer about a copy that has ended. Without `--instance` they take the newest run of the copy without a name, also when it crashed and another copy is still open. When only named copies are known, they take the only one, or fail and list them if there are several.
+
+`--run` says which copy by itself. `--profile` next to it only gives the port of its agent, and options that contradict it (`--instance`, `--pid`, `--process`) are refused.
 
 **When the app has its own flag or environment variable to keep copies apart** (for example `-userpath <dir>` or `--user-data-dir=<dir>`), **use that first** — it is the preferred way because the app itself keeps its data apart, without file-system redirection. Put those extra arguments and environment variables under `[instances]`; they are only applied when launched with `--instance`:
 

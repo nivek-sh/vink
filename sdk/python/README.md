@@ -15,6 +15,6 @@ with Vink() as vink:                      # `vink` on PATH, or Vink(exe=r"C:\...
     vink.click_text("File", process="notepad.exe")
 ```
 
-Every tool is also available through `vink.call("vink_<tool>", **args)`; `vink.tools()` lists them with their schemas. A tool error raises `VinkError`.
+Every tool is also available through `vink.call("vink_<tool>", **args)`; `vink.tools()` lists them with their schemas. A tool error raises `VinkError`; its `code` (`timeout`, `stale_frame`, `person_in_control`...) tells some of them apart.
 
 Requires Python 3.9 or later and vink installed. Install with `pip install ./sdk/python`; `python -m pytest sdk/python/tests` runs against `VINK_EXE` (default `vink`) without needing a Child Session.

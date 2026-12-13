@@ -174,6 +174,7 @@ fn unknown_fields_are_refused_everywhere() {
     for (bad, why) in [
         ("do = \"stop\"\ncolour = 1", "colour"),
         ("do = \"key\"\nkeys = []\ntimeout_ms = 1", "timeout_ms"),
+        ("do = \"gamepad\"\nsteps = [{ button = \"a\" }]", "buttons"),
         ("do = \"stop\"\ntarget = { titel = \"A\" }", "titel"),
         (
             "do = \"click\"\non = { text = \"A\", nth = 2 }",

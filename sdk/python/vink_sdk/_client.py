@@ -12,9 +12,13 @@ from typing import Any, Dict, List, Optional
 class VinkError(RuntimeError):
     """A vink tool reported an error."""
 
-    def __init__(self, tool: str, message: str) -> None:
+    def __init__(self, tool: str, message: str, details: Optional[Dict[str, Any]] = None) -> None:
         super().__init__(f"{tool}: {message}")
         self.tool = tool
+        self.details = details or {}
+        """What vink says of the error for a program, such as ``after_seq`` of vink_wait_event."""
+        self.code: Optional[str] = self.details.get("code")
+        """Such as ``timeout``, ``stale_frame`` or ``person_in_control``. Most errors have none."""
 
 
 @dataclass
@@ -22,7 +26,7 @@ class ToolResult:
     text: str
     """Text parts joined."""
     data: Any = None
-    """The text parsed as JSON, when it is JSON."""
+    """What the tool answered, parsed as JSON."""
     images: List[bytes] = field(default_factory=list)
     """Images returned by the tool (PNG or JPEG)."""
 
@@ -127,11 +131,13 @@ class Vink:
         """Calls any vink MCP tool. Raises VinkError when the tool reports an error."""
         result = self._request("tools/call", {"name": tool, "arguments": _drop_none(args)})
         content = result.get("content", [])
-        text = "\n".join(c["text"] for c in content if c.get("type") == "text")
+        texts = [c["text"] for c in content if c.get("type") == "text"]
+        text = "\n".join(texts)
         if result.get("isError"):
-            raise VinkError(tool, text)
+            raise VinkError(tool, text, result.get("_meta", {}).get("vink/error"))
         try:
-            data = json.loads(text)
+            # One text is all there is; vink before 0.1.0-alpha.17 could add another.
+            data = json.loads(texts[0]) if texts else None
         except ValueError:
             data = None
         images = [base64.b64decode(c["data"]) for c in content if c.get("type") == "image"]
@@ -193,15 +199,22 @@ class Vink:
     def diff(self, expected: str, actual: str, **args: Any) -> ToolResult:
         return self.call("vink_diff", expected=expected, actual=actual, **args)
 
-    def click_text(self, text: str, **target: Any) -> ToolResult:
-        """Finds ``text`` with OCR and clicks its center. Raises VinkError when it is not on screen."""
-        target.setdefault("client_area", True)
-        found = self.ocr(find=text, **target).data or {}
+    def click_text(self, text: str, **args: Any) -> ToolResult:
+        """Finds ``text`` with OCR and clicks its center. Raises VinkError when it is not on screen.
+
+        Takes a window target, ``lang`` for OCR, and the options of :meth:`click`, such as ``button``.
+        """
+        args.setdefault("client_area", True)
+        look = {k: args[k] for k in ("title", "lang") if k in args}
+        both = {k: args[k] for k in ("profile", "instance", "run_id", "process", "hwnd", "client_area") if k in args}
+        click = {k: v for k, v in args.items() if k not in look}
+        found = self.ocr(find=text, **look, **both).data or {}
         matches = found.get("matches") or []
         if not matches:
             raise VinkError("click_text", f"'{text}' is not on screen")
         m = matches[0]
-        return self.click(m["center_x"], m["center_y"], **target)
+        # The frame says which window was read, also when a title chose it.
+        return self.click(m["center_x"], m["center_y"], frame_id=found.get("frame_id"), **click)
 
     def close(self) -> None:
         """Stops the ``vink mcp`` process. The session keeps running."""

@@ -31,7 +31,7 @@ use serde_json::Value;
 use crate::agent::send_request;
 use crate::imagediff::Rect;
 use crate::process::select_window;
-use crate::protocol::{AgentRequest, AgentResponse, WindowInfo};
+use crate::protocol::{AgentRequest, WindowInfo};
 use crate::replay::Session;
 use crate::runs::RunInfo;
 
@@ -498,15 +498,13 @@ impl World {
 
 /// Asks the agent on `port` for its windows and runs.
 pub fn look(port: u16) -> Result<World> {
-    let windows = match send_request(
+    let windows = send_request(
         port,
         &AgentRequest::Windows {
             only_visible: false,
         },
-    )? {
-        AgentResponse::Ok { data } => data,
-        AgentResponse::Error { message, .. } => bail!("Agent error: {message}"),
-    };
+    )?
+    .into_data()?;
     Ok(World {
         windows: serde_json::from_value(windows).context("Invalid windows from the agent")?,
         runs: crate::ops::fetch_runs(port)?,

@@ -333,7 +333,7 @@ pub enum Step {
     Gamepad {
         #[serde(default)]
         slot: u8,
-        #[serde(default)]
+        #[serde(default, deserialize_with = "crate::protocol::strict_gamepad_steps")]
         steps: Vec<GamepadStep>,
         #[serde(default)]
         hold: bool,

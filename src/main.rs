@@ -15,6 +15,7 @@ mod clipboard;
 mod compare;
 #[cfg(test)]
 mod contract;
+mod copies;
 mod cover;
 mod crash;
 mod dbwin;
@@ -24,6 +25,9 @@ mod doctor;
 mod early;
 mod elevate;
 mod events;
+mod failure;
+#[cfg(test)]
+mod fake_agent;
 mod frames;
 mod gamepad;
 mod generation;
@@ -47,6 +51,7 @@ mod input_hooks;
 mod input_shm;
 mod instances;
 mod keys;
+mod known;
 mod limits;
 mod live_input;
 mod mcp;

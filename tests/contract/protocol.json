@@ -21,14 +21,14 @@
   "requests": {
     "batch": {
       "steps": "[Self]!",
-      "stop_on_error": "boolean"
+      "stop_on_error": "boolean = true"
     },
     "click": {
-      "button": "MouseButton",
-      "client_area": "boolean",
-      "double": "boolean",
+      "button": "MouseButton = \"left\"",
+      "client_area": "boolean = false",
+      "double": "boolean = false",
       "frame_id": "null|string",
-      "hold_ms": "integer",
+      "hold_ms": "integer = 80",
       "relative_to_hwnd": "integer|null",
       "relative_to_process": "null|string",
       "run_id": "null|string",
@@ -43,7 +43,7 @@
       "text": "null|string"
     },
     "control": {
-      "action": "ControlAction",
+      "action": "ControlAction = \"status\"",
       "hwnd": "integer|null",
       "pid": "integer|null",
       "process_name": "null|string",
@@ -52,14 +52,14 @@
       "wait_ms": "integer"
     },
     "drag": {
-      "button": "MouseButton",
-      "client_area": "boolean",
-      "duration_ms": "integer",
+      "button": "MouseButton = \"left\"",
+      "client_area": "boolean = false",
+      "duration_ms": "integer = 250",
       "frame_id": "null|string",
       "relative_to_hwnd": "integer|null",
       "relative_to_process": "null|string",
       "run_id": "null|string",
-      "steps": "integer",
+      "steps": "integer = 15",
       "x1": "integer!",
       "x2": "integer!",
       "y1": "integer!",
@@ -67,8 +67,8 @@
     },
     "exec": {
       "command": "string!",
-      "shell": "ExecShell",
-      "timeout_ms": "integer",
+      "shell": "ExecShell = \"auto\"",
+      "timeout_ms": "integer = 30000",
       "working_dir": "null|string"
     },
     "focus": {
@@ -81,22 +81,22 @@
       "disconnect": "boolean",
       "hold": "boolean",
       "hwnd": "integer|null",
-      "lease_ms": "integer",
+      "lease_ms": "integer = 5000",
       "pid": "integer|null",
       "process_name": "null|string",
       "release_on_disconnect": "boolean",
       "reset": "boolean",
       "run_id": "null|string",
-      "slot": "integer",
+      "slot": "integer = 0",
       "steps": "[GamepadStep]",
       "title_contains": "null|string"
     },
     "gpu_memory": {},
     "key": {
-      "delay_ms": "integer",
+      "delay_ms": "integer = 60",
       "focus_process": "null|string",
       "frame_id": "null|string",
-      "hold_ms": "integer",
+      "hold_ms": "integer = 80",
       "keys": "[string]!",
       "run_id": "null|string"
     },
@@ -104,7 +104,7 @@
       "focus_process": "null|string",
       "frame_id": "null|string",
       "keys": "[string]!",
-      "lease_ms": "integer",
+      "lease_ms": "integer = 5000",
       "release_on_disconnect": "boolean",
       "run_id": "null|string"
     },
@@ -127,27 +127,27 @@
       "exe": "string!",
       "gamepad": "boolean",
       "handover_ms": "integer|null",
-      "hide_rdp": "boolean",
+      "hide_rdp": "boolean = false",
       "input": "InputSource",
       "instance": "Instance|null",
       "label": "null|string",
       "log_files": "[string]",
-      "run_as_invoker": "boolean",
+      "run_as_invoker": "boolean = false",
       "steam": "boolean",
-      "timeout_ms": "integer",
+      "timeout_ms": "integer = 0",
       "wait_process": "null|string",
       "working_dir": "null|string"
     },
     "live_input": {
-      "area": "Area",
+      "area": "Area = \"client\"",
       "control_lease_ms": "integer|null",
       "events": "[LiveEvent]",
       "hwnd": "integer!",
-      "lease_ms": "integer",
+      "lease_ms": "integer = 3000",
       "run_id": "null|string"
     },
     "mouse_move": {
-      "client_area": "boolean",
+      "client_area": "boolean = false",
       "frame_id": "null|string",
       "relative_to_hwnd": "integer|null",
       "relative_to_process": "null|string",
@@ -156,13 +156,13 @@
       "y": "integer!"
     },
     "mouse_move_relative": {
-      "duration_ms": "integer",
+      "duration_ms": "integer = 0",
       "dx": "integer!",
       "dy": "integer!",
       "focus_process": "null|string",
       "frame_id": "null|string",
       "run_id": "null|string",
-      "steps": "integer"
+      "steps": "integer = 1"
     },
     "ping": {},
     "process_status": {
@@ -173,16 +173,16 @@
       "request_id": "string!"
     },
     "run_health": {
-      "format": "ImageFormat",
+      "format": "ImageFormat = \"png\"",
       "include_frame": "boolean",
       "label": "null|string",
       "max_width": "integer|null",
       "run_id": "null|string",
-      "tail_lines": "integer"
+      "tail_lines": "integer = 20"
     },
     "run_output": {
       "run_id": "string!",
-      "tail_lines": "integer"
+      "tail_lines": "integer = 200"
     },
     "run_perf": {
       "label": "null|string",
@@ -200,11 +200,11 @@
       "run_ids": "[string]"
     },
     "screenshot": {
-      "client_area": "boolean",
-      "format": "ImageFormat",
+      "client_area": "boolean = false",
+      "format": "ImageFormat = \"png\"",
       "hwnd": "integer|null",
       "max_width": "integer|null",
-      "method": "CaptureMethod",
+      "method": "CaptureMethod = \"auto\"",
       "process_name": "null|string",
       "quality": "integer|null",
       "run_id": "null|string",
@@ -213,10 +213,10 @@
       "transient": "boolean"
     },
     "scroll": {
-      "client_area": "boolean",
+      "client_area": "boolean = false",
       "delta": "integer!",
       "frame_id": "null|string",
-      "horizontal": "boolean",
+      "horizontal": "boolean = false",
       "relative_to_hwnd": "integer|null",
       "relative_to_process": "null|string",
       "run_id": "null|string",
@@ -226,7 +226,7 @@
     "shutdown": {},
     "status": {},
     "stop": {
-      "grace_ms": "integer",
+      "grace_ms": "integer = 3000",
       "label": "null|string",
       "run_id": "null|string"
     },
@@ -241,17 +241,17 @@
       "title_contains": "null|string"
     },
     "type_text": {
-      "delay_ms": "integer",
+      "delay_ms": "integer = 25",
       "focus_process": "null|string",
       "frame_id": "null|string",
-      "hold_ms": "integer",
+      "hold_ms": "integer = 20",
       "run_id": "null|string",
       "text": "string!"
     },
     "ui_act": {
-      "action": "UiAction",
+      "action": "UiAction = \"invoke\"",
       "control_type": "null|string",
-      "exact": "boolean",
+      "exact": "boolean = false",
       "hwnd": "integer|null",
       "name": "null|string",
       "process_name": "null|string",
@@ -262,8 +262,8 @@
     "ui_tree": {
       "control_type": "null|string",
       "hwnd": "integer|null",
-      "max_depth": "integer",
-      "max_nodes": "integer",
+      "max_depth": "integer = 12",
+      "max_nodes": "integer = 300",
       "name": "null|string",
       "process_name": "null|string",
       "run_id": "null|string",
@@ -276,21 +276,21 @@
       "condition": "VisualCondition!",
       "hwnd": "integer|null",
       "process_name": "null|string",
-      "quiet_ms": "integer",
+      "quiet_ms": "integer = 500",
       "run_id": "null|string",
       "threshold": "null|number",
-      "timeout_ms": "integer",
+      "timeout_ms": "integer = 15000",
       "title_contains": "null|string"
     },
     "wait_window": {
-      "gone": "boolean",
+      "gone": "boolean = false",
       "process_name": "null|string",
       "run_id": "null|string",
-      "timeout_ms": "integer",
+      "timeout_ms": "integer = 15000",
       "title_contains": "null|string"
     },
     "windows": {
-      "only_visible": "boolean"
+      "only_visible": "boolean = false"
     }
   },
   "request_types": {
@@ -324,8 +324,8 @@
     },
     "GamepadStep": {
       "buttons": "[string]",
-      "delay_ms": "integer",
-      "hold_ms": "integer",
+      "delay_ms": "integer = 60",
+      "hold_ms": "integer = 100",
       "lt": "null|number",
       "lx": "null|number",
       "ly": "null|number",
@@ -700,7 +700,7 @@
       "windows": "string!"
     },
     "ErrorCode": {
-      "(value)": "\"busy\"|\"control_changed\"|\"expired\"|\"id_reused\"|\"indeterminate\"|\"person_in_control\"|\"stale_frame\"|\"unknown_id\"|\"unknown_sub\""
+      "(value)": "\"busy\"|\"control_changed\"|\"expired\"|\"id_reused\"|\"indeterminate\"|\"person_in_control\"|\"stale_frame\"|\"timeout\"|\"unknown_id\"|\"unknown_sub\""
     },
     "EventFilter": {
       "after_seq": "integer|null",
@@ -1163,27 +1163,27 @@
     "process_crashed": {
       "exception_code": "string!",
       "exception_name": "null|string!",
-      "label": "null|string!",
       "last_frame_path": "null|string!",
       "location": "null|string!",
       "minidump_path": "null|string!",
       "pid": "integer!",
       "process_name": "string!",
       "run_id": "string!",
+      "run_label": "null|string!",
       "summary": "string!"
     },
     "process_exited": {
       "exit_code": "integer|null!",
-      "label": "null|string!",
       "pid": "integer!",
       "process_name": "string!",
-      "run_id": "string!"
+      "run_id": "string!",
+      "run_label": "null|string!"
     },
     "run_ended": {
       "exit_code": "integer|null!",
-      "label": "null|string!",
       "process_name": "null|string!",
-      "run_id": "string!"
+      "run_id": "string!",
+      "run_label": "null|string!"
     },
     "screen_changed": {
       "hwnd": "integer|null!",

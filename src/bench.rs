@@ -18,7 +18,7 @@ use serde_json::{Map, Value, json};
 use crate::case::Outcome;
 use crate::limits::{Judged, Limits, Measurement, PersonHasIt, Plan, Series, median};
 use crate::ops::{RunOptions, run_loaded};
-use crate::protocol::{AgentRequest, AgentResponse, VisualCondition};
+use crate::protocol::{AgentRequest, VisualCondition};
 use crate::replay::Session;
 use crate::runs::RunInfo;
 use crate::turns::Controller;
@@ -36,6 +36,8 @@ const PAUSE_MS: f64 = 200.0;
 #[derive(Debug, Clone)]
 pub struct BenchOptions {
     pub profile: Option<String>,
+    /// The copy of the profile to start and measure.
+    pub instance: Option<String>,
     pub run_id: Option<String>,
     /// These three: what the profile's limits say, or a default.
     pub times: Option<u32>,
@@ -135,10 +137,7 @@ pub(crate) fn compute_delta(current: &Value, baseline: &Value) -> Value {
 }
 
 fn agent_ok(s: &mut dyn Session, port: u16, req: &AgentRequest) -> Result<Value> {
-    match s.send(port, req)? {
-        AgentResponse::Ok { data } => Ok(data),
-        AgentResponse::Error { message, .. } => bail!("Agent error: {message}"),
-    }
+    s.send(port, req)?.into_data()
 }
 
 fn run_info(s: &mut dyn Session, port: u16, run_id: &str) -> Result<RunInfo> {
@@ -462,6 +461,15 @@ pub fn run(
     opts: &BenchOptions,
     progress: &mut dyn FnMut(&Measurement),
 ) -> Result<Value> {
+    ensure!(
+        opts.profile.is_none() || opts.run_id.is_none(),
+        "--profile starts the app to measure it and --run measures one that is open: pass only one"
+    );
+    crate::copies::check_choice(
+        opts.profile.as_deref(),
+        opts.instance.as_deref(),
+        opts.run_id.as_deref(),
+    )?;
     let baseline = match &opts.compare {
         Some(path) => {
             let text = std::fs::read_to_string(path)
@@ -540,6 +548,7 @@ fn run_of_profile(
                     deploy: opts.deploy && !deployed,
                     force_deploy: opts.force_deploy && !deployed,
                     restart: true,
+                    instance: opts.instance.clone(),
                     ..Default::default()
                 },
             )?;

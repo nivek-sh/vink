@@ -52,7 +52,7 @@ fn notepad_round_trip() {
         return;
     }
 
-    let up = vink(&["up", "--wait-ms", "60000"]);
+    let up = vink(&["up", "--timeout-ms", "60000"]);
     assert!(
         up["agent"]["is_isolated_session"]
             .as_bool()
@@ -133,14 +133,14 @@ fn repair_after_agent_stops() {
         return;
     }
 
-    vink(&["up", "--wait-ms", "60000"]);
+    vink(&["up", "--timeout-ms", "60000"]);
     let stopped = vink(&["shutdown", "--keep-session"]);
     assert_eq!(stopped["agent_stopped"], true, "{stopped}");
     let status = vink(&["status"]);
     assert!(status["agent"].is_null(), "{status}");
 
     let plain = Command::new(env!("CARGO_BIN_EXE_vink"))
-        .args(["up", "--wait-ms", "3000"])
+        .args(["up", "--timeout-ms", "3000"])
         .output()
         .expect("failed to run vink");
     assert!(!plain.status.success());
@@ -150,7 +150,7 @@ fn repair_after_agent_stops() {
         String::from_utf8_lossy(&plain.stderr)
     );
 
-    let up = vink(&["up", "--repair", "--wait-ms", "90000"]);
+    let up = vink(&["up", "--repair", "--timeout-ms", "90000"]);
     assert!(
         up["repaired"]["logged_off_sessions"]
             .as_array()
@@ -243,7 +243,7 @@ fn polled(title: &str) -> (u32, u32) {
 #[test]
 fn two_copies_take_turns_with_the_session_input() {
     let Some(exe) = spin() else { return };
-    vink(&["up", "--wait-ms", "60000"]);
+    vink(&["up", "--timeout-ms", "60000"]);
     let a = Copy::launch(&exe, "e2e-a", "session");
     let b = Copy::launch(&exe, "e2e-b", "session");
     assert_ne!(a.run, b.run);
@@ -263,7 +263,7 @@ fn two_copies_take_turns_with_the_session_input() {
 #[test]
 fn two_copies_get_their_own_input_at_once() {
     let Some(exe) = spin() else { return };
-    vink(&["up", "--wait-ms", "60000"]);
+    vink(&["up", "--timeout-ms", "60000"]);
     let a = Copy::launch(&exe, "e2e-a", "shim");
     let b = Copy::launch(&exe, "e2e-b", "shim");
     // Both believe it from the start, whichever Windows put in front.
@@ -317,7 +317,7 @@ fn two_copies_get_their_own_input_at_once() {
 #[test]
 fn the_session_mouse_stays_away_from_an_app_with_its_own() {
     let Some(exe) = spin() else { return };
-    vink(&["up", "--wait-ms", "60000"]);
+    vink(&["up", "--timeout-ms", "60000"]);
     let below = Copy::launch(&exe, "e2e-a", "session");
     let above = Copy::launch(&exe, "e2e-b", "shim");
     // Moving the mouse does not bring the window to the front, so the real

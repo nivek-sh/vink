@@ -152,7 +152,7 @@ pub enum Commands {
         startup_apps: bool,
         /// Max milliseconds to wait for vink-agent to come online
         #[arg(long, default_value_t = 25000)]
-        wait_ms: u64,
+        timeout_ms: u64,
         /// If a session is open but its agent is gone or from another vink version, log it off and start a new one (closes apps running in it)
         #[arg(long)]
         repair: bool,
@@ -298,11 +298,11 @@ pub enum Commands {
         handover_ms: Option<u64>,
     },
 
-    /// Stop a run, or the runs a profile launched, without closing the session
+    /// Stop a run, or every copy a profile launched, without closing the session
     ///
     /// Windows get WM_CLOSE first; whatever is still running after the grace
     /// period is terminated. Only processes that belong to the run are touched.
-    #[command(group(clap::ArgGroup::new("stop_what").required(true).args(["profile", "run"])))]
+    #[command(group(clap::ArgGroup::new("stop_what").required(true).multiple(true).args(["profile", "run"])))]
     Stop {
         /// Profile name (e.g. fl27) or path to a .toml profile
         #[arg(short = 'P', long)]
@@ -340,11 +340,21 @@ pub enum Commands {
     },
 
     /// Tail log files configured in a profile's `[logs]` section, or the stdout/stderr of a run launched with --capture-output
-    #[command(group(clap::ArgGroup::new("logs_of").required(true).args(["profile", "run"])))]
+    ///
+    /// With --profile, reads the newest run of its unnamed copy, or of the only named one.
+    #[command(group(clap::ArgGroup::new("logs_of").required(true).multiple(true).args(["profile", "run"])))]
     Logs {
         /// Profile name (e.g. fl27) or path to a .toml profile
         #[arg(short = 'P', long)]
         profile: Option<String>,
+        /// With --profile: read the newest run of this named copy (e.g. b)
+        #[arg(
+            long,
+            value_name = "NAME",
+            requires = "profile",
+            conflicts_with = "run"
+        )]
+        instance: Option<String>,
         /// Run id returned by launch (e.g. rmlq2z8f1-1)
         #[arg(long = "run", value_name = "RUN_ID")]
         run: Option<String>,
@@ -355,7 +365,7 @@ pub enum Commands {
         #[arg(long)]
         file: Option<String>,
         /// With --profile: the end of each log file, not only what the newest run wrote
-        #[arg(long)]
+        #[arg(long, conflicts_with_all = ["run", "instance"])]
         history: bool,
     },
 
@@ -402,7 +412,7 @@ pub enum Commands {
         /// Keep the process's stdout and stderr (read them with `vink logs --run`). The process gets no console window
         #[arg(long)]
         capture_output: bool,
-        /// Label for the run, used to find or stop it later (`vink runs --label`)
+        /// Label for the run, to find it later with `vink runs --label`
         #[arg(long)]
         label: Option<String>,
         /// A log file the app writes (repeatable): `vink logs --run` then shows only the lines this launch added
@@ -433,14 +443,22 @@ pub enum Commands {
     },
 
     /// Terminate a process, or every process of a run, inside the Child Session
+    #[command(group(clap::ArgGroup::new("kill_what").required(true).multiple(true).args(["pid", "process", "run", "profile"])))]
     Kill {
-        #[arg(long)]
+        #[arg(long, conflicts_with = "process")]
         pid: Option<u32>,
+        /// Every process with this name, of any copy
         #[arg(long)]
         process: Option<String>,
         /// Terminate every process of this run (and nothing else)
         #[arg(long = "run", value_name = "RUN_ID", conflicts_with_all = ["pid", "process"])]
         run: Option<String>,
+        /// Profile whose copy to terminate: the only one that runs, or the unnamed one. With --pid, --process or --run, only gives the port of its agent
+        #[arg(short = 'P', long)]
+        profile: Option<String>,
+        /// With --profile: terminate this named copy (e.g. b)
+        #[arg(long, value_name = "NAME", requires = "profile", conflicts_with_all = ["run", "pid", "process"])]
+        instance: Option<String>,
     },
 
     /// Execute a shell command inside the Child Session (hidden, no console window) and return stdout/stderr/exit_code
@@ -473,9 +491,9 @@ pub enum Commands {
         /// Show status of this run (from `vink launch` or `vink run`)
         #[arg(long = "run", value_name = "RUN_ID")]
         run: Option<String>,
-        #[arg(long)]
+        #[arg(long, conflicts_with_all = ["run", "instance"])]
         pid: Option<u32>,
-        #[arg(long)]
+        #[arg(long, conflicts_with_all = ["run", "instance"])]
         process: Option<String>,
     },
 
@@ -574,8 +592,8 @@ pub enum Commands {
         #[arg(long = "kind", value_enum)]
         kinds: Vec<crate::protocol::EventKind>,
         /// Only events of this type, such as window_shown or screen_stable (repeatable)
-        #[arg(long = "type")]
-        types: Vec<String>,
+        #[arg(long = "type", value_enum)]
+        types: Vec<crate::events::EventType>,
         /// Stream new lines of this file (repeatable)
         #[arg(long = "log")]
         logs: Vec<String>,
@@ -1296,9 +1314,17 @@ pub enum Commands {
         /// Run id returned by launch or run (defaults to newest run, or newest run of --profile)
         #[arg(long = "run", value_name = "RUN_ID")]
         run: Option<String>,
-        /// Profile name or path (selects its newest run)
+        /// Profile name or path: the newest run of its unnamed copy, or of the only named one
         #[arg(short = 'P', long)]
         profile: Option<String>,
+        /// With --profile: the newest run of this named copy (e.g. b)
+        #[arg(
+            long,
+            value_name = "NAME",
+            requires = "profile",
+            conflicts_with = "run"
+        )]
+        instance: Option<String>,
         /// Trailing lines per output stream and log file
         #[arg(long, default_value_t = 20)]
         tail: usize,
@@ -1318,6 +1344,14 @@ pub enum Commands {
         /// Profile name or path to launch and benchmark
         #[arg(short = 'P', long)]
         profile: Option<String>,
+        /// With --profile: start and measure this named copy; the others stay open (e.g. b)
+        #[arg(
+            long,
+            value_name = "NAME",
+            requires = "profile",
+            conflicts_with = "run"
+        )]
+        instance: Option<String>,
         /// Existing run id to benchmark without launching or stopping it
         #[arg(long = "run", value_name = "RUN_ID")]
         run: Option<String>,
@@ -2198,12 +2232,21 @@ mod tests {
     }
 
     #[test]
-    fn stop_and_logs_take_a_profile_or_a_run_but_not_both() {
+    fn up_waits_for_timeout_ms_like_the_other_commands() {
+        let up = Cli::try_parse_from(["vink", "up", "--timeout-ms", "5"]).unwrap();
+        assert!(matches!(
+            up.command,
+            crate::cli::Commands::Up { timeout_ms: 5, .. }
+        ));
+        assert!(Cli::try_parse_from(["vink", "up", "--wait-ms", "5"]).is_err());
+    }
+
+    #[test]
+    fn stop_and_logs_take_a_profile_or_a_run() {
         let parse = |args: &[&str]| Cli::try_parse_from(args).is_ok();
         assert!(parse(&["vink", "stop", "-P", "fl27"]));
         assert!(parse(&["vink", "stop", "--run", "r1-1"]));
         assert!(!parse(&["vink", "stop"]));
-        assert!(!parse(&["vink", "stop", "-P", "fl27", "--run", "r1-1"]));
         assert!(parse(&["vink", "logs", "--run", "r1-1", "--tail", "5"]));
         assert!(!parse(&["vink", "logs"]));
         assert!(!parse(&["vink", "kill", "--run", "r1-1", "--pid", "3"]));

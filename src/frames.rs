@@ -11,7 +11,7 @@ use serde_json::Value;
 
 use crate::imagediff::{self, Image};
 use crate::ops::ResolvedTarget;
-use crate::protocol::{AgentRequest, AgentResponse, CaptureMethod, ImageFormat};
+use crate::protocol::{AgentRequest, CaptureMethod, ImageFormat};
 
 /// Everything needed to capture one target again.
 #[derive(Debug, Clone)]
@@ -220,10 +220,7 @@ pub fn screenshot(
 ) -> Result<(Value, Option<Vec<u8>>)> {
     crate::client::require(port, "attachments")?;
     let reply = crate::client::request(port, req, std::time::Duration::from_secs(3))?;
-    let mut data = match reply.resp {
-        AgentResponse::Ok { data } => data,
-        AgentResponse::Error { message, .. } => anyhow::bail!("Agent error: {message}"),
-    };
+    let mut data = reply.resp.into_data()?;
     if reply.attachment.is_empty() {
         return Ok((data, None));
     }

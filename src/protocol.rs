@@ -741,6 +741,22 @@ pub struct GamepadStep {
     pub delay_ms: u64,
 }
 
+/// Reads steps that a person or an agent wrote, refusing what they ignore.
+/// The agent does ignore it: a newer vink may send more.
+pub fn strict_gamepad_steps<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Vec<GamepadStep>, D::Error> {
+    use serde::de::Error;
+    const TAKES: &[&str] = &[
+        "buttons", "lx", "ly", "rx", "ry", "lt", "rt", "hold_ms", "delay_ms",
+    ];
+    let steps = Vec::<serde_json::Map<String, serde_json::Value>>::deserialize(d)?;
+    for step in &steps {
+        crate::known::check("A gamepad step", step, TAKES).map_err(D::Error::custom)?;
+    }
+    serde_json::from_value(steps.into()).map_err(D::Error::custom)
+}
+
 /// What `wait_visual` waits for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
 #[cfg_attr(test, derive(schemars::JsonSchema))]
@@ -1176,7 +1192,17 @@ impl AgentResponse {
     pub fn err_code(code: ErrorCode, msg: impl Into<String>) -> Self {
         Self::Error {
             message: msg.into(),
-            code: Some(serde_json::to_value(code).unwrap().as_str().unwrap().into()),
+            code: Some(code.name()),
+        }
+    }
+
+    /// What it answered, or its error with the code.
+    pub fn into_data(self) -> anyhow::Result<serde_json::Value> {
+        match self {
+            Self::Ok { data } => Ok(data),
+            Self::Error { message, code } => {
+                Err(crate::failure::Failure::of_agent(&message, code).into())
+            }
         }
     }
 }

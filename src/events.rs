@@ -20,7 +20,8 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex, Once};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use serde::Serialize;
+use anyhow::{Result, ensure};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook};
@@ -54,6 +55,83 @@ struct StampedEvent<'a> {
     body: EventBody<'a>,
 }
 
+/// The `type` of an event: one for each variant of [`EventBody`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
+#[serde(rename_all = "snake_case")]
+#[value(rename_all = "snake_case")]
+pub enum EventType {
+    WindowShown,
+    WindowClosed,
+    Foreground,
+    ProcessExited,
+    ProcessCrashed,
+    RunEnded,
+    LogLine,
+    ScreenStable,
+    ScreenChanged,
+}
+
+impl EventType {
+    pub fn all() -> &'static [Self] {
+        clap::ValueEnum::value_variants()
+    }
+
+    /// Of an event the agent sent. `None` for one of a later vink.
+    pub fn of(ev: &Value) -> Option<Self> {
+        Self::deserialize(&ev["type"]).ok()
+    }
+
+    pub fn kind(self) -> EventKind {
+        match self {
+            Self::WindowShown | Self::WindowClosed => EventKind::Window,
+            Self::Foreground => EventKind::Foreground,
+            Self::ProcessExited | Self::ProcessCrashed | Self::RunEnded => EventKind::Process,
+            Self::LogLine => EventKind::Log,
+            Self::ScreenStable | Self::ScreenChanged => EventKind::Screen,
+        }
+    }
+
+    /// Makes `filter` ask for the kinds that `types` need, if it names none.
+    /// Fails for a type that cannot come, which would be waited for in vain.
+    pub fn ask_for(types: &[Self], filter: &mut EventFilter) -> Result<()> {
+        if filter.kinds.is_empty() {
+            for kind in types.iter().map(|t| t.kind()) {
+                if !filter.kinds.contains(&kind) {
+                    filter.kinds.push(kind);
+                }
+            }
+        }
+        let kinds = kinds(filter);
+        for t in types {
+            let name = serde_json::to_value(t)?;
+            ensure!(
+                kinds.contains(&t.kind()),
+                "No {name} comes with the kinds asked for: leave the kinds out, or add its own"
+            );
+            ensure!(
+                *t != Self::LogLine || !filter.log_paths.is_empty(),
+                "{name} needs the log files to watch"
+            );
+        }
+        Ok(())
+    }
+}
+
+/// An event as vink tells it now: until alpha.16, those of a process named
+/// the label of their run `label`.
+pub fn modern(event: Value) -> Value {
+    match event {
+        Value::Object(fields) if !fields.contains_key("run_label") => fields
+            .into_iter()
+            .map(|(key, value)| match key.as_str() {
+                "label" => ("run_label".to_string(), value),
+                _ => (key, value),
+            })
+            .collect(),
+        other => other,
+    }
+}
+
 #[derive(Serialize)]
 #[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -63,14 +141,14 @@ pub enum EventBody<'a> {
     Foreground(WindowEvent),
     ProcessExited {
         run_id: String,
-        label: Option<String>,
+        run_label: Option<String>,
         pid: u32,
         process_name: String,
         exit_code: Option<u32>,
     },
     ProcessCrashed {
         run_id: &'a str,
-        label: Option<String>,
+        run_label: Option<String>,
         pid: u32,
         process_name: String,
         exception_code: String,
@@ -82,7 +160,7 @@ pub enum EventBody<'a> {
     },
     RunEnded {
         run_id: String,
-        label: Option<String>,
+        run_label: Option<String>,
         process_name: Option<String>,
         exit_code: Option<u32>,
     },
@@ -190,24 +268,13 @@ pub fn kinds(filter: &EventFilter) -> Vec<EventKind> {
     kinds
 }
 
-fn kind_of(ev: &Value) -> Option<EventKind> {
-    Some(match ev["type"].as_str()? {
-        "window_shown" | "window_closed" => EventKind::Window,
-        "foreground" => EventKind::Foreground,
-        "process_exited" | "process_crashed" | "run_ended" => EventKind::Process,
-        "log_line" => EventKind::Log,
-        "screen_stable" | "screen_changed" => EventKind::Screen,
-        _ => return None,
-    })
-}
-
 fn contains_ci(text: &str, part: &str) -> bool {
     text.to_lowercase().contains(&part.to_lowercase())
 }
 
 /// Whether a window, foreground or process event matches `filter`.
 fn wants(filter: &EventFilter, ev: &Value) -> bool {
-    let Some(kind) = kind_of(ev) else {
+    let Some(kind) = EventType::of(ev).map(EventType::kind) else {
         return false;
     };
     if !kinds(filter).contains(&kind) || matches!(kind, EventKind::Log | EventKind::Screen) {
@@ -553,6 +620,74 @@ mod tests {
             kinds(&filter(json!({ "kinds": ["log"] }))),
             [EventKind::Log]
         );
+    }
+
+    #[test]
+    fn the_types_are_those_that_events_have() {
+        let schema = serde_json::to_value(schemars::schema_for!(EventBody)).unwrap();
+        let sent: Vec<&Value> = schema["oneOf"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|variant| &variant["properties"]["type"]["const"])
+            .collect();
+        assert_eq!(json!(sent), json!(EventType::all()));
+        // The command line writes them the same.
+        for t in EventType::all() {
+            let cli = clap::ValueEnum::to_possible_value(t).unwrap();
+            assert_eq!(json!(t), cli.get_name());
+        }
+    }
+
+    #[test]
+    fn a_type_asks_for_its_kind() {
+        let ask = |types: Value, filter_: Value| {
+            let types: Vec<EventType> = serde_json::from_value(types).unwrap();
+            let mut filter = filter(filter_);
+            EventType::ask_for(&types, &mut filter).map(|()| json!(filter.kinds))
+        };
+        let types = json!(["screen_stable", "screen_changed", "run_ended"]);
+        assert_eq!(ask(types, json!({})).unwrap(), json!(["screen", "process"]));
+        assert_eq!(ask(json!([]), json!({})).unwrap(), json!([]));
+        let kinds = json!({ "kinds": ["window"] });
+        assert_eq!(
+            ask(json!(["window_shown"]), kinds.clone()).unwrap(),
+            json!(["window"])
+        );
+        assert!(ask(json!(["run_ended"]), kinds).is_err());
+        assert!(ask(json!(["log_line"]), json!({})).is_err());
+        assert!(ask(json!(["log_line"]), json!({ "log_paths": ["a.log"] })).is_ok());
+    }
+
+    #[test]
+    fn what_belongs_to_a_run_has_its_run_label() {
+        let run_label = || Some("x@b".to_string());
+        let (pid, process_name) = (1, "x.exe".to_string());
+        let events = [
+            EventBody::ProcessExited {
+                run_id: "r1".into(),
+                run_label: run_label(),
+                pid,
+                process_name: process_name.clone(),
+                exit_code: None,
+            },
+            EventBody::RunEnded {
+                run_id: "r1".into(),
+                run_label: run_label(),
+                process_name: Some(process_name),
+                exit_code: None,
+            },
+        ];
+        for body in events {
+            let ev = serde_json::to_value(body).unwrap();
+            assert_eq!(ev["run_label"], "x@b");
+            assert!(ev.get("label").is_none());
+            assert_eq!(modern(ev.clone()), ev);
+        }
+        let old = json!({ "type": "run_ended", "run_id": "r1", "label": null, "seq": 1 });
+        let new = modern(old);
+        assert!(new["run_label"].is_null() && new.get("label").is_none());
+        assert_eq!(new.as_object().unwrap().keys().nth(2).unwrap(), "run_label");
     }
 
     #[test]

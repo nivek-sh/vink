@@ -378,7 +378,7 @@ fn dispatch(cli: Cli) -> Result<()> {
             audio,
             clipboard,
             startup_apps,
-            wait_ms,
+            timeout_ms,
             repair,
         } => print_json(&crate::ops::up(
             port,
@@ -390,7 +390,7 @@ fn dispatch(cli: Cli) -> Result<()> {
                 audio,
                 clipboard,
                 startup_apps,
-                wait_ms,
+                timeout_ms,
                 repair,
             },
         )?),
@@ -431,23 +431,13 @@ fn dispatch(cli: Cli) -> Result<()> {
             run,
             instance,
             grace_ms,
-        } => match (run, profile) {
-            (Some(run_id), _) => control::send(
-                port,
-                crate::protocol::AgentRequest::Stop {
-                    run_id: Some(run_id),
-                    label: None,
-                    grace_ms,
-                },
-            ),
-            (None, Some(profile)) => print_json(&crate::ops::stop_profile(
-                port,
-                &profile,
-                instance.as_deref(),
-                std::time::Duration::from_millis(grace_ms),
-            )?),
-            (None, None) => unreachable!("clap requires --profile or --run"),
-        },
+        } => print_json(&crate::copies::stop(
+            port,
+            profile.as_deref(),
+            instance.as_deref(),
+            run.as_deref(),
+            std::time::Duration::from_millis(grace_ms),
+        )?),
         C::Deploy {
             profile,
             force,
@@ -463,17 +453,21 @@ fn dispatch(cli: Cli) -> Result<()> {
         }
         C::Logs {
             profile,
+            instance,
             run,
             tail,
             file,
             history,
-        } => print_json(&crate::ops::logs(
+        } => print_json(&crate::copies::logs(
             port,
-            profile.as_deref(),
-            run.as_deref(),
-            tail,
-            file.as_deref(),
-            history,
+            &crate::copies::LogsQuery {
+                profile: profile.as_deref(),
+                instance: instance.as_deref(),
+                run_id: run.as_deref(),
+                tail,
+                file: file.as_deref(),
+                history,
+            },
         )?),
         C::Host {
             width,
@@ -505,6 +499,7 @@ fn dispatch(cli: Cli) -> Result<()> {
         C::Health {
             run,
             profile,
+            instance,
             tail,
             out,
             max_width,
@@ -513,14 +508,17 @@ fn dispatch(cli: Cli) -> Result<()> {
                 .as_deref()
                 .map(crate::frames::format_for_path)
                 .unwrap_or_default();
-            let (mut report, frame_bytes) = crate::health::query(
+            let (mut report, frame_bytes) = crate::copies::health(
                 port,
-                profile.as_deref(),
-                run.as_deref(),
-                tail,
-                out.is_some(),
-                max_width,
-                format,
+                &crate::copies::HealthQuery {
+                    profile: profile.as_deref(),
+                    instance: instance.as_deref(),
+                    run_id: run.as_deref(),
+                    tail_lines: tail,
+                    include_frame: out.is_some(),
+                    max_width,
+                    format,
+                },
             )?;
             if let Some(out_path) = out
                 && !frame_bytes.is_empty()
@@ -532,6 +530,7 @@ fn dispatch(cli: Cli) -> Result<()> {
         }
         C::Bench {
             profile,
+            instance,
             run,
             times,
             seconds,
@@ -544,6 +543,7 @@ fn dispatch(cli: Cli) -> Result<()> {
         } => {
             let opts = crate::bench::BenchOptions {
                 profile,
+                instance,
                 run_id: run,
                 times,
                 seconds,

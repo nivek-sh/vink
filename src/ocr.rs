@@ -270,15 +270,18 @@ pub fn run(
     language: Option<&str>,
     find_text: Option<&str>,
 ) -> Result<serde_json::Value> {
-    let (img, path) = match source {
-        OcrSource::File(p) => (crate::imagediff::load_png(&p)?, p.display().to_string()),
+    let (img, path, frame_id) = match source {
+        OcrSource::File(p) => {
+            let path = p.display().to_string();
+            (crate::imagediff::load_png(&p)?, path, None)
+        }
         OcrSource::Capture(shot) => {
             let frame = crate::frames::capture(&shot, None)?;
-            (frame.image, frame.path)
+            (frame.image, frame.path, frame.frame_id)
         }
     };
     let out = recognize(&img, language)?;
-    Ok(match find_text {
+    let mut read = match find_text {
         Some(needle) => {
             let matches = find(&out, needle);
             serde_json::json!({
@@ -290,8 +293,13 @@ pub fn run(
             })
         }
         None => serde_json::json!({ "image": path, "ocr": out }),
-    })
+    };
+    if let Some(id) = frame_id {
+        read["frame_id"] = id.into();
+    }
+    Ok(read)
 }
+
 #[cfg(test)]
 mod tests {
     use super::*;

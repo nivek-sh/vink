@@ -146,16 +146,14 @@ pub(crate) fn select_profile_run(
 }
 
 pub(crate) fn fetch_runs(port: u16) -> Result<Vec<crate::runs::RunInfo>> {
-    let data = match send_request(
+    let data = send_request(
         port,
         &AgentRequest::Runs {
             run_id: None,
             label: None,
         },
-    )? {
-        AgentResponse::Ok { data } => data,
-        AgentResponse::Error { message, .. } => bail!("Agent error: {message}"),
-    };
+    )?
+    .into_data()?;
     serde_json::from_value(data["runs"].clone()).context("Invalid runs response from agent")
 }
 
@@ -236,7 +234,7 @@ pub struct UpOptions {
     pub clipboard: bool,
     /// Let Windows start the user's startup programs in the session.
     pub startup_apps: bool,
-    pub wait_ms: u64,
+    pub timeout_ms: u64,
     /// Close a session whose agent is gone or outdated before starting.
     pub repair: bool,
 }
@@ -270,7 +268,7 @@ pub fn up(default_port: u16, opts: &UpOptions) -> Result<serde_json::Value> {
     } else {
         None
     };
-    let mut res = ensure_session_up(port, &session, opts.wait_ms)?;
+    let mut res = ensure_session_up(port, &session, opts.timeout_ms)?;
     if let Some(closed) = repaired {
         res["repaired"] = closed;
     }
@@ -358,13 +356,15 @@ pub fn run_loaded(
         &resolved.args,
         &resolved.env,
     )?;
-    // An older agent would drop the variables and start the app without them.
-    if !resolved.env.is_empty() {
-        crate::client::require(port, "launch_env")?;
-    }
-    if !prof.app.input.is_session() {
-        crate::client::require(port, "app_input")?;
-    }
+    let uses = crate::client::LaunchUses {
+        env: !resolved.env.is_empty(),
+        own_input: !prof.app.input.is_session(),
+        gamepad: prof.app.gamepad,
+        crash_monitor: prof.app.crash_monitor,
+        steam: prof.app.steam,
+        instance: opts.instance.is_some(),
+    };
+    crate::client::check_launch(port, &uses)?;
 
     let instance = opts.instance.as_deref().map(|name| prof.instance(name));
     let deploy_instance = match &opts.instance {
@@ -457,7 +457,8 @@ pub fn run_loaded(
 
     // Nothing below may change the instance's files unless it is known to have ended.
     let stopped = if replaces {
-        Some(stop_profile_runs(port, prof, Some(&label), Duration::ZERO)?)
+        let done = stop_profile_runs(port, prof, Some(&label), Duration::ZERO)?;
+        Some(done["stopped"].clone())
     } else {
         None
     };
@@ -559,7 +560,7 @@ pub fn run_loaded(
         }),
         keep: prof.history.keep.clone(),
     };
-    let launch = match send_request(
+    let launch = send_request(
         port,
         &AgentRequest::Launch {
             exe: prof.app.launch_exe.clone(),
@@ -581,10 +582,8 @@ pub fn run_loaded(
             handover_ms: opts.handover_ms.or(prof.instances.handover_ms),
             context: Some(Box::new(context)),
         },
-    )? {
-        AgentResponse::Ok { data } => data,
-        AgentResponse::Error { message, .. } => bail!("Agent error: {message}"),
-    };
+    )?
+    .into_data()?;
 
     if let Some(files) = own_files {
         let _ = files.record_metadata(
@@ -1111,7 +1110,8 @@ fn wait_until_gone(port: u16, prof: &Profile, timeout: Duration) -> Result<()> {
 /// Stops the runs a profile launched, instances included, or only those
 /// labelled `only`, and returns once they have ended. Only when the agent
 /// knows no run of the profile, for example after it restarted, falls back
-/// to killing its processes by name.
+/// to killing its processes by name. Either way `stopped` has one entry for
+/// each: `closed` and `terminated` are process ids.
 ///
 /// Fails when the agent refuses, does not answer, or the runs do not end
 /// within `[app] stop_timeout_ms`: callers must not change files then.
@@ -1126,7 +1126,7 @@ pub fn stop_profile_runs(
         known_runs(port).with_context(|| format!("Could not tell whether {what} is running"))?
     else {
         return Ok(serde_json::json!({
-            "runs": [],
+            "stopped": [],
             "note": "No agent is running, so nothing runs in the session.",
         }));
     };
@@ -1160,12 +1160,12 @@ pub fn stop_profile_runs(
             }
         }
         wait_until_ended(|| known_runs(port), &labels, timeout, STOP_POLL)?;
-        return Ok(serde_json::json!({ "runs": stopped }));
+        return Ok(serde_json::json!({ "stopped": stopped }));
     }
-    let results = stop_profile_processes(port, prof);
+    let stopped = stop_profile_processes(port, prof);
     wait_until_gone(port, prof, timeout)?;
     Ok(serde_json::json!({
-        "results": results,
+        "stopped": stopped,
         "note": "No run launched from this profile is known to the agent, so its processes were stopped by name. Processes with those names outside vink were stopped too.",
     }))
 }
@@ -1568,10 +1568,7 @@ pub fn clipboard_set(
         png.as_deref().unwrap_or_default(),
         Duration::from_secs(3),
     )?;
-    let mut data = match reply.resp {
-        AgentResponse::Ok { data } => data,
-        AgentResponse::Error { message, .. } => bail!("Agent error: {message}"),
-    };
+    let mut data = reply.resp.into_data()?;
     if paste {
         let key = AgentRequest::Key {
             keys: vec!["Ctrl+V".into()],
@@ -1581,10 +1578,9 @@ pub fn clipboard_set(
             run_id: t.run_id.clone(),
             frame_id: None,
         };
-        data["pasted"] = match send_request(t.port, &key)? {
-            AgentResponse::Ok { data } => data,
-            AgentResponse::Error { message, .. } => bail!("Copied, but pasting failed: {message}"),
-        };
+        data["pasted"] = send_request(t.port, &key)?
+            .into_data()
+            .context("Copied, but pasting failed")?;
     }
     Ok(data)
 }
@@ -1596,91 +1592,13 @@ pub fn clipboard_get(port: u16, image: bool) -> Result<(serde_json::Value, Vec<u
         &AgentRequest::ClipboardGet { image },
         Duration::from_secs(3),
     )?;
-    match reply.resp {
-        AgentResponse::Ok { data } => Ok((data, reply.attachment)),
-        AgentResponse::Error { message, .. } => bail!("Agent error: {message}"),
-    }
-}
-
-/// What `vink logs` reads. With a run id, what that run wrote. With a
-/// profile, what its newest run wrote since it was launched, or the tail of
-/// the profile's log files when the agent knows no such run or `history` is
-/// set. `file` keeps only log files whose path contains it.
-pub fn logs(
-    default_port: u16,
-    profile: Option<&str>,
-    run_id: Option<&str>,
-    tail: usize,
-    file: Option<&str>,
-    history: bool,
-) -> Result<serde_json::Value> {
-    let prof = profile.map(load_profile).transpose()?.map(|(_, p)| p);
-    let port = prof
-        .as_ref()
-        .map_or(default_port, |p| p.effective_port(default_port));
-    let run_output = |run_id: &str| -> Result<serde_json::Value> {
-        let req = AgentRequest::RunOutput {
-            run_id: run_id.to_string(),
-            tail_lines: tail,
-        };
-        let mut data = match send_request(port, &req)? {
-            AgentResponse::Ok { data } => data,
-            AgentResponse::Error { message, .. } => bail!("Agent error: {message}"),
-        };
-        if let Some(f) = file
-            && let Some(logs) = data.get_mut("logs").and_then(|l| l.as_array_mut())
-        {
-            let f = f.to_lowercase();
-            logs.retain(|l| {
-                l["path"]
-                    .as_str()
-                    .is_some_and(|p| p.to_lowercase().contains(&f))
-            });
-        }
-        Ok(data)
-    };
-    if let Some(run_id) = run_id {
-        return run_output(run_id);
-    }
-    let Some(prof) = prof else {
-        bail!("logs needs a profile or a run id");
-    };
-    let name = prof.app.name.clone();
-    if !history && let Some(run_id) = newest_run_with_logs(port, &name) {
-        let mut data = run_output(&run_id)?;
-        data["profile"] = name.into();
-        return Ok(data);
-    }
-    Ok(serde_json::json!({
-        "profile": name,
-        "files": crate::profile::read_profile_logs(&prof, tail, file),
-    }))
-}
-
-/// The newest run of profile `name`, instances included, that knows where its
-/// log files started.
-fn newest_run_with_logs(port: u16, name: &str) -> Option<String> {
-    let req = AgentRequest::Runs {
-        run_id: None,
-        label: None,
-    };
-    let Ok(AgentResponse::Ok { data }) = send_request(port, &req) else {
-        return None;
-    };
-    data["runs"]
-        .as_array()?
-        .iter()
-        .rev()
-        .filter(|r| r["label"].as_str().is_some_and(|l| is_label_of(name, l)))
-        .find(|r| r["log_files"].as_array().is_some_and(|a| !a.is_empty()))
-        .and_then(|r| r["run_id"].as_str())
-        .map(str::to_string)
+    Ok((reply.resp.into_data()?, reply.attachment))
 }
 
 pub fn ensure_session_up(
     port: u16,
     session: &SessionSection,
-    wait_ms: u64,
+    timeout_ms: u64,
 ) -> Result<serde_json::Value> {
     if let Some(data) = probe_agent(port)? {
         return Ok(serde_json::json!({
@@ -1720,7 +1638,7 @@ pub fn ensure_session_up(
         host_spawned = true;
     }
 
-    let deadline = Instant::now() + Duration::from_millis(wait_ms.max(2_000));
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms.max(2_000));
     while Instant::now() < deadline {
         if let Some(data) = probe_agent(port)? {
             return Ok(serde_json::json!({
@@ -1733,9 +1651,10 @@ pub fn ensure_session_up(
         std::thread::sleep(Duration::from_millis(350));
     }
 
-    bail!(
-        "Timed out after {wait_ms}ms waiting for vink-agent (instance {port}). Check `vink auth status` and `vink autostart status`, or inspect the session with `vink preview show`. If a session is open but its agent is gone, `vink up --repair` restarts it."
-    );
+    Err(crate::failure::Failure::timeout(format!(
+        "Timed out after {timeout_ms}ms waiting for vink-agent (instance {port}). Check `vink auth status` and `vink autostart status`, or inspect the session with `vink preview show`. If a session is open but its agent is gone, `vink up --repair` restarts it."
+    ))
+    .into())
 }
 
 /// The agent's status if it answers. A version mismatch is an error right
@@ -1776,34 +1695,30 @@ fn repair_session(port: u16) -> Option<serde_json::Value> {
     Some(closed)
 }
 
+/// Ends the profile's processes by name, and says which ones there were.
 pub fn stop_profile_processes(port: u16, prof: &Profile) -> Vec<serde_json::Value> {
-    let mut results = Vec::new();
-    for proc_name in prof.processes_to_stop() {
-        let res = send_request(
-            port,
-            &AgentRequest::Kill {
-                pid: None,
-                process_name: Some(proc_name.clone()),
-                run_id: None,
-            },
-        );
-        match res {
-            Ok(AgentResponse::Ok { data }) => {
-                results.push(serde_json::json!({
-                    "process": proc_name,
-                    "stopped": true,
-                    "detail": data,
-                }));
-            }
-            _ => {
-                results.push(serde_json::json!({
-                    "process": proc_name,
-                    "stopped": false,
-                }));
-            }
+    let mut stopped = Vec::new();
+    for process in prof.processes_to_stop() {
+        let req = AgentRequest::Kill {
+            pid: None,
+            process_name: Some(process.clone()),
+            run_id: None,
+        };
+        // None with that name is an error too.
+        if let Ok(AgentResponse::Ok { data }) = send_request(port, &req)
+            && data["killed_pids"]
+                .as_array()
+                .is_some_and(|p| !p.is_empty())
+        {
+            stopped.push(serde_json::json!({
+                "run_id": null,
+                "process": process,
+                "closed": [],
+                "terminated": data["killed_pids"],
+            }));
         }
     }
-    results
+    stopped
 }
 
 pub fn shutdown_session(port: u16, keep_session: bool) -> serde_json::Value {

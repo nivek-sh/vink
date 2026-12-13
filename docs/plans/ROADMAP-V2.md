@@ -15,13 +15,13 @@ Esta sección fija la secuencia. Los identificadores E0–E8 y 2c.x siguen siend
 | Referencia | Alcance comprobado |
 |---|---|
 | Publicado hasta `v0.1.0-alpha.16` | Plan v1, E0–E5 y bloque A. La última alpha incorpora 2c.1–2c.5, `compare`, menú, espejo y mosaico, entrada por proceso y control desde la vista, E6.1, el inicio del agente estándar por tarea (8.9) y los botones X1/X2 (8.10). Dos FL27 y dos Big Ambitions recibieron órdenes independientes. El control desde la vista se probó con un script. |
-| En `main`, pendiente de publicar | Las generaciones de E6.2a, E6.2b y E6.2c. El replay por condiciones de E6.3a y los casos de E6.3b. `vink shadow` de E7.7. Grabar desde `vink view` de E7.1a y convertir grabaciones en tests de E7.1b. `vink repeat` de E6.5, los informes de E6.6, `vink bisect` de E7.2a y los límites de rendimiento de E7.9. El historial de ejecuciones de E6.4. Los turnos entre persona y agente de E7.8. El aviso de `vink update` sobre los procesos que siguen con la versión anterior. |
+| En `main`, pendiente de publicar | Las generaciones de E6.2a, E6.2b y E6.2c. El replay por condiciones de E6.3a y los casos de E6.3b. `vink shadow` de E7.7. Grabar desde `vink view` de E7.1a y convertir grabaciones en tests de E7.1b. `vink repeat` de E6.5, los informes de E6.6, `vink bisect` de E7.2a y los límites de rendimiento de E7.9. La interfaz de E8.8a, con nombres cambiados sin alias. El historial de ejecuciones de E6.4. Los turnos entre persona y agente de E7.8. El aviso de `vink update` sobre los procesos que siguen con la versión anterior. |
 | Límites comprobados | Sigue habiendo una sola Child Session conectada. Comparte la cuenta y sus permisos. El registro sigue compartido entre copias, y también los ejecutables de 32 bits y todos los que arranca el agente elevado. La protección frente al inicio de otras apps se probó con agente elevado. Faltan las [pruebas de 2c.6](PLAN-SESSION-BACKENDS.md#para-cerrarla-en-este-orden), el uso físico de la vista y E6.1 con un juego y `{instance_dir}`. |
 | Medición de referencia | En [cuatro tareas locales](../benchmarks/baseline.md#e3-bucle-de-agente-2026-12-10), las llamadas MCP bajaron de 24 a 7 y los tokens de imagen estimados de 5259 a 2277. Conservar por tarea los tiempos y las condiciones de espera. En dos tareas la comprobación tardó más. |
 
 ### Orden de trabajo
 
-**Siguiente · bloque B.** El bloque A se cerró el 11-dic-2026 con `alpha.16`. E6.2, E6.3, E6.4 y E7.8 están hechas. E6.5, E6.6, E7.7, E7.1a, E7.1b, E7.2a y E7.9 también. Sigue E8.8a, con sus [decisiones aprobadas](../proposals/interface-freeze.md#decisiones-tomadas).
+**Siguiente · bloque B.** El bloque A se cerró el 11-dic-2026 con `alpha.16`. E6.2, E6.3, E6.4 y E7.8 están hechas. E6.5, E6.6, E7.7, E7.1a, E7.1b, E7.2a y E7.9 también. [E8.8a](#e88--salida-de-010) también. Sigue `alpha.17`.
 
 | Bloque | Orden y dependencias | Criterio de cierre |
 |---|---|---|
@@ -618,7 +618,7 @@ La autenticidad de la descarga (A4), el editor verificado por Windows y las dete
 ### E8.8 · Salida de 0.1.0
 
 - [x] **Contrato bajo prueba.** `cargo test` comprueba el protocolo 3, incluidas solicitudes, respuestas, errores y eventos, y los nombres y entradas de MCP. Ver [PROTOCOL.md](../PROTOCOL.md).
-- [ ] **8.8a · Congelar la interfaz (M).** Programar las [decisiones aprobadas](../proposals/interface-freeze.md#decisiones-tomadas), en el orden de PR que propone. Probar cliente anterior con agente nuevo y a la inversa. Publicar la referencia del protocolo 3 y los nombres MCP una vez aprobadas las interfaces estables.
+- [x] **8.8a · Congelar la interfaz (M).** Programar las [decisiones aprobadas](../proposals/interface-freeze.md#decisiones-tomadas), en el orden de PR que propone. Probar cliente anterior con agente nuevo y a la inversa. Publicar la referencia del protocolo 3 y los nombres MCP una vez aprobadas las interfaces estables.
   - **Decidido el 12-dic-2026.** Los argumentos MCP desconocidos se rechazan. Los nombres antiguos se quitan sin alias. `0.1.0` garantiza los perfiles, los escenarios y que no desaparezcan claves del JSON de la CLI. El tiempo agotado se queda como está y se documenta. El agente más antiguo admitido es `alpha.16`.
   - **Fallos que corregir con esto.** `vink_kill` con `process` e `instance` termina todas las copias. `vink_bench` con un perfil cierra todas las copias al terminar. `vink_act`, `vink_wait_visual` y `vink_verify_change` devuelven dos textos, y los SDK pierden los datos.
   - **Lo que se vio y la propuesta resuelve**
@@ -629,7 +629,20 @@ La autenticidad de la descarga (A4), el editor verificado por Windows y las dete
     - MCP dice `process` y `title`; el agente dice `process_name`, `title_contains`, `focus_process` y `relative_to_process`.
     - `vink_preview` declara `action` obligatorio, pero si falta usa un valor por defecto.
     - `kill` responde `killed_pids` para un proceso y un informe distinto para un run. `runs` responde una lista dentro de `runs`, pero un run suelto sin envoltorio.
-  - Las pruebas actuales dejan fuera los valores por defecto, el comportamiento y las respuestas de las herramientas MCP. Decidir qué garantías tendrán esas respuestas.
+  - **Hecho.** Los diez pasos de la propuesta. La referencia está en [PROTOCOL.md](../PROTOCOL.md): nombres de cada capa, valores por defecto, qué garantiza una respuesta y qué es un error. Lo que promete `0.1` está en `tests/contract/0.1/`, que ninguna variable reescribe. `vink_shadow` queda fuera.
+  - **Nombres y respuestas que cambian, sin alias.**
+    - `vink_up` y `vink up`: `timeout_ms` y `--timeout-ms` en vez de `wait_ms`. `vink_ocr`: `image_path` en vez de `image`.
+    - `process_exited`, `process_crashed` y `run_ended`: `run_label` en vez de `label`. Los tipos de evento son una lista cerrada.
+    - `vink_stop` responde siempre `stopped`, en vez de `runs` o `results`.
+    - `vink_act`, `vink_wait_visual` y `vink_verify_change` responden un solo texto, con la captura en `screenshot`.
+    - Se rechazan los argumentos MCP desconocidos, los de un paso de un plan y las combinaciones que se contradicen.
+    - `vink logs --profile` lee la copia sin nombre, no el run más reciente de cualquiera.
+  - **Corregido por el camino.** Un plan de `vink_act` que solo nombraba la ventana por su título hacía click desde la esquina de la pantalla, y una tecla iba a la ventana que estuviera delante. Ahora se rechaza.
+  - **Comprobado** con pruebas automáticas, contra un agente simulado: lo que manda y responde `alpha.16`, escrito con sus propios tipos; las funciones que anuncian alpha.11, 13, 15 y 16; qué copia elige cada comando; las mismas contradicciones por MCP y por la CLI; y los dos SDK.
+  - **Comprobado en vivo el 12-dic-2026** con `dx11-spin` y un agente estándar, por MCP, la CLI y los dos SDK. Con tres copias abiertas, cada comando acertó la suya, y `kill` y `bench` de una no tocaron las otras. Con la copia sin nombre caída y `b` abierta, `health` habló del crash. También los eventos, los códigos `timeout` y `stale_frame`, las capturas en un solo texto y un click por OCR dando solo el título.
+  - **Versiones mezcladas, en vivo.** El cliente y el servidor MCP de `alpha.16` con el agente nuevo, y los nuevos con el agente de `alpha.16`: lanzar, ver, teclado, ratón, planes, eventos, crash y parada. La versión nueva tradujo `label` y completó `killed_pids`. Lo que el agente anterior no tiene, como los turnos, falla con la orden de actualizar.
+  - **Sin comprobar.** El agente elevado, que se probará con `alpha.17`. Agentes anteriores a `alpha.16`, que solo cubren las pruebas automáticas. Un juego real.
+  - **Por decidir antes de `0.1.0`.** Una clave mal escrita en un perfil se ignora sin avisar. Los escenarios la rechazan. Hacerlo después rompería perfiles que hoy cargan.
 - [ ] **8.8b · Validar la candidata (M).** Repetir las pruebas de A5 con una instalación limpia y una actualización desde la última alpha. Adjuntar evidencia de A1–A4, el caso de B, el diagnóstico y la corrección de C, la demo, la matriz, ambos pilotos y las pruebas de inicio y vista. Resolver cualquier pérdida de datos, intervención en el escritorio principal o instalación no verificable. Publicar los límites y el estado de firma. Mantener las ampliaciones experimentales fuera del contrato estable.
 - [ ] **8.8c · Distribuir (S).** Publicar `0.1.0` después de validar la candidata. A partir del artefacto publicado, comprobar los manifiestos de Scoop y winget, tramitar su publicación y verificar instalación, actualización y desinstalación en ambos canales.
 
