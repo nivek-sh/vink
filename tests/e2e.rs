@@ -258,6 +258,74 @@ fn two_copies_take_turns_with_the_session_input() {
     b.shows(&["player 200,240", "click 500,400", "input 3 "]);
 }
 
+/// When the window that keeps the session connected closes, the apps keep
+/// running but Windows refuses their input. `vink status` and the refused
+/// input say so, and `vink up` connects the session again with the apps in it.
+#[test]
+fn up_connects_a_disconnected_session_again() {
+    let Some(exe) = spin() else { return };
+    vink(&["up", "--timeout-ms", "60000"]);
+    let a = Copy::launch(&exe, "e2e-a", "session");
+    vink(&["shutdown", "--host-only"]);
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        let status = vink(&["status"]);
+        if status["warnings"].to_string().contains("disconnected") {
+            break;
+        }
+        assert!(Instant::now() < deadline, "no warning: {status}");
+        thread::sleep(Duration::from_millis(250));
+    }
+    let refused = Command::new(env!("CARGO_BIN_EXE_vink"))
+        .args(["click", "300", "200", "--client-area", "--run", &a.run])
+        .output()
+        .expect("failed to run vink");
+    assert!(!refused.status.success());
+    let said = String::from_utf8_lossy(&refused.stderr);
+    assert!(
+        said.contains("disconnected") && said.contains("vink up"),
+        "{said}"
+    );
+
+    let up = vink(&["up", "--timeout-ms", "60000"]);
+    assert_eq!(up["reconnected"], true, "{up}");
+    assert!(vink(&["status"])["warnings"].is_null());
+    a.vink(&["click", "300", "200", "--client-area"]);
+    a.shows(&["click 300,200", "input 1 "]);
+    // Captures show the app as it is now, not as it was before.
+    let seq = || a.vink(&["screenshot", "--max-width", "64"])["frame"]["content_seq"].as_u64();
+    let before = seq();
+    thread::sleep(Duration::from_millis(500));
+    assert_ne!(seq(), before, "the capture stayed on one frame");
+}
+
+/// The right, middle and side buttons and both wheels reach the app, with the
+/// session's input and with the app's own.
+#[test]
+fn every_button_and_wheel_arrives() {
+    let Some(exe) = spin() else { return };
+    vink(&["up", "--timeout-ms", "60000"]);
+    for input in ["session", "shim"] {
+        let a = Copy::launch(&exe, "e2e-a", input);
+        for button in ["right", "middle", "x1", "x2", "x2"] {
+            a.vink(&["click", "300", "200", "--client-area", "--button", button]);
+        }
+        a.vink(&["scroll", "2", "--x", "300", "--y", "200", "--client-area"]);
+        a.vink(&[
+            "scroll",
+            "-1",
+            "--horizontal",
+            "--x",
+            "300",
+            "--y",
+            "200",
+            "--client-area",
+        ]);
+        // The left button is the only one counted as input.
+        a.shows(&["input 0 ", "buttons R1 M1 X1 1 X2 2 | wheel 2,-1"]);
+    }
+}
+
 /// Two copies with their own keyboard and mouse are driven at the same time,
 /// and neither has to be in front.
 #[test]
