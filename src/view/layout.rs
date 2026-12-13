@@ -149,8 +149,10 @@ pub fn build_target_specs(
     Ok(specs)
 }
 
-/// Formats one target's display label: `run_label` when known, else process
-/// name and window title, else `fallback`.
+/// Formats one target's display label: `run_label` when known, else the
+/// process name, else the window title, else `fallback`. The title is left
+/// out next to a process: many apps keep changing it, and the details panel
+/// shows it.
 pub fn format_target_label(
     run_label: Option<&str>,
     process_name: Option<&str>,
@@ -163,8 +165,7 @@ pub fn format_target_label(
     let proc = process_name.map(str::trim).filter(|s| !s.is_empty());
     let title = title.map(str::trim).filter(|s| !s.is_empty());
     match (proc, title) {
-        (Some(p), Some(t)) => format!("{p} - {t}"),
-        (Some(p), None) => p.to_string(),
+        (Some(p), _) => p.to_string(),
         (None, Some(t)) => t.to_string(),
         (None, None) => fallback.to_string(),
     }
@@ -732,7 +733,7 @@ mod tests {
         );
         assert_eq!(
             format_target_label(None, Some("notepad.exe"), Some("notes.txt"), "hwnd 1"),
-            "notepad.exe - notes.txt"
+            "notepad.exe"
         );
         assert_eq!(
             format_target_label(Some("  "), Some("game.exe"), Some(""), "hwnd 1"),

@@ -86,6 +86,27 @@ pub struct ViewOptions {
     pub method: ViewCaptureMethod,
     pub control: ControlOptions,
     pub record: RecordOptions,
+    pub details: DetailsOptions,
+}
+
+/// The panel over each app with its details and the view's keys.
+#[derive(Debug, Clone)]
+pub struct DetailsOptions {
+    /// Start with it shown.
+    pub shown: bool,
+    /// Shows and hides it.
+    pub key: control::Shortcut,
+}
+
+impl Default for DetailsOptions {
+    fn default() -> Self {
+        Self {
+            shown: false,
+            key: control::DEFAULT_DETAILS_KEY
+                .parse()
+                .expect("a valid default"),
+        }
+    }
 }
 
 impl Default for ViewOptions {
@@ -103,6 +124,7 @@ impl Default for ViewOptions {
             method: ViewCaptureMethod::Auto,
             control: ControlOptions::default(),
             record: RecordOptions::default(),
+            details: DetailsOptions::default(),
         }
     }
 }
@@ -171,6 +193,10 @@ pub(crate) struct DecodedFrame {
 
 pub(crate) struct CellData {
     pub label: String,
+    /// The run the app belongs to, when known.
+    pub run_id: Option<String>,
+    /// The title of the app's window, as it is now.
+    pub title: Option<String>,
     pub status: CellStatus,
     pub frame: Option<DecodedFrame>,
     pub known_size: Option<(u32, u32)>,
@@ -530,11 +556,13 @@ fn resolve_view_targets(default_port: u16, opts: &ViewOptions) -> Result<Vec<Res
 enum ProbeResult {
     Ready {
         label: String,
+        title: String,
         hwnd: isize,
         controller: Option<Controller>,
     },
     Minimized {
         label: String,
+        title: String,
         controller: Option<Controller>,
     },
     Waiting,
@@ -562,12 +590,18 @@ fn probe_target(target: &ResolvedViewTarget, has_seen_window: bool) -> ProbeResu
         // The agent only marks the windows of people.
         let controller = crate::client::has_feature(target.port, "control_turns")
             .then(|| w.controller.unwrap_or(Controller::Agent));
+        let title = w.title.clone();
         if is_minimized_window(w) {
-            return ProbeResult::Minimized { label, controller };
+            return ProbeResult::Minimized {
+                label,
+                title,
+                controller,
+            };
         }
         return if w.visible {
             ProbeResult::Ready {
                 label,
+                title,
                 hwnd: w.hwnd,
                 controller,
             }
@@ -665,6 +699,7 @@ fn pull_target_loop(
             match probe_target(&target, has_seen_window) {
                 ProbeResult::Ready {
                     label,
+                    title,
                     hwnd,
                     controller,
                 } => {
@@ -677,14 +712,23 @@ fn pull_target_loop(
                     consecutive_misses = 0;
                     consecutive_disconnects = 0;
                     let mut guard = cell.lock();
-                    if guard.label != label || guard.controller != controller {
+                    let title = Some(title);
+                    if guard.label != label
+                        || guard.controller != controller
+                        || guard.title != title
+                    {
                         guard.label = label;
+                        guard.title = title;
                         guard.controller = controller;
                         drop(guard);
                         window::notify_repaint(&state);
                     }
                 }
-                ProbeResult::Minimized { label, controller } => {
+                ProbeResult::Minimized {
+                    label,
+                    title,
+                    controller,
+                } => {
                     has_seen_window = true;
                     needs_probe = true;
                     consecutive_disconnects = 0;
@@ -695,6 +739,7 @@ fn pull_target_loop(
                             || guard.controller != controller;
                         guard.status = CellStatus::Minimized;
                         guard.label = label;
+                        guard.title = Some(title);
                         guard.controller = controller;
                         c
                     };
@@ -1009,6 +1054,12 @@ pub fn run(default_port: u16, opts: &ViewOptions) -> Result<ViewReport> {
     let started = Instant::now();
     let mut record = opts.record.clone();
     record.check()?;
+    if opts.details.key.clashes(&opts.control.release_key) {
+        bail!(
+            "The details key and the release key are both {}. Choose another with --details-key or --release-key.",
+            opts.details.key
+        );
+    }
     let pacer = FramePacer::new(opts.fps);
     let targets = resolve_view_targets(default_port, opts)?;
     if opts.control.on {
@@ -1023,6 +1074,8 @@ pub fn run(default_port: u16, opts: &ViewOptions) -> Result<ViewReport> {
         .map(|t| {
             Arc::new(CellSlot::new(CellData {
                 label: t.initial_label.clone(),
+                run_id: t.run_id.clone(),
+                title: None,
                 status: t.initial_status,
                 frame: None,
                 known_size: t.initial_size,
@@ -1072,7 +1125,11 @@ pub fn run(default_port: u16, opts: &ViewOptions) -> Result<ViewReport> {
         }
     }
 
-    let window_result = window::run_window(Arc::clone(&state), opts.control.clone());
+    let window_result = window::run_window(
+        Arc::clone(&state),
+        opts.control.clone(),
+        opts.details.clone(),
+    );
     state.request_stop();
     state.recorder.close();
     // A worker may still be waiting for a capture in the session. The view
@@ -1166,6 +1223,8 @@ pub(crate) mod tests {
         let cell = |size: &Option<(u32, u32)>| {
             Arc::new(CellSlot::new(CellData {
                 label: "a".into(),
+                run_id: None,
+                title: None,
                 status: size.map_or(CellStatus::Waiting, |_| CellStatus::Live),
                 // Smaller than the app, as with --max-width.
                 frame: size.map(|(width, height)| DecodedFrame {

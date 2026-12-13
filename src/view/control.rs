@@ -24,6 +24,8 @@ use crate::turns::Controller;
 
 /// Default combination that gives the mouse back, or captures it.
 pub const DEFAULT_RELEASE_KEY: &str = "Ctrl+Alt+Shift+M";
+/// Shows and hides the details panel, with the view's keys.
+pub const DEFAULT_DETAILS_KEY: &str = "Ctrl+Alt+Shift+D";
 
 /// How often an idle lane asks what the app does with the cursor, and renews
 /// what is held down.
@@ -49,7 +51,7 @@ pub struct ControlOptions {
     /// turns it on and off.
     pub on: bool,
     pub pointer: PointerMode,
-    pub release_key: ReleaseKey,
+    pub release_key: Shortcut,
     /// How long the agent waits for a view that hangs before it takes control
     /// back (see `turns.rs`). With 0 the view never takes control.
     pub lease_ms: u64,
@@ -74,15 +76,16 @@ pub struct Modifiers {
     pub shift: bool,
 }
 
-/// The combination that gives the mouse back.
+/// A key with Ctrl, Alt or Shift that the view keeps for itself, such as the
+/// one that gives the mouse back.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ReleaseKey {
+pub struct Shortcut {
     modifiers: Modifiers,
     key: ScancodeKey,
     text: String,
 }
 
-impl std::str::FromStr for ReleaseKey {
+impl std::str::FromStr for Shortcut {
     type Err = anyhow::Error;
 
     fn from_str(text: &str) -> Result<Self> {
@@ -108,15 +111,20 @@ impl std::str::FromStr for ReleaseKey {
     }
 }
 
-impl std::fmt::Display for ReleaseKey {
+impl std::fmt::Display for Shortcut {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(&self.text)
     }
 }
 
-impl ReleaseKey {
+impl Shortcut {
     pub fn is(&self, key: ScancodeKey, modifiers: Modifiers) -> bool {
         self.key == key && self.modifiers == modifiers
+    }
+
+    /// Whether both are pressed the same way, whatever their spelling.
+    pub fn clashes(&self, other: &Self) -> bool {
+        other.is(self.key, self.modifiers)
     }
 }
 
@@ -529,7 +537,7 @@ impl Turn {
         }
     }
 
-    fn text(self) -> Option<&'static str> {
+    pub(crate) fn text(self) -> Option<&'static str> {
         match self {
             Self::Unknown => None,
             Self::Agent => Some("the agent has control"),
@@ -555,7 +563,7 @@ pub fn title_note(
     takes: bool,
     turn: Turn,
     error: Option<&str>,
-    release: &ReleaseKey,
+    release: &Shortcut,
 ) -> String {
     let who = turn.text();
     let note = match error {
@@ -819,8 +827,17 @@ mod tests {
     }
 
     #[test]
+    fn the_view_keys_differ_however_they_are_spelt() {
+        let release: Shortcut = DEFAULT_RELEASE_KEY.parse().unwrap();
+        let details: Shortcut = DEFAULT_DETAILS_KEY.parse().unwrap();
+        assert!(!details.clashes(&release));
+        let same: Shortcut = "shift+ctrl+alt+m".parse().unwrap();
+        assert!(same.clashes(&release));
+    }
+
+    #[test]
     fn release_key_matches_only_its_own_modifiers() {
-        let release: ReleaseKey = DEFAULT_RELEASE_KEY.parse().unwrap();
+        let release: Shortcut = DEFAULT_RELEASE_KEY.parse().unwrap();
         let all = Modifiers {
             ctrl: true,
             alt: true,
@@ -835,10 +852,10 @@ mod tests {
             }
         ));
         assert!(!release.is(key(0x31), all));
-        let alone: ReleaseKey = "F12".parse().unwrap();
+        let alone: Shortcut = "F12".parse().unwrap();
         assert!(alone.is(key(0x58), Modifiers::default()));
         for wrong in ["Ctrl+Alt", "A+B", "Win+M", "nothing"] {
-            assert!(wrong.parse::<ReleaseKey>().is_err(), "{wrong}");
+            assert!(wrong.parse::<Shortcut>().is_err(), "{wrong}");
         }
     }
 
@@ -867,7 +884,7 @@ mod tests {
 
     #[test]
     fn the_title_says_how_to_get_the_mouse_back() {
-        let release: ReleaseKey = "Ctrl+Alt+Q".parse().unwrap();
+        let release: Shortcut = "Ctrl+Alt+Q".parse().unwrap();
         // As with an agent that does not know turns.
         let note =
             |on, captured, error| title_note(on, captured, true, Turn::Unknown, error, &release);
@@ -882,7 +899,7 @@ mod tests {
 
     #[test]
     fn the_view_says_who_has_control() {
-        let release: ReleaseKey = "Ctrl+Alt+Q".parse().unwrap();
+        let release: Shortcut = "Ctrl+Alt+Q".parse().unwrap();
         let note = |on, takes, turn| title_note(on, false, takes, turn, None, &release);
         assert_eq!(note(false, true, Turn::Agent), " (the agent has control)");
         assert_eq!(

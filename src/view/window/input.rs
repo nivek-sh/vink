@@ -29,8 +29,8 @@ use super::WindowContext;
 use super::record::Pick;
 use crate::protocol::{LiveEvent, MouseButton};
 use crate::view::control::{
-    ControlOptions, Hands, KeyPress, Modifiers, PointerMode, Pressed, Turn, absolute_delta, key_of,
-    title_note, to_app,
+    ControlOptions, Hands, KeyPress, Modifiers, PointerMode, Pressed, Shortcut, Turn,
+    absolute_delta, key_of, title_note, to_app,
 };
 use crate::view::layout::{CellStatus, Rect, fit_letterbox};
 use crate::view::record::Seen;
@@ -254,6 +254,79 @@ impl WindowContext {
             answer.as_ref().and_then(|a| a.error.as_deref()),
             &input.options.release_key,
         )
+    }
+
+    /// Whether a message is the key that shows and hides the details panel.
+    /// Its first press only, so that holding it does not blink the panel.
+    pub(super) fn is_details_key(&self, msg: u32, wparam: WPARAM, lparam: LPARAM) -> bool {
+        if msg != WM_KEYDOWN && msg != WM_SYSKEYDOWN || lparam.0 >> 30 & 1 != 0 {
+            return false;
+        }
+        let modifiers = modifiers();
+        match key_of(wparam.0 as u16, lparam.0, modifiers.alt) {
+            KeyPress::App(key) => self.details.key.is(key, modifiers),
+            _ => false,
+        }
+    }
+
+    /// The view's keys, for the details panel.
+    pub(super) fn keys(&self, details: &Shortcut) -> String {
+        let mut lines = vec![
+            "Keys".to_string(),
+            format!("{details}: show or hide this panel"),
+        ];
+        if self.input.on {
+            let release = &self.input.options.release_key;
+            lines.push(format!("{release}: release the mouse, or capture it"));
+        }
+        if self.state.recorder.is_offered() {
+            lines.push("Escape: stop picking an area to check".into());
+        }
+        lines.push("Right-click the title bar: control, recording and this panel".into());
+        if self.input.on {
+            lines.push(
+                "Alt+Tab, Alt+F4, the Windows key and media keys stay on your desktop".into(),
+            );
+        }
+        lines.join("\n")
+    }
+
+    /// What the details panel says about one app.
+    pub(super) fn details(&self, index: usize) -> String {
+        let mut lines = Vec::new();
+        {
+            let cell = self.state.cells[index].lock();
+            lines.push(cell.title.clone().unwrap_or_else(|| cell.label.clone()));
+            if let Some(run) = &cell.run_id {
+                lines.push(format!("run {run}"));
+            }
+            lines.push(format!("{} frames", cell.frames_received));
+        }
+        let turn = self.state.turn(index).text();
+        lines.push(turn.unwrap_or("this agent does not take turns").to_string());
+        let input = &self.input;
+        lines.push(match () {
+            _ if !input.on => "mouse and keyboard stay here".to_string(),
+            _ if input.target() != Some(index) && self.state.cells.len() > 1 => {
+                "click it to send it your mouse and keyboard".to_string()
+            }
+            _ if input.captured.is_some() => {
+                format!("mouse captured: {} releases it", input.options.release_key)
+            }
+            _ => "mouse and keyboard go to the app".to_string(),
+        });
+        lines.join("\n")
+    }
+
+    /// The app that the person's last input did not reach, and why, while
+    /// it still does not.
+    pub(super) fn input_failure(&self) -> Option<(usize, String)> {
+        if !self.input.on {
+            return None;
+        }
+        let only = (self.state.cells.len() == 1).then_some(0);
+        let lane = self.input.target().or(only)?;
+        Some((lane, self.state.lanes[lane].answer().error?))
     }
 
     /// The menu's command.
@@ -682,7 +755,7 @@ mod tests {
             pointer: PointerMode::Free,
             ..Default::default()
         };
-        let hwnd = create_window(&state, control).unwrap();
+        let hwnd = create_window(&state, control, Default::default()).unwrap();
         let note = || unsafe { get_ctx(hwnd) }.unwrap().input_note();
         state.cells[0].lock().controller = Some(Controller::Agent);
         assert!(note().contains("the agent has control"), "{}", note());
@@ -727,7 +800,7 @@ mod tests {
             pointer: PointerMode::Free,
             ..Default::default()
         };
-        let hwnd = create_window(&state, control).unwrap();
+        let hwnd = create_window(&state, control, Default::default()).unwrap();
         let send = |msg: u32, wparam: usize, lparam: isize| unsafe {
             SendMessageW(hwnd, msg, Some(WPARAM(wparam)), Some(LPARAM(lparam)));
         };
@@ -817,7 +890,7 @@ mod tests {
             pointer: PointerMode::Free,
             ..Default::default()
         };
-        let hwnd = create_window(&state, control).unwrap();
+        let hwnd = create_window(&state, control, Default::default()).unwrap();
         let send = |msg: u32, wparam: usize, lparam: isize| unsafe {
             SendMessageW(hwnd, msg, Some(WPARAM(wparam)), Some(LPARAM(lparam)))
         };
