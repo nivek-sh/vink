@@ -312,6 +312,13 @@ pub fn focus_window(hwnd_val: isize) -> Result<()> {
             return Ok(());
         }
         let gone = unsafe { !IsWindow(Some(hwnd)).as_bool() };
+        let disconnected = crate::input::disconnected_session();
+        if let Some(session) = disconnected.filter(|_| !gone) {
+            return Err(crate::input::disconnected_error(
+                session,
+                &format!("window {hwnd_val} could not come to the front, so input was not sent"),
+            ));
+        }
         if gone || attempt >= 2 && std::time::Instant::now() >= deadline {
             break;
         }

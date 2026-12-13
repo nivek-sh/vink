@@ -257,16 +257,24 @@ fn up_connects_a_disconnected_session_again() {
         assert!(Instant::now() < deadline, "no warning: {status}");
         thread::sleep(Duration::from_millis(250));
     }
-    let refused = Command::new(env!("CARGO_BIN_EXE_vink"))
-        .args(["click", "300", "200", "--client-area", "--run", &a.run])
-        .output()
-        .expect("failed to run vink");
-    assert!(!refused.status.success());
-    let said = String::from_utf8_lossy(&refused.stderr);
-    assert!(
-        said.contains("disconnected") && said.contains("vink up"),
-        "{said}"
-    );
+    // A click fails at SendInput, and a key already when its window cannot
+    // come to the front: both say why.
+    for args in [
+        &["click", "300", "200", "--client-area"][..],
+        &["key", "Right"][..],
+    ] {
+        let refused = Command::new(env!("CARGO_BIN_EXE_vink"))
+            .args(args)
+            .args(["--run", &a.run])
+            .output()
+            .expect("failed to run vink");
+        assert!(!refused.status.success(), "{args:?}");
+        let said = String::from_utf8_lossy(&refused.stderr);
+        assert!(
+            said.contains("disconnected") && said.contains("vink up"),
+            "{args:?}: {said}"
+        );
+    }
 
     let up = vink(&["up", "--timeout-ms", "60000"]);
     assert_eq!(up["reconnected"], true, "{up}");
