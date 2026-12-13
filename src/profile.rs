@@ -10,6 +10,7 @@ use crate::process::exec_command;
 use crate::protocol::{DEFAULT_PORT, ExecShell};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Profile {
     pub app: AppSection,
     #[serde(default)]
@@ -36,6 +37,7 @@ pub struct Profile {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AppSection {
     pub name: String,
     #[serde(default)]
@@ -86,6 +88,7 @@ pub struct AppSection {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SessionSection {
     #[serde(default = "default_width")]
     pub width: i32,
@@ -119,6 +122,7 @@ impl Default for SessionSection {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CaptureSection {
     #[serde(default = "default_true")]
     pub client_area: bool,
@@ -136,6 +140,7 @@ impl Default for CaptureSection {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct LogsSection {
     #[serde(default)]
     pub files: Vec<String>,
@@ -168,6 +173,7 @@ impl VramPolicy {
 
 /// How to run several copies of the app at once (`vink run --instance`).
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct InstancesSection {
     /// Named objects the app uses to find its other copies. Each instance
     /// gets its own; `*` matches any text.
@@ -207,6 +213,7 @@ pub struct InstancesSection {
 
 /// What part of an instance is its state (`vink state`, `vink run --state`).
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct StateSection {
     /// Folders or files of the instance that hold its state: saves,
     /// settings, caches. Each must be inside `[instances] folders` or
@@ -220,6 +227,7 @@ pub struct StateSection {
 
 /// What the history keeps of the app's runs (`vink runs --history`).
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct HistorySection {
     /// Files to keep besides the record of each run: `dump`, `frame`,
     /// `output`. Empty keeps none. Unset: what the agent keeps by default.
@@ -229,6 +237,7 @@ pub struct HistorySection {
 
 /// When two copies of the app count as the same (`vink shadow`).
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ShadowSection {
     /// Regions of the window that may differ, such as clocks, counters and
     /// animations: `x,y,width,height` in its client area.
@@ -292,6 +301,7 @@ impl InstancesSection {
 
 /// What a generation of the app records besides its files (`vink generation`).
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct GenerationsSection {
     /// Original files or folders the build needs as they are now, besides
     /// the app's executable. Full paths, or starting with `{app_dir}` or
@@ -318,6 +328,7 @@ impl GenerationsSection {
 /// host (e.g. a build or install script), or `remove` an original from what
 /// an instance sees. Steps run in order.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct DeployEntry {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub from: Option<String>,
@@ -748,9 +759,25 @@ pub fn load_profile(spec: &str) -> Result<(PathBuf, Profile)> {
     let path = resolve_profile_path(spec)?;
     let content = fs::read_to_string(&path)
         .with_context(|| format!("Failed reading profile {}", path.display()))?;
-    let profile: Profile = toml::from_str(&content)
+    let profile = parse_profile(&content)
         .with_context(|| format!("Failed parsing TOML profile {}", path.display()))?;
     Ok((path, profile))
+}
+
+/// Reads the text of a profile. A key that no section has is an error, so
+/// that a misspelt one is not ignored: the message gives its line and the
+/// name that was probably meant.
+pub fn parse_profile(text: &str) -> Result<Profile> {
+    toml::from_str(text).map_err(|e| {
+        let line = e
+            .span()
+            .map(|span| format!("line {}: ", text[..span.start].matches('\n').count() + 1))
+            .unwrap_or_default();
+        anyhow::anyhow!(
+            "{line}{}",
+            crate::known::propose_field(e.message().trim_end())
+        )
+    })
 }
 
 pub fn list_profiles() -> Vec<ProfileSummary> {
@@ -769,7 +796,7 @@ pub fn list_profiles() -> Vec<ProfileSummary> {
             let Ok(content) = fs::read_to_string(&path) else {
                 continue;
             };
-            let Ok(prof) = toml::from_str::<Profile>(&content) else {
+            let Ok(prof) = parse_profile(&content) else {
                 continue;
             };
             let key = prof.app.name.to_lowercase();
@@ -1319,8 +1346,8 @@ mod tests {
             let path = entry.unwrap().path();
             if path.extension().is_some_and(|e| e == "toml") {
                 let text = std::fs::read_to_string(&path).unwrap();
-                let prof: Profile =
-                    toml::from_str(&text).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+                let prof =
+                    parse_profile(&text).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
                 assert!(!prof.app.name.is_empty(), "{}", path.display());
                 assert_eq!(
                     path.file_stem().unwrap().to_string_lossy(),
@@ -1332,6 +1359,76 @@ mod tests {
         }
         assert!(count >= 2);
     }
+    #[test]
+    fn a_key_that_no_section_has_is_refused() {
+        let app = "[app]\nname = \"g\"\nlaunch_exe = \"g.exe\"\n";
+        parse_profile(app).unwrap();
+        for (extra, line, why) in [
+            ("lauch_dir = \"x\"\n", 4, "`lauch_dir`"),
+            (
+                "crash_monitr = true\n",
+                4,
+                "`crash_monitr` (did you mean `crash_monitor`?)",
+            ),
+            (
+                "[sesion]\nwidth = 800\n",
+                4,
+                "`sesion` (did you mean `session`?)",
+            ),
+            (
+                "[session]\nwidht = 800\n",
+                5,
+                "`widht` (did you mean `width`?)",
+            ),
+            (
+                "[capture]\nmax_widht = 800\n",
+                5,
+                "`max_widht` (did you mean `max_width`?)",
+            ),
+            ("[logs]\nfile = []\n", 5, "`file` (did you mean `files`?)"),
+            (
+                "[instances]\nfolder = []\n",
+                5,
+                "`folder` (did you mean `folders`?)",
+            ),
+            ("[state]\npath = []\n", 5, "`path` (did you mean `paths`?)"),
+            (
+                "[history]\nkeeps = []\n",
+                5,
+                "`keeps` (did you mean `keep`?)",
+            ),
+            (
+                "[shadow]\nany_titles = true\n",
+                5,
+                "`any_titles` (did you mean `any_title`?)",
+            ),
+            (
+                "[generations]\nsources = \"x\"\n",
+                5,
+                "`sources` (did you mean `source`?)",
+            ),
+            (
+                "[limits]\nmin_fsp = 30\n",
+                5,
+                "`min_fsp` (did you mean `min_fps`?)",
+            ),
+            (
+                "[[deploy]]\nform = \"a\"\nto = \"b\"\n",
+                5,
+                "`form` (did you mean `from`?)",
+            ),
+        ] {
+            let err = parse_profile(&format!("{app}{extra}"))
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.starts_with(&format!("line {line}: unknown field ")),
+                "{err}"
+            );
+            assert!(err.contains(why), "{extra}: {err}");
+        }
+    }
+
     #[test]
     fn parses_profile_toml_with_defaults() {
         let raw = r#"

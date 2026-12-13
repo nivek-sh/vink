@@ -11,7 +11,7 @@ use crate::autostart::{
     StandardTask, elevated_exe_path, elevated_source_exe, elevated_task_is_legacy,
     is_elevated_task_installed, standard_task,
 };
-use crate::profile::{Profile, profile_search_dirs};
+use crate::profile::{Profile, parse_profile, profile_search_dirs};
 use crate::protocol::{AgentRequest, AgentResponse, PROTOCOL_VERSION};
 use crate::runs::RunInfo;
 use crate::setup::{
@@ -552,7 +552,7 @@ fn check_profiles() -> Check {
             }
             match fs::read_to_string(&path)
                 .map_err(|e| e.to_string())
-                .and_then(|s| toml::from_str::<Profile>(&s).map_err(|e| e.message().to_string()))
+                .and_then(|s| parse_profile(&s).map_err(|e| e.to_string()))
             {
                 Ok(_) => ok += 1,
                 Err(e) => broken.push(format!("{}: {e}", path.display())),

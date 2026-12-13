@@ -59,6 +59,31 @@ fn proposal<'a>(key: &str, known: &[&'a str]) -> Option<&'a str> {
         .or_else(near)
 }
 
+/// A serde message about an unknown field, with the name that was probably
+/// meant next to it. Other messages stay as they are.
+pub fn propose_field(message: &str) -> String {
+    const UNKNOWN: &str = "unknown field `";
+    let Some(start) = message.find(UNKNOWN) else {
+        return message.to_string();
+    };
+    // `key`, then the names it takes: expected `a`, `b` or one of `a`, `b`.
+    let names: Vec<&str> = message[start..].split('`').skip(1).step_by(2).collect();
+    let Some((key, known)) = names.split_first() else {
+        return message.to_string();
+    };
+    match proposal(key, known) {
+        Some(name) => {
+            let end = start + UNKNOWN.len() + key.len() + 1;
+            format!(
+                "{} (did you mean `{name}`?){}",
+                &message[..end],
+                &message[end..]
+            )
+        }
+        None => message.to_string(),
+    }
+}
+
 /// Fails when `value` has a key that is not in `known`. `what` is who takes
 /// them, for the message.
 pub fn check(what: &str, value: &Map<String, Value>, known: &[&str]) -> Result<()> {
@@ -138,6 +163,28 @@ mod tests {
         // The same old name became another one in each place.
         assert_eq!(proposal("run", &["run_ids"]), Some("run_ids"));
         assert_eq!(proposal("image", &["image_path"]), Some("image_path"));
+    }
+
+    #[test]
+    fn a_serde_message_gets_the_name_that_was_meant() {
+        assert_eq!(
+            propose_field(
+                "unknown field `lauch_exe`, expected one of `name`, `launch_exe`, `args`"
+            ),
+            "unknown field `lauch_exe` (did you mean `launch_exe`?), expected one of `name`, `launch_exe`, `args`"
+        );
+        assert_eq!(
+            propose_field("unknown field `pahts`, expected `paths` or `keep_failures`"),
+            "unknown field `pahts` (did you mean `paths`?), expected `paths` or `keep_failures`"
+        );
+        for same in [
+            "unknown field `zzz`, expected one of `name`, `launch_exe`",
+            "unknown field `zzz`, there are no fields",
+            "missing field `name`",
+            "invalid type: string \"a\", expected a boolean",
+        ] {
+            assert_eq!(propose_field(same), same);
+        }
     }
 
     #[test]
