@@ -18,7 +18,7 @@ The snapshots check shapes and fixed defaults. Review defaults that depend on so
 
 The copies in [`tests/contract/0.1/`](../tests/contract/0.1) are what 0.1 promises to keep, without `vink_shadow`. Every `cargo test` compares the code with them too, and no variable rewrites them: a break recorded in the snapshots above still fails there. Until 0.1.0 is out, a name can still change on purpose by editing those copies by hand, and the release notes have to say so.
 
-From 0.1.0 on, profiles and scenarios of one 0.1 version also work in the next ones, and the keys of the JSON that the command line prints stay. Recordings follow the protocol.
+From 0.1.0 on, profiles and scenarios of one 0.1 version also work in the next ones, and the keys of the JSON that the command line prints stay. Profiles and scenarios refuse keys they do not know, so later versions only add optional ones. Recordings follow the protocol.
 
 ## Version and feature negotiation
 

@@ -180,8 +180,9 @@ fn find(root: &Path, spec: &str) -> Result<PathBuf> {
 fn local_profile(package: &Package, exe: &Path) -> Result<Profile> {
     let mut value = package.profile.clone();
     places(package, exe)?.show_all(&mut value)?;
-    let mut prof: Profile =
-        serde_json::from_value(value).context("The profile in the case is not valid")?;
+    let mut prof: Profile = serde_json::from_value(value)
+        .map_err(|e| anyhow::anyhow!(crate::known::propose_field(&e.to_string())))
+        .context("The profile in the case is not valid")?;
     prof.app.launch_exe = instances::plain(exe)?.display().to_string();
     // A case that was not made by `export` could have them.
     prof.deploy.clear();

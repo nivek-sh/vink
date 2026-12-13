@@ -201,6 +201,8 @@ vink profile new mygame --exe "C:\Games\MyGame\launcher.exe" --detect   # launch
 
 You can also pass a TOML file path to `--profile`. Use `[logs]` to list the logs you want to read.
 
+A key that vink does not know is an error, so a misspelt one is not ignored. The message gives its line and the name you probably meant, and `vink doctor` checks every profile it finds.
+
 ### Deploy your build before each test
 
 `[[deploy]]` steps prepare the app before a test. Each step either copies files or runs a command on your desktop session (not inside the Child Session), and steps run in order.

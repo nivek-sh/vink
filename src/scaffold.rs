@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail};
 
 use crate::agent::send_request;
-use crate::profile::{Profile, user_profiles_dir};
+use crate::profile::{parse_profile, user_profiles_dir};
 use crate::protocol::{AgentRequest, AgentResponse, WindowInfo};
 
 #[derive(Debug, Clone)]
@@ -251,7 +251,7 @@ pub fn new_profile(port: u16, opts: &NewProfileOptions) -> Result<serde_json::Va
         .unwrap_or_else(|| format!("{exe_name} (created by vink profile new)"));
     let toml_text = render_profile(&opts.name, &description, &exe, &target, &stop_processes);
     // Never write a profile vink cannot read back.
-    toml::from_str::<Profile>(&toml_text).context("Generated profile does not parse")?;
+    parse_profile(&toml_text).context("Generated profile does not parse")?;
 
     if let Some(parent) = dest.parent() {
         fs::create_dir_all(parent)?;
@@ -300,7 +300,7 @@ mod tests {
             "Game.exe",
             &["Game.exe".into(), "start.exe".into()],
         );
-        let p: Profile = toml::from_str(&text).unwrap();
+        let p = parse_profile(&text).unwrap();
         assert_eq!(p.app.name, "my-game");
         assert_eq!(p.app.launch_exe, r"C:\Games\My Game\start.exe");
         assert_eq!(p.app.working_dir.as_deref(), Some(r"C:\Games\My Game"));
@@ -345,7 +345,7 @@ mod tests {
             out: Some(out.clone()),
         };
         new_profile(1, &opts).unwrap();
-        let p: Profile = toml::from_str(&fs::read_to_string(&out).unwrap()).unwrap();
+        let p = parse_profile(&fs::read_to_string(&out).unwrap()).unwrap();
         assert_eq!(p.app.target_process.as_deref(), Some("app.exe"));
         assert!(
             new_profile(1, &opts).is_err(),
