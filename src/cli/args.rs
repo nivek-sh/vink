@@ -1540,7 +1540,13 @@ pub enum Commands {
         pointer: crate::view::control::PointerMode,
         /// Keys that give you the mouse back, or capture it
         #[arg(long, value_name = "KEYS", default_value = crate::view::control::DEFAULT_RELEASE_KEY)]
-        release_key: crate::view::control::ReleaseKey,
+        release_key: crate::view::control::Shortcut,
+        /// Start with the details panel shown over each app: its window title, run, who has control and the view's keys
+        #[arg(long)]
+        details: bool,
+        /// Keys that show or hide the details panel
+        #[arg(long, value_name = "KEYS", default_value = crate::view::control::DEFAULT_DETAILS_KEY)]
+        details_key: crate::view::control::Shortcut,
         /// Your first click or key takes control of the app from the agent, until you give it back in the menu of the view's title bar or close the view. If the view hangs, the agent gets it back after this many ms (1000..=600000). 0 shares the app with the agent
         #[arg(long, value_name = "MS", default_value_t = crate::turns::DEFAULT_LEASE_MS, value_parser = parse_control_lease)]
         control_lease: u64,

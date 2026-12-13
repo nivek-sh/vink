@@ -66,6 +66,8 @@ const HISTORY: usize = 512;
 const TIMING_HISTORY: usize = 4096;
 /// Grace period to keep a closed window's last GPU frame available for crash forensics.
 const DEAD_WINDOW_GRACE: Duration = Duration::from_secs(5);
+/// How often to ask Windows whether the session was connected again.
+const RECONNECT_CHECK: Duration = Duration::from_millis(500);
 
 /// Numbers every frame of every capture, so a number never names two
 /// frames, even across captures that were closed and started again.
@@ -600,9 +602,46 @@ struct Engine {
     gpu: Option<Arc<Gpu>>,
     captures: HashMap<Target, Capture>,
     failed: HashMap<Target, Instant>,
+    /// When the session was last connected, and when that was asked.
+    connected: Option<(Option<i64>, Instant)>,
 }
 
 impl Engine {
+    /// After the session was disconnected and connected again, a capture
+    /// keeps its last frame and gets no new ones, though the app still draws.
+    /// Starts every capture over then, pinned ones included.
+    fn restart_after_reconnect(&mut self, now: Instant) {
+        if let Some((_, asked)) = self.connected
+            && now.duration_since(asked) < RECONNECT_CHECK
+        {
+            return;
+        }
+        let session = crate::setup::current_session_id();
+        let time = crate::setup::session_connect_time(session);
+        let before = self.connected.replace((time, now)).map(|(t, _)| t);
+        if before.is_none() || before == Some(time) || self.captures.is_empty() {
+            return;
+        }
+        let pinned: Vec<(Target, String)> = self
+            .captures
+            .iter()
+            .filter_map(|(t, c)| Some((*t, c.pinned_run.clone()?)))
+            .collect();
+        self.captures.clear();
+        self.failed.clear();
+        // The connection may have brought another display adapter.
+        self.gpu = None;
+        let Ok(gpu) = self.gpu() else {
+            return;
+        };
+        for (target, run) in pinned {
+            if let Ok(mut capture) = Capture::start(&gpu, target) {
+                capture.pinned_run = Some(run);
+                self.captures.insert(target, capture);
+            }
+        }
+    }
+
     fn gpu(&mut self) -> Result<Arc<Gpu>> {
         if let Some(gpu) = &self.gpu {
             return Ok(gpu.clone());
@@ -643,6 +682,7 @@ impl Engine {
 
     fn prepare_capture(&mut self, target: Target) -> Result<Arc<Shared>> {
         let now = Instant::now();
+        self.restart_after_reconnect(now);
         self.failed
             .retain(|_, at| now.duration_since(*at) < RETRY_AFTER_FAILURE);
         if self.failed.contains_key(&target) {
@@ -747,6 +787,7 @@ pub fn arm_window(hwnd: isize, run_id: Option<&str>) -> bool {
     let mut guard = ENGINE.lock().unwrap_or_else(|e| e.into_inner());
     let engine = guard.get_or_insert_with(Engine::default);
     let now = Instant::now();
+    engine.restart_after_reconnect(now);
     if let Some(cap) = engine.captures.get_mut(&target) {
         let stuck_empty = cap.shared.latest().frames == 0
             && now.duration_since(cap.created) > Duration::from_secs(2);

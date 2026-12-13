@@ -587,7 +587,9 @@ vink view --run rmlq2z8f1-1 --control
 vink view --profile mygame --instance a --instance b --control --pointer free
 ```
 
-Your mouse, with its side buttons, and keyboard then go to the app while the view is in front. With several apps, they go to the one you click, which gets a blue border. Alt+Tab, Alt+F4, the Windows key and media keys stay on your desktop. Letters depend on the session's keyboard layout, not on your desktop's.
+Your mouse, with its side buttons, and keyboard then go to the app while the view is in front. With several apps, they go to the one you click, which gets a blue border. Alt+Tab, Alt+F4, the Windows key and media keys stay on your desktop. Letters depend on the session's keyboard layout, not on your desktop's. When your input does not reach the app, a red notice over the picture says why, for example that the session is disconnected and `vink up` connects it again.
+
+Ctrl+Alt+Shift+D, or **Show details and keys** in the menu of the title bar, shows a panel over each app with its window title, its run, who has control and where your mouse and keyboard go, and lists the view's keys. `--details` opens the view with it shown, and `--details-key` changes its keys. The title bar names that key, so it is easy to find.
 
 Games with a camera want the mouse's movement instead of its position. When the app hides the cursor and keeps it in place, the view keeps your mouse once you click the app (`--pointer auto`). Ctrl+Alt+Shift+M gives it back; the title bar says so, and `--release-key` changes it. The same keys capture the mouse when the view does not notice that the app wants it. `--pointer capture` keeps it from every click on the app, and `--pointer free` never does by itself.
 

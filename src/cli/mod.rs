@@ -814,6 +814,8 @@ fn dispatch(cli: Cli) -> Result<()> {
             control,
             pointer,
             release_key,
+            details,
+            details_key,
             control_lease,
             record,
         } => {
@@ -837,6 +839,10 @@ fn dispatch(cli: Cli) -> Result<()> {
                         lease_ms: control_lease,
                     },
                     record: record.into(),
+                    details: crate::view::DetailsOptions {
+                        shown: details,
+                        key: details_key,
+                    },
                 },
             )?;
             output::print_with(&report, |_| Some(crate::view::render_text(&report)))

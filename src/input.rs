@@ -299,13 +299,49 @@ fn press_for(down: &[INPUT], hold: Duration, up: &[INPUT]) -> Result<()> {
     held.and(released)
 }
 
+/// How long input refused as a whole is tried again while the session is
+/// connected, in ms: right after logon, Windows shows its own desktop for a
+/// moment, and refuses input and keeps windows from the front meanwhile.
+const INPUT_WAIT_ENV: &str = "VINK_INPUT_WAIT_MS";
+const DEFAULT_INPUT_WAIT: Duration = Duration::from_millis(3000);
+const INPUT_RETRY_EVERY: Duration = Duration::from_millis(100);
+
+/// How long refused input, or a window that does not come to the front, is
+/// tried again.
+pub(crate) fn input_wait() -> Duration {
+    std::env::var(INPUT_WAIT_ENV)
+        .ok()
+        .and_then(|v| v.trim().parse().ok())
+        .map_or(DEFAULT_INPUT_WAIT, Duration::from_millis)
+}
+
 fn dispatch_inputs(inputs: &[INPUT]) -> Result<()> {
     if cfg!(test) {
         bail!("Tests do not touch the desktop's mouse and keyboard");
     }
-    let sent = unsafe { SendInput(inputs, std::mem::size_of::<INPUT>() as i32) };
+    let send = || unsafe { SendInput(inputs, std::mem::size_of::<INPUT>() as i32) };
+    let mut sent = send();
+    // Only when nothing went: a part that went would be sent twice.
+    if sent == 0 && !inputs.is_empty() {
+        let session = crate::setup::current_session_id();
+        let deadline = std::time::Instant::now() + input_wait();
+        while sent == 0
+            && std::time::Instant::now() < deadline
+            && crate::setup::session_disconnected(session) != Some(true)
+        {
+            turns::pause(INPUT_RETRY_EVERY)?;
+            sent = send();
+        }
+    }
     if sent as usize != inputs.len() {
         let err = windows::core::Error::from_thread();
+        let session = crate::setup::current_session_id();
+        if crate::setup::session_disconnected(session) == Some(true) {
+            bail!(
+                "Session {session} is disconnected: run `vink up` to connect it again. Its apps keep running, but Windows refuses input there (SendInput delivered {sent}/{} events).",
+                inputs.len()
+            );
+        }
         bail!(
             "SendInput delivered {sent}/{} events (error: {err}). Check that the Child Session desktop is active and unlocked.",
             inputs.len()

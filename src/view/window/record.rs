@@ -345,7 +345,7 @@ mod tests {
                 pointer: PointerMode::Free,
                 ..Default::default()
             };
-            let hwnd = create_window(&state, control).unwrap();
+            let hwnd = create_window(&state, control, Default::default()).unwrap();
             Self {
                 state,
                 hwnd,

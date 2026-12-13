@@ -13,9 +13,10 @@ use windows::Win32::System::Registry::{
 };
 use windows::Win32::System::RemoteDesktop::{
     ProcessIdToSessionId, WTS_CURRENT_SERVER_HANDLE, WTS_INFO_CLASS, WTS_SESSION_INFOW, WTSActive,
-    WTSDisconnected, WTSDomainName, WTSEnableChildSessions, WTSEnumerateSessionsW, WTSFreeMemory,
-    WTSGetActiveConsoleSessionId, WTSGetChildSessionId, WTSIsChildSessionsEnabled,
-    WTSLogoffSession, WTSQuerySessionInformationW, WTSUserName,
+    WTSConnectState, WTSDisconnected, WTSDomainName, WTSEnableChildSessions, WTSEnumerateSessionsW,
+    WTSFreeMemory, WTSGetActiveConsoleSessionId, WTSGetChildSessionId, WTSINFOW,
+    WTSIsChildSessionsEnabled, WTSLogoffSession, WTSQuerySessionInformationW, WTSSessionInfo,
+    WTSUserName,
 };
 use windows::Win32::System::Threading::{GetCurrentProcess, GetCurrentProcessId, OpenProcessToken};
 use windows::core::{BOOL, PCWSTR, PWSTR, w};
@@ -135,6 +136,54 @@ fn session_info_string(session: u32, class: WTS_INFO_CLASS) -> Option<String> {
         let s = buf.to_string().unwrap_or_default();
         WTSFreeMemory(buf.0.cast());
         Some(s)
+    }
+}
+
+/// Whether `session` is disconnected: its windows keep running, but Windows
+/// refuses input there until a client connects again. `None` when Windows
+/// does not say.
+pub fn session_disconnected(session: u32) -> Option<bool> {
+    unsafe {
+        let mut buf = PWSTR::null();
+        let mut bytes = 0u32;
+        WTSQuerySessionInformationW(
+            Some(WTS_CURRENT_SERVER_HANDLE),
+            session,
+            WTSConnectState,
+            &mut buf,
+            &mut bytes,
+        )
+        .ok()?;
+        if buf.is_null() {
+            return None;
+        }
+        let state = (bytes as usize >= std::mem::size_of::<i32>()).then(|| *buf.0.cast::<i32>());
+        WTSFreeMemory(buf.0.cast());
+        state.map(|s| s == WTSDisconnected.0)
+    }
+}
+
+/// When a client last connected to `session`, as a Windows file time. It
+/// changes each time the session is connected again.
+pub fn session_connect_time(session: u32) -> Option<i64> {
+    unsafe {
+        let mut buf = PWSTR::null();
+        let mut bytes = 0u32;
+        WTSQuerySessionInformationW(
+            Some(WTS_CURRENT_SERVER_HANDLE),
+            session,
+            WTSSessionInfo,
+            &mut buf,
+            &mut bytes,
+        )
+        .ok()?;
+        if buf.is_null() {
+            return None;
+        }
+        let time = (bytes as usize >= std::mem::size_of::<WTSINFOW>())
+            .then(|| (*buf.0.cast::<WTSINFOW>()).ConnectTime);
+        WTSFreeMemory(buf.0.cast());
+        time
     }
 }
 

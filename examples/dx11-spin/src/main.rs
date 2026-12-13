@@ -12,6 +12,8 @@
 //!   the arrow keys that `GetAsyncKeyState` has seen down and how many frames
 //!   they lasted, the cursor, and whether the app believes it is in front;
 //!   then how many mouse moves it got and how often it lost the focus;
+//! - last come the presses of the right, middle, X1 and X2 buttons and the
+//!   wheel notches turned, vertical and horizontal, which `inputs` leaves out;
 //! - the title shows the frame number, FPS, green square, last click and the
 //!   number of inputs received; it is refreshed every 30 frames and on the
 //!   first frame after each key press or click.
@@ -83,9 +85,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
     AdjustWindowRect, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, CreateWindowExW, DefWindowProcW,
     DestroyWindow, DispatchMessageW, GetClientRect, GetCursorPos, GetForegroundWindow,
     GetSystemMetrics, IDC_ARROW, LoadCursorW, MSG, PM_REMOVE, PeekMessageW, PostQuitMessage,
-    RegisterClassW, SM_REMOTESESSION, SetWindowTextW, TranslateMessage, WINDOW_EX_STYLE,
-    WM_ACTIVATEAPP, WM_DESTROY, WM_INPUT, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_MOUSEMOVE,
-    WM_QUIT, WNDCLASSW, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
+    RegisterClassW, SM_REMOTESESSION, SetWindowTextW, TranslateMessage, WHEEL_DELTA,
+    WINDOW_EX_STYLE, WM_ACTIVATEAPP, WM_DESTROY, WM_INPUT, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN,
+    WM_MBUTTONDOWN, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_QUIT, WM_RBUTTONDOWN,
+    WM_XBUTTONDOWN, WNDCLASSW, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
 };
 use windows::core::{HSTRING, Interface, Result, s, w};
 
@@ -143,6 +146,11 @@ struct Input {
     moves: u32,
     /// Times the app was told that another one is in front.
     lost_focus: u32,
+    /// Presses of the right, middle, X1 and X2 buttons.
+    buttons: [u32; 4],
+    /// Wheel turned, in Windows' units: vertical (away is positive) and
+    /// horizontal (right is positive). A notch is `WHEEL_DELTA`.
+    wheel: (i32, i32),
     dirty: bool,
 }
 
@@ -357,6 +365,33 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 INPUT.with_borrow_mut(|i| {
                     i.click = Some((x, y));
                     i.inputs += 1;
+                    i.dirty = true;
+                });
+                LRESULT(0)
+            }
+            WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN => {
+                let button = match msg {
+                    WM_RBUTTONDOWN => 0,
+                    WM_MBUTTONDOWN => 1,
+                    _ if (wparam.0 >> 16) & 0xFFFF == 1 => 2,
+                    _ => 3,
+                };
+                INPUT.with_borrow_mut(|i| {
+                    i.buttons[button] += 1;
+                    i.dirty = true;
+                });
+                // Windows wants TRUE back for the side buttons.
+                LRESULT(isize::from(msg == WM_XBUTTONDOWN))
+            }
+            WM_MOUSEWHEEL | WM_MOUSEHWHEEL => {
+                let delta = ((wparam.0 >> 16) & 0xFFFF) as i16 as i32;
+                INPUT.with_borrow_mut(|i| {
+                    let turned = if msg == WM_MOUSEWHEEL {
+                        &mut i.wheel.0
+                    } else {
+                        &mut i.wheel.1
+                    };
+                    *turned += delta;
                     i.dirty = true;
                 });
                 LRESULT(0)
@@ -763,12 +798,13 @@ fn main() -> Result<()> {
                     .map(|(x, y)| format!("{x},{y}"))
                     .unwrap_or_else(|| "none".into());
                 let rdp = GetSystemMetrics(SM_REMOTESESSION);
-                let (moves, lost_focus) = INPUT.with_borrow(|i| (i.moves, i.lost_focus));
+                let (moves, lost_focus, buttons, wheel) =
+                    INPUT.with_borrow(|i| (i.moves, i.lost_focus, i.buttons, i.wheel));
                 let mut cursor = POINT::default();
                 let _ = GetCursorPos(&mut cursor);
                 let pad_flag = if pad_connected { "on" } else { "off" };
                 let title = format!(
-                    "vink dx11-spin | frame {frame} | {:.0} fps | player {},{} | click {click} | input {inputs} | {}s | rdp {rdp} | held {held_count} vk=0x{last_vk:02X} | raw {},{} | pad {pad_flag} cur=0x{:04X} last=0x{:04X} lx={} rt={} hits={pad_hits} | polled L{} R{} U{} D{} cursor {},{} front {} moves {moves} lost {lost_focus}",
+                    "vink dx11-spin | frame {frame} | {:.0} fps | player {},{} | click {click} | input {inputs} | {}s | rdp {rdp} | held {held_count} vk=0x{last_vk:02X} | raw {},{} | pad {pad_flag} cur=0x{:04X} last=0x{:04X} lx={} rt={} hits={pad_hits} | polled L{} R{} U{} D{} cursor {},{} front {} moves {moves} lost {lost_focus} | buttons R{} M{} X1 {} X2 {} | wheel {},{}",
                     fps_mark.2,
                     player.0,
                     player.1,
@@ -786,6 +822,12 @@ fn main() -> Result<()> {
                     cursor.x,
                     cursor.y,
                     u8::from(GetForegroundWindow() == hwnd),
+                    buttons[0],
+                    buttons[1],
+                    buttons[2],
+                    buttons[3],
+                    wheel.0 / WHEEL_DELTA as i32,
+                    wheel.1 / WHEEL_DELTA as i32,
                 );
                 let _ = SetWindowTextW(hwnd, &HSTRING::from(title));
             }
