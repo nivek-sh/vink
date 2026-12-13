@@ -35,8 +35,8 @@ use windows::Win32::System::Threading::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     BringWindowToTop, EnumWindows, GetClientRect, GetForegroundWindow, GetWindowRect,
-    GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
-    SW_RESTORE, SetForegroundWindow, ShowWindow,
+    GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow,
+    IsWindowVisible, SW_RESTORE, SetForegroundWindow, ShowWindow,
 };
 use windows::core::{BOOL, PCWSTR, PWSTR};
 
@@ -297,9 +297,12 @@ pub fn focus_window(hwnd_val: isize) -> Result<()> {
     if target_pid == 0 {
         bail!("Window {hwnd_val} no longer exists");
     }
-    for attempt in 0..3 {
+    // Right after logon Windows keeps every window from the front for a
+    // moment, so it goes on trying for a while.
+    let deadline = std::time::Instant::now() + crate::input::input_wait();
+    for attempt in 0u64.. {
         try_focus_window(hwnd);
-        thread::sleep(Duration::from_millis(30 * (attempt + 1)));
+        thread::sleep(Duration::from_millis(30 * (attempt.min(2) + 1)));
         let fg = unsafe { GetForegroundWindow() };
         let mut fg_pid = 0u32;
         if !fg.0.is_null() {
@@ -307,6 +310,10 @@ pub fn focus_window(hwnd_val: isize) -> Result<()> {
         }
         if fg == hwnd || fg_pid == target_pid {
             return Ok(());
+        }
+        let gone = unsafe { !IsWindow(Some(hwnd)).as_bool() };
+        if gone || attempt >= 2 && std::time::Instant::now() >= deadline {
+            break;
         }
     }
     bail!("Could not bring window {hwnd_val} to the foreground; input was not sent")
