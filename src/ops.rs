@@ -25,11 +25,16 @@ pub fn status_snapshot(port: u16) -> serde_json::Value {
             Ok(AgentResponse::Ok { data }) => Some(data),
             _ => None,
         };
-    serde_json::json!({
+    let warnings = session_warnings(agent.as_ref());
+    let mut status = serde_json::json!({
         "host": crate::setup::query_system_status(),
         "host_window": crate::host::control_preview(crate::host::PreviewAction::Status).ok(),
         "agent": agent,
-    })
+    });
+    if !warnings.is_empty() {
+        status["warnings"] = serde_json::json!(warnings);
+    }
+    status
 }
 
 /// Which window an input or capture command targets. A profile supplies the
@@ -1601,6 +1606,9 @@ pub fn ensure_session_up(
     timeout_ms: u64,
 ) -> Result<serde_json::Value> {
     if let Some(data) = probe_agent(port)? {
+        if let Some(sid) = disconnected_session(&data) {
+            return reconnect_session(port, session, sid, data, timeout_ms);
+        }
         return Ok(serde_json::json!({
             "already_running": true,
             "host_spawned": false,
@@ -1611,30 +1619,7 @@ pub fn ensure_session_up(
     let mut host_spawned = false;
     let mut host_pid = None;
     if find_running_host_hwnd().is_none() {
-        let exe = std::env::current_exe().context("Could not locate current vink.exe")?;
-        let (port, width, height) = (
-            port.to_string(),
-            session.width.to_string(),
-            session.height.to_string(),
-        );
-        let mut args = vec![
-            "--port", &port, "host", "--width", &width, "--height", &height,
-        ];
-        if session.background {
-            args.push("--background");
-        }
-        if session.audio {
-            args.push("--audio");
-        }
-        if session.clipboard {
-            args.push("--clipboard");
-        }
-        if session.startup_apps {
-            args.push("--startup-apps");
-        }
-        let pid = crate::process::spawn_detached(&exe, &args)
-            .context("Failed to spawn detached `vink host` process")?;
-        host_pid = Some(pid);
+        host_pid = Some(spawn_host(port, session, (session.width, session.height))?);
         host_spawned = true;
     }
 
@@ -1655,6 +1640,96 @@ pub fn ensure_session_up(
         "Timed out after {timeout_ms}ms waiting for vink-agent (instance {port}). Check `vink auth status` and `vink autostart status`, or inspect the session with `vink preview show`. If a session is open but its agent is gone, `vink up --repair` restarts it."
     ))
     .into())
+}
+
+/// The session of an agent that runs in a Child Session nobody is connected
+/// to. Its apps keep running, but Windows refuses input there.
+fn disconnected_session(agent: &serde_json::Value) -> Option<u32> {
+    if agent["is_isolated_session"].as_bool() != Some(true) {
+        return None;
+    }
+    let sid = u32::try_from(agent["session_id"].as_u64()?).ok()?;
+    (crate::setup::session_disconnected(sid) == Some(true)).then_some(sid)
+}
+
+/// What `vink status` says about the session besides the facts.
+fn session_warnings(agent: Option<&serde_json::Value>) -> Vec<String> {
+    agent
+        .and_then(disconnected_session)
+        .map(|sid| {
+            format!(
+                "Session {sid} is disconnected: its apps keep running, but they get no input until `vink up` connects it again."
+            )
+        })
+        .into_iter()
+        .collect()
+}
+
+/// Connects the session again, with the apps that are still running in it.
+fn reconnect_session(
+    port: u16,
+    session: &SessionSection,
+    sid: u32,
+    agent: serde_json::Value,
+    timeout_ms: u64,
+) -> Result<serde_json::Value> {
+    if find_running_host_hwnd().is_some() {
+        bail!(
+            "Session {sid} is disconnected, but a `vink host` is still open. Close it with `vink shutdown --host-only` (the session and its apps stay), then run `vink up` again."
+        );
+    }
+    // The apps in it keep the size they have.
+    let side = |key: &str, asked: i32| {
+        agent[key]
+            .as_i64()
+            .and_then(|v| i32::try_from(v).ok())
+            .unwrap_or(asked)
+    };
+    let size = (
+        side("screen_width", session.width),
+        side("screen_height", session.height),
+    );
+    let host_pid = spawn_host(port, session, size)?;
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms.max(2_000));
+    while Instant::now() < deadline {
+        if crate::setup::session_disconnected(sid) == Some(false) {
+            return Ok(serde_json::json!({
+                "already_running": true,
+                "reconnected": true,
+                "host_spawned": true,
+                "host_pid": host_pid,
+                "agent": agent,
+            }));
+        }
+        std::thread::sleep(Duration::from_millis(350));
+    }
+    Err(crate::failure::Failure::timeout(format!(
+        "Started `vink host` (PID {host_pid}), but session {sid} did not connect within {timeout_ms}ms. Inspect it with `vink preview show`."
+    ))
+    .into())
+}
+
+/// Starts `vink host` on its own, so it outlives this command.
+fn spawn_host(port: u16, session: &SessionSection, (width, height): (i32, i32)) -> Result<u32> {
+    let exe = std::env::current_exe().context("Could not locate current vink.exe")?;
+    let (port, width, height) = (port.to_string(), width.to_string(), height.to_string());
+    let mut args = vec![
+        "--port", &port, "host", "--width", &width, "--height", &height,
+    ];
+    if session.background {
+        args.push("--background");
+    }
+    if session.audio {
+        args.push("--audio");
+    }
+    if session.clipboard {
+        args.push("--clipboard");
+    }
+    if session.startup_apps {
+        args.push("--startup-apps");
+    }
+    crate::process::spawn_detached(&exe, &args)
+        .context("Failed to spawn detached `vink host` process")
 }
 
 /// The agent's status if it answers. A version mismatch is an error right

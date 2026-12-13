@@ -306,6 +306,13 @@ fn dispatch_inputs(inputs: &[INPUT]) -> Result<()> {
     let sent = unsafe { SendInput(inputs, std::mem::size_of::<INPUT>() as i32) };
     if sent as usize != inputs.len() {
         let err = windows::core::Error::from_thread();
+        let session = crate::setup::current_session_id();
+        if crate::setup::session_disconnected(session) == Some(true) {
+            bail!(
+                "Session {session} is disconnected: run `vink up` to connect it again. Its apps keep running, but Windows refuses input there (SendInput delivered {sent}/{} events).",
+                inputs.len()
+            );
+        }
         bail!(
             "SendInput delivered {sent}/{} events (error: {err}). Check that the Child Session desktop is active and unlocked.",
             inputs.len()
