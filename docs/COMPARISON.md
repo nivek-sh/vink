@@ -5,7 +5,7 @@ This page compares vink with other tools that run Windows apps out of the way, d
 **How to read it**
 
 - **We have not tested any of the alternatives.** What we say about them comes from their own sites, documentation and repositories, read on **11 December 2026**. These tools change often, so follow the links before you decide.
-- What we say about vink was checked against this repository. It describes release `0.1.0-alpha.16`. Planned features are left out.
+- What we say about vink was checked against this repository. It describes release `0.1.0-alpha.17`. Planned features are left out.
 - **"Not found"** means that we did not find it in the pages we read. It does not mean that the tool cannot do it.
 - We make vink, so read our conclusions with that in mind. Corrections are welcome as an [issue](https://github.com/nivek-sh/vink/issues).
 
@@ -67,7 +67,7 @@ The vink rows are checked against our code. **Everything else is documented by t
 
 | Tool | Results and diagnosis | Permissions and setup | Change the app? | Price and license |
 |---|---|---|---|---|
-| **vink** | Screenshots, image diff, side-by-side comparison, live view, logs per run, JUnit. Crash exit code and last frame; optional minidump with module and offset. FPS, GPU and VRAM | Administrator once, restart, Windows password | No. Some options inject a DLL | Free, AGPL-3.0-or-later |
+| **vink** | Screenshots, image diff, side-by-side comparison, the first build that fails, live view, logs and history per run, HTML report, JUnit. Crash exit code and last frame; optional minidump with module and offset. FPS, GPU and VRAM | Administrator once, restart, Windows password | No. Some options inject a DLL | Free, AGPL-3.0-or-later |
 | **Anode** | Screenshots, control tree, command output, seat audio. Crash dumps and FPS reports not found | Administrator once. Windows password if you sign in with a PIN. Restart for the GPU option | No | Free, MIT. Optional business licence |
 | **BgDesk** | Live view of every agent with a timeline, screenshots. Crash and performance data not found | Administrator once, Windows password, no restart | No | Free, MIT |
 | **Power Automate** | Debugging in the flow designer. Crash and performance data not found | Administrator once, sign-in | No | [Premium: US$15 per user a month](https://www.microsoft.com/en-us/power-platform/products/power-automate/pricing), billed yearly |
@@ -111,7 +111,7 @@ Anode shares some of vink's limits. It does not run on Windows Home, it is not a
 
 BgDesk uses the same kind of Windows session, but divides one large screen into areas. Each agent gets its own, up to 12, with its own windows and clipboard. Many actions go straight to the window as messages, so agents work in parallel. The rest take turns with the real mouse and keyboard.
 
-A local web page shows every agent live. You can take over an agent's area with your own mouse and keyboard, then hand it back. An agent can also ask you to step in. vink has a live view with control, but no request for help and no separate area for each agent.
+A local web page shows every agent live. You can take over an agent's area with your own mouse and keyboard, then hand it back. An agent can also ask you to step in. vink has a live view where you can take over an app and give it back, but no request for help and no separate area for each agent.
 
 Its README says that game engines were not tested. We did not find a virtual gamepad, crash data, performance data or separate game files for each copy.
 

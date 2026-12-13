@@ -88,7 +88,7 @@ If you would rather not add exclusions, do not use vink until signed releases ar
 From `v0.1.0-alpha.16` on, each release includes its installer as `vink-<tag>-install.ps1`, and as `install.ps1` with the same contents. Download it without running it:
 
 ```powershell
-$tag = 'v0.1.0-alpha.16'   # the release you want
+$tag = 'v0.1.0-alpha.17'   # the release you want
 $base = "https://github.com/nivek-sh/vink/releases/download/$tag"
 Invoke-WebRequest "$base/vink-$tag-install.ps1" -OutFile "vink-$tag-install.ps1"
 ```
@@ -127,7 +127,7 @@ powershell -ExecutionPolicy Bypass -File "vink-$tag-install.ps1" -Version $tag
 To pass options with the one-liner, run the script as a script block:
 
 ```powershell
-& ([scriptblock]::Create((irm https://raw.githubusercontent.com/nivek-sh/vink/main/install.ps1))) -Version v0.1.0-alpha.16
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/nivek-sh/vink/main/install.ps1))) -Version v0.1.0-alpha.17
 ```
 
 | Option | Effect |
@@ -815,10 +815,10 @@ It measures the app that the last `run` or `launch` step started, and closes it 
 For CI, the repository is also a GitHub Action. Child Sessions need Windows 11 Pro, Enterprise or Education, so use a self-hosted runner where `vink doctor` passes:
 
 ```yaml
-- uses: nivek-sh/vink@v0.1.0-alpha.16
+- uses: nivek-sh/vink@v0.1.0-alpha.17
   with:
     scenarios: tests/vink
-    version: v0.1.0-alpha.16
+    version: v0.1.0-alpha.17
 ```
 
 The runner must run in your signed-in Windows session (start it with `run.cmd`, for example from a logon task), not as a Windows service: a service runs in session 0, which cannot open a Child Session. GitHub does not charge for self-hosted runners. On a public repository, anyone who opens a pull request could run code on that machine, so only trigger the job on pushes to your branches or by hand (`workflow_dispatch`), never on `pull_request` from forks.

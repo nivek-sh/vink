@@ -2,7 +2,7 @@
 
 The goal is to let a developer or coding agent run two Windows builds from the same starting state, find the first change that caused a regression and verify the fix while the developer keeps using their desktop.
 
-## Available in 0.1.0-alpha.16
+## Available in 0.1.0-alpha.17
 
 - **Reliability and safety**: the agent restarts itself after a crash, `vink up --repair` rebuilds a broken session, and the shim that hides Remote Desktop from apps is off unless a profile turns it on.
 - **Runs**: every launch is a run with its own processes, exit code, output and logs. Use `vink stop --run <id>` to target one run.
@@ -17,13 +17,20 @@ The goal is to let a developer or coding agent run two Windows builds from the s
 - **Live view**: watch one window or a grid of them with `vink view`, and drive the app from it. Supported apps can have their own keyboard and mouse. We tested the view's control with a script; a physical mouse captured by a game still needs testing.
 - **Saved states**: save and restore an instance's files by name, start from a clean state and keep what a crash left. A restore changes everything or nothing.
 - **Verified installation**: `install.ps1` and `vink update` check the release signature before they replace any file.
+- **Run history**: every run leaves a record with how it ended, what it was made of and where its dump, image and output are. It outlives the agent, and each run has an id of its own.
+- **Generations**: keep complete copies of what you deploy, choose which one an instance runs and go back. Saves and settings stay.
+- **Replay by conditions**: a recording finds its new window and waits for what the recording saw, instead of its times. `vink view` can record what you do by hand, and `vink record to-scenario` makes a test from it.
+- **Cases**: share a run as one file, do it again on another PC, repeat it to see how often it fails and write an offline HTML report.
+- **Find what changed**: `vink shadow` (experimental) does the same steps in two copies and finds the first difference, and `vink bisect` finds the first generation that fails.
+- **Performance limits** per profile or scenario, with a verdict for `vink bench` and `vink test`.
+- **Taking turns**: your input in a live view takes control of that app, and the agent waits until you give it back.
+- **A written contract**: [protocol 3 and the MCP tools](PROTOCOL.md) have a reference, and tests that tell when they change.
 - **Steam** games can use the client already running on the main desktop.
 
 ## Next
 
-1. **Make failures reproducible.** Keep each deployed build immutable and separate from saved data and runtime changes. Retain local run history across agent restarts. Replay a case on another PC, repeat it to measure intermittent failures and share an offline report.
-2. **Find regressions.** Drive two builds through the same checkpoints, capture the first difference and narrow down the first failing build. Record a manual walkthrough as a test, hand control between the user and an agent and check performance limits in separate runs.
-3. **Prepare 0.1.0.** In parallel, test startup and recovery, [document compatibility](../COMPATIBILITY.md) for 20 apps across multiple PCs and run two external pilots. Demonstrate the full fix and verification loop before freezing [protocol 3 and MCP tool names](PROTOCOL.md). Submit Scoop and winget packages after the stable release.
+1. **Try it outside this PC.** [Document compatibility](../COMPATIBILITY.md) for 20 apps across multiple PCs, run two external pilots and have somebody else reproduce a shared case. So far, cases were only tested on the PC that made them.
+2. **Prepare 0.1.0.** Test startup and recovery, demonstrate the full fix and verification loop, and check a clean installation and an update. From 0.1.0 on, the names in [PROTOCOL.md](PROTOCOL.md) stay; until then an alpha may change them. Submit Scoop and winget packages after the stable release.
 
 We are investigating Authenticode signing and tracking Defender detections separately. The stable release can ship without Authenticode if a suitable signing option is unavailable. We will document exactly what users can verify.
 
