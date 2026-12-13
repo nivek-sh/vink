@@ -437,9 +437,16 @@ fn a_hidden_text_comes_back_through_nothing_that_was_near_it() {
     let dir = Folder::new("hidden");
     let rec = hidden(&mut telltale());
     let (report, text) = dir.convert(&mut telltale(), &rec, &learn()).unwrap();
+    // The report names the file, whose folder has this process's id in it,
+    // and an id can have "77" in it.
+    let folder = json!(dir.0.to_string_lossy()).to_string();
+    let shown = report
+        .to_string()
+        .replace(folder.trim_matches('"'), "")
+        .to_lowercase();
     for part in ["marisol", "77", "hello"] {
         assert!(!text.to_lowercase().contains(part), "{part}: {text}");
-        assert!(!report.to_string().to_lowercase().contains(part));
+        assert!(!shown.contains(part), "{part}: {shown}");
     }
     // No picture, also not of the click that most likely was on the field.
     assert_eq!(report["images"], json!([]));

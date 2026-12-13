@@ -315,6 +315,20 @@ pub(crate) fn input_wait() -> Duration {
         .map_or(DEFAULT_INPUT_WAIT, Duration::from_millis)
 }
 
+/// The session this process runs in, if Windows says it is disconnected:
+/// then input is refused there until `vink up` connects it again.
+pub(crate) fn disconnected_session() -> Option<u32> {
+    let session = crate::setup::current_session_id();
+    (crate::setup::session_disconnected(session) == Some(true)).then_some(session)
+}
+
+/// What to tell when input failed because the session is disconnected.
+pub(crate) fn disconnected_error(session: u32, detail: &str) -> anyhow::Error {
+    anyhow::anyhow!(
+        "Session {session} is disconnected: run `vink up` to connect it again. Its apps keep running, but Windows refuses input there ({detail})."
+    )
+}
+
 fn dispatch_inputs(inputs: &[INPUT]) -> Result<()> {
     if cfg!(test) {
         bail!("Tests do not touch the desktop's mouse and keyboard");
@@ -323,11 +337,8 @@ fn dispatch_inputs(inputs: &[INPUT]) -> Result<()> {
     let mut sent = send();
     // Only when nothing went: a part that went would be sent twice.
     if sent == 0 && !inputs.is_empty() {
-        let session = crate::setup::current_session_id();
         let deadline = std::time::Instant::now() + input_wait();
-        while sent == 0
-            && std::time::Instant::now() < deadline
-            && crate::setup::session_disconnected(session) != Some(true)
+        while sent == 0 && std::time::Instant::now() < deadline && disconnected_session().is_none()
         {
             turns::pause(INPUT_RETRY_EVERY)?;
             sent = send();
@@ -335,12 +346,11 @@ fn dispatch_inputs(inputs: &[INPUT]) -> Result<()> {
     }
     if sent as usize != inputs.len() {
         let err = windows::core::Error::from_thread();
-        let session = crate::setup::current_session_id();
-        if crate::setup::session_disconnected(session) == Some(true) {
-            bail!(
-                "Session {session} is disconnected: run `vink up` to connect it again. Its apps keep running, but Windows refuses input there (SendInput delivered {sent}/{} events).",
-                inputs.len()
-            );
+        if let Some(session) = disconnected_session() {
+            return Err(disconnected_error(
+                session,
+                &format!("SendInput delivered {sent}/{} events", inputs.len()),
+            ));
         }
         bail!(
             "SendInput delivered {sent}/{} events (error: {err}). Check that the Child Session desktop is active and unlocked.",
