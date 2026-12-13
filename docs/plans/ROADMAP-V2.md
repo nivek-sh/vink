@@ -579,6 +579,25 @@ Conservar la numeración de E7. Antes de cada iniciativa comprobar qué se puede
 ### Validación desde ahora
 
 - [ ] **8.4 · Compatibilidad (M).** Ampliar [COMPATIBILITY.md](../../COMPATIBILITY.md) hasta 20 apps verificadas en más de un equipo. Revisar los resultados del [estudio inicial](../research/instance-spike.md) con la versión actual. Registrar Windows, GPU, controlador, versión de vink, permisos, perfil, arranque, dos copias, aislamiento de datos, input y reproducción. Diferenciar «funciona», «parcial», «incompatible» y «sin probar». Completar [2c.6](PLAN-SESSION-BACKENDS.md#para-cerrarla-en-este-orden) y validar E6.1 con una partida de prueba de un juego real.
+  - *Preparado (13-dic-2026), sin probar en otro equipo:* el kit para que otras personas prueben y den resultados iguales. Ningún resultado nuevo: van 0 de 20 apps en más de un equipo.
+    - `vink doctor --report` añade la versión del controlador de cada GPU (DXGI, la misma que muestra el Administrador de dispositivos) y el modo del agente: estándar o elevado, del agente en marcha o, si no hay sesión, del autoarranque instalado. Lo mismo en `vink doctor --json` (`agent_mode`). La sección App pide las cinco comprobaciones. Sin nombres ni rutas. Con pruebas unitarias.
+    - La plantilla de compatibilidad pide app, perfil y un resultado por comprobación (arranque, dos copias, aislamiento de datos, input y reproducción) con los cuatro estados, y que no se use el shim con juegos online.
+    - [COMPATIBILITY.md](../../COMPATIBILITY.md): equipos con letra (controlador sin anotar en el A), una columna por comprobación, los cuatro estados definidos y la guía «How to test an app», solo con la CLI. Las filas salen de este plan y del estudio, con fecha y versión: dx11-spin, Notepad, FL27, Big Ambitions, Cyberpunk, BeamNG, The Executive, KCD, Skyrim, Little Nightmares y MO2. Lo no probado dice «untested».
+    - **El estudio contra el código de hoy.** Siguen valiendo:
+      - Mutex con nombre (FL27, KCD, Little Nightmares): `[instances] objects`, que el shim renombra.
+      - `FindWindow` por clase (Skyrim): el shim oculta las ventanas de las otras copias.
+      - Steam por sesión: el puente está en el agente (`steam = true`, 5 objetos).
+      - Argumento por copia (BeamNG `-userpath`): `[instances] args` con `{instance_dir}`.
+      - El Job Object y MO2: un job anidado deja salir sin perder el proceso.
+      - La orden pasada a otra copia (MO2 sin `--multiple`): `handover_ms` avisa.
+      - VRAM antes de otra copia y el aviso del Firewall: `[instances] vram` y `covered_by`.
+    - **Ya no valen:**
+      - El overlay en disco y sus tiempos: lo sustituyen las carpetas del shim.
+      - «El ejecutable conserva su ruta»: si la instancia tiene su propio `.exe`, Windows lo ve como otro programa y el Firewall puede preguntar otra vez. Con el agente elevado, todo corre desde la carpeta original.
+      - vink no escribe `steam_appid.txt`: lo lee y avisa si falta.
+      - `vink instances discover` no existe (2c.7): el descubrimiento sigue siendo el script.
+    - **Hay que repetir en vivo** con la versión actual: Cyberpunk, BeamNG con `[instances] args`, The Executive, KCD y Skyrim con `steam = true` en vez del script, MO2 con el arreglo del job, Little Nightmares (pantalla de carga y `0xC0000409`), el overlay de Steam y Steam Input, dos copias en partida, un aviso real del Firewall, la detección de Defender y, en FL27, una copia sin nombre abierta después de `b`.
+    - Probado en este PC: `vink doctor --report` sin sesión muestra la GPU con su controlador y «elevated (autostart; no session running)». Sin probar: el modo con una sesión abierta (solo pruebas unitarias), la plantilla en GitHub y la guía seguida por otra persona.
 - [ ] **8.5 · Dos pilotos (M).** Preparar un caso para un estudio indie/AA y otro para un equipo de aplicación nativa. Medir con y sin vink el tiempo de instalación, la reproducción, el diagnóstico y la verificación. Anotar intentos fallidos, intervenciones manuales y si pudieron repetirlo sin ayuda. Cerrar con resultados de ambos equipos y decisiones sobre sus bloqueos.
   - *Preparado (11-dic-2026):* [PILOTS.md](../PILOTS.md) tiene los dos casos, la medición con y sin vink y la desinstalación completa. Nadie de fuera lo ha seguido todavía: faltan los dos equipos y sus resultados.
 - [x] **8.9 · Inicio con agente estándar (M).** Por defecto, arrancar solo el agente y los programas autorizados en la Child Session. Evitar que una segunda copia de Docker Desktop vuelva a abrir su ventana en el escritorio principal. Validar el arranque normal y `--startup-apps` con entradas en `Run` y en la carpeta Inicio, en ambos modos de agente. Comprobar que Explorer sigue disponible y que el inicio de sesión normal no cambia.
