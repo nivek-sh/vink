@@ -2,9 +2,9 @@
 
 The goal is to let a developer or coding agent run two Windows builds from the same starting state, find the first change that caused a regression and verify the fix while the developer keeps using their desktop.
 
-## Available in 0.1.0-alpha.17
+## Available in 0.1.0-alpha.18
 
-- **Reliability and safety**: the agent restarts itself after a crash, `vink up --repair` rebuilds a broken session, and the shim that hides Remote Desktop from apps is off unless a profile turns it on.
+- **Reliability and safety**: the agent restarts itself after a crash, `vink up --repair` rebuilds a broken session, `vink up` connects a disconnected session again without closing its apps, and the shim that hides Remote Desktop from apps is off unless a profile turns it on.
 - **Runs**: every launch is a run with its own processes, exit code, output and logs. Use `vink stop --run <id>` to target one run.
 - **Fast capture**: a persistent capture engine (7 to 20 ms per window), and clicks that are checked against the frame they were aimed at.
 - **Agent loop**: plans of several actions in one call (`vink act`), waits on what the screen does instead of sleeps, clipboard, one merged observation (UI Automation, OCR and what changed), and `vink verify` to restart, deploy, launch and check a build in one call.
@@ -14,7 +14,7 @@ The goal is to let a developer or coding agent run two Windows builds from the s
 - **SDKs** for Python and TypeScript, a profile gallery and compatibility reports.
 - **Multiple copies** can share one installation and keep changes to selected folders separate. Copies still share executables and registry settings.
 - **Copies side by side**: select, list and clean up copies, compare two with `vink compare` and check the free GPU memory before launching another.
-- **Live view**: watch one window or a grid of them with `vink view`, and drive the app from it. Supported apps can have their own keyboard and mouse. We tested the view's control with a script; a physical mouse captured by a game still needs testing.
+- **Live view**: watch one window or a grid of them with `vink view`, and drive the app from it. Supported apps can have their own keyboard and mouse. A panel over the picture lists the view's keys and says when your input did not reach the app. We tested the view's control with a physical mouse and keyboard on a small test app; a game that captures the mouse still needs testing.
 - **Saved states**: save and restore an instance's files by name, start from a clean state and keep what a crash left. A restore changes everything or nothing.
 - **Verified installation**: `install.ps1` and `vink update` check the release signature before they replace any file.
 - **Run history**: every run leaves a record with how it ended, what it was made of and where its dump, image and output are. It outlives the agent, and each run has an id of its own.
