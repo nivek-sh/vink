@@ -15,7 +15,7 @@ use crate::profile::{Profile, parse_profile, profile_search_dirs};
 use crate::protocol::{AgentRequest, AgentResponse, PROTOCOL_VERSION};
 use crate::runs::RunInfo;
 use crate::setup::{
-    dwm_frame_interval_ms, enumerate_gpu_adapters, is_child_sessions_enabled, rdp_gpu_policies,
+    GpuAdapter, dwm_frame_interval_ms, gpu_adapters, is_child_sessions_enabled, rdp_gpu_policies,
     reboot_pending, windows_version,
 };
 
@@ -149,7 +149,44 @@ impl Check {
 pub struct Report {
     pub vink_version: &'static str,
     pub ok: bool,
+    pub agent_mode: AgentMode,
     pub checks: Vec<Check>,
+}
+
+/// Which agent runs the apps: results can differ between the two, so a
+/// compatibility report says which one was used.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct AgentMode {
+    /// The agent runs with administrator rights (`vink init --elevated`).
+    pub elevated: bool,
+    /// Taken from the running agent. Otherwise from the installed autostart,
+    /// which is what the next `vink up` starts.
+    pub running: bool,
+}
+
+impl AgentMode {
+    /// The running agent's own answer wins over the installed autostart.
+    fn new(running_elevated: Option<bool>, elevated_autostart: bool) -> Self {
+        match running_elevated {
+            Some(elevated) => Self {
+                elevated,
+                running: true,
+            },
+            None => Self {
+                elevated: elevated_autostart,
+                running: false,
+            },
+        }
+    }
+
+    fn describe(self) -> &'static str {
+        match (self.elevated, self.running) {
+            (true, true) => "elevated (running)",
+            (false, true) => "standard (running)",
+            (true, false) => "elevated (autostart; no session running)",
+            (false, false) => "standard (autostart; no session running)",
+        }
+    }
 }
 
 /// Editions that can host Child Sessions. Home (`Core`) cannot.
@@ -270,11 +307,13 @@ fn check_reboot() -> Check {
 }
 
 fn check_gpu() -> Check {
-    let adapters = enumerate_gpu_adapters();
-    let hardware: Vec<&String> = adapters
-        .iter()
-        .filter(|a| !a.contains("software"))
-        .collect();
+    gpu_check(&gpu_adapters())
+}
+
+/// Hardware adapters with their driver versions, which a compatibility
+/// report needs: results can change with the driver.
+fn gpu_check(adapters: &[GpuAdapter]) -> Check {
+    let hardware: Vec<&GpuAdapter> = adapters.iter().filter(|a| !a.is_software()).collect();
     if hardware.is_empty() {
         Check::new(
             "gpu",
@@ -290,7 +329,7 @@ fn check_gpu() -> Check {
             CheckStatus::Pass,
             hardware
                 .iter()
-                .map(|s| s.as_str())
+                .map(|a| a.label_with_driver())
                 .collect::<Vec<_>>()
                 .join("; "),
         )
@@ -581,9 +620,11 @@ fn check_profiles() -> Check {
     }
 }
 
-fn check_agent(port: u16) -> Check {
-    match send_request_with_timeout(port, &AgentRequest::Status, Duration::from_millis(800)) {
+/// The agent check, and whether the running agent is elevated.
+fn check_agent(port: u16) -> (Check, Option<bool>) {
+    let check = match send_request_with_timeout(port, &AgentRequest::Status, Duration::from_millis(800)) {
         Ok(AgentResponse::Ok { data }) => {
+            let elevated = data.get("elevated").and_then(|v| v.as_bool());
             let version = data
                 .get("vink_version")
                 .and_then(|v| v.as_str())
@@ -592,7 +633,10 @@ fn check_agent(port: u16) -> Check {
                 .get("is_isolated_session")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
-            running_agent_check(version, isolated, env!("CARGO_PKG_VERSION"))
+            return (
+                running_agent_check(version, isolated, env!("CARGO_PKG_VERSION")),
+                elevated,
+            );
         }
         Err(e) if format!("{e:#}").contains("Protocol mismatch") => Check::new(
             "agent",
@@ -608,7 +652,8 @@ fn check_agent(port: u16) -> Check {
             CheckStatus::Info,
             "No session is running; `vink up` starts one",
         ),
-    }
+    };
+    (check, None)
 }
 
 /// Judges a running agent from what it reports about itself. An agent keeps
@@ -724,11 +769,13 @@ pub fn run_doctor(port: u16) -> Report {
     checks.push(check_install_files());
     checks.push(check_profiles());
     checks.extend(check_elevated_profiles());
-    checks.push(check_agent(port));
+    let (agent, running_elevated) = check_agent(port);
+    checks.push(agent);
     checks.extend(check_own_input(port));
     Report {
         vink_version: env!("CARGO_PKG_VERSION"),
         ok: !checks.iter().any(|c| c.status == CheckStatus::Fail),
+        agent_mode: AgentMode::new(running_elevated, is_elevated_task_installed()),
         checks,
     }
 }
@@ -785,7 +832,8 @@ pub fn render_report(report: &Report) -> String {
     let mut out = String::from("### Environment\n\n| | |\n|---|---|\n");
     out.push_str(&format!("| vink | {} |\n", report.vink_version));
     out.push_str(&format!("| Windows | {} |\n", detail("windows_edition")));
-    out.push_str(&format!("| GPU | {} |\n", detail("gpu")));
+    out.push_str(&format!("| GPU and driver | {} |\n", detail("gpu")));
+    out.push_str(&format!("| Agent | {} |\n", report.agent_mode.describe()));
     out.push_str(&format!(
         "| Doctor | {} ok, {} info, {} warn, {} fail |\n\n",
         count(CheckStatus::Pass),
@@ -811,16 +859,23 @@ pub fn render_report(report: &Report) -> String {
         ));
     }
     out.push_str("\n</details>\n\n");
-    out.push_str(
-        "### App\n\n\
-         - Name and version:\n\
-         - Profile (`hide_rdp` on or off):\n\
-         - Result (works / works with the shim / fails):\n\
-         - Capture method that worked (`dxgi`, `print_window`, `gdi`):\n\
-         - Notes:\n",
-    );
+    out.push_str(APP_SECTION);
     out
 }
+
+/// The per-app part of a report, filled in by hand. The checks and the four
+/// results are the columns of COMPATIBILITY.md.
+const APP_SECTION: &str = "### App\n\n\
+     Results: works, partial, incompatible or untested. See \"How to test an app\" in COMPATIBILITY.md.\n\n\
+     - Name and version:\n\
+     - Profile (`hide_rdp`, `input`, `steam`, `[instances]`):\n\
+     - Start:\n\
+     - Two copies (`--instance`):\n\
+     - Data isolation:\n\
+     - Input:\n\
+     - Replay:\n\
+     - Capture method that worked (`wgc`, `dxgi`, `print_window`, `gdi`):\n\
+     - Notes:\n";
 
 #[cfg(test)]
 mod tests {
@@ -831,6 +886,7 @@ mod tests {
         let report = Report {
             vink_version: "9.9.9",
             ok: true,
+            agent_mode: AgentMode::new(Some(true), false),
             checks: vec![
                 Check::new(
                     "windows_edition",
@@ -853,8 +909,71 @@ mod tests {
         let md = render_report(&report);
         assert!(md.contains("| vink | 9.9.9 |"));
         assert!(md.contains("Windows 11 Pro (build 1)"));
+        assert!(md.contains("| GPU and driver | Some GPU |"));
+        assert!(md.contains("| Agent | elevated (running) |"));
         assert!(md.contains("| credentials | ok |  |"));
         assert!(!md.contains("alice"), "{md}");
+    }
+
+    #[test]
+    fn report_asks_for_each_compatibility_check() {
+        let report = Report {
+            vink_version: "9.9.9",
+            ok: true,
+            agent_mode: AgentMode::new(None, false),
+            checks: Vec::new(),
+        };
+        let md = render_report(&report);
+        assert!(md.contains("| GPU and driver | unknown |"));
+        assert!(md.contains("| Agent | standard (autostart; no session running) |"));
+        for field in [
+            "- Start:",
+            "- Two copies (`--instance`):",
+            "- Data isolation:",
+            "- Input:",
+            "- Replay:",
+        ] {
+            assert!(md.contains(field), "{field} missing from\n{md}");
+        }
+        assert!(md.contains("works, partial, incompatible or untested"));
+    }
+
+    #[test]
+    fn the_running_agent_decides_the_mode() {
+        // A running standard agent, even with the elevated autostart installed.
+        let mode = AgentMode::new(Some(false), true);
+        assert_eq!((mode.elevated, mode.running), (false, true));
+        assert_eq!(mode.describe(), "standard (running)");
+        // Without one, the autostart that the next `vink up` uses.
+        let mode = AgentMode::new(None, true);
+        assert_eq!((mode.elevated, mode.running), (true, false));
+        assert_eq!(mode.describe(), "elevated (autostart; no session running)");
+        assert_eq!(
+            serde_json::to_value(mode).unwrap(),
+            serde_json::json!({ "elevated": true, "running": false })
+        );
+    }
+
+    #[test]
+    fn gpu_check_names_hardware_adapters_with_their_drivers() {
+        let gpu = |name: &str, role, driver: Option<&str>| GpuAdapter {
+            name: name.into(),
+            vram_mb: 8000,
+            role,
+            driver: driver.map(Into::into),
+        };
+        let check = gpu_check(&[
+            gpu("Real GPU", "display+render", Some("32.0.15.6614")),
+            gpu("Other GPU", "render-only", None),
+            gpu("Basic Render Driver", "software", Some("10.0.1.1")),
+        ]);
+        assert_eq!(check.status, CheckStatus::Pass);
+        assert_eq!(
+            check.summary,
+            "Real GPU (8000 MB VRAM, display+render, driver 32.0.15.6614); Other GPU (8000 MB VRAM, render-only)"
+        );
+        let check = gpu_check(&[gpu("Basic Render Driver", "software", None)]);
+        assert_eq!(check.status, CheckStatus::Warn);
     }
 
     #[test]
@@ -914,6 +1033,7 @@ mod tests {
         let r = Report {
             vink_version: "x",
             ok: true,
+            agent_mode: AgentMode::new(None, false),
             checks: vec![
                 Check::new("a", CheckStatus::Warn, "w").fix(Fix::manual("Do it.")),
                 Check::new("b", CheckStatus::Pass, "p"),
