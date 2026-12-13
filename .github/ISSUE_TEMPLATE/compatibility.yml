@@ -7,28 +7,110 @@ body:
     attributes:
       value: |
         Thanks for testing! Results go into [COMPATIBILITY.md](https://github.com/nivek-sh/vink/blob/main/COMPATIBILITY.md).
+
+        Follow [How to test an app](https://github.com/nivek-sh/vink/blob/main/COMPATIBILITY.md#how-to-test-an-app) and give one result per check:
+
+        - **works**: the check passed every time, with only profile settings.
+        - **partial**: it passed with a workaround, only sometimes, or only in part. Say what in the notes.
+        - **incompatible**: it failed, and you know or suspect why. Say what happened in the notes.
+        - **untested**: you did not try it.
+
+        Do not use the shim (`hide_rdp = true`) with online games.
   - type: textarea
     id: report
     attributes:
       label: vink doctor report
-      description: Run `vink doctor --report` and paste the whole output, then fill in the App section at the end.
+      description: Run `vink doctor --report` with the session running (`vink up`) and paste the whole output. It has your Windows build, GPU, driver, vink version and agent mode, but no user names or paths.
       render: markdown
     validations:
       required: true
-  - type: dropdown
-    id: result
+  - type: input
+    id: app
     attributes:
-      label: Result
-      options:
-        - Works
-        - Works with the shim (hide_rdp = true)
-        - Starts, but input or capture fails
-        - Does not start
+      label: App
+      description: Name, version, and where it comes from (Steam, GOG, installer, built-in).
+      placeholder: "Example: Notepad 11.2410 (built-in)"
     validations:
       required: true
   - type: textarea
     id: profile
     attributes:
       label: Profile
-      description: The profile you used, if any. Remove paths you do not want to share.
+      description: The profile you used. Remove paths you do not want to share.
       render: toml
+    validations:
+      required: true
+  - type: dropdown
+    id: start
+    attributes:
+      label: Start
+      description: "`vink run -P <profile> --up` shows the app's window and a screenshot shows its picture."
+      options:
+        - works
+        - partial
+        - incompatible
+        - untested
+    validations:
+      required: true
+  - type: dropdown
+    id: two-copies
+    attributes:
+      label: Two copies
+      description: "With the first copy open, `vink run -P <profile> --instance b` opens a second copy, and both draw."
+      options:
+        - works
+        - partial
+        - incompatible
+        - untested
+    validations:
+      required: true
+  - type: dropdown
+    id: data-isolation
+    attributes:
+      label: Data isolation
+      description: "What copy `b` saves or changes stays in its own folders, and the original files do not change."
+      options:
+        - works
+        - partial
+        - incompatible
+        - untested
+    validations:
+      required: true
+  - type: dropdown
+    id: input
+    attributes:
+      label: Input
+      description: "`vink key`, `vink click` and `vink type` reach the app; with two copies, `--instance b` reaches only `b`."
+      options:
+        - works
+        - partial
+        - incompatible
+        - untested
+    validations:
+      required: true
+  - type: dropdown
+    id: replay
+    attributes:
+      label: Replay
+      description: "A recording made with `vink record` plays back with `vink replay` on a new start of the app."
+      options:
+        - works
+        - partial
+        - incompatible
+        - untested
+    validations:
+      required: true
+  - type: textarea
+    id: notes
+    attributes:
+      label: Notes
+      description: What failed and how, workarounds, the capture method that worked, the input mode (`input = "shim"` or the session's), anything else.
+  - type: checkboxes
+    id: confirm
+    attributes:
+      label: Before you send
+      options:
+        - label: I removed user names and paths I do not want to share.
+          required: true
+        - label: I did not use the shim with an online game.
+          required: true
