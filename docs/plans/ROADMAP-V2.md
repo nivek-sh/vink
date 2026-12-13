@@ -16,12 +16,13 @@ Esta sección fija la secuencia. Los identificadores E0–E8 y 2c.x siguen siend
 |---|---|
 | Publicado hasta `v0.1.0-alpha.16` | Plan v1, E0–E5 y bloque A. `alpha.16` incorpora 2c.1–2c.5, `compare`, menú, espejo y mosaico, entrada por proceso y control desde la vista, E6.1, el inicio del agente estándar por tarea (8.9) y los botones X1/X2 (8.10). Dos FL27 y dos Big Ambitions recibieron órdenes independientes. El control desde la vista se probó con un script. |
 | Publicado en `v0.1.0-alpha.17` | Las generaciones de E6.2a, E6.2b y E6.2c. El replay por condiciones de E6.3a y los casos de E6.3b. `vink shadow` de E7.7. Grabar desde `vink view` de E7.1a y convertir grabaciones en tests de E7.1b. `vink repeat` de E6.5, los informes de E6.6, `vink bisect` de E7.2a y los límites de rendimiento de E7.9. La interfaz de E8.8a, con nombres cambiados sin alias. El historial de ejecuciones de E6.4. Los turnos entre persona y agente de E7.8. El aviso de `vink update` sobre los procesos que siguen con la versión anterior. |
+| Preparado como `v0.1.0-alpha.18` | Las claves de perfil de 8.8a, que ahora se rechazan si no existen. De 8.10: `vink up` reconecta una sesión desconectada y el agente vuelve a empezar sus capturas, la entrada se reintenta mientras Windows muestra su escritorio de inicio de sesión, y la vista avisa sobre la imagen y tiene un panel de detalles. |
 | Límites comprobados | Sigue habiendo una sola Child Session conectada. Comparte la cuenta y sus permisos. El registro sigue compartido entre copias, y también los ejecutables de 32 bits y todos los que arranca el agente elevado. La protección frente al inicio de otras apps se probó con agente elevado. Faltan las [pruebas de 2c.6](PLAN-SESSION-BACKENDS.md#para-cerrarla-en-este-orden), el uso físico de la vista y E6.1 con un juego y `{instance_dir}`. |
 | Medición de referencia | En [cuatro tareas locales](../benchmarks/baseline.md#e3-bucle-de-agente-2026-12-10), las llamadas MCP bajaron de 24 a 7 y los tokens de imagen estimados de 5259 a 2277. Conservar por tarea los tiempos y las condiciones de espera. En dos tareas la comprobación tardó más. |
 
 ### Orden de trabajo
 
-**Siguiente · bloque B.** El bloque A se cerró el 11-dic-2026 con `alpha.16`. E6.2, E6.3, E6.4 y E7.8 están hechas. E6.5, E6.6, E7.7, E7.1a, E7.1b, E7.2a y E7.9 también. [E8.8a](#e88--salida-de-010) también. `alpha.17` publica los bloques B y C. Después quedan las pruebas fuera de este equipo, los pilotos y la demo.
+**Siguiente · bloque B.** El bloque A se cerró el 11-dic-2026 con `alpha.16`. E6.2, E6.3, E6.4 y E7.8 están hechas. E6.5, E6.6, E7.7, E7.1a, E7.1b, E7.2a y E7.9 también. [E8.8a](#e88--salida-de-010) también. `alpha.17` publica los bloques B y C, y `alpha.18` los arreglos de la prueba de la vista con una persona (8.10). Después quedan las pruebas fuera de este equipo, los pilotos y la demo.
 
 | Bloque | Orden y dependencias | Criterio de cierre |
 |---|---|---|
@@ -667,6 +668,10 @@ La autenticidad de la descarga (A4), el editor verificado por Windows y las dete
     - **`shadow`.** Las dos copias salieron iguales en los cuatro pasos, con `--no-image` y `--any-title`, porque esta app escribe su estado en el título. Sin `--any-title` dice que no puede comparar, y propone esa opción.
     - **Versiones mezcladas.** Un servidor MCP abierto antes de actualizar habló con el agente nuevo.
     - *Sin comprobar con el agente elevado:* los turnos, que necesitan una vista en el escritorio; las generaciones y los casos. Un juego real.
+- [ ] **Publicar `0.1.0-alpha.18` (S, tras 8.10).** Seguir A5 con los arreglos de la prueba de la vista: notas con lo que cambia, formato, Clippy y pruebas, publicar, comprobar lo descargado y la actualización desde `alpha.17`, y renovar la CLI y la copia elevada. La copia elevada usa hoy una build de desarrollo de 8.10; con esto vuelve a una publicada.
+  - *Preparado (13-dic-2026):* versión, documentos y notas. El código es el que se probó en vivo en 8.10, con las 7 pruebas e2e como agente elevado.
+  - *Cambios que rompen, sin alias:* un perfil con una clave que su sección no tiene ya no se lee. Las etiquetas de `vink view` ya no llevan el título de la ventana de la app.
+  - *Falta:* publicar, comprobar lo descargado y la actualización, y reinstalar la copia elevada con UAC.
 - [ ] **8.8b · Validar la candidata (M).** Repetir las pruebas de A5 con una instalación limpia y una actualización desde la última alpha. Adjuntar evidencia de A1–A4, el caso de B, el diagnóstico y la corrección de C, la demo, la matriz, ambos pilotos y las pruebas de inicio y vista. Resolver cualquier pérdida de datos, intervención en el escritorio principal o instalación no verificable. Publicar los límites y el estado de firma. Mantener las ampliaciones experimentales fuera del contrato estable.
 - [ ] **8.8c · Distribuir (S).** Publicar `0.1.0` después de validar la candidata. A partir del artefacto publicado, comprobar los manifiestos de Scoop y winget, tramitar su publicación y verificar instalación, actualización y desinstalación en ambos canales.
 
