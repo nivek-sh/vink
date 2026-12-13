@@ -18,12 +18,25 @@
 
 use std::path::PathBuf;
 use std::process::Command;
+use std::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
 const NOTEPAD: &str = r"C:\Windows\System32\notepad.exe";
+
+/// The tests share one session. Those that break it on purpose, or need all
+/// of its input, run alone.
+static SESSION: RwLock<()> = RwLock::new(());
+
+fn sharing() -> RwLockReadGuard<'static, ()> {
+    SESSION.read().unwrap_or_else(|e| e.into_inner())
+}
+
+fn alone() -> RwLockWriteGuard<'static, ()> {
+    SESSION.write().unwrap_or_else(|e| e.into_inner())
+}
 
 fn enabled() -> bool {
     std::env::var("VINK_E2E").is_ok_and(|v| v == "1")
@@ -47,6 +60,7 @@ fn vink(args: &[&str]) -> Value {
 
 #[test]
 fn notepad_round_trip() {
+    let _session = sharing();
     if !enabled() {
         eprintln!("skipped: set VINK_E2E=1 to run against a real Child Session");
         return;
@@ -128,6 +142,7 @@ fn notepad_round_trip() {
 /// (`vink autostart install`) to start its agent.
 #[test]
 fn repair_after_agent_stops() {
+    let _session = alone();
     if !std::env::var("VINK_E2E_REPAIR").is_ok_and(|v| v == "1") {
         eprintln!("skipped: set VINK_E2E_REPAIR=1 (logs the Child Session off)");
         return;
@@ -242,6 +257,7 @@ fn polled(title: &str) -> (u32, u32) {
 /// one gets only what is sent to it.
 #[test]
 fn two_copies_take_turns_with_the_session_input() {
+    let _session = sharing();
     let Some(exe) = spin() else { return };
     vink(&["up", "--timeout-ms", "60000"]);
     let a = Copy::launch(&exe, "e2e-a", "session");
@@ -263,6 +279,7 @@ fn two_copies_take_turns_with_the_session_input() {
 /// input say so, and `vink up` connects the session again with the apps in it.
 #[test]
 fn up_connects_a_disconnected_session_again() {
+    let _session = alone();
     let Some(exe) = spin() else { return };
     vink(&["up", "--timeout-ms", "60000"]);
     let a = Copy::launch(&exe, "e2e-a", "session");
@@ -303,10 +320,12 @@ fn up_connects_a_disconnected_session_again() {
 /// session's input and with the app's own.
 #[test]
 fn every_button_and_wheel_arrives() {
+    // The session's input goes to whatever is in front, so nothing else runs.
+    let _session = alone();
     let Some(exe) = spin() else { return };
     vink(&["up", "--timeout-ms", "60000"]);
     for input in ["session", "shim"] {
-        let a = Copy::launch(&exe, "e2e-a", input);
+        let a = Copy::launch(&exe, "e2e-buttons", input);
         for button in ["right", "middle", "x1", "x2", "x2"] {
             a.vink(&["click", "300", "200", "--client-area", "--button", button]);
         }
@@ -330,6 +349,7 @@ fn every_button_and_wheel_arrives() {
 /// and neither has to be in front.
 #[test]
 fn two_copies_get_their_own_input_at_once() {
+    let _session = sharing();
     let Some(exe) = spin() else { return };
     vink(&["up", "--timeout-ms", "60000"]);
     let a = Copy::launch(&exe, "e2e-a", "shim");
@@ -384,6 +404,7 @@ fn two_copies_get_their_own_input_at_once() {
 /// The session's mouse does not reach an app with its own, even under it.
 #[test]
 fn the_session_mouse_stays_away_from_an_app_with_its_own() {
+    let _session = sharing();
     let Some(exe) = spin() else { return };
     vink(&["up", "--timeout-ms", "60000"]);
     let below = Copy::launch(&exe, "e2e-a", "session");
