@@ -221,5 +221,5 @@ See [SECURITY.md](../SECURITY.md). In short: the pipe admits only your account, 
 ## Testing
 
 - `cargo test --workspace` runs the unit tests: the wire protocol, lanes and receipts, MCP tool schemas against their argument types, profiles, deploy steps, the named-pipe transport, the turns between a person and the agent, and the agent's exec/launch policy. None of them need a Child Session, and none can touch the desktop's mouse and keyboard: `SendInput` is off in tests.
-- `tests/e2e.rs` drives Notepad in a real Child Session. It runs only with `VINK_E2E=1` (add `VINK_E2E_SHUTDOWN=1` to log the session off afterwards).
+- `tests/e2e.rs` drives copies of the sample app `examples/dx11-spin` in a real Child Session. It runs only with `VINK_E2E=1` (add `VINK_E2E_SHUTDOWN=1` to log the session off afterwards, and `VINK_E2E_REPAIR=1` to also break a session on purpose and repair it).
 - CI also measures coverage with `cargo llvm-cov` and keeps the lcov report as a build artifact.

@@ -1,8 +1,8 @@
-//! End-to-end test against a real Child Session.
+//! End-to-end tests against a real Child Session.
 //!
-//! It brings a session up (or reuses the running one), launches Notepad,
-//! types into it, takes a screenshot and closes Notepad again. It needs a
-//! machine where `vink doctor` passes, so it is skipped unless VINK_E2E=1:
+//! They bring a session up (or reuse the running one) and drive copies of the
+//! sample app `dx11-spin`, whose title says what input it got. They need a
+//! machine where `vink doctor` passes, so they are skipped unless VINK_E2E=1:
 //!
 //! ```text
 //! $env:VINK_E2E = "1"; cargo test --test e2e -- --nocapture
@@ -11,31 +11,25 @@
 //! Set VINK_E2E_SHUTDOWN=1 to also log the session off at the end, and
 //! VINK_E2E_REPAIR=1 to also break a session on purpose and repair it.
 //!
-//! The tests with two copies of an app need `dx11-spin`, built on its own with
-//! `cargo build --release` in `examples/dx11-spin`, or VINK_E2E_SPIN with the
-//! path of its exe. They are skipped without it. An elevated agent must have
+//! `dx11-spin` is built on its own with `cargo build --release` in
+//! `examples/dx11-spin`, or VINK_E2E_SPIN gives the path of its exe. The tests
+//! are skipped without it. An elevated agent must have
 //! that exe in its list (`vink allow add`).
 
 use std::path::PathBuf;
 use std::process::Command;
-use std::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::sync::{Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
-const NOTEPAD: &str = r"C:\Windows\System32\notepad.exe";
+/// The tests share one session, its input and the names of their copies, so
+/// they run one at a time.
+static SESSION: Mutex<()> = Mutex::new(());
 
-/// The tests share one session. Those that break it on purpose, or need all
-/// of its input, run alone.
-static SESSION: RwLock<()> = RwLock::new(());
-
-fn sharing() -> RwLockReadGuard<'static, ()> {
-    SESSION.read().unwrap_or_else(|e| e.into_inner())
-}
-
-fn alone() -> RwLockWriteGuard<'static, ()> {
-    SESSION.write().unwrap_or_else(|e| e.into_inner())
+fn one_at_a_time() -> MutexGuard<'static, ()> {
+    SESSION.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 fn enabled() -> bool {
@@ -58,13 +52,12 @@ fn vink(args: &[&str]) -> Value {
         .unwrap_or_else(|e| panic!("vink {args:?}: not JSON ({e}):\n{stdout}"))
 }
 
+/// The basic round trip: a session, a launch, keys and text, a screenshot,
+/// the process status, and stopping the app.
 #[test]
-fn notepad_round_trip() {
-    let _session = sharing();
-    if !enabled() {
-        eprintln!("skipped: set VINK_E2E=1 to run against a real Child Session");
-        return;
-    }
+fn launch_drive_capture_and_stop() {
+    let _session = one_at_a_time();
+    let Some(exe) = spin() else { return };
 
     let up = vink(&["up", "--timeout-ms", "60000"]);
     assert!(
@@ -73,39 +66,14 @@ fn notepad_round_trip() {
             .unwrap_or(false),
         "{up}"
     );
-
-    // Start from a clean slate; a missing Notepad is not an error here.
-    let _ = Command::new(env!("CARGO_BIN_EXE_vink"))
-        .args(["kill", "--process", "notepad.exe"])
-        .output();
-
-    let launch = vink(&[
-        "launch",
-        NOTEPAD,
-        "--wait-process",
-        "notepad.exe",
-        "--timeout-ms",
-        "20000",
-    ]);
-    assert!(launch["launched_pid"].as_u64().is_some(), "{launch}");
-
-    vink(&[
-        "wait-window",
-        "--process",
-        "notepad.exe",
-        "--timeout-ms",
-        "20000",
-    ]);
-    // Windows 11 Notepad reopens the tabs of its last session. Type into a
-    // new tab so the test never touches the user's documents.
-    vink(&["key", "Ctrl+N", "--process", "notepad.exe"]);
-    vink(&["type", "vink e2e", "--process", "notepad.exe"]);
+    let a = Copy::launch(&exe, "e2e-round", "session");
+    a.vink(&["key", "Right"]);
+    a.vink(&["type", "ab"]);
+    a.shows(&["player 220,200", "input 3 "]);
 
     let frame = std::env::temp_dir().join("vink-e2e-frame.png");
-    let shot = vink(&[
+    let shot = a.vink(&[
         "screenshot",
-        "--process",
-        "notepad.exe",
         "--client-area",
         "--out",
         frame.to_str().unwrap(),
@@ -113,21 +81,13 @@ fn notepad_round_trip() {
     assert!(shot["width"].as_u64().unwrap_or(0) > 0, "{shot}");
     let png = std::fs::read(&frame).expect("screenshot file missing");
     assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n");
+    let _ = std::fs::remove_file(&frame);
 
-    let status = vink(&["process-status", "--process", "notepad.exe"]);
+    let status = a.vink(&["process-status"]);
     assert_eq!(status["running"], true, "{status}");
 
-    // Empty the new tab so Notepad does not restore it next time.
-    vink(&["key", "Ctrl+A", "Delete", "--process", "notepad.exe"]);
-    vink(&["kill", "--process", "notepad.exe"]);
-    vink(&[
-        "wait-window",
-        "--process",
-        "notepad.exe",
-        "--gone",
-        "--timeout-ms",
-        "10000",
-    ]);
+    a.vink(&["stop"]);
+    a.vink(&["wait-window", "--gone", "--timeout-ms", "10000"]);
 
     if std::env::var("VINK_E2E_SHUTDOWN").is_ok_and(|v| v == "1") {
         vink(&["shutdown"]);
@@ -142,7 +102,7 @@ fn notepad_round_trip() {
 /// (`vink autostart install`) to start its agent.
 #[test]
 fn repair_after_agent_stops() {
-    let _session = alone();
+    let _session = one_at_a_time();
     if !std::env::var("VINK_E2E_REPAIR").is_ok_and(|v| v == "1") {
         eprintln!("skipped: set VINK_E2E_REPAIR=1 (logs the Child Session off)");
         return;
@@ -257,14 +217,18 @@ fn polled(title: &str) -> (u32, u32) {
 /// one gets only what is sent to it.
 #[test]
 fn two_copies_take_turns_with_the_session_input() {
-    let _session = sharing();
+    let _session = one_at_a_time();
     let Some(exe) = spin() else { return };
     vink(&["up", "--timeout-ms", "60000"]);
     let a = Copy::launch(&exe, "e2e-a", "session");
     let b = Copy::launch(&exe, "e2e-b", "session");
     assert_ne!(a.run, b.run);
-    // The second one took the focus.
-    a.shows(&["front 0", "lost 1"]);
+    // Right after logon Windows may leave a new window behind, so each one is
+    // brought to the front on purpose.
+    a.vink(&["focus"]);
+    b.vink(&["focus"]);
+    let title = a.shows(&["front 0"]);
+    assert!(!title.contains("lost 0"), "{title}");
 
     a.vink(&["key", "Right"]);
     b.vink(&["key", "Down", "Down"]);
@@ -279,7 +243,7 @@ fn two_copies_take_turns_with_the_session_input() {
 /// input say so, and `vink up` connects the session again with the apps in it.
 #[test]
 fn up_connects_a_disconnected_session_again() {
-    let _session = alone();
+    let _session = one_at_a_time();
     let Some(exe) = spin() else { return };
     vink(&["up", "--timeout-ms", "60000"]);
     let a = Copy::launch(&exe, "e2e-a", "session");
@@ -320,8 +284,7 @@ fn up_connects_a_disconnected_session_again() {
 /// session's input and with the app's own.
 #[test]
 fn every_button_and_wheel_arrives() {
-    // The session's input goes to whatever is in front, so nothing else runs.
-    let _session = alone();
+    let _session = one_at_a_time();
     let Some(exe) = spin() else { return };
     vink(&["up", "--timeout-ms", "60000"]);
     for input in ["session", "shim"] {
@@ -349,7 +312,7 @@ fn every_button_and_wheel_arrives() {
 /// and neither has to be in front.
 #[test]
 fn two_copies_get_their_own_input_at_once() {
-    let _session = sharing();
+    let _session = one_at_a_time();
     let Some(exe) = spin() else { return };
     vink(&["up", "--timeout-ms", "60000"]);
     let a = Copy::launch(&exe, "e2e-a", "shim");
@@ -404,7 +367,7 @@ fn two_copies_get_their_own_input_at_once() {
 /// The session's mouse does not reach an app with its own, even under it.
 #[test]
 fn the_session_mouse_stays_away_from_an_app_with_its_own() {
-    let _session = sharing();
+    let _session = one_at_a_time();
     let Some(exe) = spin() else { return };
     vink(&["up", "--timeout-ms", "60000"]);
     let below = Copy::launch(&exe, "e2e-a", "session");
@@ -419,6 +382,7 @@ fn the_session_mouse_stays_away_from_an_app_with_its_own() {
     let title = above.title();
     assert!(title.contains("moves 0 lost 0"), "{title}");
     // Input for no one in particular goes to what is in front, as always.
+    above.vink(&["focus"]);
     vink(&["key", "Right"]);
     above.shows(&["player 220,200", "input 1 "]);
 }
