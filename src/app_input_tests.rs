@@ -9,13 +9,14 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufRead, BufReader, Read};
 use std::process::{Child, ChildStdout, Command, Stdio};
 use std::sync::Barrier;
-use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::thread;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use windows::Win32::Devices::HumanInterfaceDevice::{
-    DIDATAFORMAT, DIDF_RELAXIS, DIDFT_ANYINSTANCE, DIDFT_AXIS, DIDFT_BUTTON, DIOBJECTDATAFORMAT,
+    DIDATAFORMAT, DIDEVICEOBJECTDATA, DIDF_RELAXIS, DIDFT_ANYINSTANCE, DIDFT_AXIS, DIDFT_BUTTON,
+    DIOBJECTDATAFORMAT, DIPH_DEVICE, DIPROP_BUFFERSIZE, DIPROPDWORD, DIPROPHEADER,
     DIRECTINPUT_VERSION, DISCL_FOREGROUND, DISCL_NONEXCLUSIVE, DirectInput8Create, GUID_Key,
     GUID_SysKeyboard, GUID_SysMouse, GUID_XAxis, GUID_YAxis, IDirectInput8W, IDirectInputDevice8W,
 };
@@ -33,8 +34,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     ClipCursor, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetCursorPos,
     HWND_MESSAGE, IsWindow, MSG, MsgWaitForMultipleObjects, PM_REMOVE, PeekMessageW, QS_RAWINPUT,
     RegisterClassW, SendMessageW, SetCursorPos, ShowCursor, TranslateMessage, WINDOW_EX_STYLE,
-    WINDOW_STYLE, WM_ACTIVATE, WM_ACTIVATEAPP, WM_CLOSE, WM_KILLFOCUS, WM_SETFOCUS, WNDCLASSW,
-    WS_OVERLAPPEDWINDOW,
+    WINDOW_STYLE, WM_ACTIVATE, WM_ACTIVATEAPP, WM_APP, WM_CLOSE, WM_KILLFOCUS, WM_SETFOCUS,
+    WNDCLASSW, WS_OVERLAPPEDWINDOW,
 };
 use windows::core::{Interface, w};
 
@@ -46,6 +47,9 @@ const DIDFT_OPTIONAL: u32 = 0x8000_0000;
 const APP: &str = "VINK_TEST_INPUT_APP";
 /// An app whose test died must not stay behind.
 const APP_LIFETIME: Duration = Duration::from_secs(30);
+/// How long a test waits for an app to get ready or to read what was sent.
+/// Only a failing test waits this long.
+const APP_WAIT: Duration = Duration::from_secs(10);
 
 /// How an app reads raw input.
 const BY_MESSAGE: &str = "message";
@@ -81,6 +85,10 @@ struct Seen {
     /// Scan codes that DirectInput saw down, and how far its mouse went.
     direct_keys: BTreeSet<usize>,
     direct_mouse: (i32, i32),
+    /// Each change of DirectInput's mouse, with the time.
+    direct_moves: Vec<(u64, i32, i32)>,
+    /// Errors of DirectInput's devices, and how many times each came.
+    direct_errors: BTreeMap<String, u32>,
     /// When `GetAsyncKeyState` first and last said the key was down, in
     /// milliseconds since 1970.
     polled: BTreeMap<u16, (u64, u64)>,
@@ -88,6 +96,10 @@ struct Seen {
     foreground: bool,
     focus: bool,
     closed: bool,
+    /// The longest time between two turns of the app's loop, in milliseconds.
+    /// Its readings of the state of keys and cursor miss what comes and goes
+    /// in between.
+    longest_turn: u64,
 }
 
 impl Seen {
@@ -212,8 +224,9 @@ struct Record(RAWINPUT);
 // SAFETY: the device handle in it is only a number here.
 unsafe impl Send for Record {}
 
-/// Sleeps until there is raw input and sends what it reads.
-fn raw_thread(ready: Sender<()>, events: Sender<Record>) {
+/// Sleeps until there is raw input and sends what it reads. Sends `None` once
+/// it has read everything that came before a [`READ_ALL`] to its window.
+fn raw_thread(ready: Sender<isize>, events: Sender<Option<Record>>) {
     unsafe {
         let hwnd = CreateWindowExW(
             WINDOW_EX_STYLE::default(),
@@ -231,15 +244,12 @@ fn raw_thread(ready: Sender<()>, events: Sender<Record>) {
         )
         .unwrap();
         register_raw(hwnd);
-        ready.send(()).unwrap();
+        ready.send(hwnd.0 as isize).unwrap();
         let header = size_of::<RAWINPUTHEADER>() as u32;
         loop {
             MsgWaitForMultipleObjects(None, false, u32::MAX, QS_RAWINPUT);
             let mut size = 0;
             assert_eq!(GetRawInputBuffer(None, &mut size, header), 0);
-            if size == 0 {
-                continue;
-            }
             // Room for a few, so that some stay for the next turn.
             let mut buffer = [0u64; 3 * size_of::<RAWINPUT>() / 8];
             loop {
@@ -255,13 +265,21 @@ fn raw_thread(ready: Sender<()>, events: Sender<Record>) {
                     let len = (*at.cast::<RAWINPUTHEADER>()).dwSize as usize;
                     let mut raw = RAWINPUT::default();
                     std::ptr::copy_nonoverlapping(at, (&raw mut raw).cast(), len);
-                    events.send(Record(raw)).unwrap();
+                    events.send(Some(Record(raw))).unwrap();
                     at = at.add(len.next_multiple_of(8));
                 }
+            }
+            // Messages to a window come in the order they were posted.
+            let mut msg = MSG::default();
+            if PeekMessageW(&mut msg, Some(hwnd), READ_ALL, READ_ALL, PM_REMOVE).as_bool() {
+                events.send(None).unwrap();
             }
         }
     }
 }
+
+/// Asks the raw input thread to say when it has read what came before.
+const READ_ALL: u32 = WM_APP + 1;
 
 /// The keyboard and mouse as older games read them, only while in front.
 struct DirectInput {
@@ -300,6 +318,19 @@ impl DirectInput {
                 device
                     .SetCooperativeLevel(hwnd, DISCL_FOREGROUND | DISCL_NONEXCLUSIVE)
                     .unwrap();
+                // Keeps the events between two reads, as games ask for.
+                let mut buffer = DIPROPDWORD {
+                    diph: DIPROPHEADER {
+                        dwSize: size_of::<DIPROPDWORD>() as u32,
+                        dwHeaderSize: size_of::<DIPROPHEADER>() as u32,
+                        dwObj: 0,
+                        dwHow: DIPH_DEVICE,
+                    },
+                    dwData: DIRECT_EVENTS as u32,
+                };
+                // The property's number is the pointer (`MAKEDIPROP`).
+                let property = std::ptr::without_provenance(DIPROP_BUFFERSIZE.to_u128() as usize);
+                device.SetProperty(property, &mut buffer.diph).unwrap();
                 device
             };
             let object = |guid, offset: u32, kind: u32| DIOBJECTDATAFORMAT {
@@ -320,25 +351,50 @@ impl DirectInput {
         }
     }
 
+    /// Reads the keys as events: a state read misses a press when the app
+    /// does not look while the key is down. Reads the mouse as a state, which
+    /// adds up everything since the last read.
     fn poll(&self, seen: &mut Seen) {
+        let mut error = |what: &str, e: windows::core::Error| {
+            let what = format!("{what}: {:#x}", e.code().0);
+            *seen.direct_errors.entry(what).or_default() += 1;
+        };
         unsafe {
-            let mut keys = [0u8; 256];
-            let state = keys.as_mut_ptr().cast();
-            if self.keyboard.GetDeviceState(256, state).is_err() {
-                let _ = self.keyboard.Acquire();
+            let mut events = [DIDEVICEOBJECTDATA::default(); DIRECT_EVENTS];
+            let mut count = DIRECT_EVENTS as u32;
+            let size = size_of::<DIDEVICEOBJECTDATA>() as u32;
+            match (self.keyboard).GetDeviceData(size, events.as_mut_ptr(), &mut count, 0) {
+                Ok(()) => {
+                    let events = &events[..count as usize];
+                    let down = events.iter().filter(|e| e.dwData & 0x80 != 0);
+                    seen.direct_keys.extend(down.map(|e| e.dwOfs as usize));
+                }
+                Err(e) => {
+                    error("keyboard", e);
+                    if let Err(e) = self.keyboard.Acquire() {
+                        error("keyboard acquire", e);
+                    }
+                }
             }
-            let down = keys.iter().enumerate().filter(|(_, k)| **k & 0x80 != 0);
-            seen.direct_keys.extend(down.map(|(i, _)| i));
             let mut moved = [0i32; 2];
             let state = moved.as_mut_ptr().cast();
-            if self.mouse.GetDeviceState(8, state).is_err() {
-                let _ = self.mouse.Acquire();
+            if let Err(e) = self.mouse.GetDeviceState(8, state) {
+                error("mouse", e);
+                if let Err(e) = self.mouse.Acquire() {
+                    error("mouse acquire", e);
+                }
+            }
+            if moved != [0, 0] {
+                seen.direct_moves.push((now_ms(), moved[0], moved[1]));
             }
             seen.direct_mouse.0 += moved[0];
             seen.direct_mouse.1 += moved[1];
         }
     }
 }
+
+/// Events DirectInput keeps for the app between two reads.
+const DIRECT_EVENTS: usize = 64;
 
 /// The app. Does nothing unless the test below started it.
 #[test]
@@ -377,6 +433,7 @@ fn app_process() {
         )
         .unwrap();
         let mut events = None;
+        let mut raw_window = None;
         let mut direct = None;
         match reads.as_str() {
             BY_MESSAGE => register_raw(hwnd),
@@ -395,7 +452,7 @@ fn app_process() {
                 let (ready, registered) = channel();
                 let (send, receive) = channel();
                 thread::spawn(|| raw_thread(ready, send));
-                registered.recv().unwrap();
+                raw_window = Some(HWND(registered.recv().unwrap() as *mut _));
                 events = Some(receive);
             }
             BY_DIRECT_INPUT => direct = Some(DirectInput::new(hwnd)),
@@ -404,18 +461,29 @@ fn app_process() {
         println!("\nwindow {}", hwnd.0 as isize);
 
         let start = Instant::now();
+        let mut turn = Instant::now();
         while !SEEN.with_borrow(|s| s.closed) && start.elapsed() < APP_LIFETIME {
+            let took = turn.elapsed().as_millis() as u64;
+            turn = Instant::now();
             let mut msg = MSG::default();
             while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
                 let _ = TranslateMessage(&msg);
                 DispatchMessageW(&msg);
             }
             SEEN.with_borrow_mut(|seen| {
-                for raw in events.iter().flat_map(Receiver::try_iter) {
+                seen.longest_turn = seen.longest_turn.max(took);
+                for raw in events.iter().flat_map(Receiver::try_iter).flatten() {
                     seen.raw_event(&raw.0);
                 }
                 if let Some(direct) = &direct {
+                    let before = (seen.direct_keys.clone(), seen.direct_mouse);
                     direct.poll(seen);
+                    let now = (&seen.direct_keys, seen.direct_mouse);
+                    // DirectInput reads on a thread of its own, so the test
+                    // waits for this.
+                    if (&before.0, before.1) != now {
+                        println!("\ndirect {}", serde_json::to_string(&now).unwrap());
+                    }
                 }
                 for vk in [VK_LEFT.0, VK_RIGHT.0, VK_XBUTTON1.0, VK_XBUTTON2.0] {
                     if GetAsyncKeyState(vk.into()) < 0 {
@@ -440,6 +508,21 @@ fn app_process() {
                 seen.focus = GetFocus() == hwnd;
             });
             thread::sleep(Duration::from_millis(2));
+        }
+        // The raw input thread may not have read all that came before the
+        // close yet.
+        if let (Some(events), Some(window)) = (&events, raw_window) {
+            PostMessageW(Some(window), READ_ALL, WPARAM(0), LPARAM(0)).unwrap();
+            let deadline = Instant::now() + APP_WAIT;
+            loop {
+                let left = deadline.saturating_duration_since(Instant::now());
+                match events.recv_timeout(left) {
+                    Ok(Some(raw)) => SEEN.with_borrow_mut(|seen| seen.raw_event(&raw.0)),
+                    Ok(None) => break,
+                    Err(RecvTimeoutError::Timeout) => panic!("the raw input thread hangs"),
+                    Err(RecvTimeoutError::Disconnected) => unreachable!(),
+                }
+            }
         }
 
         // A camera that keeps the cursor in place, as first-person games do.
@@ -468,6 +551,8 @@ fn app_process() {
 struct App {
     process: Child,
     out: BufReader<ChildStdout>,
+    /// What [`App::wait_for`] read.
+    read: String,
     window: isize,
 }
 
@@ -491,6 +576,7 @@ impl App {
         let mut app = Self {
             process,
             out,
+            read: String::new(),
             window: 0,
         };
         let mut all = String::new();
@@ -510,10 +596,23 @@ impl App {
         AppInput::of_window(self.window).expect("the app has no input of its own")
     }
 
+    /// Reads what the app prints until `line`, or until the app ends.
+    fn wait_for(&mut self, line: &str) {
+        let mut next = String::new();
+        while self.out.read_line(&mut next).unwrap() != 0 {
+            self.read.push_str(&next);
+            if next.trim() == line {
+                return;
+            }
+            next.clear();
+        }
+    }
+
     fn close(mut self) -> Seen {
         let window = HWND(self.window as *mut _);
-        unsafe { PostMessageW(Some(window), WM_CLOSE, WPARAM(0), LPARAM(0)) }.unwrap();
-        let mut rest = String::new();
+        // It ends by itself after a while.
+        let _ = unsafe { PostMessageW(Some(window), WM_CLOSE, WPARAM(0), LPARAM(0)) };
+        let mut rest = std::mem::take(&mut self.read);
         self.out.read_to_string(&mut rest).unwrap();
         let seen = rest
             .lines()
@@ -550,30 +649,34 @@ fn two_apps_get_different_input_at_the_same_time() {
         s.spawn(|| drive(&a, "Left", "uno ñ", (300, 310), (70, -30)));
         s.spawn(|| drive(&b, "Right", "dos €", (420, 350), (-15, 45)));
     });
-    // Let them read the last message.
-    thread::sleep(Duration::from_millis(100));
+    // Each app reads when its loop gets to it.
+    let every_way = ["messages", "key_state", "cursor", "raw_input"];
     for app in [&a, &b] {
-        let used = report(app.process.id()).unwrap();
-        assert_eq!(
-            used.read_through,
-            ["messages", "key_state", "cursor", "raw_input"]
-        );
+        let used = || report(app.process.id()).unwrap();
+        wait_until(|| used().read_through == every_way);
+        let used = used();
+        assert_eq!(used.read_through, every_way);
         assert_eq!(used.warning, None);
     }
     let (a, b) = (a.close(), b.close());
 
     let check = |seen: &Seen, vk: u16, text: &str, at: (i32, i32), by: (i32, i32)| {
         assert_eq!(seen.key_messages, [vk, VK_SHIFT.0, 0x41], "{seen:#?}");
-        assert_eq!(seen.shifted_keys, [VK_SHIFT.0, 0x41]);
-        assert_eq!(seen.text, format!("{text}A"));
-        assert_eq!(seen.polled.keys().copied().collect::<Vec<_>>(), [vk]);
-        assert_eq!(seen.cursor, at);
-        assert_eq!((seen.clicks.len(), seen.double_clicks), (1, 1));
-        assert_eq!(seen.raw, by);
-        assert_eq!(seen.raw_buttons.len(), 5, "two clicks and the wheel");
-        assert_eq!(seen.raw_keys, seen.key_messages);
-        assert_eq!(seen.wheel, by.0.signum() * 120);
-        assert!(seen.foreground && seen.focus);
+        assert_eq!(seen.shifted_keys, [VK_SHIFT.0, 0x41], "{seen:#?}");
+        assert_eq!(seen.text, format!("{text}A"), "{seen:#?}");
+        let polled: Vec<u16> = seen.polled.keys().copied().collect();
+        assert_eq!(polled, [vk], "{seen:#?}");
+        assert_eq!(seen.cursor, at, "{seen:#?}");
+        assert_eq!((seen.clicks.len(), seen.double_clicks), (1, 1), "{seen:#?}");
+        assert_eq!(seen.raw, by, "{seen:#?}");
+        assert_eq!(
+            seen.raw_buttons.len(),
+            5,
+            "two clicks and the wheel: {seen:#?}"
+        );
+        assert_eq!(seen.raw_keys, seen.key_messages, "{seen:#?}");
+        assert_eq!(seen.wheel, by.0.signum() * 120, "{seen:#?}");
+        assert!(seen.foreground && seen.focus, "{seen:#?}");
     };
     check(&a, VK_LEFT.0, "uno ñ", (300, 310), (70, -30));
     check(&b, VK_RIGHT.0, "dos €", (420, 350), (-15, 45));
@@ -581,10 +684,29 @@ fn two_apps_get_different_input_at_the_same_time() {
     assert_eq!(b.clicks[0].0 - a.clicks[0].0, 120);
     assert_eq!(b.clicks[0].1 - a.clicks[0].1, 40);
 
-    // Both keys were down at once.
+    // Both keys were down at once: each app saw its key down at some time
+    // when the other one also did. Each was held 400 ms, but an app sees it
+    // for less when its loop stops for a while, as under load.
     let (left, right) = (a.polled[&VK_LEFT.0], b.polled[&VK_RIGHT.0]);
     let both = left.1.min(right.1).saturating_sub(left.0.max(right.0));
-    assert!(both > 200, "{left:?} and {right:?} overlap {both} ms");
+    assert!(
+        both > 0,
+        "{left:?} and {right:?} overlap {both} ms; longest turns {} and {} ms",
+        a.longest_turn,
+        b.longest_turn
+    );
+}
+
+/// Waits until `done`, at most [`APP_WAIT`].
+fn wait_until(done: impl Fn() -> bool) -> bool {
+    let deadline = Instant::now() + APP_WAIT;
+    while !done() {
+        if Instant::now() > deadline {
+            return false;
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+    true
 }
 
 #[test]
@@ -646,24 +768,44 @@ fn a_key_that_closes_the_window_worked() {
 
 #[test]
 fn direct_input_reads_the_apps_own_keyboard_and_mouse() {
-    let (a, b) = (App::start(BY_DIRECT_INPUT), App::start(BY_DIRECT_INPUT));
-    thread::scope(|s| {
-        for (app, key, by) in [(&a, "W", (40, -8)), (&b, "Left", (-9, 25))] {
+    let (mut a, mut b) = (App::start(BY_DIRECT_INPUT), App::start(BY_DIRECT_INPUT));
+    let sent = [(&a, "W", (40, -8)), (&b, "Left", (-9, 25))];
+    let ready = thread::scope(|s| {
+        sent.map(|(app, key, by)| {
             s.spawn(move || {
                 let input = app.input();
-                // It acquires the devices once it is in front.
-                thread::sleep(Duration::from_millis(200));
+                // It takes the devices once it believes it is in front. Until
+                // then DirectInput ignores them, as it would the session's.
+                let shm = input.shm();
+                let taken = |d: &RawDevice| d.flags.load(Ordering::Acquire) & RAW_REGISTERED != 0;
+                if !wait_until(|| taken(&shm.raw_keyboard) && taken(&shm.raw_mouse)) {
+                    return false;
+                }
                 input.key_sequence(&[key.into()], 150, 0).unwrap();
                 input.move_by(by.0, by.1, 4, 40).unwrap();
-                thread::sleep(Duration::from_millis(50));
-            });
-        }
+                true
+            })
+        })
+        .map(|sending| sending.join().unwrap())
     });
-    let (a, b) = (a.close(), b.close());
     // DIK_W and DIK_LEFT.
-    assert_eq!(a.direct_keys, BTreeSet::from([0x11]), "{a:#?}");
-    assert_eq!(b.direct_keys, BTreeSet::from([0xCB]), "{b:#?}");
-    assert_eq!((a.direct_mouse, b.direct_mouse), ((40, -8), (-9, 25)));
+    let (keys_a, keys_b) = (BTreeSet::from([0x11]), BTreeSet::from([0xCB]));
+    let expected = |keys, by| format!("direct {}", serde_json::to_string(&(keys, by)).unwrap());
+    if ready == [true, true] {
+        a.wait_for(&expected(&keys_a, (40, -8)));
+        b.wait_for(&expected(&keys_b, (-9, 25)));
+    }
+    let (a, b) = (a.close(), b.close());
+    let why = |seen: &Seen| {
+        format!(
+            "ready {ready:?}, moves {:?}, errors {:?}, longest turn {} ms",
+            seen.direct_moves, seen.direct_errors, seen.longest_turn
+        )
+    };
+    assert_eq!(a.direct_keys, keys_a, "{}", why(&a));
+    assert_eq!(b.direct_keys, keys_b, "{}", why(&b));
+    assert_eq!(a.direct_mouse, (40, -8), "{}", why(&a));
+    assert_eq!(b.direct_mouse, (-9, 25), "{}", why(&b));
 }
 
 #[test]

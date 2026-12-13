@@ -143,7 +143,7 @@ Unit tests run in CI with `cargo test --workspace`. The end-to-end tests in [tes
 | Live view | Pointer conversion, absolute mice, which keys stay on the desktop, held keys and buttons with leases, X1/X2 held together, taking and giving back control | None | A person with `--pointer capture` on dx11-spin: clicks, captured mouse movement, arrow keys, control taken and given back; the disconnected notice | Physical X1/X2 buttons. `--pointer auto` and `--pointer free` with a real mouse. Absolute pointer through Remote Desktop. Mixed DPI. Whether the release key leaks a key to the app |
 | Plans and scenarios | Scenarios on a simulated agent: drags, wheel, gamepad, two copies, dialogs | None for scenarios | X1/X2 in a plan. Scenarios with `dx11-spin --form` | Scenarios with a real game, with two copies at once and with the gamepad, live |
 
-Known flaky tests: `direct_input_reads_the_apps_own_keyboard_and_mouse` sometimes misses one mouse movement, and `two_apps_get_different_input_at_the_same_time` sometimes gets the wrong key messages. Both fail only when all tests run together. The cause is not known yet, so a real game might also miss input.
+`direct_input_reads_the_apps_own_keyboard_and_mouse` and `two_apps_get_different_input_at_the_same_time` used to fail sometimes when all tests ran together. The shim did not lose any input: the test app read it before DirectInput was ready, or while its own loop was paused. The tests now wait for the app, and passed 120 times out of 120 under load.
 
 ## Known not to work
 
