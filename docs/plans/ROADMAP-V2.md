@@ -639,14 +639,22 @@ La autenticidad de la descarga (A4), el editor verificado por Windows y las dete
     - `vink logs --profile` lee la copia sin nombre, no el run más reciente de cualquiera.
   - **Corregido por el camino.** Un plan de `vink_act` que solo nombraba la ventana por su título hacía click desde la esquina de la pantalla, y una tecla iba a la ventana que estuviera delante. Ahora se rechaza.
   - **Comprobado** con pruebas automáticas, contra un agente simulado: lo que manda y responde `alpha.16`, escrito con sus propios tipos; las funciones que anuncian alpha.11, 13, 15 y 16; qué copia elige cada comando; las mismas contradicciones por MCP y por la CLI; y los dos SDK.
+  - **Agente elevado.** Comprobado con `alpha.17`: ver la publicación, más abajo.
   - **Comprobado en vivo el 12-dic-2026** con `dx11-spin` y un agente estándar, por MCP, la CLI y los dos SDK. Con tres copias abiertas, cada comando acertó la suya, y `kill` y `bench` de una no tocaron las otras. Con la copia sin nombre caída y `b` abierta, `health` habló del crash. También los eventos, los códigos `timeout` y `stale_frame`, las capturas en un solo texto y un click por OCR dando solo el título.
   - **Versiones mezcladas, en vivo.** El cliente y el servidor MCP de `alpha.16` con el agente nuevo, y los nuevos con el agente de `alpha.16`: lanzar, ver, teclado, ratón, planes, eventos, crash y parada. La versión nueva tradujo `label` y completó `killed_pids`. Lo que el agente anterior no tiene, como los turnos, falla con la orden de actualizar.
-  - **Sin comprobar.** El agente elevado, que se probará con `alpha.17`. Agentes anteriores a `alpha.16`, que solo cubren las pruebas automáticas. Un juego real.
+  - **Sin comprobar.** Agentes anteriores a `alpha.16`, que solo cubren las pruebas automáticas. Un juego real.
   - **Por decidir antes de `0.1.0`.** Una clave mal escrita en un perfil se ignora sin avisar. Los escenarios la rechazan. Hacerlo después rompería perfiles que hoy cargan.
-- [ ] **Publicar `0.1.0-alpha.17` (S, tras 8.8a).** Seguir A5: notas con todos los nombres que cambian, formato, Clippy y pruebas, publicar, comprobar lo descargado y la actualización desde `alpha.16`, y renovar la CLI y la copia elevada.
+- [x] **Publicar `0.1.0-alpha.17` (S, tras 8.8a).** Seguir A5: notas con todos los nombres que cambian, formato, Clippy y pruebas, publicar, comprobar lo descargado y la actualización desde `alpha.16`, y renovar la CLI y la copia elevada.
   - *Preparado (12-dic-2026):* versión, documentos y notas. El código es el que se probó en vivo con 8.8a.
   - *Publicado y comprobado (12-dic-2026):* lo descargado coincide con `SHA256SUMS.txt` y la procedencia de GitHub valida el ZIP, los dos instaladores y las sumas. En carpetas temporales, `vink update` llevó por la red una `alpha.16` publicada a `alpha.17`, con firma y SHA-256 correctos, y el instalador funcionó en PowerShell 5.1 y 7.
-  - *Falta:* renovar la CLI y la copia elevada. Con el agente elevado: el historial en `%ProgramFiles%`, los turnos, `shadow` y los límites.
+  - *Renovado y comprobado (13-dic-2026):* la CLI pasó a `alpha.17` con `vink update` y la copia elevada se reinstaló con un aviso de UAC. La lista de apps permitidas no cambió y `vink doctor` solo avisa de un reinicio de Windows pendiente.
+    - **Agente elevado de `alpha.17`, con `dx11-spin`.** Dos copias abiertas, cada una con su entrada propia. Captura, tecla y clic en una, y parar o medir la otra no tocó la primera.
+    - **Historial.** Se escribe en `%ProgramFiles%\vink\history\<SID>`, que la cuenta puede leer pero no cambiar. `vink runs --history` lo leyó, también un crash con su último fotograma. `vink runs rm` lo borró a través del agente.
+    - **Eventos.** Un crash dio `process_crashed` y `run_ended` con `run_label` y sin `label`. Un tipo de evento inexistente se rechazó.
+    - **Límites.** `vink bench` con `[limits]` dio `within`, con tiempos de `etw_dxgi`.
+    - **`shadow`.** Las dos copias salieron iguales en los cuatro pasos, con `--no-image` y `--any-title`, porque esta app escribe su estado en el título. Sin `--any-title` dice que no puede comparar, y propone esa opción.
+    - **Versiones mezcladas.** Un servidor MCP abierto antes de actualizar habló con el agente nuevo.
+    - *Sin comprobar con el agente elevado:* los turnos, que necesitan una vista en el escritorio; las generaciones y los casos. Un juego real.
 - [ ] **8.8b · Validar la candidata (M).** Repetir las pruebas de A5 con una instalación limpia y una actualización desde la última alpha. Adjuntar evidencia de A1–A4, el caso de B, el diagnóstico y la corrección de C, la demo, la matriz, ambos pilotos y las pruebas de inicio y vista. Resolver cualquier pérdida de datos, intervención en el escritorio principal o instalación no verificable. Publicar los límites y el estado de firma. Mantener las ampliaciones experimentales fuera del contrato estable.
 - [ ] **8.8c · Distribuir (S).** Publicar `0.1.0` después de validar la candidata. A partir del artefacto publicado, comprobar los manifiestos de Scoop y winget, tramitar su publicación y verificar instalación, actualización y desinstalación en ambos canales.
 
