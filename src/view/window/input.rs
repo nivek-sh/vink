@@ -313,8 +313,22 @@ impl WindowContext {
             _ if input.captured.is_some() => {
                 format!("mouse captured: {} releases it", input.options.release_key)
             }
+            _ if self.holds_hover_back() => {
+                "mouse free: moving over the picture does not reach the app until you click it"
+                    .to_string()
+            }
             _ => "mouse and keyboard go to the app".to_string(),
         });
+        let app = self.state.lanes[index].answer();
+        lines.push(
+            match (app.cursor_hidden, app.cursor_confined) {
+                (true, true) => "the app hides its cursor and keeps it in place",
+                (true, false) => "the app hides its cursor",
+                (false, true) => "the app keeps its cursor inside an area",
+                (false, false) => "the app shows its cursor",
+            }
+            .to_string(),
+        );
         lines.join("\n")
     }
 
@@ -431,8 +445,7 @@ impl WindowContext {
                     PointerMode::Free => false,
                     PointerMode::Capture => self.input.engaged,
                     PointerMode::Auto => {
-                        let app = self.state.lanes[*i].answer();
-                        self.input.engaged && app.cursor_hidden && app.cursor_confined
+                        self.input.engaged && self.state.lanes[*i].wants_movement()
                     }
                 })
         });
@@ -522,7 +535,7 @@ impl WindowContext {
         }
         match msg {
             WM_MOUSEMOVE => {
-                if self.input.captured.is_none() {
+                if self.input.captured.is_none() && !self.holds_hover_back() {
                     self.move_to(hwnd, point_of(lparam), false);
                 }
                 DONE
@@ -562,6 +575,19 @@ impl WindowContext {
 
     /// Sends where the mouse is over the target. Returns whether it is.
     /// `always` also sends a place it is at already, or outside.
+    /// Whether passing over the picture stays here: the mouse is free, and
+    /// the app reads it as movement, so each position would turn a game's
+    /// camera. A click sends the mouse again. `--pointer free` sends it all.
+    fn holds_hover_back(&self) -> bool {
+        self.input.options.pointer != PointerMode::Free
+            && !self.input.hands.holds_button()
+            && self
+                .input
+                .hands
+                .target()
+                .is_some_and(|i| self.state.lanes[i].wants_movement())
+    }
+
     fn move_to(&mut self, hwnd: HWND, at: (i32, i32), always: bool) -> bool {
         let target = self.input.hands.target();
         let Some((image, size)) = target.and_then(|i| self.image(hwnd, i)) else {
@@ -880,6 +906,64 @@ mod tests {
         assert_eq!(taken(), [vec![], vec![]]);
         assert_eq!(unsafe { get_ctx(hwnd) }.unwrap().input_note(), "");
         unsafe { DestroyWindow(hwnd) }.unwrap();
+    }
+
+    /// A game that hides and centres its cursor reads each position as
+    /// movement, so passing over the free picture would turn its camera.
+    #[test]
+    fn passing_over_a_game_that_wants_movement_stays_here() {
+        use crate::view::control::Answer;
+
+        let wants_movement = Answer {
+            cursor_hidden: true,
+            cursor_confined: true,
+            ..Default::default()
+        };
+        for pointer in [PointerMode::Auto, PointerMode::Capture, PointerMode::Free] {
+            let state = crate::view::tests::state_showing(&[Some((400, 200))]);
+            let control = ControlOptions {
+                on: true,
+                pointer,
+                ..Default::default()
+            };
+            let hwnd = create_window(&state, control, Default::default()).unwrap();
+            let send = |msg: u32, lparam: isize| unsafe {
+                SendMessageW(hwnd, msg, Some(WPARAM(0)), Some(LPARAM(lparam)));
+            };
+            let image = unsafe { get_ctx(hwnd) }.unwrap().image(hwnd, 0).unwrap().0;
+            let over = |dx: i32| {
+                let (x, y) = (image.x + image.width / 2 + dx, image.y + image.height / 2);
+                send(WM_MOUSEMOVE, (y as isize) << 16 | (x as isize & 0xFFFF));
+            };
+            let details = || unsafe { get_ctx(hwnd) }.unwrap().details(0);
+            send(WM_SETFOCUS, 0);
+
+            state.lanes[0].set_answer(wants_movement.clone());
+            over(0);
+            let held = state.lanes[0].take();
+            if pointer == PointerMode::Free {
+                assert_eq!(held.len(), 1, "{pointer:?}: {held:?}");
+            } else {
+                assert_eq!(held, [], "{pointer:?}");
+                assert!(details().contains("until you click it"), "{}", details());
+            }
+            assert!(
+                details().contains("hides its cursor and keeps it in place"),
+                "{}",
+                details()
+            );
+
+            // In a menu the game shows its cursor, and the mouse goes again.
+            state.lanes[0].set_answer(Answer::default());
+            over(5);
+            assert_eq!(state.lanes[0].take().len(), 1, "{pointer:?}");
+            assert!(
+                details().contains("the app shows its cursor"),
+                "{}",
+                details()
+            );
+            unsafe { DestroyWindow(hwnd) }.unwrap();
+        }
     }
 
     #[test]

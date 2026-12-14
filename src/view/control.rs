@@ -343,6 +343,19 @@ impl Lane {
             .clone()
     }
 
+    /// Says what the agent answered, without an agent.
+    #[cfg(test)]
+    pub fn set_answer(&self, answer: Answer) {
+        *self.answer.lock().unwrap_or_else(|e| e.into_inner()) = answer;
+    }
+
+    /// The app hides its cursor and keeps it in one place, as games do while
+    /// the mouse turns the camera: it reads the mouse as movement.
+    pub fn wants_movement(&self) -> bool {
+        let answer = self.answer();
+        answer.cursor_hidden && answer.cursor_confined
+    }
+
     /// What waits to be sent, for tests without an agent.
     #[cfg(test)]
     pub fn take(&self) -> Vec<LiveEvent> {
