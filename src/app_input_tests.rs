@@ -1102,10 +1102,6 @@ fn a_person_takes_an_app_from_the_agent_in_the_middle_of_a_batch() {
     thread::scope(|s| {
         // Far longer than the test, unless it is cancelled.
         let batch = s.spawn(|| send(&agent, &drag_and_click(&a, 15_000)));
-        let behind_it = s.spawn(|| {
-            thread::sleep(Duration::from_millis(150));
-            send(&agent, &click(&a))
-        });
         let elsewhere = s.spawn(|| send(&other_agent, &drag_and_click(&b, 900)));
         thread::sleep(Duration::from_millis(400));
 
@@ -1118,6 +1114,10 @@ fn a_person_takes_an_app_from_the_agent_in_the_middle_of_a_batch() {
             (&reply["sent"], &reply["controller"]),
             (&0.into(), &"agent".into())
         );
+        // Only now is the batch surely running: sent earlier, under load the
+        // click could reach the agent first, and run before it.
+        let behind_it = s.spawn(|| send(&agent, &click(&a)));
+        thread::sleep(Duration::from_millis(150));
         let reply = send(&person, &live(press(), Some(10_000))).unwrap();
         assert!(started.elapsed() < Duration::from_secs(5), "it waited");
         assert_eq!((&reply["sent"], &reply["held"]), (&2.into(), &1.into()));
