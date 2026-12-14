@@ -860,6 +860,12 @@ fn a_case_waits_until_the_app_ends_or_hangs_as_it_had() {
     };
     let (open, hangs) = (now(None, false), now(None, true));
     let crashed = now(Some(RunResult::Crashed), false);
+    // Exported while the app was still ending: the crash, but no result yet.
+    let only_the_crash: Outcome = serde_json::from_value(json!({ "crash": {
+        "pid": 50, "process_name": "game.exe", "exception_code": "0xC0000005",
+        "summary": "exception 0xC0000005", "source": "debugger", "at_ms": 5
+    }}))
+    .unwrap();
     for (was, run, waits) in [
         (case(Some(RunResult::Crashed), false), &open, true),
         (case(Some(RunResult::Crashed), false), &hangs, true),
@@ -869,6 +875,8 @@ fn a_case_waits_until_the_app_ends_or_hangs_as_it_had() {
         (case(None, true), &crashed, false),
         (case(None, false), &open, false),
         (case(Some(RunResult::Stopped), false), &open, false),
+        (only_the_crash.clone(), &open, true),
+        (only_the_crash.clone(), &crashed, false),
     ] {
         assert_eq!(goes_on(&was, run), waits, "{was:?} {run:?}");
     }

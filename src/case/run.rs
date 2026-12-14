@@ -424,10 +424,13 @@ pub(super) fn goes_on(expected: &Outcome, run: &RunInfo) -> bool {
     if !run.running && run.result.is_some() {
         return false;
     }
-    let ends = matches!(
-        expected.result,
-        Some(RunResult::Crashed | RunResult::Exited)
-    );
+    // A case exported right after the crash may have the crash but not yet
+    // the result: the app was still ending.
+    let ends = expected.crash.is_some()
+        || matches!(
+            expected.result,
+            Some(RunResult::Crashed | RunResult::Exited)
+        );
     ends || (expected.hung && !run.hung)
 }
 
