@@ -1,0 +1,25 @@
+# VLC media player, 64-bit, default install. A desktop app with no game engine.
+# Each copy (`vink run -P vlc --instance b`) gets its own settings folder: vink
+# redirects %APPDATA%\vlc for it, which loads vink_shim.dll into VLC.
+[app]
+name = "vlc"
+description = "VLC media player: copies with their own settings"
+launch_exe = "C:\\Program Files\\VideoLAN\\VLC\\vlc.exe"
+args = []
+target_process = "vlc.exe"
+wait_timeout_ms = 20000
+stop_processes = ["vlc.exe"]
+
+[session]
+width = 1280
+height = 720
+background = true
+
+[capture]
+client_area = true
+
+[instances]
+folders = ["{appdata}/vlc"]
+
+[state]
+paths = ["{appdata}/vlc"]

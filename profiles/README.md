@@ -6,6 +6,8 @@ A profile is a TOML file that tells vink how to start an app, which window to wa
 | --- | --- | --- |
 | [`notepad`](notepad.toml) | Windows Notepad | Smoke test. Works on any Windows 11 Pro install with no changes. Notepad reopens the tabs of your last session, so press `Ctrl+N` before typing. |
 | [`fl27`](fl27.toml) | SP Football Life 2027 with Sider | Edit the paths to match your install. Needs `hide_rdp = true`. Shows a `[logs]` section and commented `[[deploy]]` steps. |
+| [`beamng`](beamng.toml) | BeamNG.drive (Steam) | Copies with their own settings, mods and cache through the game's `-userpath` option, with no DLL injected. Put a different mod in each copy's `user\mods` folder to compare them. Save a copy's setup with `vink state save` and start from it with `vink run --state`. Its window is taller than a 720-pixel session, so use keys in the lower part of its menus. |
+| [`vlc`](vlc.toml) | VLC media player (64-bit) | A desktop app without a game engine. Each copy keeps its own settings, because vink redirects `%APPDATA%\vlc`; that loads `vink_shim.dll` into VLC. |
 
 Results for other apps, including ones without a profile here, are in [COMPATIBILITY.md](../COMPATIBILITY.md).
 

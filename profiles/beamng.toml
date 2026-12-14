@@ -1,0 +1,33 @@
+# BeamNG.drive from Steam. Adjust launch_exe if your Steam library is elsewhere.
+# Each copy (`vink run -P beamng --instance b`) keeps its settings, mods and
+# cache in its own folder through the game's own -userpath option, so no DLL is
+# injected. Without it, a second copy exits with 0xC0000409 ("CefInitialize failed").
+# To try a mod in one copy only, put it in that copy's user\mods folder (`vink
+# instances` shows where each copy's folder is).
+# The game window is taller than a 720-pixel session: clicks on the bottom of
+# its menus land off the screen, so use keys there.
+[app]
+name = "beamng"
+description = "BeamNG.drive: copies with their own user folder (-userpath)"
+launch_exe = "C:\\Program Files (x86)\\Steam\\steamapps\\common\\BeamNG.drive\\BeamNG.drive.exe"
+args = []
+target_process = "BeamNG.drive.x64.exe"
+wait_timeout_ms = 120000
+stop_processes = ["BeamNG.drive.x64.exe", "BeamNG.drive.exe"]
+
+[session]
+width = 1280
+height = 720
+background = true
+
+[capture]
+client_area = true
+
+[instances]
+args = ["-userpath", "{instance_dir}/user"]
+# Two copies in the menu took about 1 GB of VRAM each.
+vram_mb = 1500
+
+# Settings, mods and saves of a copy, for `vink state` and `vink run --state`.
+[state]
+paths = ["{instance_dir}/user"]

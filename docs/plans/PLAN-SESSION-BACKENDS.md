@@ -213,9 +213,12 @@ env = { MYGAME_PROFILE = "{instance}" }          # 2c.5
   - **Hecho el 11-dic-2026:** dos FL27 a la vez con Sider. La copia `b` llegó hasta las alineaciones de un partido rápido, con 2375 MB de VRAM de pico; la otra siguió a 66 fps. Los guardados de `Documents/SPGAME` no cambiaron. No se llegó a jugar.
   - Un partido en FL27 con dos copias, y el deploy real del mod (con compilación) en una copia.
   - Carpetas separadas en KCD, Skyrim y un juego Unreal.
+    - 13-dic-2026 (`alpha.19`, agente elevado): KCD y Skyrim con `steam = true` no pasan de su pantalla de inicio, KCD también sin shim. El agente elevado los arranca como administrador y el Steam del escritorio no puede abrir su proceso. Espera a [8.11](ROADMAP-V2.md#validación-desde-ahora). KCD escribe su log en la carpeta de instalación, fuera de `{app_dir}`.
+  - ✅ 13-dic-2026: argumentos por copia con un juego real. Dos BeamNG con `-userpath {instance_dir}/user`, cada uno con su carpeta, y un estado guardado y restaurado en las dos (E6.1). La carpeta original no cambió.
+  - ✅ 13-dic-2026: carpetas separadas en una app nativa. Dos VLC con su propio `%APPDATA%\vlc`: un clic en una no llegó a la otra, y la carpeta original no cambió.
   - ✅ 11-dic-2026: test e2e con dos dx11-spin, que se turnan con el input de la sesión (`two_copies_take_turns_with_the_session_input`, en vivo con el agente elevado). Se salta si no está compilado dx11-spin.
-  - Overlay de Steam y Steam Input con el puente.
-  - Little Nightmares (`0xC0000409` en la segunda copia): encontrar la causa o anotarlo como no compatible. Además, el 11-dic-2026 ni una sola copia pasó de la pantalla de carga con el agente elevado y `--steam --hide-rdp`.
+  - Overlay de Steam y Steam Input con el puente (tras 8.11).
+  - Little Nightmares (`0xC0000409` en la segunda copia): encontrar la causa o anotarlo como no compatible. Además, el 11-dic-2026 ni una sola copia pasó de la pantalla de carga con el agente elevado y `--steam --hide-rdp`; por lo visto el 13-dic con KCD y Skyrim, es probablemente lo que trata 8.11.
   - ✅ 11-dic-2026: carpetas separadas en un juego Unity. Dos copias de Big Ambitions desde la misma carpeta necesitan su propia versión de `{app_dir}` y `{locallow}/Hovgaard Games/Big Ambitions`: sin ellas, la segunda se cuelga al cargar (con y sin Steam, con y sin input propio). Las partidas originales no cambiaron. No se separó cuál de las dos carpetas hace falta.
   - Los resultados van a `COMPATIBILITY.md` (E8.4).
 - [ ] **2c.7 `vink instances discover <perfil>`** (M, ~1 semana). El modo descubrimiento como comando; hoy es `docs/research/scripts/instance-discovery.ps1`. Lanza la app registrando los mutex, las rutas que escribe y las claves de registro que toca, y propone el bloque `[instances]`.
