@@ -59,6 +59,7 @@ client_area = true              # screenshots without the window frame
 files = []                      # files `vink logs` and `observe` read
 
 # `vink instances discover <profile>` runs the app once and proposes objects and folders.
+# objects and folders apply to 64-bit processes only, and copies share the registry.
 [instances]
 objects = []                    # mutexes and other named objects the app uses to allow only one copy (`vink run --instance b`)
 folders = []                    # folders each instance has its own version of, e.g. ["{app_dir}", "{documents}/My Game"]. Also {appdata}, {localappdata}, {locallow}, {saved_games}, {user}

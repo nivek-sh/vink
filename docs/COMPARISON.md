@@ -35,7 +35,7 @@ This page compares vink with other tools that run Windows apps out of the way, d
 - **No anti-cheat games.** They may refuse to run in a remote session, and anti-cheat systems treat the optional DLL (`vink_shim.dll`) as tampering.
 - **Not a sandbox.** Apps run as your Windows account, with your files, network and credentials. See [SECURITY.md](../SECURITY.md).
 - **One session.** Windows allows one Child Session, so every app shares it, along with the GPU and its memory.
-- **Copies are only partly separate.** They share the registry and the original `.exe` files. The DLL does not work in 32-bit apps.
+- **Copies are only partly separate.** They share the registry, so settings an app keeps there (Unity games do) are the same in every copy. 32-bit programs, and every program with the elevated agent, run the original `.exe`. The DLL does not work in 32-bit apps.
 - **Young project.** The first commit is from December 2026, and it has one maintainer.
 - **License.** vink is AGPL-3.0-or-later. Using it to test your app does not affect your app's license, but shipping a modified vink, or offering one as a service, means publishing your changes. The SDKs, profiles and examples are MIT.
 

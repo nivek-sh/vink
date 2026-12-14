@@ -12,7 +12,7 @@
 | 1 — Abstracción `SessionBackend` | La vía de entrada ya se elige por proceso. El trait espera a un segundo backend. |
 | 2 — Input por proceso y escritorio por agente | Primera mitad hecha y probada con dx11-spin, FL27 y Big Ambitions. Pendientes las pruebas de SDL3 y Unreal y los escritorios ocultos. |
 | 2b — Vistas por app y por escritorio | Menú, espejo, mosaico y `view --control` integrados en `main`. Faltan las pruebas físicas de E8.10 y las vistas de escritorios ocultos. |
-| 2c — Varias copias de la misma app | 2c.1–2c.5 hechos. Completar 2c.6 en E8.4 y priorizar 2c.7–2c.8 según demanda. |
+| 2c — Varias copias de la misma app | 2c.1–2c.5 y 2c.7 hechos, y los límites decididos en 2c.8. Completar 2c.6 en E8.4. |
 | 3 — VM con GPU-PV | Sin empezar. Falta medir. |
 | 4 — Runners de CI | Sin empezar. |
 
@@ -138,7 +138,7 @@ Qué choca al abrir la misma app dos veces, y cómo quedó cada cosa:
 | Carpeta de instalación compartida | archivos del mod, plugins, `.ini` y logs junto al exe | **Hecho**, sin overlay en disco. `[instances] folders`: la copia lee los originales y guarda aparte lo que crea, cambia o borra. |
 | Datos del usuario | partidas y configuración en Documentos o AppData | **Hecho.** `{documents}`, `{appdata}`, `{localappdata}`, `{locallow}`, `{saved_games}` y `{user}` en `folders`. |
 | Build por copia | dos builds de un mod | **Hecho.** `{instance}` y `{app_dir}` en `[[deploy]]`. |
-| Registro | ajustes en `HKCU\Software\<app>` | Pendiente y opcional (2c.8). |
+| Registro | ajustes en `HKCU\Software\<app>` | Compartido. Límite documentado; diseño listo en 2c.8 para cuando un caso lo pida. |
 | Argumentos y entorno propios | `-userpath`, `--user-data-dir` | **Hecho** con las condiciones de permisos de 2c.5. |
 | Ventanas | dos ventanas iguales | **Hecho.** Selección por run o instancia, comparación y vista en mosaico. |
 | Input | teclado y ratón por copia | **Hecho** para aplicaciones compatibles con la entrada por proceso. |
@@ -166,7 +166,7 @@ max = 2                                          # 2c.4
 vram_mb = 1500                                   # estimación por copia, 2c.4
 args = ["-userpath", "{instance_dir}/user"]      # 2c.5
 env = { MYGAME_PROFILE = "{instance}" }          # 2c.5
-# registry = ["HKCU/Software/MyGame"]             # propuesta para 2c.8
+# registry = ["HKCU/Software/MyGame"]             # diseño en 2c.8, sin construir
 ```
 
 ### Hecho
@@ -188,7 +188,7 @@ env = { MYGAME_PROFILE = "{instance}" }          # 2c.5
 
 ### Para cerrarla (en este orden)
 
-2c.1–2c.5 están en `main`. Las pruebas de 2c.6 alimentan la matriz del [bloque D](ROADMAP-V2.md#d-producto-y-distribución). 2c.7 y 2c.8 esperan a que los casos reales los justifiquen.
+2c.1–2c.5 están en `main`. Las pruebas de 2c.6 alimentan la matriz del [bloque D](ROADMAP-V2.md#d-producto-y-distribución). 2c.7 está hecho. 2c.8 deja sus límites documentados hasta que un caso real pida reabrirlos.
 
 - [x] **2c.1 Elegir la copia en cada orden** (S, 2–3 días). Antes, las órdenes elegían la ventana más grande del proceso y solo `--hwnd` distinguía dos copias.
   - Objetivo nuevo `--run <id>` y `--instance <nombre>` (este junto a `--profile`) en todas las órdenes que apuntan a una ventana: capturas, teclado, ratón, foco, esperas, OCR, UI Automation, planes (`act`), mando, eventos y `verify`. En MCP, `run_id` e `instance` en las mismas herramientas.
@@ -230,18 +230,45 @@ env = { MYGAME_PROFILE = "{instance}" }          # 2c.5
   - *Hecho (14-dic-2026):* `vink instances discover <perfil>` y `vink_instances` con `action: "discover"`. Exige que no corra ninguna copia del perfil, lanza la app por el camino de `vink run`, la deja `--seconds` (30 por defecto, desde que vuelve el lanzamiento) y la para con `Stop` (`--grace-ms`), salvo `--keep-running`. Imprime el bloque `[instances]` (`--output text`) o el informe entero (`--output json`).
     - **Objetos** (agente, petición nueva `named_objects` con la feature del mismo nombre; aditiva, contrato actualizado): lista `\Sessions\<id>\BaseNamedObjects` y `\BaseNamedObjects` antes del lanzamiento y al final, y cada segundo los mutex, eventos, semáforos y secciones con nombre que tienen abiertos los procesos del run (`NtQuerySystemInformation` + `DuplicateHandle` + `NtQueryObject`, solo para esos cuatro tipos, que no se bloquean). Propone un mutex creado por la app. Eventos, semáforos y secciones creados por ella van comentados. Deja fuera los que ya existían, los que llevan el PID de un proceso del run, los de vink (`vink-*`), los de `--ignore-object` y los que un componente crea en toda app que lo usa: DirectInput (`DirectInput.*`), DirectDraw (`__DDraw*`), las secciones de ventana del shell (`*HWNDInterface:*`) y los del overlay de Steam (`*-IPCWrapper`), que además deben conservar su nombre.
     - **Archivos** (CLI, mismo usuario y mismo disco): creados o cambiados desde el lanzamiento en `{app_dir}`, `{documents}`, `{saved_games}`, `{appdata}`, `{localappdata}`, `{locallow}`, las carpetas con punto de `{user}`, ProgramData y Public, más `--root`. Se miran después de parar la app, para ver lo que escribe al cerrar. Se saltan las carpetas de vink, `Temp`, `Packages`, `CrashDumps` y las cachés de Windows y de shaders de la GPU (`--skip` añade más). `{app_dir}` y cada `--root` se proponen enteros. En las demás raíces se agrupa por la carpeta común de lo escrito, a uno o dos niveles (`{locallow}/Hovgaard Games/Big Ambitions`), y se propone si su nombre coincide con el del perfil, el exe, su carpeta o el `ProductName` del exe, o si la carpeta se creó durante el run. El resto va comentado.
-    - **Registro** (CLI): claves de `HKCU\Software` cuya hora de escritura cambió, agrupadas por `<fabricante>\<app>`. Solo se informa: las copias lo comparten hasta 2c.8.
+    - **Registro** (CLI): claves de `HKCU\Software` cuya hora de escritura cambió, agrupadas por `<fabricante>\<app>`. Solo se informa: las copias lo comparten (límite decidido en 2c.8).
     - *En vivo (14-dic-2026, build de la rama como agente elevado):*
       - VLC: propone `{appdata}/vlc`, que es lo que usa el perfil de la galería, y ningún objeto. Tarda unos 33 s con `--seconds 20`.
       - FL27 (elevada, `elevated = true`): propone `Football Life 2027 Boot` y `{app_dir}`, lo mismo que el perfil probado. El agente elevado lee los handles de la app elevada. Tarda unos 90 s con `--seconds 40`. La primera vez propuso también dos mutex `DirectInput.{…}` de Windows; ahora se dejan fuera.
       - Little Nightmares: con `--root` en su carpeta `Atlas` propone su mutex y esa carpeta. Sin `--root` no propone carpeta: escribe en `Atlas\Saved`, por encima de `{app_dir}`. Primero propuso mutex del overlay de Steam (`*-IPCWrapper`) y de DirectDraw; ahora se dejan fuera. Con el semáforo `LibpadOutput` y la carpeta `Atlas` por copia, la segunda copia sigue fallando (2c.6).
       - Lo que otros programas escriben a la vez (navegador, WSL, Docker, el propio cliente del agente) aparece comentado como «quizá de otro programa», nunca propuesto.
       - Sin probar: dx11-spin y Big Ambitions (no hay perfil en este equipo).
-- [ ] **2c.8 Límites: decidir o documentar.**
+- [x] **2c.8 Límites: decidir o documentar.** Los cuatro se quedan como límites documentados en el README, `COMPATIBILITY.md` y `docs/COMPARISON.md`. Ninguna app probada falla por ellos. Cada uno dice cuándo se reabre.
   - Procesos de 32 bits: usan los originales. Decidir un `vink_shim32.dll` según cuántas apps reales lo pidan (decisión WoW64 de E4.0).
+    - *Decidido (14-dic-2026):* se queda como límite, y sigue la decisión de E4.0 (solo x64). Ninguna de las 12 apps de `COMPATIBILITY.md` dio el aviso de 32 bits de `shim_note`. Todas las que necesitaron el shim lo recibieron: dx11-spin, VLC, FL27 con su launcher y Sider, Big Ambitions, KCD, Skyrim y Little Nightmares.
+    - Sin shim, un proceso de 32 bits no tiene carpetas propias, objetos renombrados, input propio ni mando. Si un launcher de 32 bits abre un juego de 64 bits, el perfil apunta al exe del juego, como ya dice `shim_note`.
+    - Coste si hiciera falta: M–L, 2–3 semanas. Compilar el shim para i686, cambiar los hooks (el relay de ±2 GiB es de x64), inyectar desde el agente de 64 bits con el `LoadLibraryW` del kernel32 de 32 bits, adaptar `run_as` al PEB de 32 bits, y volver a probar carpetas, objetos, input y mando.
+    - *Se reabre* cuando una app de `COMPATIBILITY.md` falle porque el proceso que necesita el shim es de 32 bits y no hay un exe de 64 bits al que apuntar.
   - Registro por copia (opcional): redirigir las claves configuradas.
+    - *Decidido (14-dic-2026):* no se construye ahora. Se documenta que las copias comparten el registro. Ninguna app probada falla por eso:
+      - VLC solo cambió claves de `HKCU\Software\Microsoft\Windows`. Son del shell y no deben separarse.
+      - Little Nightmares escribe `Epic Games\Unreal Engine\Identifiers`, un identificador del equipo que se puede compartir.
+      - FL27 no escribe nada relevante (spike).
+      - Big Ambitions y The Executive (Unity) guardan sus ajustes (PlayerPrefs) en `HKCU\Software\<estudio>\<juego>`. Las dos copias corren, pero comparten esos ajustes, y gana la última que escribe (así funciona Unity; no se comprobó en vivo). Sus partidas van en `{locallow}`, que sí se separa.
+    - *Diseño, si un caso lo pide* (M, 1–2 semanas; entraría como ítem nuevo de 2c). `[instances] registry = ["HKCU/Software/MyGame"]` y `--instance-registry`, solo bajo `HKCU`. El shim engancha `NtOpenKey`, `NtOpenKeyEx` y `NtCreateKey` en `ntdll`, como hace con los archivos. Así cubre `RegOpenKeyEx` y `RegCreateKeyEx` (A y W), .NET y a quien llama a `ntdll` directamente. Saca la ruta completa con `NtQueryKey` de la clave raíz más el nombre relativo. Si cae dentro de una clave de la lista, abre en su lugar `HKCU\Software\vink\instances\<app>\<copia>\<ruta>`. La primera vez copia ahí el original con `RegCopyTree`; después la copia solo ve la suya. `vink instances rm` y `--fresh` borran esa clave, y `[state]` podría incluirla más adelante. `discover` ya marca las claves con el nombre de la app (`likely_the_apps`) y pasaría a proponerlas.
+    - *Riesgos del diseño:*
+      - Los procesos de 32 bits no tienen shim y verían el original.
+      - `RegLoadAppKey` y `RegLoadKey` abren el archivo de la colmena en el kernel, sin pasar por los hooks de archivos: una colmena dentro de una carpeta separada se cargaría del original.
+      - Las llamadas al kernel sin pasar por `ntdll` (habituales en protecciones anti-manipulación) no se ven.
+      - Los procesos fuera del run (Steam, servicios, un launcher abierto antes) siguen viendo el original.
+      - Cada apertura cuesta una consulta de nombre más.
+    - *Se reabre* cuando una app falle, o mezcle datos que importen en una prueba, por compartir el registro, y no tenga una opción propia (`args`, `env`). Lo más probable: comparar dos copias de un juego Unity con ajustes distintos.
   - Los `.exe` se comparten, y un archivo enorme se copia entero la primera vez que se escribe.
+    - *Decidido (14-dic-2026), los `.exe`:* se quedan como límite, con el texto corregido. Ya no se comparten todos. Con el agente estándar, un programa de 64 bits que la copia tiene en su carpeta (por `[[deploy]]` o una generación) corre desde ahí, e `instance_program` lo dice. Corren desde el original los de 32 bits, y todos con el agente elevado. Este solo arranca los archivos exactos que permitió un administrador, y eso no cambia por seguridad.
+    - *Decidido (14-dic-2026), la copia entera:* se queda como límite documentado. El shim copia el archivo a la carpeta de la copia en cuanto se abre con permiso de escritura, aunque no escriba nada (`copy_up` en `files.rs`). La copia va a `%LOCALAPPDATA%\vink\instances`, a menudo en otro disco que la app, y la apertura espera a que termine. En las apps probadas no molestó: las copias de FL27 ocupan de 4 a 9 MB sobre una instalación de 151 GB.
+    - Copiar por bloques (guardar solo lo escrito y mezclarlo al leer) sería L y tocaría cada lectura, sin un caso que lo pida.
+    - *Se reabre* si una app abre para escribir un archivo de varios GB. Primero, medir y anotar en el log del shim el tamaño y el tiempo de la copia. Después, mirar la clonación de bloques de ReFS (Dev Drive) con la carpeta de copias en el mismo disco que la app.
   - Lo que va a la VM (fase 3): anti-cheat de kernel, DRM que comprueba la instalación, apps que validan sus archivos con hash, servicios o drivers propios.
+    - *Decidido (14-dic-2026):* se documentan como lo que una Child Session no separa. Pasan a la fase 3, que no promete resolverlos todos.
+      - Anti-cheat de kernel: no se prueba, ni con una copia. Muchos rechazan las sesiones remotas y ven el shim como una trampa. Muchos tampoco aceptan VMs, así que la fase 3 no lo garantiza.
+      - DRM y validación con hash: el DRM de Steam de Skyrim funciona con dos copias, porque cada una lee los archivos originales. Una copia con archivos cambiados (un mod) falla igual que fuera de vink, así que no es un límite de vink. Sí lo es una comprobación ligada a la ruta, al disco o al equipo. Esa va a la VM, que tiene su propio disco.
+      - Servicios y drivers propios: corren fuera del run, sin shim, y los comparten todas las copias. Una VM tiene su propio Windows.
+    - Little Nightmares no entra en esta lista. Falla con `FILE SIGNATURE VERIFICATION FAILED` solo con la primera copia abierta, y la segunda sola pasa la comprobación, así que los archivos que ve están bien. Sigue en 2c.6.
+    - Límite nuevo, documentado: servicios en línea con una sesión por cuenta (KCD, error 427). Ni vink ni una VM lo arreglan con la misma cuenta. Hacen falta dos cuentas.
 
 
 ## Fase 3 — Backend de VM con GPU-PV (L, 4–6 semanas; tras medir)
