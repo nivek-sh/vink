@@ -103,12 +103,14 @@ impl Link {
         let mut target_buf: Vec<u16> = target.encode_utf16().collect();
         let name_str = unicode(&mut name_buf);
         let target_str = unicode(&mut target_buf);
+        // Games may run with fewer rights than an elevated agent.
+        let security = crate::rights::shared_object_security()?;
         let attributes = ObjectAttributes {
             length: std::mem::size_of::<ObjectAttributes>() as u32,
             root_directory: std::ptr::null_mut(),
             object_name: &name_str,
             attributes: OBJ_CASE_INSENSITIVE,
-            security_descriptor: std::ptr::null(),
+            security_descriptor: security.raw().0,
             security_quality_of_service: std::ptr::null(),
         };
         let mut handle = std::ptr::null_mut();

@@ -115,7 +115,7 @@ env = {}                        # extra environment variables for --instance (sa
 # {instance} in a step is the name given to --instance, to pick a build: from = "C:\\mods\\build-{instance}"
 ```
 
-An app whose manifest asks for administrator rights fails to start on the standard agent. Try `run_as_invoker = true` first: many launchers ask without needing it. If the app really needs the rights, set `elevated = true`, install the elevated agent with `vink autostart install --elevated`, and allow the profile with `vink allow add <name>`. `vink run` and `vink doctor` then tell you when something is missing, or when the app changed and must be allowed again.
+An app whose manifest asks for administrator rights fails to start on the standard agent. Try `run_as_invoker = true` first: many launchers ask without needing it. If the app really needs the rights, set `elevated = true`, install the elevated agent with `vink autostart install --elevated`, and allow the profile with `vink allow add <name>`. Without `elevated = true`, the elevated agent starts the app with your standard rights. `vink run` and `vink doctor` then tell you when something is missing, or when the app changed and must be allowed again.
 
 `hide_rdp = true` hooks Windows APIs inside the app. Leave it off unless the app refuses to start in a Child Session, and never use it with online games that have anti-cheat. See [SECURITY.md](../SECURITY.md).
 

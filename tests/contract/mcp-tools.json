@@ -329,6 +329,7 @@
       "capture_output": "boolean = false",
       "crash_monitor": "boolean = false",
       "cwd": "string",
+      "elevated": "boolean = false",
       "exe": "string!",
       "gamepad": "boolean = false",
       "hide_rdp": "boolean = false",

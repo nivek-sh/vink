@@ -118,6 +118,11 @@ pub enum AgentRequest {
         timeout_ms: u64,
         #[serde(default)]
         run_as_invoker: bool,
+        /// Keep administrator rights. Only an elevated agent has them to
+        /// give; without this, it starts the app with the user's standard
+        /// rights.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        elevated: bool,
         #[serde(default)]
         hide_rdp: bool,
         /// Inject `vink_shim.dll` with XInput virtual gamepad hooks enabled at launch.
@@ -1097,6 +1102,9 @@ pub struct LaunchResult {
     pub shim_injected: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub shim_note: Option<String>,
+    /// The app runs with administrator rights.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub elevated: bool,
     /// The run that holds the launched process and its descendants.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run_id: Option<String>,
@@ -1226,6 +1234,7 @@ mod tests {
                 wait_process: Some("notepad.exe".into()),
                 timeout_ms: 1_000,
                 run_as_invoker: true,
+                elevated: false,
                 hide_rdp: false,
                 gamepad: true,
                 input: InputSource::Shim,

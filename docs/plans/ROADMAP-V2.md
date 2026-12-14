@@ -661,6 +661,13 @@ Conservar la numeración de E7. Antes de cada iniciativa comprobar qué se puede
 
 - [ ] **8.11 · Apps sin permisos de administrador desde el agente elevado (S–M).** Hoy todo lo que arranca el agente elevado corre como administrador, aunque el perfil no lo pida. Por eso el Steam del escritorio, que no está elevado, no puede abrir el proceso del juego, y los juegos con `steam = true` se cuelgan (8.4, 13-dic-2026). Además, un juego no debería tener más permisos de los que necesita.
   - Propuesta: el agente elevado arranca la app con los permisos normales del usuario salvo que el perfil diga `elevated = true`, que ya existe con ese sentido. Una vía es usar como proceso padre el Explorer de la sesión, que ya corre sin elevar. El agente conserva lo que necesita del proceso: el shim, el job, la entrada y la parada.
+  - *Hecho en código (13-dic-2026), sin probar en vivo:*
+    - El agente elevado arranca la app con una copia restringida de su propio token (`SaferComputeTokenFromLevel`, nivel de usuario normal), con integridad media, dueño y permisos por defecto del usuario. Windows no pide ningún privilegio para eso, y siguen igual las tuberías de salida, el arranque suspendido, el shim y el job. Se descartó el Explorer como padre: los handles heredados tendrían que existir en Explorer.
+    - `elevated = true` en el perfil, `vink launch --elevated` y `elevated` en `vink_launch` y en la petición `launch` conservan los permisos de administrador. La respuesta dice `elevated: true` cuando la app corre así.
+    - Los objetos que el agente comparte con la app (la memoria del gamepad, el buffer de `OutputDebugString` y los enlaces del puente a Steam) se crean con permisos para el usuario a integridad media.
+    - Si el manifiesto de la app pide administrador, el error dice que use `run_as_invoker` o `elevated = true`.
+    - Pruebas unitarias: un proceso arrancado con ese token no está elevado y tiene integridad media o menor; en CI, que corre elevado, eso prueba el caso real. Los permisos compartidos se comprueban por texto.
+    - *Cambia el comportamiento:* una app que necesitaba administrador y no lo dice en su perfil deja de tenerlo, y un cliente anterior nunca lo pide. Va en las notas de la versión.
   - Hecho cuando KCD y Skyrim llegan a su menú con `steam = true` y el agente elevado, un proceso sin elevar puede consultar el juego, y una app con `elevated = true` sigue corriendo como administrador.
   - Probar también: el puente de Steam, el shim y las carpetas por copia, `vink stop` y `vink health`, y FL27, que hoy pide el agente elevado en algunas instalaciones.
   - Necesita reinstalar el agente elevado (UAC) para probarlo en vivo.

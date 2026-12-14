@@ -471,6 +471,7 @@ impl Runner<'_> {
                     wait_process: wait_process.clone(),
                     timeout_ms: *timeout_ms,
                     run_as_invoker: false,
+                    elevated: false,
                     hide_rdp: false,
                     gamepad: false,
                     input: Default::default(),

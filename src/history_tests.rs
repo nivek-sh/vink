@@ -521,6 +521,7 @@ fn launch(command: Option<&str>, keep: Option<Vec<Keep>>) -> String {
         wait_process: None,
         timeout_ms: 5_000,
         run_as_invoker: false,
+        elevated: false,
         hide_rdp: false,
         gamepad: false,
         input: Default::default(),

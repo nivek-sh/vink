@@ -575,6 +575,7 @@ pub fn run_loaded(
             wait_process: prof.app.target_process.clone(),
             timeout_ms: prof.app.wait_timeout_ms,
             run_as_invoker: prof.app.run_as_invoker,
+            elevated: prof.app.elevated,
             hide_rdp: !opts.no_hide_rdp && prof.app.hide_rdp,
             gamepad: prof.app.gamepad,
             input: prof.app.input,

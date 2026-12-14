@@ -155,6 +155,11 @@ impl SecurityDescriptor {
         Ok(Self(sd))
     }
 
+    /// The descriptor itself, while `self` lives.
+    pub(crate) fn raw(&self) -> PSECURITY_DESCRIPTOR {
+        self.0
+    }
+
     /// For the object to create, while `self` lives.
     pub(crate) fn attributes(&self) -> SECURITY_ATTRIBUTES {
         SECURITY_ATTRIBUTES {

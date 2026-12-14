@@ -24,14 +24,14 @@ use windows::Win32::System::RemoteDesktop::{
     WTSFreeMemory,
 };
 use windows::Win32::System::Threading::{
-    AttachThreadInput, CREATE_NEW_PROCESS_GROUP, CREATE_SUSPENDED, CreateProcessW, DEBUG_PROCESS,
-    DETACHED_PROCESS, DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT,
-    GetCurrentThreadId, GetExitCodeProcess, InitializeProcThreadAttributeList, IsWow64Process,
-    LPPROC_THREAD_ATTRIBUTE_LIST, OpenProcess, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
-    PROCESS_CREATION_FLAGS, PROCESS_INFORMATION, PROCESS_NAME_WIN32,
-    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE, QueryFullProcessImageNameW, ResumeThread,
-    STARTF_USESTDHANDLES, STARTUPINFOEXW, STARTUPINFOW, TerminateProcess,
-    UpdateProcThreadAttribute,
+    AttachThreadInput, CREATE_NEW_PROCESS_GROUP, CREATE_SUSPENDED, CreateProcessAsUserW,
+    CreateProcessW, DEBUG_PROCESS, DETACHED_PROCESS, DeleteProcThreadAttributeList,
+    EXTENDED_STARTUPINFO_PRESENT, GetCurrentThreadId, GetExitCodeProcess,
+    InitializeProcThreadAttributeList, IsWow64Process, LPPROC_THREAD_ATTRIBUTE_LIST, OpenProcess,
+    PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROCESS_CREATION_FLAGS, PROCESS_INFORMATION,
+    PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
+    QueryFullProcessImageNameW, ResumeThread, STARTF_USESTDHANDLES, STARTUPINFOEXW, STARTUPINFOW,
+    TerminateProcess, UpdateProcThreadAttribute,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     BringWindowToTop, EnumWindows, GetClientRect, GetForegroundWindow, GetWindowRect,
@@ -692,6 +692,7 @@ fn spawn_run(
     extra_env: &[(String, String)],
     recorded_env: &BTreeMap<String, String>,
     context: &LaunchContext,
+    standard_rights: bool,
 ) -> Result<Spawned> {
     let started_ft = crate::runs::launch_time();
     // Backslashes in the program's own name: cmd.exe reads switches anywhere
@@ -754,6 +755,21 @@ fn spawn_run(
     };
 
     let exe_display = program.unwrap_or(exe_path).display().to_string();
+    // Kept until the process exists. As a number, to reach the debugger thread.
+    let standard_token = if standard_rights {
+        match crate::rights::standard_token() {
+            Ok(token) => Some(token),
+            Err(e) => {
+                close_read_pipes();
+                return Err(e.context(format!(
+                    "{exe_display} was not started: it would have run with administrator rights. Set elevated = true in its profile (or pass --elevated) if it needs them"
+                )));
+            }
+        }
+    } else {
+        None
+    };
+    let token_raw = standard_token.as_ref().map(|t| t.handle().0 as usize);
     // The shim is injected while the process is suspended, which a debugger
     // created with it would block: attach the debugger after resuming instead.
     let use_debug_create =
@@ -826,22 +842,40 @@ fn spawn_run(
         }
 
         let mut pi = PROCESS_INFORMATION::default();
+        let environment = env_block.as_ref().map(|b| b.as_ptr() as *const c_void);
+        let cwd = cwd_wide
+            .as_ref()
+            .map(|w| PCWSTR(w.as_ptr()))
+            .unwrap_or(PCWSTR::null());
         let create_res = unsafe {
-            CreateProcessW(
-                PCWSTR(app_wide.as_ptr()),
-                Some(PWSTR(cmd_wide.as_mut_ptr())),
-                None,
-                None,
-                child_pipes.is_some(),
-                PROCESS_CREATION_FLAGS(flags),
-                env_block.as_ref().map(|b| b.as_ptr() as *const c_void),
-                cwd_wide
-                    .as_ref()
-                    .map(|w| PCWSTR(w.as_ptr()))
-                    .unwrap_or(PCWSTR::null()),
-                &si.StartupInfo,
-                &mut pi,
-            )
+            match token_raw {
+                // A restricted copy of the agent's own token: no privilege needed.
+                Some(token) => CreateProcessAsUserW(
+                    Some(HANDLE(token as *mut _)),
+                    PCWSTR(app_wide.as_ptr()),
+                    Some(PWSTR(cmd_wide.as_mut_ptr())),
+                    None,
+                    None,
+                    child_pipes.is_some(),
+                    PROCESS_CREATION_FLAGS(flags),
+                    environment,
+                    cwd,
+                    &si.StartupInfo,
+                    &mut pi,
+                ),
+                None => CreateProcessW(
+                    PCWSTR(app_wide.as_ptr()),
+                    Some(PWSTR(cmd_wide.as_mut_ptr())),
+                    None,
+                    None,
+                    child_pipes.is_some(),
+                    PROCESS_CREATION_FLAGS(flags),
+                    environment,
+                    cwd,
+                    &si.StartupInfo,
+                    &mut pi,
+                ),
+            }
         };
         if !si.lpAttributeList.0.is_null() {
             unsafe { DeleteProcThreadAttributeList(si.lpAttributeList) };
@@ -850,6 +884,11 @@ fn spawn_run(
         // The child now has its own copies of the write/input ends (or failed).
         close_child_ends();
         if let Err(e) = create_res {
+            if e.code() == ERROR_ELEVATION_REQUIRED.to_hresult() && token_raw.is_some() {
+                bail!(
+                    "{exe_display} asks to run as administrator. The elevated agent starts apps with your standard rights unless they need administrator rights. If it does not really need them, set run_as_invoker = true in its profile (or pass --run-as-invoker); if it does, set elevated = true (or pass --elevated)."
+                );
+            }
             if e.code() == ERROR_ELEVATION_REQUIRED.to_hresult() {
                 bail!(
                     "{exe_display} asks to run as administrator, and this agent runs without administrator rights. If the app does not really need them, set run_as_invoker = true in its profile (or pass --run-as-invoker). Otherwise use the elevated agent: run `vink autostart install --elevated` and `vink allow add <profile or exe>`, set elevated = true in the profile, then restart the session with `vink shutdown` and `vink up`."
@@ -1105,6 +1144,9 @@ pub struct LaunchSpec<'a> {
     pub wait_process: Option<&'a str>,
     pub timeout_ms: u64,
     pub run_as_invoker: bool,
+    /// Keep administrator rights. An elevated agent otherwise starts the app
+    /// with the user's standard rights (see [`crate::rights`]).
+    pub elevated: bool,
     pub hide_rdp: bool,
     pub gamepad: bool,
     pub input: InputSource,
@@ -1130,6 +1172,7 @@ pub fn launch_app(spec: LaunchSpec) -> Result<LaunchResult> {
         wait_process,
         timeout_ms,
         run_as_invoker,
+        elevated,
         hide_rdp,
         gamepad,
         input,
@@ -1142,6 +1185,7 @@ pub fn launch_app(spec: LaunchSpec) -> Result<LaunchResult> {
         handover_ms,
         context,
     } = spec;
+    let standard_rights = crate::rights::drops_rights(elevated);
     let exe_path = Path::new(exe);
     let files = match instance {
         Some(instance) => crate::instances::Files::of(exe_path, instance)?,
@@ -1247,6 +1291,7 @@ pub fn launch_app(spec: LaunchSpec) -> Result<LaunchResult> {
         &env,
         user_env,
         &context,
+        standard_rights,
     )?;
     if !input.is_session() && !crate::app_input::has_own_input(spawned.pid) {
         warnings.push(format!(
@@ -1274,6 +1319,7 @@ pub fn launch_app(spec: LaunchSpec) -> Result<LaunchResult> {
         target_hwnd: None,
         shim_injected: spawned.shim_injected,
         shim_note: spawned.shim_note,
+        elevated: crate::setup::is_current_process_elevated() && !standard_rights,
         run_id: Some(spawned.run_id.clone()),
         target_ownership: None,
         args: args.to_vec(),
@@ -1811,6 +1857,7 @@ mod tests {
             wait_process: None,
             timeout_ms: 5_000,
             run_as_invoker: false,
+            elevated: false,
             hide_rdp: false,
             gamepad: false,
             input: InputSource::Session,
@@ -1914,6 +1961,7 @@ mod tests {
                 wait_process: None,
                 timeout_ms: 5_000,
                 run_as_invoker: false,
+                elevated: false,
                 hide_rdp: false,
                 gamepad: false,
                 input: InputSource::Session,
