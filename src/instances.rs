@@ -458,7 +458,7 @@ pub struct InstanceVars<'a> {
     pub dir: &'a Path,
 }
 
-fn known_folder(variable: &str) -> Result<PathBuf> {
+pub(crate) fn known_folder(variable: &str) -> Result<PathBuf> {
     let id = match variable {
         "documents" => FOLDERID_Documents,
         "appdata" => FOLDERID_RoamingAppData,
@@ -470,10 +470,14 @@ fn known_folder(variable: &str) -> Result<PathBuf> {
             "{{{variable}}} is not known: use {{app_dir}}, {{documents}}, {{appdata}}, {{localappdata}}, {{locallow}}, {{saved_games}} or {{user}}"
         ),
     };
+    known_folder_path(&id).with_context(|| format!("Windows has no folder for {{{variable}}}"))
+}
+
+/// Where a Windows known folder is.
+pub(crate) fn known_folder_path(id: &windows::core::GUID) -> Result<PathBuf> {
     // SAFETY: the returned text is copied before it is freed.
     unsafe {
-        let path = SHGetKnownFolderPath(&id, KF_FLAG_DEFAULT, None)
-            .with_context(|| format!("Windows has no folder for {{{variable}}}"))?;
+        let path = SHGetKnownFolderPath(id, KF_FLAG_DEFAULT, None)?;
         let text = path.to_string();
         CoTaskMemFree(Some(path.as_ptr().cast()));
         Ok(PathBuf::from(text?))

@@ -719,6 +719,30 @@ fn dispatch(cli: Cli) -> Result<()> {
                     Some(crate::instances::render_remove_text(&report))
                 })
             }
+            Some(InstancesCommand::Discover {
+                profile,
+                seconds,
+                up,
+                keep_running,
+                grace_ms,
+                roots,
+                skips,
+                ignore_objects,
+                no_registry,
+            }) => {
+                let opts = crate::discover::DiscoverOptions {
+                    seconds,
+                    up,
+                    keep_running,
+                    grace_ms,
+                    roots,
+                    skips,
+                    ignore_objects,
+                    registry: !no_registry,
+                };
+                let report = crate::discover::discover(port, &profile, &opts)?;
+                output::print_with(&report, |_| Some(crate::discover::render_text(&report)))
+            }
         },
         C::Compare {
             profile,

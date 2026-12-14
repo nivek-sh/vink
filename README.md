@@ -500,7 +500,7 @@ vink launch "C:\Games\MyGame\game.exe"
 vink launch "C:\Games\MyGame\game.exe" --instance b --instance-object "MyGame Boot"
 ```
 
-An app finds its other copies by a window or by a named object, usually a mutex. vink hides the windows of other copies by itself. A copy launched without `--instance` only gets this when `hide_rdp` is on; otherwise start it before the others, or give every copy a name. The objects depend on the app, so name them with `--instance-object` (repeatable, `*` matches any text), or in the profile's `[instances]` section and then use `vink run --profile mygame --instance b`.
+An app finds its other copies by a window or by a named object, usually a mutex. vink hides the windows of other copies by itself. A copy launched without `--instance` only gets this when `hide_rdp` is on; otherwise start it before the others, or give every copy a name. The objects depend on the app, so name them with `--instance-object` (repeatable, `*` matches any text), or in the profile's `[instances]` section and then use `vink run --profile mygame --instance b`. To find them, and the folders each copy needs, see [Find what a new app needs](#find-what-a-new-app-needs).
 
 Each copy is its own run (`vink windows` reports each window's `run_id` and `run_label`). Every command that targets a window (`screenshot`, `key`, `type`, `click`, `drag`, `scroll`, `mouse-move`, `mouse-move-relative`, `key-down`, `key-up`, `focus`, `wait-window`, `wait-visual`, `ocr`, `ui-tree`, `ui-act`, `act`, `clipboard set --paste`, `gamepad`, `events`, and their MCP tools) accepts `--run <id>` (`run_id`) or `--profile <name> --instance <name>` (`profile` + `instance`) without needing an HWND:
 
@@ -622,7 +622,25 @@ vink instances rm --older-than 7 --dry-run    # preview stores unused for 7+ day
 vink instances rm --all                       # remove every stopped store (running ones are skipped)
 ```
 
-`vink instances rm` refuses to remove a running instance; stop it first with `vink stop`. When all stores together pass 5 GiB (`VINK_INSTANCES_WARN_MB`, in MiB; set to `0` to disable, or override per call with `--warn-mb`), `vink instances` and `vink run --instance` print a warning naming the cleanup command. MCP clients have `vink_instances` (`action: "list"` or `"remove"`).
+`vink instances rm` refuses to remove a running instance; stop it first with `vink stop`. When all stores together pass 5 GiB (`VINK_INSTANCES_WARN_MB`, in MiB; set to `0` to disable, or override per call with `--warn-mb`), `vink instances` and `vink run --instance` print a warning naming the cleanup command. MCP clients have `vink_instances` (`action: "list"`, `"remove"` or `"discover"`).
+
+#### Find what a new app needs
+
+`vink instances discover` starts the app once, lets it run, stops it, and prints an `[instances]` block to paste into the profile:
+
+```powershell
+vink instances discover mygame                  # runs it for 30 s, then stops it
+vink instances discover mygame --seconds 90     # for apps that take longer to reach their menu
+vink instances discover mygame --output json    # the whole report, for scripts and agents
+```
+
+No copy of the app may be running. While it runs, vink records:
+
+- **Named objects**: the mutexes, events, semaphores and sections the app's processes hold. A mutex the app created is proposed for `objects`. Events, semaphores and sections it created are added commented out, to try if a second copy still finds the first. Objects that existed before the launch, or whose name has a process id, are left out.
+- **Files**: what was created or changed in `{app_dir}`, `{documents}`, `{saved_games}`, `{appdata}`, `{localappdata}`, `{locallow}`, the dot folders in `{user}`, ProgramData and Public. `{app_dir}` is proposed when the app wrote in it. Another folder is proposed when its name matches the app's profile, executable, folder or product name, or when it was created while the app ran. Other programs write at the same time, so the rest is added commented out.
+- **Registry**: the keys changed under `HKCU\Software`. Copies share the registry, so these are only reported.
+
+vink's own folders, `Temp` and GPU shader caches are left out. `--skip <folder>` leaves out more, `--root <folder>` watches another folder (for example the game's root, above `{app_dir}`), and `--ignore-object <name>` never proposes an object. `--keep-running` leaves the app open, but then what it writes when it closes is not seen. Read the block before you use it: a folder another program wrote may look like the app's.
 
 #### Saved states
 

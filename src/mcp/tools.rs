@@ -612,6 +612,7 @@ struct BenchArgs {
 enum InstancesAction {
     List,
     Remove,
+    Discover,
 }
 
 #[derive(Deserialize)]
@@ -797,6 +798,18 @@ struct InstancesArgs {
     older_than_days: Option<u64>,
     dry_run: bool,
     warn_mb: Option<u64>,
+    profile: Option<String>,
+    seconds: Option<u64>,
+    up: bool,
+    keep_running: bool,
+    grace_ms: Option<u64>,
+    #[serde(default)]
+    roots: Vec<String>,
+    #[serde(default)]
+    skips: Vec<String>,
+    #[serde(default)]
+    ignore_objects: Vec<String>,
+    registry: bool,
 }
 
 #[derive(Deserialize)]
@@ -1596,6 +1609,21 @@ fn instances(args: Value, ctx: &Ctx) -> Result<Value> {
                 a.older_than_days,
             )?;
             let report = crate::instances::remove_stores(ctx.default_port, &selector, a.dry_run)?;
+            Ok(text_result(serde_json::to_value(report)?))
+        }
+        InstancesAction::Discover => {
+            let profile = a.profile.context("discover needs a profile")?;
+            let opts = crate::discover::DiscoverOptions {
+                seconds: a.seconds.unwrap_or(crate::discover::DEFAULT_SECONDS),
+                up: a.up,
+                keep_running: a.keep_running,
+                grace_ms: a.grace_ms.unwrap_or(crate::discover::DEFAULT_GRACE_MS),
+                roots: a.roots,
+                skips: a.skips,
+                ignore_objects: a.ignore_objects,
+                registry: a.registry,
+            };
+            let report = crate::discover::discover(ctx.default_port, &profile, &opts)?;
             Ok(text_result(serde_json::to_value(report)?))
         }
     }
@@ -2656,10 +2684,19 @@ pub static TOOLS: &[Tool] = &[
         "vink_instances",
         InstancesArgs,
         instances,
-        "List or remove per-instance file stores (%LOCALAPPDATA%\\vink\\instances). list returns every store with its app, profile, instance name, size, file count, last-used time, and whether it is running now (with a note if the agent is not running, and a warning when total size passes VINK_INSTANCES_WARN_MB). remove deletes stopped stores (by target + instance, all: true, or older_than_days), refuses running instances, and supports dry_run.",
+        "List or remove per-instance file stores (%LOCALAPPDATA%\\vink\\instances), or discover what a profile needs to run two copies. list returns every store with its app, profile, instance name, size, file count, last-used time, and whether it is running now (with a note if the agent is not running, and a warning when total size passes VINK_INSTANCES_WARN_MB). remove deletes stopped stores (by target + instance, all: true, or older_than_days), refuses running instances, and supports dry_run. discover launches the profile's app once (no copy may be running), watches it for seconds, stops it, and returns proposal.toml, an [instances] block with the named objects (a mutex the app created) and folders (written while it ran, as {app_dir}, {appdata}, ...) each copy needs its own of, plus the files, objects and HKCU\\Software keys found, each with why it was or was not proposed. Registry keys are shared between copies and only reported.",
         ["action"],
         {
-            "action": { "type": "string", "enum": ["list", "remove"], "description": "list stores or remove stopped stores" },
+            "action": { "type": "string", "enum": ["list", "remove", "discover"], "description": "list stores, remove stopped stores, or discover a profile's [instances] block" },
+            "profile": { "type": "string", "description": "discover: profile name or path" },
+            "seconds": { "type": "integer", "description": "discover: how long to let the app run after its launch returned (default 30)" },
+            "up": { "type": "boolean", "default": false, "description": "discover: start the Child Session first if it is not running" },
+            "keep_running": { "type": "boolean", "default": false, "description": "discover: leave the app running at the end (what it writes when closing is then not seen)" },
+            "grace_ms": { "type": "integer", "description": "discover: how long the app gets to close by itself before it is ended (default 5000)" },
+            "roots": { "type": "array", "items": { "type": "string" }, "description": "discover: more folders to watch, proposed as a whole if written: full paths or starting with {app_dir}, {documents}, {appdata}, {localappdata}, {locallow}, {saved_games} or {user}" },
+            "skips": { "type": "array", "items": { "type": "string" }, "description": "discover: more folder names to leave out wherever they are (e.g. 'MyApp/Cache'); vink's own folders, Temp and GPU shader caches are always left out" },
+            "ignore_objects": { "type": "array", "items": { "type": "string" }, "description": "discover: named objects never to propose; * matches any text" },
+            "registry": { "type": "boolean", "default": true, "description": "discover: compare HKCU\\Software before and after" },
             "target": { "type": "string", "description": "remove: profile name, executable path, or app store key (e.g. 'fl27' or 'game-1a2b3c4d')" },
             "instance": { "type": "string", "description": "remove: instance name to remove (used with target)" },
             "all": { "type": "boolean", "default": false, "description": "remove: remove every stopped instance store" },

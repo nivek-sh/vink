@@ -19,6 +19,7 @@ mod copies;
 mod cover;
 mod crash;
 mod dbwin;
+mod discover;
 mod dispatch;
 mod doctor;
 #[path = "../crates/vink-shim/src/early.rs"]

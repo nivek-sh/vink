@@ -277,12 +277,21 @@
       "run_ids": "[string]"
     },
     "vink_instances": {
-      "action": "\"list\"|\"remove\"!",
+      "action": "\"discover\"|\"list\"|\"remove\"!",
       "all": "boolean = false",
       "dry_run": "boolean = false",
+      "grace_ms": "integer",
+      "ignore_objects": "[string]",
       "instance": "string",
+      "keep_running": "boolean = false",
       "older_than_days": "integer",
+      "profile": "string",
+      "registry": "boolean = true",
+      "roots": "[string]",
+      "seconds": "integer",
+      "skips": "[string]",
       "target": "string",
+      "up": "boolean = false",
       "warn_mb": "integer"
     },
     "vink_key": {
