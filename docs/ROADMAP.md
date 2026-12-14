@@ -2,7 +2,7 @@
 
 The goal is to let a developer or coding agent run two Windows builds from the same starting state, find the first change that caused a regression and verify the fix while the developer keeps using their desktop.
 
-## Available in 0.1.0-alpha.19
+## Available in 0.1.0-alpha.20
 
 - **Reliability and safety**: the agent restarts itself after a crash, `vink up --repair` rebuilds a broken session, `vink up` connects a disconnected session again without closing its apps, and the shim that hides Remote Desktop from apps is off unless a profile turns it on.
 - **Runs**: every launch is a run with its own processes, exit code, output and logs. Use `vink stop --run <id>` to target one run.
@@ -26,6 +26,7 @@ The goal is to let a developer or coding agent run two Windows builds from the s
 - **Taking turns**: your input in a live view takes control of that app, and the agent waits until you give it back.
 - **A written contract**: [protocol 3 and the MCP tools](PROTOCOL.md) have a reference, and tests that tell when they change.
 - **Steam** games can use the client already running on the main desktop.
+- **Standard rights**: the elevated agent starts apps with your normal user rights. A profile that needs administrator rights sets `elevated = true`.
 
 ## Next
 

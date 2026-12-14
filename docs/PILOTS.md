@@ -9,7 +9,7 @@ It includes two tracks:
 
 Both tracks run one realistic bug-reproduction, diagnosis, and fix-verification loop **without vink** (your normal workflow) and **with vink**, then record the measurements in the [results form](#8-results-form).
 
-> **Version note:** The commands in this guide exist in release `v0.1.0-alpha.19`. We checked the commands against the source code, but nobody outside the project has followed this guide yet.
+> **Version note:** The commands in this guide exist in release `v0.1.0-alpha.20`. We checked the commands against the source code, but nobody outside the project has followed this guide yet.
 
 ---
 

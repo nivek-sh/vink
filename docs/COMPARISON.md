@@ -5,7 +5,7 @@ This page compares vink with other tools that run Windows apps out of the way, d
 **How to read it**
 
 - **We have not tested any of the alternatives.** What we say about them comes from their own sites, documentation and repositories, read on **11 December 2026**. These tools change often, so follow the links before you decide.
-- What we say about vink was checked against this repository. It describes release `0.1.0-alpha.19`. Planned features are left out.
+- What we say about vink was checked against this repository. It describes release `0.1.0-alpha.20`. Planned features are left out.
 - **"Not found"** means that we did not find it in the pages we read. It does not mean that the tool cannot do it.
 - We make vink, so read our conclusions with that in mind. Corrections are welcome as an [issue](https://github.com/nivek-sh/vink/issues).
 
