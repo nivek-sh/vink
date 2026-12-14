@@ -640,7 +640,7 @@ No copy of the app may be running. While it runs, vink records:
 - **Files**: what was created or changed in `{app_dir}`, `{documents}`, `{saved_games}`, `{appdata}`, `{localappdata}`, `{locallow}`, the dot folders in `{user}`, ProgramData and Public. `{app_dir}` is proposed when the app wrote in it. Another folder is proposed when its name matches the app's profile, executable, folder or product name, or when it was created while the app ran. Other programs write at the same time, so the rest is added commented out.
 - **Registry**: the keys changed under `HKCU\Software`. Copies share the registry, so these are only reported.
 
-vink's own folders, `Temp` and GPU shader caches are left out. `--skip <folder>` leaves out more, `--root <folder>` watches another folder (for example the game's root, above `{app_dir}`), and `--ignore-object <name>` never proposes an object. `--keep-running` leaves the app open, but then what it writes when it closes is not seen. Read the block before you use it: a folder another program wrote may look like the app's.
+vink's own folders, `Temp` and GPU shader caches are left out, and so are objects that Windows or Steam's overlay make in every app that uses them. `--skip <folder>` leaves out more, `--root <folder>` watches another folder (for example the game's root, above `{app_dir}`), and `--ignore-object <name>` never proposes an object. `--keep-running` leaves the app open, but then what it writes when it closes is not seen. Read the block before you use it: a folder another program wrote may look like the app's.
 
 #### Saved states
 

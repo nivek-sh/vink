@@ -69,6 +69,18 @@ pub const DEFAULT_SKIPS: &[&str] = &[
     "Intel/ShaderCache",
 ];
 
+/// Objects that components create inside every app that uses them: Windows'
+/// DirectInput and DirectDraw mutexes, the shell's window sections, and the
+/// objects Steam's overlay uses to talk to a game. They tell nothing about
+/// how an app finds its other copy, and Steam's must keep their names
+/// (`--ignore-object` adds more).
+pub const DEFAULT_IGNORED_OBJECTS: &[&str] = &[
+    "DirectInput.*",
+    "__DDraw*",
+    "*HWNDInterface:*",
+    "*-IPCWrapper",
+];
+
 /// Folder names that say nothing about which app a folder is for.
 const GENERIC_NAMES: &[&str] = &[
     "app",
@@ -940,6 +952,14 @@ fn judge_objects(
                 (Verdict::LeftOut, "vink's own".to_string())
             } else if let Some(p) = ignore.iter().find(|p| wildcard(p, &object.name)) {
                 (Verdict::LeftOut, format!("--ignore-object {p:?}"))
+            } else if DEFAULT_IGNORED_OBJECTS
+                .iter()
+                .any(|p| wildcard(p, &object.name))
+            {
+                (
+                    Verdict::LeftOut,
+                    "a Windows or Steam component makes it in every app that uses it".to_string(),
+                )
             } else if has_pid(&object.name, pids) {
                 (
                     Verdict::LeftOut,
@@ -1656,9 +1676,19 @@ mod tests {
         let own = object(ObjectScope::Local, ObjectKind::Mutex, "vink-instanced-4242");
         let other = object(ObjectScope::Other, ObjectKind::Section, r"\KernelObjects\X");
         let ignored = object(ObjectScope::Local, ObjectKind::Mutex, "Crash Reporter Lock");
+        let windows = object(
+            ObjectScope::Local,
+            ObjectKind::Mutex,
+            "DirectInput.{5944E682-C92E-11CF-BFC7-444553540000}",
+        );
+        let steam = object(
+            ObjectScope::Local,
+            ObjectKind::Mutex,
+            "SteamXInput_mutex-IPCWrapper",
+        );
         let before: BTreeSet<NamedObject> = [shared.clone()].into();
         let held: BTreeMap<NamedObject, BTreeSet<String>> = [
-            &boot, &shared, &per_pid, &hashed, &event, &own, &other, &ignored,
+            &boot, &shared, &per_pid, &hashed, &event, &own, &other, &ignored, &windows, &steam,
         ]
         .into_iter()
         .map(|o| (o.clone(), BTreeSet::from(["game.exe".to_string()])))
@@ -1669,7 +1699,7 @@ mod tests {
         assert_eq!(verdict(&boot), Verdict::Proposed);
         assert_eq!(verdict(&hashed), Verdict::Proposed);
         assert_eq!(verdict(&event), Verdict::Candidate);
-        for o in [&shared, &per_pid, &own, &other, &ignored] {
+        for o in [&shared, &per_pid, &own, &other, &ignored, &windows, &steam] {
             assert_eq!(verdict(o), Verdict::LeftOut, "{}", o.name);
         }
         assert_eq!(found[0].verdict, Verdict::Proposed);
