@@ -1,0 +1,15 @@
+[package]
+name = "demo-mod"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+description = "A small mod for dx11-spin, used by the demo of two builds (examples/demo)"
+
+[lib]
+name = "demo_mod"
+crate-type = ["cdylib"]
+
+[features]
+# The bug of the demo: builds 3 and 4 leave out the check for the edge of the map.
+regression = []

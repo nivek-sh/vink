@@ -1,0 +1,32 @@
+# Profile of the 60-second demo. build.ps1 copies it to <work>\profiles and
+# puts in the two paths: @APP_EXE@ (dx11-spin.exe, the "game") and @STAGING@
+# (the folder that holds the build of the mod to deploy next).
+[app]
+name = "dx11-spin-demo"
+description = "dx11-spin with demo_mod.dll, for the demo of two builds"
+launch_exe = "@APP_EXE@"
+# --still: nothing moves by itself, so both copies show the same picture after
+# the same keys. --mod: the mod that each generation brings.
+args = ["--still", "--width", "800", "--height", "450", "--mod", "demo_mod.dll"]
+target_process = "dx11-spin.exe"
+wait_timeout_ms = 15000
+# A keyboard and mouse for each copy, which vink shadow needs.
+input = "shim"
+# The exception, module and offset of a crash, and a minidump.
+crash_monitor = true
+# No stop_processes: vink stops only the copies it started.
+
+# Each copy gets its own view of the app's folder, where a generation puts its
+# demo_mod.dll. The original folder never changes.
+[instances]
+folders = ["{app_dir}"]
+
+# The app saves nothing, but naming the state lets `--clean-state` start each
+# run from the same (empty) state, which a case can then say.
+[state]
+paths = ["{app_dir}/saves"]
+
+# The build: one file, the mod.
+[[deploy]]
+from = "@STAGING@/demo_mod.dll"
+to = "{app_dir}/demo_mod.dll"
