@@ -67,7 +67,7 @@ jobs:
           Copy-Item -LiteralPath 'target/release/vink.exe', 'target/release/vinkw.exe', 'target/release/vink_shim.dll', 'README.md', 'LICENSE' -Destination $packageDir
           Copy-Item -Path 'profiles/*.toml' -Destination "$packageDir/profiles"
           Copy-Item -LiteralPath 'profiles/LICENSE' -Destination "$packageDir/profiles"
-          Copy-Item -LiteralPath 'assets/vink.png' -Destination "$packageDir/assets"
+          Copy-Item -LiteralPath 'assets/vink.png', 'assets/regression.gif' -Destination "$packageDir/assets"
           $tag = $env:GITHUB_REF_NAME
           $archive = "dist/vink-$tag-windows-x64.zip"
           Compress-Archive -Path "$packageDir/*" -DestinationPath $archive

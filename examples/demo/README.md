@@ -1,8 +1,8 @@
-# Demo: two builds, one regression, in 60 seconds
+# Demo: find a regression in a DirectX 11 app
 
 This demo shows the whole loop with the test app `dx11-spin`. Two builds get the same steps side by side, in a Child Session next to your desktop. One of them crashes. vink finds the build that brought the crash, the fix goes in, and vink checks it and writes a report.
 
-It uses only what is in this repository. No third-party app or game is needed.
+The full run takes about **4–6 minutes** after compilation. The app and mod are in this repository. See the [animated walkthrough](../../README.md#which-build-broke-the-game) or [record a 60-second video](#a-60-second-video).
 
 ## The story
 
@@ -20,11 +20,15 @@ There are five builds of the mod:
 
 The steps are seven arrow keys: Right, Right, Down, Right, Right, Right, Right. The seventh one takes the square over the line.
 
+![Actual shadow capture. Build 2 reaches the grey line, build 4 stops one move earlier, and the diff highlights the two edges of the square in red.](../../assets/shadow-comparison.png)
+
+*From left to right, `vink shadow` saved build 2, the last frame of build 4 and the pixel diff. Open the [full-size capture](../../assets/shadow-comparison.png) to see the 20-pixel gap. The crash report identifies the exception and the module.*
+
 **Why the builds are of the mod and not of the app.** An elevated agent only starts the exact `.exe` that an administrator allowed, so it refuses a generation that brings its own `.exe`. With the bug in the mod, one allowed app serves every build, on the elevated agent and on the standard one. This is also how a mod developer works: one installed game, many builds of the mod.
 
 ## What you need
 
-- vink set up (`vink doctor` passes), with this repository's version or `0.1.0-alpha.20` and later.
+- vink set up (`vink doctor` passes), built from this repository or running `0.1.0-alpha.21` or later. Earlier versions of `vink case run` could miss the crash while bisecting builds.
 - Rust (stable, x64 MSVC) and PowerShell 7.
 - Nothing else open in the session that the demo could confuse: it uses the profile `dx11-spin-demo` and the copies `a` and `b`.
 
@@ -98,7 +102,7 @@ What it prints, act by act. Ids, run ids and offsets change every time.
 == 2. The same steps on build 2 (a) and build 4 (b)
    copy a runs build 2 (g-…)
    copy b runs build 4 (g-…)
-   Different after step 8 (…): …            b crashed, a did not
+   Different after step 9 (…): …            b crashed, a did not
    Evidence: <results>\shadow-v2-v4
 
 == 3. Diagnosis: the crash, and the build that brought it
@@ -132,7 +136,7 @@ What it prints, act by act. Ids, run ids and offsets change every time.
 
 | File | |
 |---|---|
-| `steps.jsonl` | The recording: the launch and the seven keys. |
+| `steps.jsonl` | The script records a stop, a launch and seven keys. The last key is step 9. |
 | `case.zip` | The case: the steps, the profile, build 4's `demo_mod.dll` (`--include generation`), and how the run ended, with its last image. |
 | `shadow-v2-v4\` | The evidence of `vink shadow`: both pictures, their diff and the steps sent. |
 | `bisect\` | `bisect.json` and the attempts of each build. |
@@ -203,7 +207,7 @@ Film your own desktop, in use, with the view of both copies beside it. Run `demo
 | Time | On screen | From |
 |---|---|---|
 | 0-6 s | The desktop in use: an editor, a browser. A `vink view` window shows copy `a` (build 2) and copy `b` (build 4) side by side. | act 2 |
-| 6-16 s | `vink shadow` sends the seven keys to both. The two green squares move together. At the seventh, both cross the grey line and `b` disappears. The terminal says: different after step 8 (step 1 is the launch). | act 2 |
+| 6-16 s | `vink shadow` sends the seven keys to both. The two green squares move together. On the last key, `a` reaches the line and `b` crashes. The script reports a difference at step 9, counting the stop and launch. | act 2 |
 | 16-22 s | `vink health` on `b`: `0xC0000005` in `demo_mod.dll`, a minidump and the last frame. | act 3 |
 | 22-34 s | `vink bisect`, sped up: build 1 good, build 4 bad, then build 3 bad and build 2 good. First bad: build 3. Changed: `demo_mod.dll`. | act 3 |
 | 34-40 s | The fix in the editor: the check for the edge is back. Build 5 becomes a generation. | act 4 |

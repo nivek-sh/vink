@@ -81,6 +81,7 @@ fn main() {
     match status {
         Ok(s) if s.success() && res_file.is_file() => {
             println!("cargo:rustc-link-arg-bin=vink={}", res_file.display());
+            println!("cargo:rustc-link-arg-bin=vinkw={}", res_file.display());
         }
         Ok(s) => {
             println!("cargo:warning=rc.exe exited with status {s}; building without embedded icon");
