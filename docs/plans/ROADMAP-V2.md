@@ -687,6 +687,12 @@ Conservar la numeración de E7. Antes de cada iniciativa comprobar qué se puede
   - Hecho cuando KCD y Skyrim llegan a su menú con `steam = true` y el agente elevado, un proceso sin elevar puede consultar el juego, y una app con `elevated = true` sigue corriendo como administrador.
   - Probar también: el puente de Steam, el shim y las carpetas por copia, `vink stop` y `vink health`, y FL27, que hoy pide el agente elevado en algunas instalaciones.
   - Necesita reinstalar el agente elevado (UAC) para probarlo en vivo.
+  - *Probado (14-dic-2026, rama `feat/limited-token`, sin publicar):*
+    - El token del shell de la sesión se puede duplicar como token primario y es de tipo 3. Como administrador, `CreateProcessAsUserW` lo rechaza (`ERROR_PRIVILEGE_NOT_HELD`); `CreateProcessWithTokenW` sí arranca con él, pero solo sin tuberías de salida y sin `DEBUG_PROCESS`. Los arranques con esas opciones se quedan con el token de 8.11.
+    - Skyrim con `steam = true`, el shim y el job, arrancado así: tipo 3, no elevado, llega al menú. Steam sigue sin arrancar `gameoverlayui64.exe`. **El tipo de token no era la causa**, o no la única.
+    - Diferencia con el 10-dic-2026: ese día el registro de Steam muestra que se arrancó un cliente nuevo (`steam.exe -silent`) un minuto antes del juego, y ese cliente abrió el overlay. Hoy el juego usa el cliente del escritorio, que corre en otra sesión. Hipótesis: el overlay solo arranca cuando el cliente de Steam y el juego están en la misma sesión. Sin confirmar: no se anotó en qué sesión corría ese cliente.
+    - Con una sola sesión de Steam por usuario, un cliente dentro de la Child Session choca con el del escritorio. Antes de seguir, confirmar la hipótesis con el escritorio sin Steam abierto (decisión del usuario, porque cierra su cliente).
+    - El código del token queda en la rama, sin PR, mientras no haya una mejora que lo justifique.
 
 ### E8.7 · Confianza y firma
 
