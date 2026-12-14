@@ -98,7 +98,7 @@ What it prints, act by act. Ids, run ids and offsets change every time.
 == 2. The same steps on build 2 (a) and build 4 (b)
    copy a runs build 2 (g-…)
    copy b runs build 4 (g-…)
-   Different after step 7 (…): …            b crashed, a did not
+   Different after step 8 (…): …            b crashed, a did not
    Evidence: <results>\shadow-v2-v4
 
 == 3. Diagnosis: the crash, and the build that brought it
@@ -172,7 +172,7 @@ vink case trust c-…
 vink run --profile $p --instance a --generation v2 --clean-state
 vink run --profile $p --instance b --generation v4 --clean-state
 vink view --profile $p --instance a --instance b                 # in another terminal
-vink shadow steps.jsonl --profile $p --instance a --instance b   # Different after step 7: b crashed
+vink shadow steps.jsonl --profile $p --instance a --instance b   # Different after step 8: b crashed
 
 # Which build brought it
 vink health --profile $p --instance b
@@ -203,7 +203,7 @@ Film your own desktop, in use, with the view of both copies beside it. Run `demo
 | Time | On screen | From |
 |---|---|---|
 | 0-6 s | The desktop in use: an editor, a browser. A `vink view` window shows copy `a` (build 2) and copy `b` (build 4) side by side. | act 2 |
-| 6-16 s | `vink shadow` sends the seven keys to both. The two green squares move together. At the seventh, both cross the grey line and `b` disappears. The terminal says: different after step 7. | act 2 |
+| 6-16 s | `vink shadow` sends the seven keys to both. The two green squares move together. At the seventh, both cross the grey line and `b` disappears. The terminal says: different after step 8 (step 1 is the launch). | act 2 |
 | 16-22 s | `vink health` on `b`: `0xC0000005` in `demo_mod.dll`, a minidump and the last frame. | act 3 |
 | 22-34 s | `vink bisect`, sped up: build 1 good, build 4 bad, then build 3 bad and build 2 good. First bad: build 3. Changed: `demo_mod.dll`. | act 3 |
 | 34-40 s | The fix in the editor: the check for the edge is back. Build 5 becomes a generation. | act 4 |
