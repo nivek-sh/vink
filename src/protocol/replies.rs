@@ -140,6 +140,7 @@ pub enum ReplyData<'a> {
     },
     RunHealth(&'a crate::health::RunHealthReport),
     GpuMemory(&'a crate::perf::GpuMemoryReport),
+    NamedObjects(&'a crate::named_objects::NamedObjectsReport),
     LiveInput(&'a crate::live_input::LiveInputReply),
     Control(&'a crate::turns::ControlReport),
     Receipt {

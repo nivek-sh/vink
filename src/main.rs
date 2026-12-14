@@ -19,6 +19,7 @@ mod copies;
 mod cover;
 mod crash;
 mod dbwin;
+mod discover;
 mod dispatch;
 mod doctor;
 #[path = "../crates/vink-shim/src/early.rs"]
@@ -56,6 +57,7 @@ mod limits;
 mod live_input;
 mod mcp;
 mod metrics;
+mod named_objects;
 mod ocr;
 mod ops;
 mod perf;

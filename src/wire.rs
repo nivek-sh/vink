@@ -45,6 +45,7 @@ pub const FEATURES: &[&str] = &[
     "control_turns",
     "instance_programs",
     crate::history::FEATURE,
+    crate::named_objects::FEATURE,
 ];
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

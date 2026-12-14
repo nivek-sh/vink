@@ -1841,6 +1841,39 @@ pub enum InstancesCommand {
         #[arg(long)]
         dry_run: bool,
     },
+    /// Launch a profile's app once, watch the files it writes, the named objects it creates and the registry keys it changes, and propose its [instances] block
+    ///
+    /// No copy of the app may be running. The app is stopped at the end, so
+    /// what it writes when it closes counts too.
+    Discover {
+        /// Profile name (e.g. vlc) or path to a .toml profile
+        #[arg(value_name = "PROFILE")]
+        profile: String,
+        /// How long to let the app run, counted from when its launch returned
+        #[arg(long, value_name = "SECONDS", default_value_t = crate::discover::DEFAULT_SECONDS)]
+        seconds: u64,
+        /// Start the Child Session first if vink-agent is not running yet
+        #[arg(long)]
+        up: bool,
+        /// Leave the app running at the end (what it writes when it closes is then not seen)
+        #[arg(long)]
+        keep_running: bool,
+        /// How long the app gets to close by itself before it is ended
+        #[arg(long, value_name = "MS", default_value_t = crate::discover::DEFAULT_GRACE_MS)]
+        grace_ms: u64,
+        /// Another folder to watch, proposed as a whole if the app writes in it: a full path or one starting with {app_dir}, {documents}, {appdata}, {localappdata}, {locallow}, {saved_games} or {user} (repeatable)
+        #[arg(long = "root", value_name = "FOLDER")]
+        roots: Vec<String>,
+        /// Folder names to leave out wherever they are, such as a cache (e.g. "MyApp/Cache"; repeatable). vink's own folders, Temp and GPU shader caches are always left out
+        #[arg(long = "skip", value_name = "FOLDER")]
+        skips: Vec<String>,
+        /// A named object never to propose; * matches any text (repeatable)
+        #[arg(long = "ignore-object", value_name = "NAME")]
+        ignore_objects: Vec<String>,
+        /// Do not compare HKCU\Software before and after
+        #[arg(long)]
+        no_registry: bool,
+    },
 }
 
 #[derive(Subcommand, Debug)]
