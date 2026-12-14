@@ -8,22 +8,24 @@
 //! the user's standard rights, unless the launch asks to keep administrator
 //! rights (`elevated = true` in the profile).
 //!
-//! The standard token is a restricted copy of the agent's own: Windows lets a
-//! process start another with it without any extra privilege.
+//! The standard token is a restricted copy of the agent's own, made the way
+//! User Account Control filters an administrator's token: the administrator
+//! groups only deny, only the privileges of a standard user remain, and the
+//! integrity is medium. Windows lets a process start another with a
+//! restricted copy of its own token without any extra privilege.
 
 use anyhow::{Context, Result};
-use windows::Win32::Foundation::{CloseHandle, HANDLE, HLOCAL, LocalFree};
-use windows::Win32::Security::AppLocker::{
-    SAFER_COMPUTE_TOKEN_FROM_LEVEL_FLAGS, SAFER_LEVEL_OPEN, SAFER_LEVELID_NORMALUSER,
-    SAFER_SCOPEID_USER, SaferCloseLevel, SaferComputeTokenFromLevel, SaferCreateLevel,
-};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, HLOCAL, LUID, LocalFree};
 use windows::Win32::Security::Authorization::ConvertStringSidToSidW;
 use windows::Win32::Security::{
-    ACL, GetLengthSid, GetSecurityDescriptorDacl, PSID, SAFER_LEVEL_HANDLE, SID_AND_ATTRIBUTES,
-    SetTokenInformation, TOKEN_DEFAULT_DACL, TOKEN_MANDATORY_LABEL, TOKEN_OWNER, TokenDefaultDacl,
-    TokenIntegrityLevel, TokenOwner,
+    ACL, CreateRestrictedToken, GetLengthSid, GetSecurityDescriptorDacl, GetTokenInformation,
+    LUA_TOKEN, LUID_AND_ATTRIBUTES, LookupPrivilegeValueW, PSID, SID_AND_ATTRIBUTES,
+    SetTokenInformation, TOKEN_ADJUST_DEFAULT, TOKEN_ASSIGN_PRIMARY, TOKEN_DEFAULT_DACL,
+    TOKEN_DUPLICATE, TOKEN_MANDATORY_LABEL, TOKEN_OWNER, TOKEN_PRIVILEGES, TOKEN_QUERY,
+    TokenDefaultDacl, TokenIntegrityLevel, TokenOwner, TokenPrivileges,
 };
-use windows::core::HSTRING;
+use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+use windows::core::{HSTRING, PCWSTR};
 
 use crate::transport::SecurityDescriptor;
 
@@ -31,6 +33,17 @@ use crate::transport::SecurityDescriptor;
 const MEDIUM_INTEGRITY: &str = "S-1-16-8192";
 /// `SE_GROUP_INTEGRITY`: the SID is an integrity level.
 const SE_GROUP_INTEGRITY: u32 = 0x20;
+/// The groups that make a token an administrator's: Administrators, and
+/// "local account and member of Administrators".
+const ADMINISTRATOR_GROUPS: [&str; 2] = ["S-1-5-32-544", "S-1-5-114"];
+/// The privileges Windows gives a standard user.
+const STANDARD_PRIVILEGES: [&str; 5] = [
+    "SeShutdownPrivilege",
+    "SeChangeNotifyPrivilege",
+    "SeUndockPrivilege",
+    "SeIncreaseWorkingSetPrivilege",
+    "SeTimeZonePrivilege",
+];
 
 /// An access token, closed when dropped.
 pub struct Token(HANDLE);
@@ -80,26 +93,39 @@ pub fn drops_rights(keep_administrator: bool) -> bool {
 /// integrity is medium, and what a process with it creates is open to the
 /// user and SYSTEM, as with any program the user starts.
 pub fn standard_token() -> Result<Token> {
-    let token = unsafe {
-        let mut level = SAFER_LEVEL_HANDLE::default();
-        SaferCreateLevel(
-            SAFER_SCOPEID_USER,
-            SAFER_LEVELID_NORMALUSER,
-            SAFER_LEVEL_OPEN,
-            &mut level,
-            None,
+    let own = unsafe {
+        let mut own = HANDLE::default();
+        OpenProcessToken(
+            GetCurrentProcess(),
+            TOKEN_DUPLICATE | TOKEN_QUERY | TOKEN_ASSIGN_PRIMARY | TOKEN_ADJUST_DEFAULT,
+            &mut own,
         )
-        .context("Preparing the standard rights failed (SaferCreateLevel)")?;
+        .context("Reading this process's rights failed")?;
+        Token(own)
+    };
+    let groups = ADMINISTRATOR_GROUPS
+        .iter()
+        .map(|sid| Sid::parse(sid))
+        .collect::<Result<Vec<_>>>()?;
+    let disable: Vec<SID_AND_ATTRIBUTES> = groups
+        .iter()
+        .map(|sid| SID_AND_ATTRIBUTES {
+            Sid: sid.0,
+            Attributes: 0,
+        })
+        .collect();
+    let delete = privileges_beyond_standard(&own)?;
+    let token = unsafe {
         let mut token = HANDLE::default();
-        let made = SaferComputeTokenFromLevel(
-            level,
+        CreateRestrictedToken(
+            own.0,
+            LUA_TOKEN,
+            Some(&disable),
+            Some(&delete),
             None,
             &mut token,
-            SAFER_COMPUTE_TOKEN_FROM_LEVEL_FLAGS(0),
-            None,
-        );
-        let _ = SaferCloseLevel(level);
-        made.context("Preparing the standard rights failed (SaferComputeTokenFromLevel)")?;
+        )
+        .context("Preparing the standard rights failed (CreateRestrictedToken)")?;
         Token(token)
     };
 
@@ -149,6 +175,50 @@ pub fn standard_token() -> Result<Token> {
         .context("Setting the default access of new objects failed")?;
     }
     Ok(token)
+}
+
+/// The privileges of `token` that a standard user does not have.
+fn privileges_beyond_standard(token: &Token) -> Result<Vec<LUID_AND_ATTRIBUTES>> {
+    let standard = STANDARD_PRIVILEGES
+        .iter()
+        .filter_map(|name| {
+            let mut luid = LUID::default();
+            unsafe { LookupPrivilegeValueW(PCWSTR::null(), &HSTRING::from(*name), &mut luid) }
+                .ok()
+                .map(|_| luid)
+        })
+        .collect::<Vec<_>>();
+    let mut len = 0;
+    unsafe {
+        let _ = GetTokenInformation(token.0, TokenPrivileges, None, 0, &mut len);
+    }
+    // u64 for the alignment of TOKEN_PRIVILEGES.
+    let mut buf = vec![0u64; (len as usize).div_ceil(8).max(1)];
+    unsafe {
+        GetTokenInformation(
+            token.0,
+            TokenPrivileges,
+            Some(buf.as_mut_ptr().cast()),
+            len,
+            &mut len,
+        )
+        .context("Reading this process's privileges failed")?;
+        let list = &*(buf.as_ptr() as *const TOKEN_PRIVILEGES);
+        let all =
+            std::slice::from_raw_parts(list.Privileges.as_ptr(), list.PrivilegeCount as usize);
+        Ok(all
+            .iter()
+            .filter(|p| {
+                !standard
+                    .iter()
+                    .any(|l| l.LowPart == p.Luid.LowPart && l.HighPart == p.Luid.HighPart)
+            })
+            .map(|p| LUID_AND_ATTRIBUTES {
+                Luid: p.Luid,
+                Attributes: Default::default(),
+            })
+            .collect())
+    }
 }
 
 /// Who may open what a process with the standard token creates, its own
@@ -237,6 +307,7 @@ mod tests {
     fn a_process_started_with_the_standard_token_is_not_elevated() {
         let token = standard_token().unwrap();
         assert!(!is_elevated(token.handle()));
+        assert!(privileges_beyond_standard(&token).unwrap().is_empty());
         assert!(integrity_rid(token.handle()) <= 0x2000);
 
         let system = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
@@ -269,6 +340,7 @@ mod tests {
             OpenProcessToken(pi.hProcess, TOKEN_QUERY, &mut child).unwrap();
             let child = Token(child);
             assert!(!is_elevated(child.handle()));
+            assert!(privileges_beyond_standard(&child).unwrap().is_empty());
             assert!(integrity_rid(child.handle()) <= 0x2000);
             assert_eq!(WaitForSingleObject(pi.hProcess, 10_000), WAIT_OBJECT_0);
             let mut code = 0;
