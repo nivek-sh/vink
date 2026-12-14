@@ -489,7 +489,7 @@ A Steam game started in the Child Session does not see the Steam client on your 
 vink launch "C:\Program Files (x86)\Steam\steamapps\common\MyGame\game.exe" --steam
 ```
 
-Point it at the game's own executable, not at Steam. The game runs with your account, so your profile shows it as being played. It needs no administrator rights and changes nothing in the game. Steam runs with your standard rights and cannot follow a game that runs as administrator, so leave `elevated` off for Steam games. The Steam overlay and Steam Input are untested. If the game is not in a Steam library folder (a copy, for example), put a `steam_appid.txt` with its app id next to the executable, or it may open on your desktop.
+Point it at the game's own executable, not at Steam. The game runs with your account, so your profile shows it as being played. It needs no administrator rights and changes nothing in the game. Steam runs with your standard rights and cannot follow a game that runs as administrator, so leave `elevated` off for Steam games. The Steam overlay (Shift+Tab) does not open: Steam loads it into the game but does not start its window, probably because the client and the game are in different sessions. Steam Input is untested; vink's own virtual gamepad works. If the game is not in a Steam library folder (a copy, for example), put a `steam_appid.txt` with its app id next to the executable, or it may open on your desktop.
 
 ### Two copies of the same app
 
