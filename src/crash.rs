@@ -958,6 +958,7 @@ mod tests {
             wait_process: None,
             timeout_ms: 5_000,
             run_as_invoker: false,
+            elevated: false,
             hide_rdp: false,
             gamepad: false,
             input: Default::default(),

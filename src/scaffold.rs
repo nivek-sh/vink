@@ -147,6 +147,7 @@ fn detect_target_process(port: u16, exe: &Path, timeout: Duration) -> Result<Str
             wait_process: None,
             timeout_ms: 0,
             run_as_invoker: false,
+            elevated: false,
             hide_rdp: false,
             gamepad: false,
             input: Default::default(),

@@ -68,6 +68,7 @@ mod provenance;
 mod recorder;
 mod replay;
 mod report;
+mod rights;
 mod runs;
 mod scaffold;
 mod scenario;

@@ -388,6 +388,9 @@ pub enum Commands {
         /// Set __COMPAT_LAYER=RunAsInvoker to bypass unnecessary UAC manifests
         #[arg(long)]
         run_as_invoker: bool,
+        /// Keep administrator rights: the elevated agent otherwise starts the app with your standard rights
+        #[arg(long)]
+        elevated: bool,
         /// Inject vink_shim.dll so the app does not detect the remote session (SM_REMOTESESSION). Use only for apps that refuse to run otherwise
         #[arg(long)]
         hide_rdp: bool,

@@ -157,10 +157,13 @@ impl ShmMapping {
             .encode_utf16()
             .collect();
         let size = std::mem::size_of::<XInputShm>() as u32;
+        // The app may run with fewer rights than an elevated agent.
+        let security = crate::rights::shared_object_security()?;
+        let attributes = security.attributes();
         let handle = unsafe {
             CreateFileMappingW(
                 INVALID_HANDLE_VALUE,
-                None,
+                Some(&attributes),
                 PAGE_READWRITE,
                 0,
                 size,

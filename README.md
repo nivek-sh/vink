@@ -49,7 +49,7 @@ Microsoft documents the APIs and graphics support vink uses. [Windows Child Sess
 
 4. Some apps ask for administrator rights. Many launchers ask without needing them: try `run_as_invoker = true` in the profile (or `vink launch --run-as-invoker`) first, which starts them without elevation.
 
-   An app that really needs administrator rights needs the elevated agent, and everything that agent launches runs elevated, including the processes the app starts. Install it with `vink init --elevated`, or with `vink autostart install --elevated` when vink is already set up (Windows asks for administrator approval; [Defender may block this step](#microsoft-defender-blocks-vink)). This copies vink to `%ProgramFiles%\vink`, which only administrators can change, and registers a Scheduled Task that starts the agent from there. Run the same command again after `vink update` so the elevated copy matches your version.
+   An app that really needs administrator rights needs the elevated agent. That agent still starts apps with your standard rights, unless the profile has `elevated = true` (or you pass `vink launch --elevated`): only then does the app run elevated, including the processes it starts. Install it with `vink init --elevated`, or with `vink autostart install --elevated` when vink is already set up (Windows asks for administrator approval; [Defender may block this step](#microsoft-defender-blocks-vink)). This copies vink to `%ProgramFiles%\vink`, which only administrators can change, and registers a Scheduled Task that starts the agent from there. Run the same command again after `vink update` so the elevated copy matches your version.
 
    Any process running as you can reach the elevated agent, so it only launches the apps you allow, and refuses `exec`. The allow list sits in `%ProgramFiles%\vink`, so changing it asks for administrator approval; the agent reads it at every launch, so no restart is needed:
 
@@ -489,7 +489,7 @@ A Steam game started in the Child Session does not see the Steam client on your 
 vink launch "C:\Program Files (x86)\Steam\steamapps\common\MyGame\game.exe" --steam
 ```
 
-Point it at the game's own executable, not at Steam. The game runs with your account, so your profile shows it as being played. It needs no administrator rights and changes nothing in the game. The Steam overlay and Steam Input are untested. If the game is not in a Steam library folder (a copy, for example), put a `steam_appid.txt` with its app id next to the executable, or it may open on your desktop.
+Point it at the game's own executable, not at Steam. The game runs with your account, so your profile shows it as being played. It needs no administrator rights and changes nothing in the game. Steam runs with your standard rights and cannot follow a game that runs as administrator, so leave `elevated` off for Steam games. The Steam overlay and Steam Input are untested. If the game is not in a Steam library folder (a copy, for example), put a `steam_appid.txt` with its app id next to the executable, or it may open on your desktop.
 
 ### Two copies of the same app
 

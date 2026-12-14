@@ -123,6 +123,7 @@
       "capture_output": "boolean",
       "context": "LaunchContext|null",
       "crash_monitor": "boolean",
+      "elevated": "boolean",
       "env": "map[string]",
       "exe": "string!",
       "gamepad": "boolean",
@@ -867,6 +868,7 @@
     },
     "LaunchResult": {
       "args": "[string]",
+      "elevated": "boolean",
       "env": "map[string]",
       "instance_files": "null|string",
       "instance_program": "null|string",
