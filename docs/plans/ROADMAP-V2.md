@@ -680,6 +680,7 @@ Conservar la numeración de E7. Antes de cada iniciativa comprobar qué se puede
       - Sin probar en vivo: las líneas de `OutputDebugString`, porque los argumentos de dx11-spin que las escriben no están permitidos, y FL27.
       - Aparte de 8.11, con dos copias: la segunda KCD se queda en la conexión de su SDK en línea (PROS) mientras la primera está conectada, y la segunda Little Nightmares sale con código 1 y abre el reporter de errores de Steam. Siguen en 2c.6.
     - *Cambia el comportamiento:* una app que necesitaba administrador y no lo dice en su perfil deja de tenerlo, y un cliente anterior nunca lo pide. Va en las notas de la versión.
+    - *Después de `alpha.20` (14-dic-2026):* el perfil `fl27` de la galería tenía `run_as_invoker = false` sin `elevated = true`, así que con el agente elevado su lanzador ya no habría arrancado. Ahora lo pide. Sin probar en vivo con FL27.
   - Hecho cuando KCD y Skyrim llegan a su menú con `steam = true` y el agente elevado, un proceso sin elevar puede consultar el juego, y una app con `elevated = true` sigue corriendo como administrador.
   - Probar también: el puente de Steam, el shim y las carpetas por copia, `vink stop` y `vink health`, y FL27, que hoy pide el agente elevado en algunas instalaciones.
   - Necesita reinstalar el agente elevado (UAC) para probarlo en vivo.
