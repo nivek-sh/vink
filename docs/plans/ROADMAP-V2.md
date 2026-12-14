@@ -790,6 +790,53 @@ Los siguientes trabajos quedan para después de la estable. Elegir por problemas
 | [NDP](PLAN-NDP.md) | Cuando haya un consumidor externo con necesidades concretas. | Comparar protocolos existentes y justificar los huecos con un cliente real antes de crear otro estándar. |
 
 - [ ] **7.3 · Habilidades por perfil (M).** Probar `[[tool]]` y `[[screen]]` con dos apps y comprobar que un cliente MCP descubre los cambios sin reinicio.
+  - *Estado (14-dic-2026):* no hay nada construido. Ninguna de las dos tablas existe en el código, y un perfil con ellas no se lee (las claves desconocidas fallan desde `alpha.18`). Lo que sigue es un boceto, sin código.
+  - **`[[screen]]`: reconocer en qué pantalla está la app.**
+    ```toml
+    [[screen]]
+    name = "main_menu"
+    title = "^My Game$"                  # opcional: expresión regular sobre el título de la ventana
+    ocr = ["New Game", "Options"]        # opcional: textos que deben aparecer (todos)
+    region = [0, 0, 800, 450]            # opcional: dónde buscar, en píxeles de la ventana
+    image = "screens/main_menu.png"      # opcional: plantilla, relativa al perfil
+    threshold = 0.9                      # opcional, con image
+    ```
+    - Todas las condiciones dadas deben cumplirse. Se prueban en el orden del perfil y gana la primera pantalla que encaja.
+    - `vink_observe` dice `screen` (o `null`). `vink_act` y `vink wait-visual` ganan `until: "screen"` con `screen = "<nombre>"`.
+    - `vink screens <perfil>` prueba cada pantalla con el frame actual y dice qué condición falla, para escribir el perfil sin adivinar.
+    - Coste: el OCR solo se hace si alguna pantalla lo pide, y solo en su `region`.
+  - **`[[tool]]`: acciones con nombre, hechas de pasos de `vink_act`.**
+    ```toml
+    [[tool]]
+    name = "start_new_game"
+    description = "From the main menu, start a new game on the given difficulty"
+    screen = "main_menu"                 # opcional: falla sin hacer nada si la app no está ahí
+    expect_screen = "in_game"            # opcional: espera esta pantalla al final y falla si no llega
+    params = { difficulty = { type = "string", enum = ["easy", "hard"], required = true } }
+    steps = [
+      { do = "click", x = 400, y = 200 },
+      { do = "type", text = "{difficulty}" },
+      { do = "key", keys = "Return" },
+    ]
+    ```
+    - Los pasos son los de `vink_act`, sin pasos nuevos: un perfil no puede hacer nada que un cliente no pueda ya. Nada de `exec`. La lista de apps permitidas del agente elevado no cambia.
+    - `{param}` solo se sustituye dentro de valores (`text`, `keys`, números), nunca en `do`. Los tipos son `string`, `integer`, `number` y `boolean`, con `enum` opcional.
+    - Cada herramienta lleva además `instance`, como el resto de herramientas con perfil.
+    - CLI: `vink tool <perfil> <nombre> --param k=v`, con la misma salida que `vink_act`.
+  - **Descubrimiento sin reinicio.**
+    - Cada `[[tool]]` se publica como herramienta MCP propia, `<perfil>__<nombre>` (prefijo configurable, máximo de 64 caracteres; si no cabe, se avisa y no se publica).
+    - El servidor declara `tools.listChanged`, vigila las carpetas de perfiles que ya resuelve (`.\profiles` del directorio actual y la carpeta del usuario) y manda `notifications/tools/list_changed` cuando cambia una herramienta o pantalla.
+    - Hoy `tools/list` se puede guardar una hora (`CACHE_TTL_MS`, «solo cambia con una vink nueva»). Con herramientas de perfil eso deja de ser cierto: bajar el TTL de la lista, o no darlo cuando hay herramientas de perfil.
+    - Para clientes que no atienden `list_changed`: una herramienta fija `vink_profile_tool` (perfil, nombre, parámetros) y un recurso `vink://profiles/<perfil>/tools` con suscripción. Así funciona en cualquier cliente, aunque se vea peor.
+    - Un perfil con errores no tumba el servidor: sus herramientas no se publican y `vink_profiles` dice por qué.
+  - **Hecho cuando:**
+    - dx11-spin y otra app real (VLC, por ejemplo) tienen al menos dos pantallas y una herramienta cada una, en perfiles de la galería.
+    - Con un cliente MCP abierto, añadir o cambiar una herramienta la hace aparecer o cambiar sin reiniciar el cliente ni `vink mcp`. Se anota con qué cliente y cuánto tarda.
+    - Una herramienta con `screen` falla sin tocar la app si está en otra pantalla.
+  - *Sin decidir:*
+    - Si `ocr` usa el OCR que ya tiene `vink_ocr` o algo más ligero.
+    - Si las herramientas de perfil cuentan para el contrato estable o se quedan como experimentales.
+    - Cuántas herramientas publicar como máximo, para no llenar el contexto del cliente.
 - [ ] **7.4 · Acciones locales (L).** Medir primero `vink_act` con esperas declarativas. Evaluar un lenguaje de scripting acotado solo si la latencia impide un caso concreto.
 - [ ] **7.5 · Diagnóstico gráfico con RenderDoc (L).** En una build propia, relacionar un píxel incorrecto con la llamada de dibujo responsable y medir el coste de captura.
 - [ ] **7.6 · Evaluación de agentes (L).** Tras validar E6 y el control del tiempo, repetir episodios y exportar acciones y resultados comparables entre agentes.
