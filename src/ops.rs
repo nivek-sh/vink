@@ -1,55 +1,15 @@
-use std::os::windows::process::CommandExt;
-use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result, bail};
-use windows::Win32::Foundation::{
-    GetHandleInformation, HANDLE, HANDLE_FLAG_INHERIT, HANDLE_FLAGS, SetHandleInformation,
-};
-use windows::Win32::System::Console::{
-    GetStdHandle, STD_ERROR_HANDLE, STD_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
-};
+use anyhow::{Context, Result, bail, ensure};
 
 use crate::agent::{send_request, send_request_with_timeout};
+use crate::history::{InitialState, LaunchContext, StartedFrom};
 use crate::host::{find_running_host_hwnd, stop_running_host};
-use crate::profile::{Profile, load_profile};
+use crate::profile::{Profile, SessionSection, load_profile};
 use crate::protocol::{AgentRequest, AgentResponse, VisualCondition};
 use crate::setup::{find_user_child_sessions, logoff_child_session_safe};
 use serde_json::json;
-
-const DETACHED_PROCESS_FLAG: u32 = 0x0000_0008;
-const CREATE_NEW_PROCESS_GROUP_FLAG: u32 = 0x0000_0200;
-
-/// Spawns a process that outlives this one without handing it our standard
-/// handles. Rust creates every child with handle inheritance on, so a detached
-/// host would otherwise keep the caller's stdout pipe open, and anything
-/// reading vink's output (`vink up | tee`, CI, the SDKs) would wait until the
-/// host exits. The flags are restored afterwards.
-fn spawn_detached(cmd: &mut Command) -> std::io::Result<Child> {
-    let std_ids: [STD_HANDLE; 3] = [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE];
-    let mut restore: Vec<HANDLE> = Vec::new();
-    for id in std_ids {
-        let Ok(handle) = (unsafe { GetStdHandle(id) }) else {
-            continue;
-        };
-        if handle.is_invalid() || restore.contains(&handle) {
-            continue;
-        }
-        let mut flags = 0u32;
-        if unsafe { GetHandleInformation(handle, &mut flags) }.is_ok()
-            && flags & HANDLE_FLAG_INHERIT.0 != 0
-            && unsafe { SetHandleInformation(handle, HANDLE_FLAG_INHERIT.0, HANDLE_FLAGS(0)) }
-                .is_ok()
-        {
-            restore.push(handle);
-        }
-    }
-    let child = cmd.spawn();
-    for handle in restore {
-        let _ = unsafe { SetHandleInformation(handle, HANDLE_FLAG_INHERIT.0, HANDLE_FLAG_INHERIT) };
-    }
-    child
-}
+use sha2::Digest;
 
 pub fn load_optional_profile(spec: Option<&str>) -> Result<Option<Profile>> {
     match spec {
@@ -65,11 +25,16 @@ pub fn status_snapshot(port: u16) -> serde_json::Value {
             Ok(AgentResponse::Ok { data }) => Some(data),
             _ => None,
         };
-    serde_json::json!({
+    let warnings = session_warnings(agent.as_ref());
+    let mut status = serde_json::json!({
         "host": crate::setup::query_system_status(),
         "host_window": crate::host::control_preview(crate::host::PreviewAction::Status).ok(),
         "agent": agent,
-    })
+    });
+    if !warnings.is_empty() {
+        status["warnings"] = serde_json::json!(warnings);
+    }
+    status
 }
 
 /// Which window an input or capture command targets. A profile supplies the
@@ -186,16 +151,14 @@ pub(crate) fn select_profile_run(
 }
 
 pub(crate) fn fetch_runs(port: u16) -> Result<Vec<crate::runs::RunInfo>> {
-    let data = match send_request(
+    let data = send_request(
         port,
         &AgentRequest::Runs {
             run_id: None,
             label: None,
         },
-    )? {
-        AgentResponse::Ok { data } => data,
-        AgentResponse::Error { message, .. } => bail!("Agent error: {message}"),
-    };
+    )?
+    .into_data()?;
     serde_json::from_value(data["runs"].clone()).context("Invalid runs response from agent")
 }
 
@@ -274,9 +237,27 @@ pub struct UpOptions {
     pub visible: bool,
     pub audio: bool,
     pub clipboard: bool,
-    pub wait_ms: u64,
+    /// Let Windows start the user's startup programs in the session.
+    pub startup_apps: bool,
+    pub timeout_ms: u64,
     /// Close a session whose agent is gone or outdated before starting.
     pub repair: bool,
+}
+
+impl UpOptions {
+    /// The session to open: these options over the profile's.
+    fn session(&self, profile: Option<&SessionSection>) -> SessionSection {
+        let base = profile.cloned().unwrap_or_default();
+        SessionSection {
+            width: self.width.unwrap_or(base.width),
+            height: self.height.unwrap_or(base.height),
+            background: base.background && !self.visible,
+            audio: base.audio || self.audio,
+            clipboard: base.clipboard || self.clipboard,
+            startup_apps: base.startup_apps || self.startup_apps,
+            port: base.port,
+        }
+    }
 }
 
 pub fn up(default_port: u16, opts: &UpOptions) -> Result<serde_json::Value> {
@@ -285,31 +266,14 @@ pub fn up(default_port: u16, opts: &UpOptions) -> Result<serde_json::Value> {
         .as_ref()
         .map(|p| p.effective_port(default_port))
         .unwrap_or(default_port);
-    let width = opts
-        .width
-        .or_else(|| prof.as_ref().map(|p| p.session.width))
-        .unwrap_or(1280);
-    let height = opts
-        .height
-        .or_else(|| prof.as_ref().map(|p| p.session.height))
-        .unwrap_or(720);
-    let background = !opts.visible && prof.as_ref().map(|p| p.session.background).unwrap_or(true);
-    let audio = opts.audio || prof.as_ref().map(|p| p.session.audio).unwrap_or(false);
-    let clipboard = opts.clipboard || prof.as_ref().map(|p| p.session.clipboard).unwrap_or(false);
+    let session = opts.session(prof.as_ref().map(|p| &p.session));
+    let (width, height) = (session.width, session.height);
     let repaired = if opts.repair {
         repair_session(port)
     } else {
         None
     };
-    let mut res = ensure_session_up(
-        port,
-        width,
-        height,
-        background,
-        audio,
-        clipboard,
-        opts.wait_ms,
-    )?;
+    let mut res = ensure_session_up(port, &session, opts.timeout_ms)?;
     if let Some(closed) = repaired {
         res["repaired"] = closed;
     }
@@ -352,6 +316,12 @@ pub struct RunOptions {
     pub instance: Option<String>,
     /// Delete the instance's own files first, after stopping it.
     pub fresh: bool,
+    /// Put this saved state back into the instance first (`vink state`).
+    pub state: Option<String>,
+    /// Delete the instance's `[state] paths` first, keeping the rest.
+    pub clean_state: bool,
+    /// Put this generation in the instance first: an id, an alias or `latest`.
+    pub generation: Option<String>,
     /// Override `[instances] vram` (`warn`, `refuse`, `off`) for this launch.
     pub vram: Option<crate::profile::VramPolicy>,
     /// Override `[instances] handover_ms` for this launch (`0` disables).
@@ -361,20 +331,21 @@ pub struct RunOptions {
 /// Launch a profile's app: optionally bring the session up, stop running
 /// instances and run the deploy steps first.
 pub fn run_profile(default_port: u16, spec: &str, opts: &RunOptions) -> Result<serde_json::Value> {
-    let (prof_path, prof) = load_profile(spec)?;
-    let port = prof.effective_port(default_port);
+    let (path, prof) = load_profile(spec)?;
+    run_loaded(prof.effective_port(default_port), &path, &prof, opts)
+}
+
+/// `run_profile` for a profile that was read already, from `prof_path`.
+pub fn run_loaded(
+    port: u16,
+    prof_path: &std::path::Path,
+    prof: &Profile,
+    opts: &RunOptions,
+) -> Result<serde_json::Value> {
     let resolved = prof.resolve_launch(opts.instance.as_deref())?;
 
     let up_result = if opts.up {
-        let mut res = ensure_session_up(
-            port,
-            prof.session.width,
-            prof.session.height,
-            prof.session.background,
-            prof.session.audio,
-            prof.session.clipboard,
-            25_000,
-        )?;
+        let mut res = ensure_session_up(port, &prof.session, 25_000)?;
         if let Some(warning) = size_mismatch_warning(&res, prof.session.width, prof.session.height)
         {
             res["warning"] = warning.into();
@@ -385,15 +356,20 @@ pub fn run_profile(default_port: u16, spec: &str, opts: &RunOptions) -> Result<s
     };
     check_elevation(
         port,
-        &prof,
+        prof,
         opts.instance.as_deref(),
         &resolved.args,
         &resolved.env,
     )?;
-    // An older agent would drop the variables and start the app without them.
-    if !resolved.env.is_empty() {
-        crate::client::require(port, "launch_env")?;
-    }
+    let uses = crate::client::LaunchUses {
+        env: !resolved.env.is_empty(),
+        own_input: !prof.app.input.is_session(),
+        gamepad: prof.app.gamepad,
+        crash_monitor: prof.app.crash_monitor,
+        steam: prof.app.steam,
+        instance: opts.instance.is_some(),
+    };
+    crate::client::check_launch(port, &uses)?;
 
     let instance = opts.instance.as_deref().map(|name| prof.instance(name));
     let deploy_instance = match &opts.instance {
@@ -407,6 +383,48 @@ pub fn run_profile(default_port: u16, spec: &str, opts: &RunOptions) -> Result<s
         own_files.is_some(),
         resolved.instance_dir.is_some(),
     )?;
+    let touches_state = opts.state.is_some() || opts.clean_state;
+    let mut state_parts = Vec::new();
+    let mut apart = None;
+    if touches_state {
+        let name = opts
+            .instance
+            .as_deref()
+            .context("--state and --clean-state need --instance: a state belongs to an instance")?;
+        let scope = crate::state::Scope::of_profile(prof, name)?;
+        if let Some(state) = &opts.state {
+            state_parts = crate::state::check_saved(prof, state)?;
+        }
+        // Otherwise what the instance has from a generation goes away first.
+        if !opts.fresh && opts.generation.is_none() {
+            let mut parts = state_parts.clone();
+            if opts.clean_state {
+                parts.extend(scope.rels());
+            }
+            crate::generation::check_state_apart(&scope.store, name, &parts)?;
+            apart = Some((scope.store, parts));
+        }
+    }
+    let generation = match (&opts.generation, opts.instance.as_deref()) {
+        (Some(_), None) => {
+            bail!("--generation needs --instance: the original folders are never changed")
+        }
+        (Some(spec), Some(name)) => {
+            ensure!(
+                !opts.deploy && !opts.force_deploy,
+                "--generation and --deploy both say what is deployed: use one of them"
+            );
+            ensure!(
+                opts.state.is_none() || !prof.state.paths.is_empty(),
+                "Without [state] paths in the profile, a saved state may also hold deployed files, and they would mix with the generation's: list its saves and settings there"
+            );
+            let generation = crate::generation::find_for(prof, spec)?;
+            generation.check(prof, name)?;
+            generation.check_apart_from(prof, name, &state_parts)?;
+            Some(generation)
+        }
+        (None, _) => None,
+    };
     let label = match &instance {
         Some(i) => {
             i.check()?;
@@ -415,7 +433,21 @@ pub fn run_profile(default_port: u16, spec: &str, opts: &RunOptions) -> Result<s
         None => prof.app.name.clone(),
     };
     let mut warnings: Vec<String> = Vec::new();
-    let replacing = (opts.restart || opts.fresh).then_some(label.as_str());
+    if let Some(name) = opts.instance.as_deref()
+        && own_files.is_some()
+        && (generation.is_some() || !opts.fresh)
+        && let Some(agent) = no_own_programs(port)
+    {
+        warnings.extend(crate::generation::check_programs(
+            prof,
+            name,
+            generation.as_ref(),
+            agent,
+        )?);
+    }
+    let touches_files = opts.fresh || touches_state || generation.is_some();
+    let replaces = opts.restart || touches_files;
+    let replacing = replaces.then_some(label.as_str());
     if prof.instances.max.is_some()
         && let Ok(AgentResponse::Ok { data }) = send_request(
             port,
@@ -428,15 +460,41 @@ pub fn run_profile(default_port: u16, spec: &str, opts: &RunOptions) -> Result<s
         check_instance_limit(&prof.app.name, prof.instances.max, &data["runs"], replacing)?;
     }
 
-    let stopped = if opts.restart || opts.fresh {
-        let s = stop_profile_runs(port, &prof, Some(&label), Duration::ZERO);
-        std::thread::sleep(Duration::from_millis(500));
-        Some(s)
+    // Nothing below may change the instance's files unless it is known to have ended.
+    let stopped = if replaces {
+        let done = stop_profile_runs(port, prof, Some(&label), Duration::ZERO)?;
+        Some(done["stopped"].clone())
     } else {
         None
     };
 
-    check_vram_before_launch(port, &prof, opts.vram, &mut warnings)?;
+    if let Some(name) = opts.instance.as_deref()
+        && touches_files
+    {
+        crate::state::ensure_no_other_run(port, prof, name)?;
+    }
+
+    check_vram_before_launch(port, prof, opts.vram, &mut warnings)?;
+
+    if let Some(name) = opts.instance.as_deref()
+        && crate::state::recover_instance(std::path::Path::new(&prof.app.launch_exe), name)?
+    {
+        warnings.push(format!(
+            "A change to the files of instance {name} was interrupted. They are back as they were before it"
+        ));
+        // And so is the generation it had.
+        if let Some((store, parts)) = &apart {
+            crate::generation::check_state_apart(store, name, parts)?;
+        }
+    }
+
+    // What a crash left in the instance, kept before anything changes it.
+    let failure_state = match opts.instance.as_deref() {
+        Some(name) if own_files.is_some() || resolved.instance_dir.is_some() => {
+            crate::state::keep_failure(port, prof, name)?
+        }
+        _ => None,
+    };
 
     if opts.fresh {
         if let Some(files) = own_files {
@@ -446,9 +504,23 @@ pub fn run_profile(default_port: u16, spec: &str, opts: &RunOptions) -> Result<s
         }
     }
 
+    let (mut cleaned, mut restored, mut placed) = (None, None, None);
+    if let Some(name) = opts.instance.as_deref() {
+        if opts.clean_state {
+            cleaned = Some(crate::state::clean_profile(prof, name)?);
+        }
+        if let Some(generation) = &generation {
+            let report = crate::generation::place(prof, name, generation, None)?;
+            placed = Some(serde_json::to_value(report)?);
+        }
+        if let Some(state) = &opts.state {
+            restored = Some(crate::state::restore_profile(prof, name, state)?);
+        }
+    }
+
     let deploy_report = if opts.deploy || opts.force_deploy {
         Some(crate::profile::run_deploy(
-            &prof,
+            prof,
             opts.force_deploy,
             false,
             deploy_instance.as_ref(),
@@ -457,12 +529,43 @@ pub fn run_profile(default_port: u16, spec: &str, opts: &RunOptions) -> Result<s
         None
     };
 
+    if placed.is_none()
+        && own_files.is_some()
+        && let Some(name) = opts.instance.as_deref()
+    {
+        match crate::generation::status(prof, name) {
+            Ok(Some(status)) => placed = Some(serde_json::to_value(status)?),
+            Ok(None) => {}
+            Err(e) => warnings.push(format!("Its generation is unknown: {e:#}")),
+        }
+    }
+
     if let Some(dir) = &resolved.instance_dir {
         std::fs::create_dir_all(dir)
             .with_context(|| format!("Could not create instance directory {dir}"))?;
     }
 
-    let launch = match send_request(
+    let context = LaunchContext {
+        profile: Some(prof.app.name.clone()),
+        profile_sha256: Some(applied_profile_sha256(prof, opts)?),
+        generation: placed
+            .as_ref()
+            .and_then(|p| p["id"].as_str())
+            .map(str::to_string),
+        generation_changed: placed
+            .as_ref()
+            .is_some_and(|p| p["changed"]["count"].as_u64().unwrap_or(0) > 0),
+        initial_state: Some(match &restored {
+            Some(state) => InitialState::saved(&state.name, state.id.clone()),
+            None if cleaned.is_some() || opts.fresh => InitialState::of(StartedFrom::Empty),
+            None if own_files.is_some() || resolved.instance_dir.is_some() => {
+                InitialState::of(StartedFrom::Inherited)
+            }
+            None => InitialState::of(StartedFrom::Unknown),
+        }),
+        keep: prof.history.keep.clone(),
+    };
+    let launch = send_request(
         port,
         &AgentRequest::Launch {
             exe: prof.app.launch_exe.clone(),
@@ -472,8 +575,10 @@ pub fn run_profile(default_port: u16, spec: &str, opts: &RunOptions) -> Result<s
             wait_process: prof.app.target_process.clone(),
             timeout_ms: prof.app.wait_timeout_ms,
             run_as_invoker: prof.app.run_as_invoker,
+            elevated: prof.app.elevated,
             hide_rdp: !opts.no_hide_rdp && prof.app.hide_rdp,
             gamepad: prof.app.gamepad,
+            input: prof.app.input,
             steam: prof.app.steam,
             instance,
             capture_output: false,
@@ -481,11 +586,10 @@ pub fn run_profile(default_port: u16, spec: &str, opts: &RunOptions) -> Result<s
             log_files: prof.logs.files.clone(),
             crash_monitor: prof.app.crash_monitor,
             handover_ms: opts.handover_ms.or(prof.instances.handover_ms),
+            context: Some(Box::new(context)),
         },
-    )? {
-        AgentResponse::Ok { data } => data,
-        AgentResponse::Error { message, .. } => bail!("Agent error: {message}"),
-    };
+    )?
+    .into_data()?;
 
     if let Some(files) = own_files {
         let _ = files.record_metadata(
@@ -502,6 +606,18 @@ pub fn run_profile(default_port: u16, spec: &str, opts: &RunOptions) -> Result<s
         "deploy": deploy_report,
         "launch": launch,
     });
+    if let Some(kept) = failure_state {
+        out["failure_state"] = serde_json::to_value(kept)?;
+    }
+    if let Some(paths) = cleaned {
+        out["clean_state"] = json!(paths);
+    }
+    if let Some(restored) = restored {
+        out["state"] = serde_json::to_value(restored)?;
+    }
+    if let Some(placed) = placed {
+        out["generation"] = placed;
+    }
     if opts.instance.is_some()
         && let Some(warning) = crate::instances::default_size_warning()
     {
@@ -514,6 +630,30 @@ pub fn run_profile(default_port: u16, spec: &str, opts: &RunOptions) -> Result<s
         out["instance_dir"] = dir.into();
     }
     Ok(out)
+}
+
+/// Why the agent would start the original programs and not an instance's own,
+/// if it would. The launch reports a missing agent.
+fn no_own_programs(port: u16) -> Option<crate::generation::NoPrograms> {
+    use crate::generation::NoPrograms;
+    let Ok(AgentResponse::Ok { data }) = send_request(port, &AgentRequest::Status) else {
+        return None;
+    };
+    if data["launch_restricted"].as_bool() == Some(true) {
+        return Some(NoPrograms::Restricted);
+    }
+    (!crate::client::has_feature(port, "instance_programs")).then_some(NoPrograms::Older)
+}
+
+/// SHA-256 of the profile with its defaults and what `opts` change of it, as
+/// a generation's is made. Two runs with the same one were told the same.
+pub(crate) fn applied_profile_sha256(prof: &Profile, opts: &RunOptions) -> Result<String> {
+    let mut applied = prof.clone();
+    applied.app.hide_rdp &= !opts.no_hide_rdp;
+    applied.instances.vram = opts.vram.unwrap_or(applied.instances.vram);
+    applied.instances.handover_ms = opts.handover_ms.or(applied.instances.handover_ms);
+    let text = serde_json::to_string_pretty(&applied)?;
+    Ok(crate::state::hex(sha2::Sha256::digest(text)))
 }
 
 fn check_fresh_allowed(
@@ -843,7 +983,7 @@ pub fn stop_profile(
         }
         None => None,
     };
-    let mut out = stop_profile_runs(port, &prof, only.as_deref(), grace);
+    let mut out = stop_profile_runs(port, &prof, only.as_deref(), grace)?;
     out["profile"] = prof.app.name.clone().into();
     Ok(out)
 }
@@ -871,54 +1011,169 @@ fn profile_labels(runs: &serde_json::Value, name: &str) -> Vec<String> {
     labels
 }
 
+/// How long vink waits for a stopped copy to end when `[app] stop_timeout_ms` is unset.
+pub const DEFAULT_STOP_TIMEOUT_MS: u64 = 10_000;
+/// How often vink asks whether a stopped copy has ended.
+const STOP_POLL: Duration = Duration::from_millis(100);
+
+/// The agent's list of runs, or `None` when no agent serves `port`, so
+/// nothing runs in the session. An agent that is there and does not answer
+/// is an error: then nobody knows what runs.
+fn known_runs(port: u16) -> Result<Option<serde_json::Value>> {
+    let request = AgentRequest::Runs {
+        run_id: None,
+        label: None,
+    };
+    match send_request(port, &request) {
+        Ok(AgentResponse::Ok { data }) => Ok(Some(data["runs"].clone())),
+        Ok(AgentResponse::Error { message, .. }) => bail!("the agent said: {message}"),
+        Err(e) if crate::instances::no_agent(&e) => Ok(None),
+        Err(e) => Err(e).context("the agent did not answer"),
+    }
+}
+
+/// The labels in `labels` that some running run still has.
+fn still_running(runs: &serde_json::Value, labels: &[String]) -> Vec<String> {
+    let mut left: Vec<String> = runs
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|r| r["running"].as_bool() == Some(true))
+        .filter_map(|r| r["label"].as_str())
+        .filter(|l| labels.iter().any(|w| w == l))
+        .map(str::to_string)
+        .collect();
+    left.sort();
+    left.dedup();
+    left
+}
+
+/// Waits until no run labelled one of `labels` is running, asking `runs`
+/// every `poll`. Fails when that is not known, or not so by `timeout`.
+fn wait_until_ended(
+    mut runs: impl FnMut() -> Result<Option<serde_json::Value>>,
+    labels: &[String],
+    timeout: Duration,
+    poll: Duration,
+) -> Result<()> {
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        let left = match runs().context("Could not confirm that it stopped")? {
+            Some(runs) => still_running(&runs, labels),
+            // The agent went away, and its session with it.
+            None => Vec::new(),
+        };
+        if left.is_empty() {
+            return Ok(());
+        }
+        if std::time::Instant::now() >= deadline {
+            bail!(
+                "{} still running {} ms after it was stopped. Try again, or raise [app] stop_timeout_ms",
+                left.join(", "),
+                timeout.as_millis()
+            );
+        }
+        std::thread::sleep(poll);
+    }
+}
+
+/// Waits until none of the profile's processes runs in the session.
+fn wait_until_gone(port: u16, prof: &Profile, timeout: Duration) -> Result<()> {
+    let deadline = std::time::Instant::now() + timeout;
+    for name in prof.processes_to_stop() {
+        loop {
+            let request = AgentRequest::ProcessStatus {
+                pid: None,
+                process_name: Some(name.clone()),
+            };
+            let running = match send_request(port, &request) {
+                Ok(AgentResponse::Ok { data }) => data["running"].as_bool() == Some(true),
+                Ok(AgentResponse::Error { message, .. }) => {
+                    bail!("Could not confirm that {name} stopped: the agent said: {message}")
+                }
+                Err(e) if crate::instances::no_agent(&e) => false,
+                Err(e) => {
+                    return Err(e).context(format!(
+                        "Could not confirm that {name} stopped: the agent did not answer"
+                    ));
+                }
+            };
+            if !running {
+                break;
+            }
+            if std::time::Instant::now() >= deadline {
+                bail!(
+                    "{name} still running {} ms after it was stopped. Try again, or raise [app] stop_timeout_ms",
+                    timeout.as_millis()
+                );
+            }
+            std::thread::sleep(STOP_POLL);
+        }
+    }
+    Ok(())
+}
+
 /// Stops the runs a profile launched, instances included, or only those
-/// labelled `only`. Only when the agent knows no run of the profile, for
-/// example after it restarted, falls back to killing its processes by name.
+/// labelled `only`, and returns once they have ended. Only when the agent
+/// knows no run of the profile, for example after it restarted, falls back
+/// to killing its processes by name. Either way `stopped` has one entry for
+/// each: `closed` and `terminated` are process ids.
+///
+/// Fails when the agent refuses, does not answer, or the runs do not end
+/// within `[app] stop_timeout_ms`: callers must not change files then.
 pub fn stop_profile_runs(
     port: u16,
     prof: &Profile,
     only: Option<&str>,
     grace: Duration,
-) -> serde_json::Value {
-    let runs = send_request(
-        port,
-        &AgentRequest::Runs {
-            run_id: None,
-            label: None,
-        },
-    );
-    let labels = match runs {
-        Ok(AgentResponse::Ok { data }) => profile_labels(&data["runs"], &prof.app.name),
-        _ => Vec::new(),
+) -> Result<serde_json::Value> {
+    let what = only.unwrap_or(&prof.app.name);
+    let Some(runs) =
+        known_runs(port).with_context(|| format!("Could not tell whether {what} is running"))?
+    else {
+        return Ok(serde_json::json!({
+            "stopped": [],
+            "note": "No agent is running, so nothing runs in the session.",
+        }));
     };
+    let timeout =
+        Duration::from_millis(prof.app.stop_timeout_ms.unwrap_or(DEFAULT_STOP_TIMEOUT_MS));
+    let labels: Vec<String> = profile_labels(&runs, &prof.app.name)
+        .into_iter()
+        .filter(|l| only.is_none_or(|o| o == l))
+        .collect();
     // By name, a restart of one instance would stop the others too.
     let is_instance = only.is_some_and(|l| l != prof.app.name);
     if !labels.is_empty() || is_instance {
         let mut stopped = Vec::new();
-        for label in labels.into_iter().filter(|l| only.is_none_or(|o| o == l)) {
-            match send_request(
-                port,
-                &AgentRequest::Stop {
-                    run_id: None,
-                    label: Some(label),
-                    grace_ms: grace.as_millis() as u64,
-                },
-            ) {
+        for label in &labels {
+            let request = AgentRequest::Stop {
+                run_id: None,
+                label: Some(label.clone()),
+                grace_ms: grace.as_millis() as u64,
+            };
+            match send_request(port, &request) {
                 Ok(AgentResponse::Ok { data }) => {
                     stopped.extend(data["stopped"].as_array().cloned().unwrap_or_default())
                 }
                 Ok(AgentResponse::Error { message, .. }) => {
-                    return serde_json::json!({ "error": message });
+                    bail!("The agent could not stop {label}: {message}")
                 }
-                Err(e) => return serde_json::json!({ "error": format!("{e:#}") }),
+                Err(e) => {
+                    return Err(e)
+                        .context(format!("The agent did not answer while stopping {label}"));
+                }
             }
         }
-        return serde_json::json!({ "runs": stopped });
+        wait_until_ended(|| known_runs(port), &labels, timeout, STOP_POLL)?;
+        return Ok(serde_json::json!({ "stopped": stopped }));
     }
-    serde_json::json!({
-        "results": stop_profile_processes(port, prof),
+    let stopped = stop_profile_processes(port, prof);
+    wait_until_gone(port, prof, timeout)?;
+    Ok(serde_json::json!({
+        "stopped": stopped,
         "note": "No run launched from this profile is known to the agent, so its processes were stopped by name. Processes with those names outside vink were stopped too.",
-    })
+    }))
 }
 
 /// Trailing lines of a profile's log files.
@@ -961,6 +1216,81 @@ mod verify_tests {
             ]
         );
         assert!(error_lines(&json!(null)).is_empty());
+    }
+
+    fn runs(list: &[(&str, bool)]) -> serde_json::Value {
+        json!(
+            list.iter()
+                .map(|(label, running)| json!({ "label": label, "running": running }))
+                .collect::<Vec<_>>()
+        )
+    }
+
+    #[test]
+    fn a_stopped_copy_counts_as_ended_only_when_the_agent_says_so() {
+        let b = vec!["fl27@b".to_string()];
+        let fast = Duration::from_millis(1);
+        // Ends after two answers; the other copy keeps running throughout.
+        let mut answers = vec![
+            runs(&[("fl27@b", true), ("fl27@a", true)]),
+            runs(&[("fl27@b", true), ("fl27@a", true)]),
+            runs(&[("fl27@b", false), ("fl27@a", true)]),
+        ]
+        .into_iter();
+        let mut asked = 0;
+        wait_until_ended(
+            || {
+                asked += 1;
+                Ok(answers.next())
+            },
+            &b,
+            Duration::from_secs(5),
+            fast,
+        )
+        .unwrap();
+        assert_eq!(asked, 3);
+
+        // Too slow: it gives up and says which copy.
+        let slow = wait_until_ended(
+            || Ok(Some(runs(&[("fl27@b", true)]))),
+            &b,
+            Duration::from_millis(20),
+            fast,
+        )
+        .unwrap_err();
+        assert!(
+            format!("{slow:#}").contains("fl27@b still running"),
+            "{slow:#}"
+        );
+
+        // An agent that does not answer is not an agent that stopped it.
+        let silent = wait_until_ended(
+            || bail!("the agent did not answer"),
+            &b,
+            Duration::from_secs(5),
+            fast,
+        )
+        .unwrap_err();
+        assert!(
+            format!("{silent:#}").contains("Could not confirm"),
+            "{silent:#}"
+        );
+
+        // An agent that went away took its session with it.
+        wait_until_ended(|| Ok(None), &b, Duration::from_secs(5), fast).unwrap();
+    }
+
+    #[test]
+    fn only_running_runs_with_the_stopped_labels_count() {
+        let list = runs(&[
+            ("fl27@b", false),
+            ("fl27@b", true),
+            ("fl27@bb", true),
+            ("fl27", true),
+        ]);
+        assert_eq!(still_running(&list, &["fl27@b".into()]), ["fl27@b"]);
+        assert!(still_running(&list, &["fl27@c".into()]).is_empty());
+        assert!(still_running(&json!(null), &["fl27@b".into()]).is_empty());
     }
 
     #[test]
@@ -1049,6 +1379,9 @@ pub fn verify_change(
             no_hide_rdp: false,
             instance: opts.instance.clone(),
             fresh: false,
+            state: None,
+            clean_state: false,
+            generation: None,
             vram: None,
             handover_ms: None,
         },
@@ -1152,6 +1485,9 @@ pub fn verify_change(
     let covered_by: Vec<crate::cover::CoveringWindow> =
         serde_json::from_value(status["covered_by"].clone()).unwrap_or_default();
     notes.extend(covered_by.iter().map(crate::cover::describe));
+    let own_input: Vec<crate::app_input::OwnInput> =
+        serde_json::from_value(status["own_input"].clone()).unwrap_or_default();
+    notes.extend(own_input.into_iter().filter_map(|i| i.warning));
     let log_errors = error_lines(&output);
     if !log_errors.is_empty() {
         problems.push(format!("{} log lines look like errors", log_errors.len()));
@@ -1238,10 +1574,7 @@ pub fn clipboard_set(
         png.as_deref().unwrap_or_default(),
         Duration::from_secs(3),
     )?;
-    let mut data = match reply.resp {
-        AgentResponse::Ok { data } => data,
-        AgentResponse::Error { message, .. } => bail!("Agent error: {message}"),
-    };
+    let mut data = reply.resp.into_data()?;
     if paste {
         let key = AgentRequest::Key {
             keys: vec!["Ctrl+V".into()],
@@ -1251,10 +1584,9 @@ pub fn clipboard_set(
             run_id: t.run_id.clone(),
             frame_id: None,
         };
-        data["pasted"] = match send_request(t.port, &key)? {
-            AgentResponse::Ok { data } => data,
-            AgentResponse::Error { message, .. } => bail!("Copied, but pasting failed: {message}"),
-        };
+        data["pasted"] = send_request(t.port, &key)?
+            .into_data()
+            .context("Copied, but pasting failed")?;
     }
     Ok(data)
 }
@@ -1266,97 +1598,18 @@ pub fn clipboard_get(port: u16, image: bool) -> Result<(serde_json::Value, Vec<u
         &AgentRequest::ClipboardGet { image },
         Duration::from_secs(3),
     )?;
-    match reply.resp {
-        AgentResponse::Ok { data } => Ok((data, reply.attachment)),
-        AgentResponse::Error { message, .. } => bail!("Agent error: {message}"),
-    }
-}
-
-/// What `vink logs` reads. With a run id, what that run wrote. With a
-/// profile, what its newest run wrote since it was launched, or the tail of
-/// the profile's log files when the agent knows no such run or `history` is
-/// set. `file` keeps only log files whose path contains it.
-pub fn logs(
-    default_port: u16,
-    profile: Option<&str>,
-    run_id: Option<&str>,
-    tail: usize,
-    file: Option<&str>,
-    history: bool,
-) -> Result<serde_json::Value> {
-    let prof = profile.map(load_profile).transpose()?.map(|(_, p)| p);
-    let port = prof
-        .as_ref()
-        .map_or(default_port, |p| p.effective_port(default_port));
-    let run_output = |run_id: &str| -> Result<serde_json::Value> {
-        let req = AgentRequest::RunOutput {
-            run_id: run_id.to_string(),
-            tail_lines: tail,
-        };
-        let mut data = match send_request(port, &req)? {
-            AgentResponse::Ok { data } => data,
-            AgentResponse::Error { message, .. } => bail!("Agent error: {message}"),
-        };
-        if let Some(f) = file
-            && let Some(logs) = data.get_mut("logs").and_then(|l| l.as_array_mut())
-        {
-            let f = f.to_lowercase();
-            logs.retain(|l| {
-                l["path"]
-                    .as_str()
-                    .is_some_and(|p| p.to_lowercase().contains(&f))
-            });
-        }
-        Ok(data)
-    };
-    if let Some(run_id) = run_id {
-        return run_output(run_id);
-    }
-    let Some(prof) = prof else {
-        bail!("logs needs a profile or a run id");
-    };
-    let name = prof.app.name.clone();
-    if !history && let Some(run_id) = newest_run_with_logs(port, &name) {
-        let mut data = run_output(&run_id)?;
-        data["profile"] = name.into();
-        return Ok(data);
-    }
-    Ok(serde_json::json!({
-        "profile": name,
-        "files": crate::profile::read_profile_logs(&prof, tail, file),
-    }))
-}
-
-/// The newest run of profile `name`, instances included, that knows where its
-/// log files started.
-fn newest_run_with_logs(port: u16, name: &str) -> Option<String> {
-    let req = AgentRequest::Runs {
-        run_id: None,
-        label: None,
-    };
-    let Ok(AgentResponse::Ok { data }) = send_request(port, &req) else {
-        return None;
-    };
-    data["runs"]
-        .as_array()?
-        .iter()
-        .rev()
-        .filter(|r| r["label"].as_str().is_some_and(|l| is_label_of(name, l)))
-        .find(|r| r["log_files"].as_array().is_some_and(|a| !a.is_empty()))
-        .and_then(|r| r["run_id"].as_str())
-        .map(str::to_string)
+    Ok((reply.resp.into_data()?, reply.attachment))
 }
 
 pub fn ensure_session_up(
     port: u16,
-    width: i32,
-    height: i32,
-    background: bool,
-    audio: bool,
-    clipboard: bool,
-    wait_ms: u64,
+    session: &SessionSection,
+    timeout_ms: u64,
 ) -> Result<serde_json::Value> {
     if let Some(data) = probe_agent(port)? {
+        if let Some(sid) = disconnected_session(&data) {
+            return reconnect_session(port, session, sid, data, timeout_ms);
+        }
         return Ok(serde_json::json!({
             "already_running": true,
             "host_spawned": false,
@@ -1367,38 +1620,11 @@ pub fn ensure_session_up(
     let mut host_spawned = false;
     let mut host_pid = None;
     if find_running_host_hwnd().is_none() {
-        let exe = std::env::current_exe().context("Could not locate current vink.exe")?;
-        let mut cmd = Command::new(&exe);
-        cmd.args([
-            "--port",
-            &port.to_string(),
-            "host",
-            "--width",
-            &width.to_string(),
-            "--height",
-            &height.to_string(),
-        ]);
-        if background {
-            cmd.arg("--background");
-        }
-        if audio {
-            cmd.arg("--audio");
-        }
-        if clipboard {
-            cmd.arg("--clipboard");
-        }
-        cmd.stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .creation_flags(DETACHED_PROCESS_FLAG | CREATE_NEW_PROCESS_GROUP_FLAG);
-
-        let child =
-            spawn_detached(&mut cmd).context("Failed to spawn detached `vink host` process")?;
-        host_pid = Some(child.id());
+        host_pid = Some(spawn_host(port, session, (session.width, session.height))?);
         host_spawned = true;
     }
 
-    let deadline = Instant::now() + Duration::from_millis(wait_ms.max(2_000));
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms.max(2_000));
     while Instant::now() < deadline {
         if let Some(data) = probe_agent(port)? {
             return Ok(serde_json::json!({
@@ -1411,9 +1637,100 @@ pub fn ensure_session_up(
         std::thread::sleep(Duration::from_millis(350));
     }
 
-    bail!(
-        "Timed out after {wait_ms}ms waiting for vink-agent (instance {port}). Check `vink auth status` and `vink autostart status`, or inspect the session with `vink preview show`. If a session is open but its agent is gone, `vink up --repair` restarts it."
+    Err(crate::failure::Failure::timeout(format!(
+        "Timed out after {timeout_ms}ms waiting for vink-agent (instance {port}). Check `vink auth status` and `vink autostart status`, or inspect the session with `vink preview show`. If a session is open but its agent is gone, `vink up --repair` restarts it."
+    ))
+    .into())
+}
+
+/// The session of an agent that runs in a Child Session nobody is connected
+/// to. Its apps keep running, but Windows refuses input there.
+fn disconnected_session(agent: &serde_json::Value) -> Option<u32> {
+    if agent["is_isolated_session"].as_bool() != Some(true) {
+        return None;
+    }
+    let sid = u32::try_from(agent["session_id"].as_u64()?).ok()?;
+    (crate::setup::session_disconnected(sid) == Some(true)).then_some(sid)
+}
+
+/// What `vink status` says about the session besides the facts.
+fn session_warnings(agent: Option<&serde_json::Value>) -> Vec<String> {
+    agent
+        .and_then(disconnected_session)
+        .map(|sid| {
+            format!(
+                "Session {sid} is disconnected: its apps keep running, but they get no input until `vink up` connects it again."
+            )
+        })
+        .into_iter()
+        .collect()
+}
+
+/// Connects the session again, with the apps that are still running in it.
+fn reconnect_session(
+    port: u16,
+    session: &SessionSection,
+    sid: u32,
+    agent: serde_json::Value,
+    timeout_ms: u64,
+) -> Result<serde_json::Value> {
+    if find_running_host_hwnd().is_some() {
+        bail!(
+            "Session {sid} is disconnected, but a `vink host` is still open. Close it with `vink shutdown --host-only` (the session and its apps stay), then run `vink up` again."
+        );
+    }
+    // The apps in it keep the size they have.
+    let side = |key: &str, asked: i32| {
+        agent[key]
+            .as_i64()
+            .and_then(|v| i32::try_from(v).ok())
+            .unwrap_or(asked)
+    };
+    let size = (
+        side("screen_width", session.width),
+        side("screen_height", session.height),
     );
+    let host_pid = spawn_host(port, session, size)?;
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms.max(2_000));
+    while Instant::now() < deadline {
+        if crate::setup::session_disconnected(sid) == Some(false) {
+            return Ok(serde_json::json!({
+                "already_running": true,
+                "reconnected": true,
+                "host_spawned": true,
+                "host_pid": host_pid,
+                "agent": agent,
+            }));
+        }
+        std::thread::sleep(Duration::from_millis(350));
+    }
+    Err(crate::failure::Failure::timeout(format!(
+        "Started `vink host` (PID {host_pid}), but session {sid} did not connect within {timeout_ms}ms. Inspect it with `vink preview show`."
+    ))
+    .into())
+}
+
+/// Starts `vink host` on its own, so it outlives this command.
+fn spawn_host(port: u16, session: &SessionSection, (width, height): (i32, i32)) -> Result<u32> {
+    let exe = std::env::current_exe().context("Could not locate current vink.exe")?;
+    let (port, width, height) = (port.to_string(), width.to_string(), height.to_string());
+    let mut args = vec![
+        "--port", &port, "host", "--width", &width, "--height", &height,
+    ];
+    if session.background {
+        args.push("--background");
+    }
+    if session.audio {
+        args.push("--audio");
+    }
+    if session.clipboard {
+        args.push("--clipboard");
+    }
+    if session.startup_apps {
+        args.push("--startup-apps");
+    }
+    crate::process::spawn_detached(&exe, &args)
+        .context("Failed to spawn detached `vink host` process")
 }
 
 /// The agent's status if it answers. A version mismatch is an error right
@@ -1454,34 +1771,30 @@ fn repair_session(port: u16) -> Option<serde_json::Value> {
     Some(closed)
 }
 
+/// Ends the profile's processes by name, and says which ones there were.
 pub fn stop_profile_processes(port: u16, prof: &Profile) -> Vec<serde_json::Value> {
-    let mut results = Vec::new();
-    for proc_name in prof.processes_to_stop() {
-        let res = send_request(
-            port,
-            &AgentRequest::Kill {
-                pid: None,
-                process_name: Some(proc_name.clone()),
-                run_id: None,
-            },
-        );
-        match res {
-            Ok(AgentResponse::Ok { data }) => {
-                results.push(serde_json::json!({
-                    "process": proc_name,
-                    "stopped": true,
-                    "detail": data,
-                }));
-            }
-            _ => {
-                results.push(serde_json::json!({
-                    "process": proc_name,
-                    "stopped": false,
-                }));
-            }
+    let mut stopped = Vec::new();
+    for process in prof.processes_to_stop() {
+        let req = AgentRequest::Kill {
+            pid: None,
+            process_name: Some(process.clone()),
+            run_id: None,
+        };
+        // None with that name is an error too.
+        if let Ok(AgentResponse::Ok { data }) = send_request(port, &req)
+            && data["killed_pids"]
+                .as_array()
+                .is_some_and(|p| !p.is_empty())
+        {
+            stopped.push(serde_json::json!({
+                "run_id": null,
+                "process": process,
+                "closed": [],
+                "terminated": data["killed_pids"],
+            }));
         }
     }
-    results
+    stopped
 }
 
 pub fn shutdown_session(port: u16, keep_session: bool) -> serde_json::Value {
@@ -1541,7 +1854,60 @@ pub fn shutdown_session(port: u16, keep_session: bool) -> serde_json::Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn up_options_go_over_the_profiles_session() {
+        let alone = UpOptions::default().session(None);
+        assert_eq!((alone.width, alone.height), (1280, 720));
+        assert!(alone.background && !alone.startup_apps);
+
+        let profile: SessionSection =
+            toml::from_str("width = 1920\nheight = 1080\nstartup_apps = true").unwrap();
+        let opts = UpOptions {
+            height: Some(900),
+            visible: true,
+            audio: true,
+            ..Default::default()
+        };
+        let both = opts.session(Some(&profile));
+        assert_eq!((both.width, both.height), (1920, 900));
+        assert!(both.startup_apps && both.audio);
+        assert!(!both.background && !both.clipboard);
+    }
     use crate::runs::RunInfo;
+
+    #[test]
+    fn the_profile_hash_is_of_what_was_applied() {
+        let profile = |extra: &str| -> Profile {
+            toml::from_str(&format!(
+                "[app]\nname = 'game'\nlaunch_exe = 'C:/Game/game.exe'\nhide_rdp = true\n{extra}"
+            ))
+            .unwrap()
+        };
+        let options = |no_hide_rdp, handover_ms| RunOptions {
+            no_hide_rdp,
+            handover_ms,
+            ..Default::default()
+        };
+        let hash = |p: &Profile, o: &RunOptions| applied_profile_sha256(p, o).unwrap();
+        let plain = hash(&profile(""), &options(false, None));
+        assert_eq!(plain.len(), 64);
+        // The default written down is the same profile.
+        assert_eq!(
+            hash(&profile("wait_timeout_ms = 30000"), &options(false, None)),
+            plain
+        );
+        assert_ne!(hash(&profile(""), &options(true, None)), plain);
+        assert_ne!(hash(&profile(""), &options(false, Some(1))), plain);
+
+        // `keep = []` is not the same as saying nothing.
+        assert_eq!(profile("").history.keep, None);
+        assert_eq!(profile("[history]\nkeep = []").history.keep, Some(vec![]));
+        assert_eq!(
+            profile("[history]\nkeep = ['output']").history.keep,
+            Some(vec![crate::history::Keep::Output])
+        );
+    }
 
     fn run_info(id: &str, label: Option<&str>, running: bool) -> RunInfo {
         RunInfo {
@@ -1549,20 +1915,9 @@ mod tests {
             label: label.map(str::to_string),
             instance: None,
             exe: "game.exe".into(),
-            args: Vec::new(),
-            env: Default::default(),
-            started_ms: 0,
-            ended_ms: None,
             running,
             exit_code: (!running).then_some(0),
-            processes: Vec::new(),
-            output_captured: false,
-            log_files: Vec::new(),
-            warnings: Vec::new(),
-            crash: None,
-            hung: false,
-            hung_windows: Vec::new(),
-            covered_by: Vec::new(),
+            ..Default::default()
         }
     }
 

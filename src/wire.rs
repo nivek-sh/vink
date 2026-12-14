@@ -39,6 +39,13 @@ pub const FEATURES: &[&str] = &[
     "run_target",
     "launch_env",
     "gpu_memory",
+    "app_input",
+    "live_input",
+    "mouse_x_buttons",
+    "control_turns",
+    "instance_programs",
+    crate::history::FEATURE,
+    crate::named_objects::FEATURE,
 ];
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

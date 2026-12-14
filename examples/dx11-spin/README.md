@@ -19,6 +19,16 @@ Oracle test switches (for verifying crash forensics, hang detection, `OutputDebu
 - `--debug-log <TEXT>` (`--debug-every-frames <N>`, default 60): emits `OutputDebugStringW` at startup and periodically.
 - `--frame-delay-ms <N>`: sleeps `N` ms per frame (via `crash_mod.dll` when present) to test FPS deltas.
 - `--stop-present-after-ms <N>`: stops calling `Present()` while continuing to pump messages (tests "app stopped presenting" without hanging).
+- `--still`: nothing moves by itself, so the picture depends on input only.
+- `--respond-after-ms <N>`: shows what an input did `N` ms later, as a copy that loads more slowly would.
+- `--differ-from-input <N>`: draws a blue block from the `N`-th input on, as a build with a bug would. With the two above, it tests `vink shadow`.
+- `--fail-on-starts <LIST>` (`--starts-file <PATH>`): the crash or hang above happens only in these starts, such as `2,5`, to test `vink repeat`. The file counts the starts. Keep it out of the folders that an instance has of its own, or each one counts for itself.
+
+`--form` opens a plain window with controls instead of the animation, to test what finds things in an app (`vink record to-scenario --learn`). It has a field named "Name", a button, the painted text "Play level" and a drawing, and a line at the bottom says what it did last. The button writes what the field has in that line.
+
+- `--form-button <TEXT>`: what the button says (default "Save").
+- `--form-offset <PX>`: moves everything in the window right and down.
+- `--left <PX>` and `--top <PX>`: where the window opens.
 
 ```powershell
 cargo build --release --manifest-path examples/dx11-spin/Cargo.toml --target-dir target

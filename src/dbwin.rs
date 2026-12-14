@@ -77,10 +77,19 @@ pub fn start() {
 }
 
 fn listen_loop() {
+    // Apps write to these, and may run with fewer rights than an elevated agent.
+    let security = match crate::rights::shared_object_security() {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("[vink-agent] DBWIN listener unavailable: {e:#}");
+            return;
+        }
+    };
+    let attributes = security.attributes();
     let mapping = match unsafe {
         CreateFileMappingW(
             INVALID_HANDLE_VALUE,
-            None,
+            Some(&attributes),
             PAGE_READWRITE,
             0,
             DBWIN_BUFFER_SIZE as u32,
@@ -100,20 +109,22 @@ fn listen_loop() {
         return;
     }
 
-    let buffer_ready = match unsafe { CreateEventW(None, false, false, w!("DBWIN_BUFFER_READY")) } {
-        Ok(h) => OwnedHandle(h),
-        Err(e) => {
-            eprintln!("[vink-agent] DBWIN listener unavailable (DBWIN_BUFFER_READY): {e}");
-            return;
-        }
-    };
-    let data_ready = match unsafe { CreateEventW(None, false, false, w!("DBWIN_DATA_READY")) } {
-        Ok(h) => OwnedHandle(h),
-        Err(e) => {
-            eprintln!("[vink-agent] DBWIN listener unavailable (DBWIN_DATA_READY): {e}");
-            return;
-        }
-    };
+    let buffer_ready =
+        match unsafe { CreateEventW(Some(&attributes), false, false, w!("DBWIN_BUFFER_READY")) } {
+            Ok(h) => OwnedHandle(h),
+            Err(e) => {
+                eprintln!("[vink-agent] DBWIN listener unavailable (DBWIN_BUFFER_READY): {e}");
+                return;
+            }
+        };
+    let data_ready =
+        match unsafe { CreateEventW(Some(&attributes), false, false, w!("DBWIN_DATA_READY")) } {
+            Ok(h) => OwnedHandle(h),
+            Err(e) => {
+                eprintln!("[vink-agent] DBWIN listener unavailable (DBWIN_DATA_READY): {e}");
+                return;
+            }
+        };
 
     let view =
         MappedView(unsafe { MapViewOfFile(mapping.0, FILE_MAP_READ, 0, 0, DBWIN_BUFFER_SIZE) });
@@ -167,14 +178,18 @@ mod tests {
             wait_process: None,
             timeout_ms: 5_000,
             run_as_invoker: false,
+            elevated: false,
             hide_rdp: false,
             gamepad: false,
+            input: Default::default(),
             steam: false,
             instance: None,
+            own_programs: false,
             capture_output: false,
             label: Some("dbwin-test".into()),
             crash_monitor: false,
             handover_ms: None,
+            context: Default::default(),
         })
         .unwrap();
         let run_id = res.run_id.unwrap();

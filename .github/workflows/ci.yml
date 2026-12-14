@@ -34,6 +34,9 @@ jobs:
       - name: Run Clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
+      - name: Build the shim that some tests inject
+        run: cargo build -p vink-shim --locked
+
       - name: Run tests
         run: cargo test --workspace --locked
 

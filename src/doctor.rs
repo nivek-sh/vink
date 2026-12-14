@@ -8,12 +8,14 @@ use serde::Serialize;
 
 use crate::agent::send_request_with_timeout;
 use crate::autostart::{
-    elevated_exe_path, elevated_source_exe, elevated_task_is_legacy, is_elevated_task_installed,
+    StandardTask, elevated_exe_path, elevated_source_exe, elevated_task_is_legacy,
+    is_elevated_task_installed, standard_task,
 };
-use crate::profile::{Profile, profile_search_dirs};
+use crate::profile::{Profile, parse_profile, profile_search_dirs};
 use crate::protocol::{AgentRequest, AgentResponse, PROTOCOL_VERSION};
+use crate::runs::RunInfo;
 use crate::setup::{
-    dwm_frame_interval_ms, enumerate_gpu_adapters, is_child_sessions_enabled, rdp_gpu_policies,
+    GpuAdapter, dwm_frame_interval_ms, gpu_adapters, is_child_sessions_enabled, rdp_gpu_policies,
     reboot_pending, windows_version,
 };
 
@@ -147,7 +149,44 @@ impl Check {
 pub struct Report {
     pub vink_version: &'static str,
     pub ok: bool,
+    pub agent_mode: AgentMode,
     pub checks: Vec<Check>,
+}
+
+/// Which agent runs the apps: results can differ between the two, so a
+/// compatibility report says which one was used.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct AgentMode {
+    /// The agent runs with administrator rights (`vink init --elevated`).
+    pub elevated: bool,
+    /// Taken from the running agent. Otherwise from the installed autostart,
+    /// which is what the next `vink up` starts.
+    pub running: bool,
+}
+
+impl AgentMode {
+    /// The running agent's own answer wins over the installed autostart.
+    fn new(running_elevated: Option<bool>, elevated_autostart: bool) -> Self {
+        match running_elevated {
+            Some(elevated) => Self {
+                elevated,
+                running: true,
+            },
+            None => Self {
+                elevated: elevated_autostart,
+                running: false,
+            },
+        }
+    }
+
+    fn describe(self) -> &'static str {
+        match (self.elevated, self.running) {
+            (true, true) => "elevated (running)",
+            (false, true) => "standard (running)",
+            (true, false) => "elevated (autostart; no session running)",
+            (false, false) => "standard (autostart; no session running)",
+        }
+    }
 }
 
 /// Editions that can host Child Sessions. Home (`Core`) cannot.
@@ -268,11 +307,13 @@ fn check_reboot() -> Check {
 }
 
 fn check_gpu() -> Check {
-    let adapters = enumerate_gpu_adapters();
-    let hardware: Vec<&String> = adapters
-        .iter()
-        .filter(|a| !a.contains("software"))
-        .collect();
+    gpu_check(&gpu_adapters())
+}
+
+/// Hardware adapters with their driver versions, which a compatibility
+/// report needs: results can change with the driver.
+fn gpu_check(adapters: &[GpuAdapter]) -> Check {
+    let hardware: Vec<&GpuAdapter> = adapters.iter().filter(|a| !a.is_software()).collect();
     if hardware.is_empty() {
         Check::new(
             "gpu",
@@ -288,7 +329,7 @@ fn check_gpu() -> Check {
             CheckStatus::Pass,
             hardware
                 .iter()
-                .map(|s| s.as_str())
+                .map(|a| a.label_with_driver())
                 .collect::<Vec<_>>()
                 .join("; "),
         )
@@ -314,20 +355,39 @@ fn check_credentials() -> Check {
     }
 }
 
-/// Where the standard autostart points: the vink.exe its Run entry starts.
-fn startup_launcher_target() -> Option<String> {
-    let cmd = crate::autostart::startup_run_command()?;
-    crate::autostart::run_command_target(&cmd).map(|p| p.display().to_string())
-}
-
-/// The vink.exe the Startup-folder VBScript launcher (up to 0.1.0-alpha.9)
-/// starts, when that launcher is still there.
-fn legacy_vbs_target() -> Option<String> {
-    let path = crate::autostart::startup_vbs_path().ok()?;
-    let vbs = fs::read_to_string(path).ok()?;
-    let start = vbs.find("\"\"\"")? + 3;
-    let end = vbs[start..].find("\"\"")? + start;
-    Some(vbs[start..end].to_string())
+/// The standard agent's autostart. `older` says that a Run entry or a
+/// Startup-folder script from an older version is still there.
+fn standard_autostart_check(task: Option<&StandardTask>, older: bool, exe: Option<&Path>) -> Check {
+    let (status, summary) = match task {
+        Some(task) if !task.enabled => (
+            CheckStatus::Fail,
+            "The task that starts vink-agent is turned off in Task Scheduler".to_string(),
+        ),
+        Some(task) => {
+            let target = task.target.as_deref();
+            if target.zip(exe).is_some_and(|(t, e)| same_file(t, e)) {
+                return Check::new(
+                    "autostart",
+                    CheckStatus::Pass,
+                    "Standard autostart is installed",
+                );
+            }
+            let target = target.map_or_else(|| "unknown".into(), |t| t.display().to_string());
+            (
+                CheckStatus::Warn,
+                format!("Autostart starts another vink.exe: {target}"),
+            )
+        }
+        None if older => (
+            CheckStatus::Warn,
+            "An older vink registered the agent as one of your startup programs, so all of them also open in the Child Session".to_string(),
+        ),
+        None => (
+            CheckStatus::Fail,
+            "vink-agent does not start automatically in the Child Session".to_string(),
+        ),
+    };
+    Check::new("autostart", status, summary).fix(Fix::run("vink autostart install"))
 }
 
 fn same_file(a: &Path, b: &Path) -> bool {
@@ -343,7 +403,6 @@ fn check_autostart() -> Vec<Check> {
     let mut checks = Vec::new();
     let exe = std::env::current_exe().ok();
     let elevated_task = is_elevated_task_installed();
-    let startup = startup_launcher_target();
 
     if elevated_task && elevated_task_is_legacy() {
         checks.push(
@@ -363,42 +422,14 @@ fn check_autostart() -> Vec<Check> {
                 elevated_exe_path().with_file_name("vinkw.exe").display()
             ),
         ));
-    } else if startup.is_none() && legacy_vbs_target().is_some() {
-        checks.push(
-            Check::new(
-                "autostart",
-                CheckStatus::Warn,
-                "Autostart uses a VBScript launcher in the Startup folder; Windows is turning VBScript off",
-            )
-            .fix(Fix::run("vink autostart install")),
-        );
-    } else if let Some(target) = &startup {
-        let current = exe
-            .as_deref()
-            .is_some_and(|e| same_file(Path::new(target), e));
-        checks.push(if current {
-            Check::new(
-                "autostart",
-                CheckStatus::Pass,
-                "Standard autostart is installed",
-            )
-        } else {
-            Check::new(
-                "autostart",
-                CheckStatus::Warn,
-                format!("Autostart starts another vink.exe: {target}"),
-            )
-            .fix(Fix::run("vink autostart install"))
-        });
     } else {
-        checks.push(
-            Check::new(
-                "autostart",
-                CheckStatus::Fail,
-                "vink-agent does not start automatically in the Child Session",
-            )
-            .fix(Fix::run("vink autostart install")),
-        );
+        let older = crate::autostart::startup_run_command().is_some()
+            || crate::autostart::startup_vbs_path().is_ok_and(|p| p.exists());
+        checks.push(standard_autostart_check(
+            standard_task().as_ref(),
+            older,
+            exe.as_deref(),
+        ));
     }
 
     if elevated_exe_path().is_file() {
@@ -560,7 +591,7 @@ fn check_profiles() -> Check {
             }
             match fs::read_to_string(&path)
                 .map_err(|e| e.to_string())
-                .and_then(|s| toml::from_str::<Profile>(&s).map_err(|e| e.message().to_string()))
+                .and_then(|s| parse_profile(&s).map_err(|e| e.to_string()))
             {
                 Ok(_) => ok += 1,
                 Err(e) => broken.push(format!("{}: {e}", path.display())),
@@ -589,9 +620,11 @@ fn check_profiles() -> Check {
     }
 }
 
-fn check_agent(port: u16) -> Check {
-    match send_request_with_timeout(port, &AgentRequest::Status, Duration::from_millis(800)) {
+/// The agent check, and whether the running agent is elevated.
+fn check_agent(port: u16) -> (Check, Option<bool>) {
+    let check = match send_request_with_timeout(port, &AgentRequest::Status, Duration::from_millis(800)) {
         Ok(AgentResponse::Ok { data }) => {
+            let elevated = data.get("elevated").and_then(|v| v.as_bool());
             let version = data
                 .get("vink_version")
                 .and_then(|v| v.as_str())
@@ -600,7 +633,10 @@ fn check_agent(port: u16) -> Check {
                 .get("is_isolated_session")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
-            running_agent_check(version, isolated, env!("CARGO_PKG_VERSION"))
+            return (
+                running_agent_check(version, isolated, env!("CARGO_PKG_VERSION")),
+                elevated,
+            );
         }
         Err(e) if format!("{e:#}").contains("Protocol mismatch") => Check::new(
             "agent",
@@ -616,7 +652,8 @@ fn check_agent(port: u16) -> Check {
             CheckStatus::Info,
             "No session is running; `vink up` starts one",
         ),
-    }
+    };
+    (check, None)
 }
 
 /// Judges a running agent from what it reports about itself. An agent keeps
@@ -651,6 +688,73 @@ fn running_agent_check(version: &str, isolated: bool, mine: &str) -> Check {
     )
 }
 
+/// How the running apps with their own keyboard and mouse read them.
+fn check_own_input(port: u16) -> Option<Check> {
+    let request = AgentRequest::Runs {
+        run_id: None,
+        label: None,
+    };
+    let Ok(AgentResponse::Ok { data }) =
+        send_request_with_timeout(port, &request, Duration::from_millis(1500))
+    else {
+        return None;
+    };
+    own_input_check(&serde_json::from_value::<Vec<RunInfo>>(data["runs"].clone()).ok()?)
+}
+
+fn own_input_check(runs: &[RunInfo]) -> Option<Check> {
+    let mut read = Vec::new();
+    let mut unused = Vec::new();
+    let mut warnings = Vec::new();
+    for run in runs.iter().filter(|r| r.running) {
+        let app = run.label.as_deref().unwrap_or(&run.run_id);
+        for input in &run.own_input {
+            if let Some(warning) = &input.warning {
+                warnings.push(format!("{app} (pid {}): {warning}", input.pid));
+            }
+        }
+        // A launcher or a crash handler has its own too, and gets nothing.
+        let mut ways: Vec<&str> = Vec::new();
+        for way in run.own_input.iter().flat_map(|i| &i.read_through) {
+            if !ways.contains(&way.as_str()) {
+                ways.push(way);
+            }
+        }
+        if !ways.is_empty() {
+            read.push(format!("{app}: {}", ways.join(", ")));
+        } else if !run.own_input.is_empty() {
+            unused.push(app);
+        }
+    }
+    if !warnings.is_empty() {
+        return Some(Check::new(
+            "own_input",
+            CheckStatus::Warn,
+            warnings.join("; "),
+        ));
+    }
+    if !read.is_empty() {
+        return Some(Check::new(
+            "own_input",
+            CheckStatus::Pass,
+            format!(
+                "Apps with their own keyboard and mouse read vink's input ({})",
+                read.join("; ")
+            ),
+        ));
+    }
+    (!unused.is_empty()).then(|| {
+        Check::new(
+            "own_input",
+            CheckStatus::Info,
+            format!(
+                "Send a key or a click to {} to see whether it reads vink's input",
+                unused.join(", ")
+            ),
+        )
+    })
+}
+
 pub fn run_doctor(port: u16) -> Report {
     let mut checks = vec![
         check_windows(),
@@ -665,10 +769,13 @@ pub fn run_doctor(port: u16) -> Report {
     checks.push(check_install_files());
     checks.push(check_profiles());
     checks.extend(check_elevated_profiles());
-    checks.push(check_agent(port));
+    let (agent, running_elevated) = check_agent(port);
+    checks.push(agent);
+    checks.extend(check_own_input(port));
     Report {
         vink_version: env!("CARGO_PKG_VERSION"),
         ok: !checks.iter().any(|c| c.status == CheckStatus::Fail),
+        agent_mode: AgentMode::new(running_elevated, is_elevated_task_installed()),
         checks,
     }
 }
@@ -725,7 +832,8 @@ pub fn render_report(report: &Report) -> String {
     let mut out = String::from("### Environment\n\n| | |\n|---|---|\n");
     out.push_str(&format!("| vink | {} |\n", report.vink_version));
     out.push_str(&format!("| Windows | {} |\n", detail("windows_edition")));
-    out.push_str(&format!("| GPU | {} |\n", detail("gpu")));
+    out.push_str(&format!("| GPU and driver | {} |\n", detail("gpu")));
+    out.push_str(&format!("| Agent | {} |\n", report.agent_mode.describe()));
     out.push_str(&format!(
         "| Doctor | {} ok, {} info, {} warn, {} fail |\n\n",
         count(CheckStatus::Pass),
@@ -751,16 +859,23 @@ pub fn render_report(report: &Report) -> String {
         ));
     }
     out.push_str("\n</details>\n\n");
-    out.push_str(
-        "### App\n\n\
-         - Name and version:\n\
-         - Profile (`hide_rdp` on or off):\n\
-         - Result (works / works with the shim / fails):\n\
-         - Capture method that worked (`dxgi`, `print_window`, `gdi`):\n\
-         - Notes:\n",
-    );
+    out.push_str(APP_SECTION);
     out
 }
+
+/// The per-app part of a report, filled in by hand. The checks and the four
+/// results are the columns of COMPATIBILITY.md.
+const APP_SECTION: &str = "### App\n\n\
+     Results: works, partial, incompatible or untested. See \"How to test an app\" in COMPATIBILITY.md.\n\n\
+     - Name and version:\n\
+     - Profile (`hide_rdp`, `input`, `steam`, `[instances]`):\n\
+     - Start:\n\
+     - Two copies (`--instance`):\n\
+     - Data isolation:\n\
+     - Input:\n\
+     - Replay:\n\
+     - Capture method that worked (`wgc`, `dxgi`, `print_window`, `gdi`):\n\
+     - Notes:\n";
 
 #[cfg(test)]
 mod tests {
@@ -771,6 +886,7 @@ mod tests {
         let report = Report {
             vink_version: "9.9.9",
             ok: true,
+            agent_mode: AgentMode::new(Some(true), false),
             checks: vec![
                 Check::new(
                     "windows_edition",
@@ -793,8 +909,98 @@ mod tests {
         let md = render_report(&report);
         assert!(md.contains("| vink | 9.9.9 |"));
         assert!(md.contains("Windows 11 Pro (build 1)"));
+        assert!(md.contains("| GPU and driver | Some GPU |"));
+        assert!(md.contains("| Agent | elevated (running) |"));
         assert!(md.contains("| credentials | ok |  |"));
         assert!(!md.contains("alice"), "{md}");
+    }
+
+    #[test]
+    fn report_asks_for_each_compatibility_check() {
+        let report = Report {
+            vink_version: "9.9.9",
+            ok: true,
+            agent_mode: AgentMode::new(None, false),
+            checks: Vec::new(),
+        };
+        let md = render_report(&report);
+        assert!(md.contains("| GPU and driver | unknown |"));
+        assert!(md.contains("| Agent | standard (autostart; no session running) |"));
+        for field in [
+            "- Start:",
+            "- Two copies (`--instance`):",
+            "- Data isolation:",
+            "- Input:",
+            "- Replay:",
+        ] {
+            assert!(md.contains(field), "{field} missing from\n{md}");
+        }
+        assert!(md.contains("works, partial, incompatible or untested"));
+    }
+
+    #[test]
+    fn the_running_agent_decides_the_mode() {
+        // A running standard agent, even with the elevated autostart installed.
+        let mode = AgentMode::new(Some(false), true);
+        assert_eq!((mode.elevated, mode.running), (false, true));
+        assert_eq!(mode.describe(), "standard (running)");
+        // Without one, the autostart that the next `vink up` uses.
+        let mode = AgentMode::new(None, true);
+        assert_eq!((mode.elevated, mode.running), (true, false));
+        assert_eq!(mode.describe(), "elevated (autostart; no session running)");
+        assert_eq!(
+            serde_json::to_value(mode).unwrap(),
+            serde_json::json!({ "elevated": true, "running": false })
+        );
+    }
+
+    #[test]
+    fn gpu_check_names_hardware_adapters_with_their_drivers() {
+        let gpu = |name: &str, role, driver: Option<&str>| GpuAdapter {
+            name: name.into(),
+            vram_mb: 8000,
+            role,
+            driver: driver.map(Into::into),
+        };
+        let check = gpu_check(&[
+            gpu("Real GPU", "display+render", Some("32.0.15.6614")),
+            gpu("Other GPU", "render-only", None),
+            gpu("Basic Render Driver", "software", Some("10.0.1.1")),
+        ]);
+        assert_eq!(check.status, CheckStatus::Pass);
+        assert_eq!(
+            check.summary,
+            "Real GPU (8000 MB VRAM, display+render, driver 32.0.15.6614); Other GPU (8000 MB VRAM, render-only)"
+        );
+        let check = gpu_check(&[gpu("Basic Render Driver", "software", None)]);
+        assert_eq!(check.status, CheckStatus::Warn);
+    }
+
+    #[test]
+    fn standard_autostart_says_what_is_wrong() {
+        let exe = Path::new(r"C:\vink\vink.exe");
+        let task = |target: &str, enabled| StandardTask {
+            target: Some(target.into()),
+            port: Some(47291),
+            enabled,
+        };
+        let check = |task: Option<StandardTask>, older| {
+            standard_autostart_check(task.as_ref(), older, Some(exe))
+        };
+
+        let mine = check(Some(task(r"C:\vink\vink.exe", true)), false);
+        assert_eq!(mine.status, CheckStatus::Pass);
+        assert!(mine.fix.is_none());
+        let off = check(Some(task(r"C:\vink\vink.exe", false)), false);
+        assert_eq!(off.status, CheckStatus::Fail);
+        let other = check(Some(task(r"D:\old\vink.exe", true)), false);
+        assert_eq!(other.status, CheckStatus::Warn);
+        assert!(other.summary.contains(r"D:\old\vink.exe"));
+        // It still works, but brings the startup programs along.
+        assert_eq!(check(None, true).status, CheckStatus::Warn);
+        let none = check(None, false);
+        assert_eq!(none.status, CheckStatus::Fail);
+        assert!(none.fix.is_some());
     }
 
     #[test]
@@ -827,6 +1033,7 @@ mod tests {
         let r = Report {
             vink_version: "x",
             ok: true,
+            agent_mode: AgentMode::new(None, false),
             checks: vec![
                 Check::new("a", CheckStatus::Warn, "w").fix(Fix::manual("Do it.")),
                 Check::new("b", CheckStatus::Pass, "p"),
@@ -903,6 +1110,36 @@ mod tests {
         let check = running_agent_check("0.1.0", false, "0.1.0");
         assert_eq!(check.status, CheckStatus::Warn);
         assert!(check.summary.contains("desktop session"));
+    }
+
+    #[test]
+    fn reports_how_apps_read_their_own_input() {
+        let run = |id: &str, running: bool, own_input: serde_json::Value| -> RunInfo {
+            serde_json::from_value(serde_json::json!({
+                "run_id": id, "exe": "game.exe", "started_ms": 0, "running": running,
+                "processes": [], "output_captured": false, "own_input": own_input,
+            }))
+            .unwrap()
+        };
+        let input = |read: &[&str], warning: Option<&str>| serde_json::json!([{ "pid": 7, "read_through": read, "warning": warning }]);
+        assert!(own_input_check(&[run("r1", true, serde_json::json!([]))]).is_none());
+        // One that closed does not count.
+        let old = run("r2", false, input(&[], Some("lost")));
+        assert!(own_input_check(std::slice::from_ref(&old)).is_none());
+
+        let helper = run("r5", true, input(&[], None));
+        let check = own_input_check(std::slice::from_ref(&helper)).unwrap();
+        assert_eq!(check.status, CheckStatus::Info);
+
+        let mut fine = run("r3", true, input(&["messages", "raw_input"], None));
+        fine.own_input.extend(helper.own_input);
+        let check = own_input_check(&[old, fine.clone()]).unwrap();
+        assert_eq!(check.status, CheckStatus::Pass);
+        assert!(check.summary.ends_with("(r3: messages, raw_input)"));
+
+        let check = own_input_check(&[fine, run("r4", true, input(&[], Some("lost")))]).unwrap();
+        assert_eq!(check.status, CheckStatus::Warn);
+        assert_eq!(check.summary, "r4 (pid 7): lost");
     }
 
     #[test]

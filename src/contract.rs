@@ -8,6 +8,11 @@
 //!
 //! A breaking change always fails. An addition fails too, asking to record it:
 //! a field that is not in the snapshot could later be removed unnoticed.
+//!
+//! The copies in `tests/contract/0.1/` are the interface that 0.1 promises to
+//! keep. Nothing here writes them.
+
+mod transcript;
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -22,10 +27,12 @@ use crate::protocol::{
 };
 use crate::wire::{Hello, HelloError, HelloFrame};
 
-/// Set to `1` to write the snapshots instead of checking them.
+/// Set to `1` to record additions in the snapshots. It records a break only
+/// with `breaking`, so none goes in unnoticed.
 const UPDATE_VAR: &str = "VINK_UPDATE_CONTRACT";
 
-/// `path -> type`; a type ending in `!` is always present (or required).
+/// `path -> type`; a type ending in `!` is always present (or required), and
+/// one with ` = value` has that default.
 type Shape = BTreeMap<String, String>;
 
 /// Which end reads the value, since each breaks in its own way.
@@ -124,7 +131,14 @@ fn add_properties(schema: &Value, prefix: &str, shape: &mut Shape) {
         } else {
             ""
         };
-        shape.insert(path.clone(), format!("{}{mark}", join(&alternatives(prop))));
+        let default = prop
+            .get("default")
+            // Those are the same as leaving it out.
+            .filter(|d| !d.is_null() && **d != json!([]) && **d != json!({}))
+            .map(|d| format!("{DEFAULT}{d}"))
+            .unwrap_or_default();
+        let ty = join(&alternatives(prop));
+        shape.insert(path.clone(), format!("{ty}{mark}{default}"));
         add_properties(prop, &format!("{path}."), shape);
         for (keyword, suffix) in [("items", "[]"), ("additionalProperties", "{}")] {
             if let Some(items) = prop.get(keyword) {
@@ -144,6 +158,8 @@ fn shape_of(schema: &Value) -> Shape {
     shape
 }
 
+const DEFAULT: &str = " = ";
+
 type Shapes = BTreeMap<String, Shape>;
 
 /// The schema of `T` as it is read (`Reads::Vink`) or written
@@ -153,23 +169,48 @@ fn schema_of<T: JsonSchema>(reads: Reads) -> Value {
         Reads::Vink => SchemaSettings::draft2020_12().for_deserialize(),
         Reads::Client => SchemaSettings::draft2020_12().for_serialize(),
     };
-    settings.into_generator().into_root_schema_for::<T>().into()
+    let mut schema = settings.into_generator().into_root_schema_for::<T>().into();
+    if reads == Reads::Client {
+        // Only the side that reads fills them in.
+        forget_defaults(&mut schema);
+    }
+    schema
+}
+
+fn forget_defaults(schema: &mut Value) {
+    match schema {
+        Value::Object(map) => {
+            // A field may be called so too.
+            if !map.get("default").is_some_and(|d| d.get("type").is_some()) {
+                map.remove("default");
+            }
+            map.values_mut().for_each(forget_defaults);
+        }
+        Value::Array(list) => list.iter_mut().for_each(forget_defaults),
+        _ => {}
+    }
 }
 
 fn add_definitions(schema: &Value, types: &mut Shapes) {
     for (name, def) in schema["$defs"].as_object().into_iter().flatten() {
-        let shape = if name == "BatchStep" {
-            external_variants(def)
-                .into_iter()
-                .flat_map(|(name, fields)| {
-                    fields
-                        .into_iter()
-                        .map(move |(field, ty)| (format!("{name}.{field}"), ty))
-                })
-                .collect()
-        } else {
-            shape_of(def)
+        let cases = match name.as_str() {
+            "BatchStep" => Some(external_variants(def)),
+            "LiveEvent" => Some(tagged_variants(def, "type")),
+            _ => None,
         };
+        let shape = cases.map_or_else(
+            || shape_of(def),
+            |cases| {
+                cases
+                    .into_iter()
+                    .flat_map(|(name, fields)| {
+                        fields
+                            .into_iter()
+                            .map(move |(field, ty)| (format!("{name}.{field}"), ty))
+                    })
+                    .collect()
+            },
+        );
         if let Some(old) = types.insert(name.clone(), shape.clone()) {
             assert_eq!(old, shape, "Conflicting schemas for {name}");
         }
@@ -361,6 +402,21 @@ fn compare_field(path: &str, old: &str, new: &str, reads: Reads, out: &mut Chang
     if old == new {
         return;
     }
+    let default = |ty: &str| ty.split_once(DEFAULT).map(|(_, d)| d.to_string());
+    match (default(old), default(new)) {
+        (Some(a), Some(b)) if a != b => out
+            .breaking
+            .push(format!("{path}: the default was {a}, now {b}")),
+        (Some(a), None) => out
+            .breaking
+            .push(format!("{path}: the default was {a}, now none")),
+        (None, Some(b)) => out.added.push(format!("{path}: the default is {b}")),
+        _ => {}
+    }
+    let (old, new) = (
+        old.split(DEFAULT).next().unwrap_or(old),
+        new.split(DEFAULT).next().unwrap_or(new),
+    );
     let (old_ty, new_ty) = (old.trim_end_matches('!'), new.trim_end_matches('!'));
     let (was_required, is_required) = (old.ends_with('!'), new.ends_with('!'));
     if !keeps(old_ty, new_ty) || reads == Reads::Client && adds_response_type(old_ty, new_ty) {
@@ -450,14 +506,9 @@ fn compare_names(group: &str, old: &Value, new: &Value, out: &mut Changes) {
 
 fn compare_protocol(old: &Value, new: &Value) -> Changes {
     let mut out = Changes::default();
-    if new["version"].as_u64() > old["version"].as_u64() {
-        // A new version is the one way to break the protocol on purpose.
-        out.added
-            .push(format!("version: {} -> {}", old["version"], new["version"]));
-        return out;
-    }
+    let newer = new["version"].as_u64() > old["version"].as_u64();
     for field in ["version", "magic"] {
-        if old[field] != new[field] {
+        if old[field] != new[field] && !(newer && field == "version") {
             out.breaking
                 .push(format!("{field}: was {}, now {}", old[field], new[field]));
         }
@@ -473,6 +524,15 @@ fn compare_protocol(old: &Value, new: &Value) -> Changes {
     ] {
         compare_shapes(group, &old[group], &new[group], reads, &mut out);
     }
+    if newer {
+        // A new version is the one way to break the protocol on purpose, and
+        // it has to say what breaks.
+        let broken = std::mem::take(&mut out.breaking);
+        out.added
+            .push(format!("version: {} -> {}", old["version"], new["version"]));
+        out.added
+            .extend(broken.into_iter().map(|b| format!("breaks {b}")));
+    }
     out
 }
 
@@ -482,31 +542,48 @@ fn compare_mcp(old: &Value, new: &Value) -> Changes {
     out
 }
 
-fn check(file: &str, new: Value, compare: fn(&Value, &Value) -> Changes) {
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+fn contract_file(file: &str) -> std::path::PathBuf {
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests/contract")
-        .join(file);
-    if std::env::var_os(UPDATE_VAR).is_some_and(|v| v == "1") {
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        let text = serde_json::to_string_pretty(&new).unwrap() + "\n";
-        std::fs::write(&path, text).unwrap();
-        return;
-    }
-    let text = std::fs::read_to_string(&path)
-        .unwrap_or_else(|e| panic!("{}: {e}. Write it with {UPDATE_VAR}=1", path.display()));
-    let old: Value = serde_json::from_str(&text).unwrap();
-    let changes = compare(&old, &new);
+        .join(file)
+}
+
+fn recorded(file: &str) -> Value {
+    let path = contract_file(file);
+    let text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+    serde_json::from_str(&text).unwrap()
+}
+
+/// Whether to write the new snapshot, given what [`UPDATE_VAR`] says. `Err`
+/// tells what is wrong.
+fn verdict(file: &str, changes: &Changes, update: Option<&str>) -> Result<bool, String> {
     let list = |items: &[String]| items.join("\n  ");
-    assert!(
-        changes.breaking.is_empty(),
-        "This change breaks clients or agents in use ({file}):\n  {}\nKeep the old form, or see docs/PROTOCOL.md.",
-        list(&changes.breaking)
-    );
-    assert!(
-        changes.added.is_empty(),
-        "This change adds to the contract ({file}):\n  {}\nRecord it: run `cargo test contract` with {UPDATE_VAR}=1 and commit tests/contract.",
-        list(&changes.added)
-    );
+    if !changes.breaking.is_empty() && update != Some("breaking") {
+        return Err(format!(
+            "This change breaks clients or agents in use ({file}):\n  {}\nKeep the old form, or see docs/PROTOCOL.md.",
+            list(&changes.breaking)
+        ));
+    }
+    if !changes.added.is_empty() && update.is_none() {
+        return Err(format!(
+            "This change adds to the contract ({file}):\n  {}\nRecord it: run `cargo test contract` with {UPDATE_VAR}=1 and commit tests/contract.",
+            list(&changes.added)
+        ));
+    }
+    Ok(update.is_some())
+}
+
+fn check(file: &str, new: Value, compare: fn(&Value, &Value) -> Changes) {
+    let update = std::env::var(UPDATE_VAR).ok();
+    let changes = compare(&recorded(file), &new);
+    match verdict(file, &changes, update.as_deref()) {
+        Ok(true) => {
+            let text = serde_json::to_string_pretty(&new).unwrap() + "\n";
+            std::fs::write(contract_file(file), text).unwrap();
+        }
+        Ok(false) => {}
+        Err(why) => panic!("{why}"),
+    }
 }
 
 #[test]
@@ -517,6 +594,59 @@ fn protocol_keeps_its_contract() {
 #[test]
 fn mcp_tools_keep_their_contract() {
     check("mcp-tools.json", mcp_contract(), compare_mcp);
+}
+
+/// Tools whose names and fields 0.1 does not promise.
+const EXPERIMENTAL: &[&str] = &["vink_shadow"];
+
+/// What `new` breaks of the fixed copy of `file`.
+fn broken_promises(file: &str, new: &Value, compare: fn(&Value, &Value) -> Changes) -> Vec<String> {
+    let mut base = recorded(&format!("0.1/{file}"));
+    if let Some(tools) = base["tools"].as_object_mut() {
+        tools.retain(|name, _| !EXPERIMENTAL.contains(&name.as_str()));
+    }
+    let changes = compare(&base, new);
+    // A new protocol version lists them apart.
+    let by_version = changes
+        .added
+        .into_iter()
+        .filter(|a| a.starts_with("breaks "));
+    changes.breaking.into_iter().chain(by_version).collect()
+}
+
+#[test]
+fn what_0_1_promises_stays() {
+    let mut broken = broken_promises("protocol.json", &protocol_contract(), compare_protocol);
+    broken.extend(broken_promises(
+        "mcp-tools.json",
+        &mcp_contract(),
+        compare_mcp,
+    ));
+    assert!(
+        broken.is_empty(),
+        "This breaks what 0.1 promises, whatever {UPDATE_VAR} says:\n  {}\nSee docs/PROTOCOL.md.",
+        broken.join("\n  ")
+    );
+}
+
+/// Recording a break in the snapshots does not take it out of the promise.
+#[test]
+fn a_recorded_break_still_breaks_the_promise() {
+    let mut new = mcp_contract();
+    let tools = new["tools"].as_object_mut().unwrap();
+    tools.remove("vink_shadow");
+    tools["vink_click"].as_object_mut().unwrap().remove("x");
+    assert_eq!(
+        broken_promises("mcp-tools.json", &new, compare_mcp),
+        ["tools.vink_click.x: removed"]
+    );
+    let mut new = protocol_contract();
+    new["version"] = (PROTOCOL_VERSION + 1).into();
+    new["requests"].as_object_mut().unwrap().remove("click");
+    assert_eq!(
+        broken_promises("protocol.json", &new, compare_protocol),
+        ["breaks requests.click: removed"]
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -583,6 +713,22 @@ fn required_matters_on_the_side_that_reads() {
 }
 
 #[test]
+fn a_changed_default_breaks() {
+    let change = |old: &str, new: &str| tool_change(json!({ "a": old }), json!({ "a": new }));
+    assert_eq!(
+        change("integer = 5", "integer = 6").breaking,
+        ["tools.vink_x.a: the default was 5, now 6"]
+    );
+    assert!(!change("integer = 5", "integer").breaking.is_empty());
+    let c = change("integer", "integer = 5");
+    assert!(c.breaking.is_empty() && c.added.len() == 1, "{c:?}");
+    let c = change("integer = 5", "integer|string = 5");
+    assert!(c.breaking.is_empty() && c.added.len() == 1, "{c:?}");
+    // Requiring what had a default is both.
+    assert_eq!(change("integer = 5", "integer!").breaking.len(), 2);
+}
+
+#[test]
 fn new_required_input_breaks_unless_its_object_is_new() {
     let old = json!({ "a": "string" });
     let c = tool_change(old.clone(), json!({ "a": "string", "b": "string!" }));
@@ -608,7 +754,10 @@ fn a_new_protocol_version_may_change_everything() {
     let new = json!({ "version": 4, "features": [] });
     let c = compare_protocol(&old, &new);
     assert!(c.breaking.is_empty());
-    assert_eq!(c.added, ["version: 3 -> 4"]);
+    assert_eq!(
+        c.added,
+        ["version: 3 -> 4", "breaks features.lanes: removed"]
+    );
     assert!(
         compare_protocol(&new, &old)
             .breaking
@@ -618,6 +767,24 @@ fn a_new_protocol_version_may_change_everything() {
     let v3 = json!({ "version": 3, "magic": "VNK3\n" });
     let changed_magic = json!({ "version": 3, "magic": "VINK\n" });
     assert_eq!(compare_protocol(&v3, &changed_magic).breaking.len(), 1);
+}
+
+#[test]
+fn recording_a_break_has_to_be_asked_for() {
+    let change = |breaking: &[&str], added: &[&str]| Changes {
+        breaking: breaking.iter().map(|s| s.to_string()).collect(),
+        added: added.iter().map(|s| s.to_string()).collect(),
+    };
+    let adds = change(&[], &["tools.vink_x"]);
+    assert!(verdict("f", &adds, None).is_err());
+    assert_eq!(verdict("f", &adds, Some("1")), Ok(true));
+    let breaks = change(&["tools.vink_x.a: removed"], &["tools.vink_x.b: string"]);
+    for update in [None, Some("1"), Some("true")] {
+        let why = verdict("f", &breaks, update).unwrap_err();
+        assert!(why.contains("vink_x.a: removed"), "{why}");
+    }
+    assert_eq!(verdict("f", &breaks, Some("breaking")), Ok(true));
+    assert_eq!(verdict("f", &change(&[], &[]), None), Ok(false));
 }
 
 #[test]

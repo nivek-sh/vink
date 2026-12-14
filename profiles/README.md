@@ -6,6 +6,8 @@ A profile is a TOML file that tells vink how to start an app, which window to wa
 | --- | --- | --- |
 | [`notepad`](notepad.toml) | Windows Notepad | Smoke test. Works on any Windows 11 Pro install with no changes. Notepad reopens the tabs of your last session, so press `Ctrl+N` before typing. |
 | [`fl27`](fl27.toml) | SP Football Life 2027 with Sider | Edit the paths to match your install. Needs `hide_rdp = true`. Shows a `[logs]` section and commented `[[deploy]]` steps. |
+| [`beamng`](beamng.toml) | BeamNG.drive (Steam) | Copies with their own settings, mods and cache through the game's `-userpath` option, with no DLL injected. Put a different mod in each copy's `user\mods` folder to compare them. Save a copy's setup with `vink state save` and start from it with `vink run --state`. Its window is taller than a 720-pixel session, so use keys in the lower part of its menus. |
+| [`vlc`](vlc.toml) | VLC media player (64-bit) | A desktop app without a game engine. Each copy keeps its own settings, because vink redirects `%APPDATA%\vlc`; that loads `vink_shim.dll` into VLC. |
 
 Results for other apps, including ones without a profile here, are in [COMPATIBILITY.md](../COMPATIBILITY.md).
 
@@ -38,6 +40,7 @@ steam = false                   # Steam game: use the Steam client open on your 
 run_as_invoker = false          # skip an unneeded UAC prompt (sets __COMPAT_LAYER=RunAsInvoker)
 elevated = false                # the app really needs administrator rights: use the elevated agent (see below)
 stop_processes = ["MyGame.exe", "launcher.exe"]   # what `vink stop` ends
+# stop_timeout_ms = 10000       # how long a stopped copy may take to end before vink gives up without changing its files
 
 [session]
 width = 1280
@@ -45,6 +48,7 @@ height = 720
 background = true               # keep the host window behind your other windows
 audio = false
 clipboard = false
+startup_apps = false            # start your own startup programs (Task Manager > Startup apps) in the session too
 # port = 47292                  # use a separate agent instance for this profile
 
 [capture]
@@ -54,6 +58,7 @@ client_area = true              # screenshots without the window frame
 [logs]
 files = []                      # files `vink logs` and `observe` read
 
+# `vink instances discover <profile>` runs the app once and proposes objects and folders.
 [instances]
 objects = []                    # mutexes and other named objects the app uses to allow only one copy (`vink run --instance b`)
 folders = []                    # folders each instance has its own version of, e.g. ["{app_dir}", "{documents}/My Game"]. Also {appdata}, {localappdata}, {locallow}, {saved_games}, {user}
@@ -64,6 +69,39 @@ env = {}                        # extra environment variables for --instance (sa
 # vram_mb = 5000                # dedicated VRAM (MB) one copy needs (unset: largest running copy of this profile)
 # vram_margin_mb = 512          # extra free VRAM headroom (MB) kept alongside vram_mb (default 512)
 # handover_ms = 5000            # warn if another copy exits with code 0 within this window without showing a window (default 5000; 0 disables; override with --handover-ms)
+
+# What part of an instance is its state, for `vink state` and `vink run --state` / `--clean-state`.
+# [state]
+# paths = ["{documents}/My Game/Saves"]   # inside [instances] folders or {instance_dir} (unset: all the instance's own files)
+# keep_failures = 5             # states kept as failed-<run> after a crash, per app (0 keeps none)
+
+# Complete copies of what the [[deploy]] steps below produce, for `vink generation` and `vink run --generation`.
+# [generations]
+# base = ["{app_dir}/data.pak"] # originals the build needs as they are now, besides the app's .exe
+# source = "C:/src/my_app"      # git folder the build comes from: its commit is noted down
+# max_mb = 20000                # space this app's generations may take, in MiB: one that does not fit is not created (unset: no limit but VINK_GENERATIONS_MB)
+
+# When two copies of the app count as the same, for `vink shadow` (experimental). Flags replace these; --mask adds to `ignore`.
+# [shadow]
+# ignore = ["0,0,300,40"]       # regions of the client area that may differ: "x,y,width,height"
+# threshold = 8                 # largest difference per color channel, 0-255 (default 8)
+# max_ratio = 0.01              # largest share of changed pixels, 0-1 (default 0.01)
+# timeout_ms = 15000            # longest wait until both are ready for a step, and the same after it (default 15000)
+# settle_ms = 500               # how long both must stay the same before the next step (default 500)
+# any_title = false             # the window titles may differ
+
+# What the app has to keep, for `vink bench`: see "Performance limits" in the README. Leave out what does not matter.
+# [limits]
+# max_start_ms = 5000           # from the launch until its window shows a picture
+# min_fps = 55                  # average
+# min_fps_1pct_low = 40         # average of the slowest 1% of the frames
+# max_frametime_p99_ms = 25
+# max_vram_mb = 2000            # highest dedicated VRAM
+# max_crashes = 0               # measurements in which it may crash, hang or end with an error code (default 0)
+# times = 5                     # measurements, one after the other (default 5)
+# seconds = 10                  # of each measurement (default 10)
+# warmup = 2                    # seconds before it (default 2)
+# timing_source = "etw_dxgi"    # only frame times from this source count, or from "wgc_frame_timing" (unset: any, but the same in all)
 
 # Optional steps for `vink run --deploy`, in order. Each copies a file or runs a command on your desktop session.
 # [[deploy]]
@@ -78,7 +116,7 @@ env = {}                        # extra environment variables for --instance (sa
 # {instance} in a step is the name given to --instance, to pick a build: from = "C:\\mods\\build-{instance}"
 ```
 
-An app whose manifest asks for administrator rights fails to start on the standard agent. Try `run_as_invoker = true` first: many launchers ask without needing it. If the app really needs the rights, set `elevated = true`, install the elevated agent with `vink autostart install --elevated`, and allow the profile with `vink allow add <name>`. `vink run` and `vink doctor` then tell you when something is missing, or when the app changed and must be allowed again.
+An app whose manifest asks for administrator rights fails to start on the standard agent. Try `run_as_invoker = true` first: many launchers ask without needing it. If the app really needs the rights, set `elevated = true`, install the elevated agent with `vink autostart install --elevated`, and allow the profile with `vink allow add <name>`. Without `elevated = true`, the elevated agent starts the app with your standard rights. `vink run` and `vink doctor` then tell you when something is missing, or when the app changed and must be allowed again.
 
 `hide_rdp = true` hooks Windows APIs inside the app. Leave it off unless the app refuses to start in a Child Session, and never use it with online games that have anti-cheat. See [SECURITY.md](../SECURITY.md).
 

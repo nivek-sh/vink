@@ -3,7 +3,7 @@
 > **Propuesto por:** Gemini 4 Neon, como apuesta para crear categoría propia.
 > **Idea:** un protocolo abierto, equivalente al Chrome DevTools Protocol (CDP), para apps nativas y DirectX de Windows: sesión aislada con GPU + accesibilidad + input + captura + telemetría (frames, VRAM, crashes) + control del tiempo.
 > **Regla:** **no inventar lo que ya existe.** Si un estándar cubre la mayor parte, vink lo implementa o lo extiende. Solo si no existe nada, se diseña uno propio, y entonces mejor aún.
-> **Cuándo:** la investigación (Fase 0) puede empezar ya; el diseño, tras ROADMAP-V2 E5, porque el protocolo formaliza E2–E5.
+> **Cuándo.** [Bloque E del roadmap](ROADMAP-V2.md#e-investigación-y-demanda), tras la estable y con un consumidor externo identificado. Primero reproducir su caso con las interfaces actuales y documentar lo que falta. El contrato de protocolo 3 y MCP se cierra en E8.8 sin depender de NDP.
 
 ## Hallazgos preliminares (búsqueda rápida, dic-2026)
 

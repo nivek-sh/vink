@@ -1,8 +1,12 @@
-//! Native Win32 read-only mirror window for `vink view`.
+//! Native Win32 mirror window for `vink view`.
 //!
 //! Draws live BGRA frames into a double-buffered offscreen bitmap with aspect
 //! ratio letterboxing (single target) or a labeled grid (multiple targets).
-//! Sends no keyboard or mouse input to the Child Session.
+//! `window/input.rs` gives the mouse and keyboard to the app, when asked to,
+//! and `window/record.rs` shows and starts the recording of it.
+
+mod input;
+mod record;
 
 use std::ffi::c_void;
 use std::sync::Arc;
@@ -11,14 +15,15 @@ use std::sync::atomic::{AtomicIsize, Ordering};
 use anyhow::{Context, Result};
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BeginPaint, BitBlt, CLEARTYPE_QUALITY,
-    CLIP_DEFAULT_PRECIS, CreateCompatibleBitmap, CreateCompatibleDC, CreateFontW, CreateSolidBrush,
-    DEFAULT_CHARSET, DEFAULT_PITCH, DIB_RGB_COLORS, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT,
-    DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, DeleteDC, DeleteObject, DrawTextW, EndPaint, FF_SWISS,
-    FW_NORMAL, FW_SEMIBOLD, FillRect, FrameRect, GetMonitorInfoW, HALFTONE, HBITMAP, HBRUSH, HDC,
-    HFONT, HGDIOBJ, InvalidateRect, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromWindow,
-    OUT_DEFAULT_PRECIS, PAINTSTRUCT, SRCCOPY, SelectObject, SetBkMode, SetBrushOrgEx,
-    SetStretchBltMode, SetTextColor, StretchDIBits, TRANSPARENT,
+    AC_SRC_OVER, AlphaBlend, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION, BeginPaint,
+    BitBlt, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, CreateCompatibleBitmap, CreateCompatibleDC,
+    CreateFontW, CreateSolidBrush, DEFAULT_CHARSET, DEFAULT_PITCH, DIB_RGB_COLORS, DT_CALCRECT,
+    DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, DT_WORDBREAK,
+    DeleteDC, DeleteObject, DrawTextW, EndPaint, FF_SWISS, FW_NORMAL, FW_SEMIBOLD, FillRect,
+    FrameRect, GetMonitorInfoW, HALFTONE, HBITMAP, HBRUSH, HDC, HFONT, HGDIOBJ, InvalidateRect,
+    MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromWindow, OUT_DEFAULT_PRECIS, PAINTSTRUCT,
+    SRCCOPY, SelectObject, SetBkMode, SetBrushOrgEx, SetPixel, SetStretchBltMode, SetTextColor,
+    StretchDIBits, TRANSPARENT,
 };
 use windows::Win32::System::Console::SetConsoleCtrlHandler;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -26,37 +31,52 @@ use windows::Win32::UI::HiDpi::{
     AdjustWindowRectExForDpi, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow,
     SetProcessDpiAwarenessContext,
 };
+use windows::Win32::UI::Input::Ime::ImmDisableIME;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, CreateWindowExW, DefWindowProcW, DestroyWindow,
-    DispatchMessageW, GWLP_USERDATA, GetClientRect, GetMessageW, GetWindowLongPtrW, ICON_BIG,
-    ICON_SMALL, IDC_ARROW, IsIconic, LoadCursorW, MINMAXINFO, MSG, PostMessageW, PostQuitMessage,
-    RegisterClassW, SW_SHOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SendMessageW,
-    SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow, TranslateMessage, WINDOW_EX_STYLE,
-    WM_APP, WM_CLOSE, WM_DESTROY, WM_DPICHANGED, WM_ENTERSIZEMOVE, WM_ERASEBKGND, WM_GETMINMAXINFO,
-    WM_PAINT, WM_SETICON, WM_SIZE, WNDCLASSW, WS_CLIPCHILDREN, WS_OVERLAPPEDWINDOW,
+    AppendMenuW, CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, CheckMenuItem, CreateWindowExW,
+    DefWindowProcW, DestroyWindow, DispatchMessageW, GWLP_USERDATA, GetClientRect, GetMessageW,
+    GetSystemMenu, GetWindowLongPtrW, ICON_BIG, ICON_SMALL, IDC_ARROW, IsIconic, LoadCursorW,
+    MF_BYCOMMAND, MF_CHECKED, MF_STRING, MF_UNCHECKED, MINMAXINFO, MSG, PostMessageW,
+    PostQuitMessage, RegisterClassW, SW_SHOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER,
+    SendMessageW, SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow, TranslateMessage,
+    WINDOW_EX_STYLE, WM_APP, WM_CLOSE, WM_DESTROY, WM_DPICHANGED, WM_ENTERSIZEMOVE, WM_ERASEBKGND,
+    WM_GETMINMAXINFO, WM_MOVE, WM_PAINT, WM_SETICON, WM_SIZE, WM_SYSCOMMAND, WNDCLASSW,
+    WS_CLIPCHILDREN, WS_OVERLAPPEDWINDOW,
 };
 use windows::core::{BOOL, PCWSTR, w};
 
 use crate::host::load_embedded_icon;
 
+use self::input::WindowInput;
+use super::control::{ControlOptions, cell_label};
 use super::layout::{
-    BASE_GRID_GAP, BASE_HEADER_HEIGHT, CellStatus, Rect, compute_grid, fit_letterbox,
+    BASE_GRID_GAP, BASE_HEADER_HEIGHT, CellStatus, GridLayout, Rect, compute_grid, fit_letterbox,
     format_window_title, initial_client_size, scale_for_dpi,
 };
-use super::{ViewExitReason, ViewState};
+use super::{DetailsOptions, ViewExitReason, ViewState};
 
 const VIEW_WINDOW_CLASS: PCWSTR = w!("VinkAppViewWindow");
 
 pub(super) const WM_VINK_VIEW_UPDATE: u32 = WM_APP + 1;
 pub(super) const WM_VINK_VIEW_ALL_CLOSED: u32 = WM_APP + 2;
 const WM_VINK_VIEW_FORCE_CLOSE: u32 = WM_APP + 3;
+const WM_VINK_VIEW_INPUT: u32 = WM_APP + 4;
 
 const COLOR_BG: COLORREF = COLORREF(0x0018_1818); // RGB(24, 24, 24)
 const COLOR_HEADER_BG: COLORREF = COLORREF(0x0026_2626); // RGB(38, 38, 38)
 const COLOR_BORDER: COLORREF = COLORREF(0x003A_3A3A); // RGB(58, 58, 58)
+const COLOR_TARGET: COLORREF = COLORREF(0x00FF_9A4D); // RGB(77, 154, 255)
+const COLOR_RECORD: COLORREF = COLORREF(0x0020_20B4); // RGB(180, 32, 32)
+const COLOR_PAUSED: COLORREF = COLORREF(0x0010_5A8C); // RGB(140, 90, 16)
 const COLOR_LABEL_TEXT: COLORREF = COLORREF(0x00EB_EBEB); // RGB(235, 235, 235)
 const COLOR_STATUS_TEXT: COLORREF = COLORREF(0x00B4_B4B4); // RGB(180, 180, 180)
 const COLOR_CLOSED_TEXT: COLORREF = COLORREF(0x0078_78E0); // RGB(224, 120, 120)
+const COLOR_NOTICE_BACK: COLORREF = COLORREF(0x0014_1478); // RGB(120, 20, 20)
+const COLOR_NOTICE_TEXT: COLORREF = COLORREF(0x00FF_FFFF);
+/// How much the notice hides of the picture under it, out of 255.
+const NOTICE_OPACITY: u8 = 190;
+const COLOR_PANEL_BACK: COLORREF = COLORREF(0x0000_0000);
+const PANEL_OPACITY: u8 = 170;
 
 /// Active view HWND in this process so Ctrl+C closes the window cleanly.
 static ACTIVE_VIEW_HWND: AtomicIsize = AtomicIsize::new(0);
@@ -147,6 +167,9 @@ struct PaintResources {
     bg_brush: HBRUSH,
     header_brush: HBRUSH,
     border_brush: HBRUSH,
+    target_brush: HBRUSH,
+    record_brush: HBRUSH,
+    paused_brush: HBRUSH,
     label_font: HFONT,
     status_font: HFONT,
 }
@@ -158,6 +181,9 @@ impl PaintResources {
                 bg_brush: CreateSolidBrush(COLOR_BG),
                 header_brush: CreateSolidBrush(COLOR_HEADER_BG),
                 border_brush: CreateSolidBrush(COLOR_BORDER),
+                target_brush: CreateSolidBrush(COLOR_TARGET),
+                record_brush: CreateSolidBrush(COLOR_RECORD),
+                paused_brush: CreateSolidBrush(COLOR_PAUSED),
                 label_font: create_ui_font(13, FW_SEMIBOLD.0 as i32, dpi),
                 status_font: create_ui_font(15, FW_NORMAL.0 as i32, dpi),
             }
@@ -185,6 +211,9 @@ impl Drop for PaintResources {
                 HGDIOBJ(self.bg_brush.0),
                 HGDIOBJ(self.header_brush.0),
                 HGDIOBJ(self.border_brush.0),
+                HGDIOBJ(self.target_brush.0),
+                HGDIOBJ(self.record_brush.0),
+                HGDIOBJ(self.paused_brush.0),
                 HGDIOBJ(self.label_font.0),
                 HGDIOBJ(self.status_font.0),
             ] {
@@ -228,9 +257,31 @@ struct WindowContext {
     user_resized: bool,
     /// True once a single-target window has matched the app's size.
     single_sized: bool,
+    input: WindowInput,
+    /// The details panel: whether it is shown, and its key.
+    details: DetailsOptions,
 }
 
 impl WindowContext {
+    /// Where the app's picture is in its cell, without the bars beside it.
+    fn picture(&self, index: usize, content: Rect) -> Rect {
+        self.state.cells[index]
+            .lock()
+            .frame
+            .as_ref()
+            .filter(|f| f.width > 0 && f.height > 0)
+            .map(|f| fit_letterbox(content, f.width, f.height))
+            .filter(|r| !r.is_empty())
+            .unwrap_or(content)
+    }
+
+    /// Shows or hides the details panel, from the menu or its key.
+    fn toggle_details(&mut self, hwnd: HWND) {
+        self.details.shown = !self.details.shown;
+        check_details(hwnd, self.details.shown);
+        notify_repaint(&self.state);
+    }
+
     fn current_title(&self) -> String {
         let labels: Vec<String> = self
             .state
@@ -238,7 +289,29 @@ impl WindowContext {
             .iter()
             .map(|slot| slot.lock().label.clone())
             .collect();
-        format_window_title(&labels)
+        format!(
+            "{}{}{} - {}: details and keys",
+            self.title_mark(),
+            format_window_title(&labels),
+            self.input_note(),
+            self.details.key,
+        )
+    }
+
+    /// Where each target goes in a client area of this size.
+    fn grid(&self, width: i32, height: i32) -> GridLayout {
+        let count = self.state.cells.len();
+        let (header, gap) = if count > 1 {
+            (
+                scale_for_dpi(BASE_HEADER_HEIGHT, self.dpi),
+                scale_for_dpi(BASE_GRID_GAP, self.dpi),
+            )
+        } else {
+            (0, 0)
+        };
+        let bar = self.bar_height();
+        let hint = self.aspect_hint();
+        compute_grid(count, width, height - bar, header, gap, hint).moved_down(bar)
     }
 
     fn aspect_hint(&self) -> (u32, u32) {
@@ -310,23 +383,15 @@ impl WindowContext {
                 let _ = SetBkMode(mem_dc, TRANSPARENT);
             }
 
-            let count = self.state.cells.len();
-            let header_h = if count > 1 {
-                scale_for_dpi(BASE_HEADER_HEIGHT, self.dpi)
-            } else {
-                0
-            };
-            let gap = if count > 1 {
-                scale_for_dpi(BASE_GRID_GAP, self.dpi)
-            } else {
-                0
-            };
-            let grid = compute_grid(count, cw, ch, header_h, gap, self.aspect_hint());
+            self.draw_bar(mem_dc, cw);
+            let grid = self.grid(cw, ch);
+            let recorded = self.state.recorder.status().cell;
 
             for cell_layout in &grid.cells {
                 let Some(slot) = self.state.cells.get(cell_layout.index) else {
                     continue;
                 };
+                let turn = self.state.turn(cell_layout.index);
                 let guard = slot.lock();
 
                 if let Some(hdr) = cell_layout.header {
@@ -342,7 +407,11 @@ impl WindowContext {
                         };
                         let old_font = SelectObject(mem_dc, HGDIOBJ(self.res.label_font.0));
                         SetTextColor(mem_dc, COLOR_LABEL_TEXT);
-                        let mut wide: Vec<u16> = guard.label.encode_utf16().collect();
+                        let mut label = cell_label(&guard.label, turn);
+                        if recorded == Some(cell_layout.index) {
+                            label.insert_str(0, self.title_mark());
+                        }
+                        let mut wide: Vec<u16> = label.encode_utf16().collect();
                         DrawTextW(
                             mem_dc,
                             &mut wide,
@@ -380,10 +449,46 @@ impl WindowContext {
 
                 if cell_layout.header.is_some() {
                     let outer_rc = to_win_rect(cell_layout.outer);
+                    let brush = if recorded == Some(cell_layout.index) {
+                        self.res.record_brush
+                    } else if self.input.target() == Some(cell_layout.index) {
+                        self.res.target_brush
+                    } else {
+                        self.res.border_brush
+                    };
                     unsafe {
-                        let _ = FrameRect(mem_dc, &outer_rc, self.res.border_brush);
+                        let _ = FrameRect(mem_dc, &outer_rc, brush);
                     }
                 }
+            }
+
+            let pad = scale_for_dpi(10, self.dpi);
+            if self.details.shown {
+                let keys_in = self.input.target().unwrap_or(0);
+                for cell in &grid.cells {
+                    let mut text = self.details(cell.index);
+                    if cell.index == keys_in {
+                        text = format!("{text}\n\n{}", self.keys(&self.details.key));
+                    }
+                    draw_panel(
+                        mem_dc,
+                        self.picture(cell.index, cell.content),
+                        self.res.status_font,
+                        &text,
+                        pad,
+                    );
+                }
+            }
+            if let Some((failing, error)) = self.input_failure()
+                && let Some(cell) = grid.cells.iter().find(|c| c.index == failing)
+            {
+                draw_notice(
+                    mem_dc,
+                    self.picture(failing, cell.content),
+                    self.res.label_font,
+                    &format!("Your input did not reach the app: {error}"),
+                    pad,
+                );
             }
 
             unsafe {
@@ -466,6 +571,125 @@ fn draw_centered_status(dc: HDC, area: Rect, font: HFONT, color: COLORREF, text:
     }
 }
 
+/// The command of the window's menu that shows the details panel.
+const DETAILS_COMMAND: usize = 0x00D0;
+
+fn add_details_menu(hwnd: HWND, on: bool) {
+    unsafe {
+        let menu = GetSystemMenu(hwnd, false);
+        let _ = AppendMenuW(
+            menu,
+            MF_STRING,
+            DETAILS_COMMAND,
+            w!("Show details and keys"),
+        );
+    }
+    check_details(hwnd, on);
+}
+
+fn check_details(hwnd: HWND, on: bool) {
+    let state = if on { MF_CHECKED } else { MF_UNCHECKED };
+    unsafe {
+        let menu = GetSystemMenu(hwnd, false);
+        CheckMenuItem(menu, DETAILS_COMMAND as u32, (MF_BYCOMMAND | state).0);
+    }
+}
+
+/// The details of an app in the bottom left corner of `area`, on a
+/// see-through dark background.
+fn draw_panel(dc: HDC, area: Rect, font: HFONT, text: &str, pad: i32) {
+    if area.is_empty() || text.is_empty() {
+        return;
+    }
+    let mut wide: Vec<u16> = text.encode_utf16().collect();
+    let flags = DT_LEFT | DT_WORDBREAK | DT_NOPREFIX;
+    let widest = (area.width * 3 / 4 - 4 * pad).max(pad);
+    unsafe {
+        let old_font = SelectObject(dc, HGDIOBJ(font.0));
+        let mut text_rc = RECT {
+            left: 0,
+            top: 0,
+            right: widest,
+            bottom: 0,
+        };
+        DrawTextW(dc, &mut wide, &mut text_rc, flags | DT_CALCRECT);
+        let width = (text_rc.right + 2 * pad).min(area.width - 2 * pad);
+        let height = (text_rc.bottom + 2 * pad).min(area.height - 2 * pad);
+        if width > 0 && height > 0 {
+            let left = area.x + pad;
+            let top = area.y + area.height - pad - height;
+            shade(
+                dc,
+                Rect::new(left, top, width, height),
+                COLOR_PANEL_BACK,
+                PANEL_OPACITY,
+            );
+            let mut inside = RECT {
+                left: left + pad,
+                top: top + pad,
+                right: left + width - pad,
+                bottom: top + height - pad,
+            };
+            SetTextColor(dc, COLOR_NOTICE_TEXT);
+            DrawTextW(dc, &mut wide, &mut inside, flags);
+        }
+        let _ = SelectObject(dc, old_font);
+    }
+}
+
+/// Covers `area` with `color`, letting `opacity` out of 255 of it show.
+fn shade(dc: HDC, area: Rect, color: COLORREF, opacity: u8) {
+    unsafe {
+        // One pixel of the colour, stretched over the area.
+        let src = CreateCompatibleDC(Some(dc));
+        let pixel = CreateCompatibleBitmap(dc, 1, 1);
+        let old_pixel = SelectObject(src, HGDIOBJ(pixel.0));
+        SetPixel(src, 0, 0, color);
+        let blend = BLENDFUNCTION {
+            BlendOp: AC_SRC_OVER as u8,
+            BlendFlags: 0,
+            SourceConstantAlpha: opacity,
+            AlphaFormat: 0,
+        };
+        let (x, y, w, h) = (area.x, area.y, area.width, area.height);
+        let _ = AlphaBlend(dc, x, y, w, h, src, 0, 0, 1, 1, blend);
+        let _ = SelectObject(src, old_pixel);
+        let _ = DeleteObject(HGDIOBJ(pixel.0));
+        let _ = DeleteDC(src);
+    }
+}
+
+/// A notice over the top of `area`, on a see-through dark background, so the
+/// picture stays where it is.
+fn draw_notice(dc: HDC, area: Rect, font: HFONT, text: &str, pad: i32) {
+    if area.is_empty() || text.is_empty() {
+        return;
+    }
+    let mut wide: Vec<u16> = text.encode_utf16().collect();
+    let flags = DT_CENTER | DT_WORDBREAK | DT_NOPREFIX;
+    unsafe {
+        let old_font = SelectObject(dc, HGDIOBJ(font.0));
+        let mut text_rc = RECT {
+            left: area.x + pad,
+            top: area.y + pad,
+            right: (area.right() - pad).max(area.x + pad),
+            bottom: area.y + pad,
+        };
+        DrawTextW(dc, &mut wide, &mut text_rc, flags | DT_CALCRECT);
+        text_rc.right = (area.right() - pad).max(area.x + pad);
+        let height = (text_rc.bottom - area.y + pad).min(area.height);
+        shade(
+            dc,
+            Rect::new(area.x, area.y, area.width, height),
+            COLOR_NOTICE_BACK,
+            NOTICE_OPACITY,
+        );
+        SetTextColor(dc, COLOR_NOTICE_TEXT);
+        DrawTextW(dc, &mut wide, &mut text_rc, flags);
+        let _ = SelectObject(dc, old_font);
+    }
+}
+
 fn outer_size_for_client(client_w: i32, client_h: i32, dpi: u32) -> (i32, i32) {
     let mut rc = RECT {
         left: 0,
@@ -522,9 +746,59 @@ unsafe extern "system" fn view_wnd_proc(
                 }
                 LRESULT(0)
             }
-            WM_SIZE => {
+            WM_SIZE | WM_MOVE => {
                 let _ = InvalidateRect(Some(hwnd), None, false);
+                // Not now: another message, which holds the context, may have
+                // resized the window.
+                let _ = PostMessageW(Some(hwnd), WM_VINK_VIEW_INPUT, WPARAM(0), LPARAM(0));
                 LRESULT(0)
+            }
+            WM_VINK_VIEW_INPUT => {
+                if let Some(ctx) = get_ctx(hwnd) {
+                    ctx.update_input(hwnd);
+                }
+                LRESULT(0)
+            }
+            WM_SYSCOMMAND if wparam.0 & 0xFFF0 == input::CONTROL_COMMAND => {
+                if let Some(ctx) = get_ctx(hwnd) {
+                    ctx.toggle_control(hwnd);
+                }
+                LRESULT(0)
+            }
+            WM_SYSCOMMAND if wparam.0 & 0xFFF0 == input::GIVE_BACK_COMMAND => {
+                if let Some(ctx) = get_ctx(hwnd) {
+                    ctx.give_back(hwnd);
+                }
+                LRESULT(0)
+            }
+            WM_SYSCOMMAND if wparam.0 & 0xFFF0 == DETAILS_COMMAND => {
+                if let Some(ctx) = get_ctx(hwnd) {
+                    ctx.toggle_details(hwnd);
+                }
+                LRESULT(0)
+            }
+            WM_SYSCOMMAND if record::is_command(wparam) => {
+                if let Some(ctx) = get_ctx(hwnd) {
+                    ctx.on_record_command(hwnd, wparam.0 & 0xFFF0);
+                }
+                LRESULT(0)
+            }
+            _ if input::is_input(msg)
+                && get_ctx(hwnd).is_some_and(|ctx| ctx.is_details_key(msg, wparam, lparam)) =>
+            {
+                if let Some(ctx) = get_ctx(hwnd) {
+                    ctx.toggle_details(hwnd);
+                }
+                LRESULT(0)
+            }
+            _ if input::is_input(msg) => {
+                let typed = record::typed_by(hwnd, msg, wparam);
+                get_ctx(hwnd)
+                    .and_then(|ctx| {
+                        ctx.input.typed = typed;
+                        ctx.on_input(hwnd, msg, wparam, lparam)
+                    })
+                    .unwrap_or_else(|| DefWindowProcW(hwnd, msg, wparam, lparam))
             }
             WM_ENTERSIZEMOVE => {
                 if let Some(ctx) = get_ctx(hwnd) {
@@ -575,6 +849,8 @@ unsafe extern "system" fn view_wnd_proc(
                         ctx.last_title = title;
                     }
                     ctx.maybe_size_single_on_first_frame(hwnd);
+                    ctx.update_input(hwnd);
+                    ctx.sync_record_menu(hwnd);
                     let _ = InvalidateRect(Some(hwnd), None, false);
                 }
                 LRESULT(0)
@@ -645,6 +921,17 @@ pub(super) fn notify_repaint(state: &ViewState) {
     }
 }
 
+/// Tells the UI thread that an app did something with its cursor, or that its
+/// input failed.
+pub(super) fn notify_input(state: &ViewState) {
+    let raw = state.hwnd.load(Ordering::Acquire);
+    if raw != 0 {
+        let hwnd = HWND(raw as *mut c_void);
+        let _ = unsafe { PostMessageW(Some(hwnd), WM_VINK_VIEW_INPUT, WPARAM(0), LPARAM(0)) };
+    }
+    notify_repaint(state);
+}
+
 /// Asks the UI thread to close the window once every target has closed.
 pub(super) fn notify_all_closed(state: &ViewState) {
     let raw = state.hwnd.load(Ordering::Acquire);
@@ -661,11 +948,16 @@ pub(super) fn notify_all_closed(state: &ViewState) {
     }
 }
 
-/// Creates the native viewer window, runs its message loop until closed (or all
-/// targets end), and returns why it exited.
-pub(super) fn run_window(state: Arc<ViewState>) -> Result<ViewExitReason> {
+/// Creates the native viewer window without showing it.
+fn create_window(
+    state: &Arc<ViewState>,
+    control: ControlOptions,
+    details: DetailsOptions,
+) -> Result<HWND> {
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        // Keys go to the app as they are; its own input method composes them.
+        let _ = ImmDisableIME(0);
     }
 
     let hinstance = unsafe { GetModuleHandleW(None) }.context("GetModuleHandleW failed")?;
@@ -673,7 +965,7 @@ pub(super) fn run_window(state: Arc<ViewState>) -> Result<ViewExitReason> {
     let small_icon = unsafe { load_embedded_icon(true) };
 
     let wc = WNDCLASSW {
-        style: CS_HREDRAW | CS_VREDRAW,
+        style: CS_HREDRAW | CS_VREDRAW | CS_DBLCLKS,
         lpfnWndProc: Some(view_wnd_proc),
         hInstance: hinstance.into(),
         hIcon: big_icon,
@@ -736,8 +1028,13 @@ pub(super) fn run_window(state: Arc<ViewState>) -> Result<ViewExitReason> {
         initial_client_size(state.cells.len(), &known_sizes, header_h, gap, work_area);
     let (win_w, win_h) = outer_size_for_client(client_w, client_h, dpi);
 
+    input::add_menu(hwnd, control.on);
+    record::add_menu(hwnd, state.recorder.is_offered());
+    add_details_menu(hwnd, details.shown);
     let ctx = Box::new(WindowContext {
-        state: Arc::clone(&state),
+        details,
+        input: WindowInput::new(control, state.cells.len()),
+        state: Arc::clone(state),
         dpi,
         back_buffer: BackBuffer::default(),
         res: PaintResources::new(dpi),
@@ -749,6 +1046,7 @@ pub(super) fn run_window(state: Arc<ViewState>) -> Result<ViewExitReason> {
 
     unsafe {
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, ctx_ptr as isize);
+        (*ctx_ptr).sync_record_menu(hwnd);
         let _ = SendMessageW(
             hwnd,
             WM_SETICON,
@@ -772,6 +1070,17 @@ pub(super) fn run_window(state: Arc<ViewState>) -> Result<ViewExitReason> {
         );
     }
 
+    Ok(hwnd)
+}
+
+/// Opens the viewer window, runs its message loop until closed (or all targets
+/// end), and returns why it exited.
+pub(super) fn run_window(
+    state: Arc<ViewState>,
+    control: ControlOptions,
+    details: DetailsOptions,
+) -> Result<ViewExitReason> {
+    let hwnd = create_window(&state, control, details)?;
     state.hwnd.store(hwnd.0 as isize, Ordering::Release);
     ACTIVE_VIEW_HWND.store(hwnd.0 as isize, Ordering::SeqCst);
     unsafe {

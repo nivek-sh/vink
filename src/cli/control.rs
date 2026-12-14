@@ -2,28 +2,29 @@
 
 use anyhow::{Context, Result, bail};
 
-use super::Commands;
+use super::args::RunsCommand;
+use super::{Commands, output};
 use crate::agent::send_request;
+use crate::events::EventType;
+use crate::history;
 use crate::ops::WindowTarget;
-use crate::protocol::{AgentRequest, AgentResponse};
+use crate::protocol::{AgentRequest, ControlAction};
 
 pub(crate) fn send(port: u16, req: AgentRequest) -> Result<()> {
-    match send_request(port, &req)? {
-        AgentResponse::Ok { data } => super::print_json(&data),
-        AgentResponse::Error { message, .. } => bail!("Agent error: {message}"),
-    }
+    super::print_json(&send_request(port, &req)?.into_data()?)
 }
 
 /// Prints events as JSON lines until `count` came or `timeout_ms` passed.
 fn stream_events(
     port: u16,
-    filter: crate::protocol::EventFilter,
-    types: &[String],
+    mut filter: crate::protocol::EventFilter,
+    types: &[EventType],
     count: Option<usize>,
     timeout_ms: Option<u64>,
 ) -> Result<()> {
     use std::io::Write;
     use std::time::{Duration, Instant};
+    EventType::ask_for(types, &mut filter)?;
     let stream = crate::client::subscribe(port, filter)?;
     let deadline = timeout_ms.map(|ms| Instant::now() + Duration::from_millis(ms));
     let mut seen = 0;
@@ -36,7 +37,7 @@ fn stream_events(
         let Some(event) = stream.next(wait)? else {
             continue;
         };
-        if types.is_empty() || types.iter().any(|t| event["type"] == t.as_str()) {
+        if types.is_empty() || EventType::of(&event).is_some_and(|t| types.contains(&t)) {
             let mut out = std::io::stdout().lock();
             writeln!(out, "{event}")?;
             out.flush()?;
@@ -98,8 +99,10 @@ pub fn run(port: u16, command: Commands) -> Result<()> {
             wait_process,
             timeout_ms,
             run_as_invoker,
+            elevated,
             hide_rdp,
             gamepad,
+            input,
             steam,
             instance,
             instance_objects,
@@ -108,32 +111,69 @@ pub fn run(port: u16, command: Commands) -> Result<()> {
             label,
             log_files,
             crash_monitor,
-        } => send(
-            port,
-            AgentRequest::Launch {
-                exe,
-                args,
-                env: Default::default(),
-                working_dir: cwd,
-                wait_process,
-                timeout_ms,
-                run_as_invoker,
-                hide_rdp,
-                gamepad,
-                steam,
-                instance: instance.map(|name| crate::protocol::Instance {
-                    name,
-                    objects: instance_objects,
-                    folders: instance_folders,
+        } => {
+            if let Some(name) = &instance {
+                crate::state::recover_instance(std::path::Path::new(&exe), name)?;
+            }
+            send(
+                port,
+                AgentRequest::Launch {
+                    exe,
+                    args,
+                    env: Default::default(),
+                    working_dir: cwd,
+                    wait_process,
+                    timeout_ms,
+                    run_as_invoker,
+                    elevated,
+                    hide_rdp,
+                    gamepad,
+                    input,
+                    steam,
+                    instance: instance.map(|name| crate::protocol::Instance {
+                        name,
+                        objects: instance_objects,
+                        folders: instance_folders,
+                    }),
+                    capture_output,
+                    label,
+                    log_files,
+                    crash_monitor,
+                    handover_ms: None,
+                    context: None,
+                },
+            )
+        }
+        C::Runs {
+            action:
+                Some(RunsCommand::Rm {
+                    runs,
+                    older_than,
+                    all,
                 }),
-                capture_output,
+            ..
+        } => {
+            let what = history::Selector::new(runs, older_than, all)?;
+            let report = history::forget(port, &what)?;
+            output::print_with(&report, |_| Some(history::render_forgotten_text(&report)))
+        }
+        C::Runs { run: Some(run), .. } => super::print_json(&history::show(port, &run)?),
+        C::Runs {
+            label,
+            history: true,
+            limit,
+            ..
+        } => output::print_with(
+            &history::list(port, label.as_deref(), limit)?,
+            history::render_list_text,
+        ),
+        C::Runs { label, .. } => send(
+            port,
+            AgentRequest::Runs {
+                run_id: None,
                 label,
-                log_files,
-                crash_monitor,
-                handover_ms: None,
             },
         ),
-        C::Runs { run, label } => send(port, AgentRequest::Runs { run_id: run, label }),
         C::Exec {
             command,
             shell,
@@ -148,14 +188,22 @@ pub fn run(port: u16, command: Commands) -> Result<()> {
                 timeout_ms,
             },
         ),
-        C::Kill { pid, process, run } => send(
+        C::Kill {
+            pid,
+            process,
+            run,
+            profile,
+            instance,
+        } => super::print_json(&crate::copies::kill(
             port,
-            AgentRequest::Kill {
-                pid,
-                process_name: process,
+            crate::copies::KillTarget {
+                profile,
+                instance,
                 run_id: run,
+                pid,
+                process,
             },
-        ),
+        )?),
         C::WaitWindow {
             profile,
             instance,
@@ -309,10 +357,7 @@ pub fn run(port: u16, command: Commands) -> Result<()> {
                 threshold,
                 timeout_ms,
             };
-            let data = match send_request(t.port, &req)? {
-                AgentResponse::Ok { data } => data,
-                AgentResponse::Error { message, .. } => bail!("Agent error: {message}"),
-            };
+            let data = send_request(t.port, &req)?.into_data()?;
             super::print_json(&data)?;
             if data["met"].as_bool() != Some(true) {
                 bail!("{}", data["note"].as_str().unwrap_or("The wait timed out"));
@@ -354,24 +399,51 @@ pub fn run(port: u16, command: Commands) -> Result<()> {
             pid,
             process,
         } => {
-            let by_run = run.is_some() || instance.is_some();
-            let t = target(profile, instance, run, process, None, None, false).resolve(port)?;
-            if by_run && pid.is_none() {
-                return send(
-                    t.port,
-                    AgentRequest::Runs {
-                        run_id: t.run_id,
-                        label: None,
-                    },
+            let target = target(profile, instance, run, process, None, None, false);
+            super::print_json(&crate::copies::process_status(port, target, pid, None)?)
+        }
+        C::Control {
+            action,
+            profile,
+            instance,
+            run,
+            pid,
+            hwnd,
+            process,
+            title,
+            wait,
+        } => {
+            let t = target(profile, instance, run, process, title, hwnd, false).resolve(port)?;
+            let request = AgentRequest::Control {
+                action,
+                run_id: t.run_id,
+                pid,
+                process_name: t.process,
+                title_contains: t.title,
+                hwnd: t.hwnd,
+                wait_ms: wait,
+            };
+            if action == ControlAction::Release
+                && let AgentRequest::Control {
+                    run_id: None,
+                    pid: None,
+                    process_name: None,
+                    title_contains: None,
+                    hwnd: None,
+                    ..
+                } = &request
+            {
+                bail!(
+                    "Name the app to give back, such as --run or --profile. `vink control` lists the ones that a person controls."
                 );
             }
-            send(
-                t.port,
-                AgentRequest::ProcessStatus {
-                    pid,
-                    process_name: t.process,
-                },
-            )
+            let data = send_request(t.port, &request)?.into_data()?;
+            let report: crate::turns::ControlReport = serde_json::from_value(data)?;
+            super::print_json(&report)?;
+            if wait > 0 && !report.free {
+                bail!("A person still has control after {wait} ms");
+            }
+            Ok(())
         }
         C::Focus {
             profile,
@@ -683,7 +755,14 @@ pub fn run(port: u16, command: Commands) -> Result<()> {
             run,
         } => {
             let t = target(profile, instance, run, None, None, None, false).resolve(port)?;
-            send(t.port, AgentRequest::KeyUp { keys })
+            send(
+                t.port,
+                AgentRequest::KeyUp {
+                    keys,
+                    focus_process: t.process,
+                    run_id: t.run_id,
+                },
+            )
         }
         C::MouseMoveRelative {
             dx,
@@ -743,9 +822,12 @@ pub fn run(port: u16, command: Commands) -> Result<()> {
                         .with_context(|| format!("Could not read {path}"))?,
                     None => seq,
                 };
-                serde_json::from_str::<Vec<crate::protocol::GamepadStep>>(&text).context(
-                    "Invalid --sequence JSON (expected an array of gamepad step objects)",
-                )?
+                let mut json = serde_json::Deserializer::from_str(&text);
+                crate::protocol::strict_gamepad_steps(&mut json)
+                    .and_then(|steps| json.end().map(|()| steps))
+                    .context(
+                        "Invalid --sequence JSON (expected an array of gamepad step objects)",
+                    )?
             } else {
                 vec![crate::protocol::GamepadStep {
                     buttons,

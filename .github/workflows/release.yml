@@ -68,11 +68,24 @@ jobs:
           Copy-Item -Path 'profiles/*.toml' -Destination "$packageDir/profiles"
           Copy-Item -LiteralPath 'profiles/LICENSE' -Destination "$packageDir/profiles"
           Copy-Item -LiteralPath 'assets/vink.png' -Destination "$packageDir/assets"
-          $archive = "dist/vink-$env:GITHUB_REF_NAME-windows-x64.zip"
+          $tag = $env:GITHUB_REF_NAME
+          $archive = "dist/vink-$tag-windows-x64.zip"
           Compress-Archive -Path "$packageDir/*" -DestinationPath $archive
-          $hash = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash.ToLowerInvariant()
-          # sha256sum format, read by install.ps1 and `vink update`.
-          [IO.File]::WriteAllText("$PWD/dist/SHA256SUMS.txt", "$hash  $(Split-Path -Leaf $archive)`n")
+          $versionedInstaller = "dist/vink-$tag-install.ps1"
+          $unversionedInstaller = 'dist/install.ps1'
+          Copy-Item -LiteralPath 'install.ps1' -Destination $versionedInstaller
+          Copy-Item -LiteralPath 'install.ps1' -Destination $unversionedInstaller
+          $archiveHash = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash.ToLowerInvariant()
+          $installerHash = (Get-FileHash -LiteralPath $versionedInstaller -Algorithm SHA256).Hash.ToLowerInvariant()
+          # sha256sum format, read by install.ps1 and `vink update`. Keep the
+          # archive entry in the same `<hex>  <filename>` format so published
+          # versions of `vink update` continue to parse it.
+          $sums = @(
+            "$archiveHash  $(Split-Path -Leaf $archive)"
+            "$installerHash  $(Split-Path -Leaf $versionedInstaller)"
+            "$installerHash  $(Split-Path -Leaf $unversionedInstaller)"
+          ) -join "`n"
+          [IO.File]::WriteAllText("$PWD/dist/SHA256SUMS.txt", "$sums`n")
 
       # Builds that embed keys/minisign.pub refuse unsigned updates, so a
       # repository with a public key must also have the secret.
@@ -105,6 +118,9 @@ jobs:
         with:
           subject-path: |
             dist/vink-*-windows-x64.zip
+            dist/vink-*-install.ps1
+            dist/install.ps1
+            dist/SHA256SUMS.txt
             target/release/vink.exe
             target/release/vinkw.exe
             target/release/vink_shim.dll
@@ -114,7 +130,12 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           $tag = $env:GITHUB_REF_NAME
-          $assets = @("dist/vink-$tag-windows-x64.zip", 'dist/SHA256SUMS.txt', 'install.ps1')
+          $assets = @(
+            "dist/vink-$tag-windows-x64.zip",
+            "dist/vink-$tag-install.ps1",
+            'dist/install.ps1',
+            'dist/SHA256SUMS.txt'
+          )
           if (Test-Path -LiteralPath 'dist/SHA256SUMS.txt.minisig') { $assets += 'dist/SHA256SUMS.txt.minisig' }
           $options = @('--verify-tag', '--title', "vink $tag", '--notes-from-tag')
           if (($tag -split '\+', 2)[0].Contains('-')) {

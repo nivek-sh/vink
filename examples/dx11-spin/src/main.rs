@@ -8,6 +8,12 @@
 //!   (white = 1, least significant bit on the left);
 //! - the arrow keys move a green square (game-style keyboard input);
 //! - a left click draws a red marker centred on the click, in client pixels;
+//! - the title ends with what the app reads by polling, as many games do:
+//!   the arrow keys that `GetAsyncKeyState` has seen down and how many frames
+//!   they lasted, the cursor, and whether the app believes it is in front;
+//!   then how many mouse moves it got and how often it lost the focus;
+//! - last come the presses of the right, middle, X1 and X2 buttons and the
+//!   wheel notches turned, vertical and horizontal, which `inputs` leaves out;
 //! - the title shows the frame number, FPS, green square, last click and the
 //!   number of inputs received; it is refreshed every 30 frames and on the
 //!   first frame after each key press or click.
@@ -26,8 +32,23 @@
 //!   available) to simulate a slow mod for FPS delta benchmarks.
 //! - `--stop-present-after-ms <N>`: stop calling `Present()` while keeping the
 //!   window responsive (tests "app stopped presenting" vs capture failure).
+//!
+//! To compare two copies (`vink shadow`):
+//! - `--still`: nothing moves by itself, so the picture depends on input only.
+//! - `--respond-after-ms <N>`: show what an input did that much later.
+//! - `--differ-from-input <N>`: draw a blue block from the N-th input on, as a
+//!   build with a bug would.
+//!
+//! To fail only sometimes (`vink repeat`):
+//! - `--fail-on-starts <LIST>` (`--starts-file <PATH>`): crash or hang only in
+//!   these starts, such as `2,5`. The file counts them, so keep it where no
+//!   instance has its own.
+//!
+//! `--form` opens a window with controls and text instead (see `form.rs`).
 
 #![windows_subsystem = "windows"]
+
+mod form;
 
 use std::cell::RefCell;
 use std::collections::HashSet;
@@ -35,7 +56,7 @@ use std::ffi::c_void;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use windows::Win32::Foundation::{HMODULE, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Foundation::{HMODULE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct3D::{
     D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1,
 };
@@ -53,17 +74,21 @@ use windows::Win32::Graphics::Dxgi::{
 };
 use windows::Win32::System::Diagnostics::Debug::OutputDebugStringW;
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
-use windows::Win32::UI::Input::KeyboardAndMouse::{VK_DOWN, VK_ESCAPE, VK_LEFT, VK_RIGHT, VK_UP};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetAsyncKeyState, VK_DOWN, VK_ESCAPE, VK_LEFT, VK_RIGHT, VK_UP,
+};
 use windows::Win32::UI::Input::{
     GetRawInputData, HRAWINPUT, RAWINPUT, RAWINPUTDEVICE, RAWINPUTHEADER, RID_INPUT,
     RIDEV_INPUTSINK, RIM_TYPEMOUSE, RegisterRawInputDevices,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AdjustWindowRect, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, CreateWindowExW, DefWindowProcW,
-    DestroyWindow, DispatchMessageW, GetClientRect, GetSystemMetrics, IDC_ARROW, LoadCursorW, MSG,
-    PM_REMOVE, PeekMessageW, PostQuitMessage, RegisterClassW, SM_REMOTESESSION, SetWindowTextW,
-    TranslateMessage, WINDOW_EX_STYLE, WM_DESTROY, WM_INPUT, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN,
-    WM_QUIT, WNDCLASSW, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
+    DestroyWindow, DispatchMessageW, GetClientRect, GetCursorPos, GetForegroundWindow,
+    GetSystemMetrics, IDC_ARROW, LoadCursorW, MSG, PM_REMOVE, PeekMessageW, PostQuitMessage,
+    RegisterClassW, SM_REMOTESESSION, SetWindowTextW, TranslateMessage, WHEEL_DELTA,
+    WINDOW_EX_STYLE, WM_ACTIVATEAPP, WM_DESTROY, WM_INPUT, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN,
+    WM_MBUTTONDOWN, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_QUIT, WM_RBUTTONDOWN,
+    WM_XBUTTONDOWN, WNDCLASSW, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
 };
 use windows::core::{HSTRING, Interface, Result, s, w};
 
@@ -117,6 +142,15 @@ struct Input {
     held_keys: HashSet<u16>,
     last_vk: u16,
     raw_mouse: (i64, i64),
+    /// `WM_MOUSEMOVE` received.
+    moves: u32,
+    /// Times the app was told that another one is in front.
+    lost_focus: u32,
+    /// Presses of the right, middle, X1 and X2 buttons.
+    buttons: [u32; 4],
+    /// Wheel turned, in Windows' units: vertical (away is positive) and
+    /// horizontal (right is positive). A notch is `WHEEL_DELTA`.
+    wheel: (i32, i32),
     dirty: bool,
 }
 
@@ -154,6 +188,10 @@ fn opt_str(name: &str) -> Option<String> {
         .position(|a| a == name)
         .and_then(|i| args.get(i + 1))
         .cloned()
+}
+
+fn flag(name: &str) -> bool {
+    std::env::args().any(|a| a == name)
 }
 
 fn debug_log(msg: &str) {
@@ -331,6 +369,41 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 });
                 LRESULT(0)
             }
+            WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN => {
+                let button = match msg {
+                    WM_RBUTTONDOWN => 0,
+                    WM_MBUTTONDOWN => 1,
+                    _ if (wparam.0 >> 16) & 0xFFFF == 1 => 2,
+                    _ => 3,
+                };
+                INPUT.with_borrow_mut(|i| {
+                    i.buttons[button] += 1;
+                    i.dirty = true;
+                });
+                // Windows wants TRUE back for the side buttons.
+                LRESULT(isize::from(msg == WM_XBUTTONDOWN))
+            }
+            WM_MOUSEWHEEL | WM_MOUSEHWHEEL => {
+                let delta = ((wparam.0 >> 16) & 0xFFFF) as i16 as i32;
+                INPUT.with_borrow_mut(|i| {
+                    let turned = if msg == WM_MOUSEWHEEL {
+                        &mut i.wheel.0
+                    } else {
+                        &mut i.wheel.1
+                    };
+                    *turned += delta;
+                    i.dirty = true;
+                });
+                LRESULT(0)
+            }
+            WM_MOUSEMOVE => {
+                INPUT.with_borrow_mut(|i| i.moves += 1);
+                LRESULT(0)
+            }
+            WM_ACTIVATEAPP if wparam.0 == 0 => {
+                INPUT.with_borrow_mut(|i| i.lost_focus += 1);
+                LRESULT(0)
+            }
             WM_DESTROY => {
                 PostQuitMessage(0);
                 LRESULT(0)
@@ -418,18 +491,37 @@ impl Gpu {
     }
 }
 
+/// Whether this start is one of `--fail-on-starts`. Without it, all are.
+fn fails_this_time() -> bool {
+    let Some(list) = opt_str("--fail-on-starts") else {
+        return true;
+    };
+    let file = opt_str("--starts-file").unwrap_or_else(|| "dx11-spin-starts.txt".into());
+    let before = std::fs::read_to_string(&file).unwrap_or_default();
+    let start = before.trim().parse::<u32>().unwrap_or(0) + 1;
+    let _ = std::fs::write(&file, start.to_string());
+    list.split(',').any(|n| n.trim().parse() == Ok(start))
+}
+
 fn main() -> Result<()> {
+    if flag("--form") {
+        return form::run();
+    }
     let (w, h) = (arg("--width", 1280), arg("--height", 720));
-    let crash_after_ms = opt_u64("--crash-after-ms");
-    let crash_after_frames = opt_u64("--crash-after-frames");
+    let fails = fails_this_time();
+    let crash_after_ms = opt_u64("--crash-after-ms").filter(|_| fails);
+    let crash_after_frames = opt_u64("--crash-after-frames").filter(|_| fails);
     let crash_dll = opt_str("--crash-dll");
     let crash_addr = opt_u64("--crash-addr").unwrap_or(0) as usize;
-    let hang_after_ms = opt_u64("--hang-after-ms");
+    let hang_after_ms = opt_u64("--hang-after-ms").filter(|_| fails);
     let hang_duration_ms = opt_u64("--hang-duration-ms").unwrap_or(60_000);
     let debug_tag = opt_str("--debug-log");
     let debug_every_frames = opt_u64("--debug-every-frames").unwrap_or(60).max(1);
     let frame_delay_ms = opt_u64("--frame-delay-ms").unwrap_or(0) as u32;
     let stop_present_after_ms = opt_u64("--stop-present-after-ms");
+    let still = flag("--still");
+    let respond_after = Duration::from_millis(opt_u64("--respond-after-ms").unwrap_or(0));
+    let differ_from_input = opt_u64("--differ-from-input");
 
     let mod_dll = if crash_after_ms.is_some()
         || crash_after_frames.is_some()
@@ -494,6 +586,11 @@ fn main() -> Result<()> {
         let mut fps_mark = (Instant::now(), 0u64, 0.0f64);
         let mut msg = MSG::default();
         let mut hung_once = false;
+        // Frames each arrow key was seen down: left, right, up, down.
+        let mut polled = [0u32; 4];
+        // What input did, as it is drawn: player, click and inputs.
+        let mut shown = INPUT.with_borrow(|i| (i.player, i.click, i.inputs));
+        let mut changed_at: Option<Instant> = None;
 
         loop {
             while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
@@ -502,6 +599,10 @@ fn main() -> Result<()> {
                 }
                 let _ = TranslateMessage(&msg);
                 DispatchMessageW(&msg);
+            }
+
+            for (count, vk) in polled.iter_mut().zip([VK_LEFT, VK_RIGHT, VK_UP, VK_DOWN]) {
+                *count += u32::from(GetAsyncKeyState(vk.0.into()) < 0);
             }
 
             let mut pad_dirty = false;
@@ -604,10 +705,11 @@ fn main() -> Result<()> {
             let (cw, ch) = (client.right.max(1), client.bottom.max(1));
             let rtv = gpu.target((cw as u32, ch as u32))?;
 
-            gpu.ctx.ClearRenderTargetView(&rtv, &hue(frame));
+            let drawn = if still { 0 } else { frame };
+            gpu.ctx.ClearRenderTargetView(&rtv, &hue(drawn));
             let square = rect(
-                bounce(frame * 6, cw - SQUARE),
-                bounce(frame * 4, ch - SQUARE - CELL * 2),
+                bounce(drawn * 6, cw - SQUARE),
+                bounce(drawn * 4, ch - SQUARE - CELL * 2),
                 SQUARE,
                 SQUARE,
             );
@@ -626,11 +728,25 @@ fn main() -> Result<()> {
                         std::mem::take(&mut i.dirty),
                     )
                 });
+            let now = (player, click, inputs);
+            if shown == now {
+                changed_at = None;
+            } else if changed_at.get_or_insert_with(Instant::now).elapsed() >= respond_after {
+                (shown, changed_at) = (now, None);
+            }
+            let (player_shown, click_shown, inputs_shown) = shown;
             gpu.ctx.ClearView(
                 &rtv,
                 &[0.1, 0.9, 0.2, 1.0],
-                Some(&[rect(player.0, player.1, PLAYER, PLAYER)]),
+                Some(&[rect(player_shown.0, player_shown.1, PLAYER, PLAYER)]),
             );
+            if differ_from_input.is_some_and(|n| u64::from(inputs_shown) >= n) {
+                gpu.ctx.ClearView(
+                    &rtv,
+                    &[0.1, 0.2, 0.95, 1.0],
+                    Some(&[rect(cw / 2, 0, cw / 4, ch / 4)]),
+                );
+            }
             if pad_cur.buttons != 0 || pad_cur.right_trigger > 0 {
                 gpu.ctx.ClearView(
                     &rtv,
@@ -638,7 +754,7 @@ fn main() -> Result<()> {
                     Some(&[rect(16, 16, 160, 24)]),
                 );
             }
-            if let Some((x, y)) = click {
+            if let Some((x, y)) = click_shown {
                 gpu.ctx.ClearView(
                     &rtv,
                     &[0.95, 0.1, 0.1, 1.0],
@@ -649,7 +765,7 @@ fn main() -> Result<()> {
             let (mut ones, mut zeros) = (Vec::new(), Vec::new());
             for b in 0..BITS {
                 let cell = rect(4 + b as i32 * (CELL + 2), ch - CELL - 4, CELL, CELL);
-                if frame >> b & 1 == 1 {
+                if drawn >> b & 1 == 1 {
                     ones.push(cell)
                 } else {
                     zeros.push(cell)
@@ -682,9 +798,13 @@ fn main() -> Result<()> {
                     .map(|(x, y)| format!("{x},{y}"))
                     .unwrap_or_else(|| "none".into());
                 let rdp = GetSystemMetrics(SM_REMOTESESSION);
+                let (moves, lost_focus, buttons, wheel) =
+                    INPUT.with_borrow(|i| (i.moves, i.lost_focus, i.buttons, i.wheel));
+                let mut cursor = POINT::default();
+                let _ = GetCursorPos(&mut cursor);
                 let pad_flag = if pad_connected { "on" } else { "off" };
                 let title = format!(
-                    "vink dx11-spin | frame {frame} | {:.0} fps | player {},{} | click {click} | input {inputs} | {}s | rdp {rdp} | held {held_count} vk=0x{last_vk:02X} | raw {},{} | pad {pad_flag} cur=0x{:04X} last=0x{:04X} lx={} rt={} hits={pad_hits}",
+                    "vink dx11-spin | frame {frame} | {:.0} fps | player {},{} | click {click} | input {inputs} | {}s | rdp {rdp} | held {held_count} vk=0x{last_vk:02X} | raw {},{} | pad {pad_flag} cur=0x{:04X} last=0x{:04X} lx={} rt={} hits={pad_hits} | polled L{} R{} U{} D{} cursor {},{} front {} moves {moves} lost {lost_focus} | buttons R{} M{} X1 {} X2 {} | wheel {},{}",
                     fps_mark.2,
                     player.0,
                     player.1,
@@ -695,6 +815,19 @@ fn main() -> Result<()> {
                     pad_last_active.buttons,
                     pad_last_active.thumb_lx,
                     pad_last_active.right_trigger,
+                    polled[0],
+                    polled[1],
+                    polled[2],
+                    polled[3],
+                    cursor.x,
+                    cursor.y,
+                    u8::from(GetForegroundWindow() == hwnd),
+                    buttons[0],
+                    buttons[1],
+                    buttons[2],
+                    buttons[3],
+                    wheel.0 / WHEEL_DELTA as i32,
+                    wheel.1 / WHEEL_DELTA as i32,
                 );
                 let _ = SetWindowTextW(hwnd, &HSTRING::from(title));
             }

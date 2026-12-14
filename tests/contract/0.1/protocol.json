@@ -1,0 +1,1213 @@
+{
+  "version": 3,
+  "magic": "VNK3\n",
+  "features": [
+    "receipts",
+    "lanes",
+    "attachments",
+    "events",
+    "game_input",
+    "oracles",
+    "run_target",
+    "launch_env",
+    "gpu_memory",
+    "app_input",
+    "live_input",
+    "mouse_x_buttons",
+    "control_turns",
+    "instance_programs",
+    "run_history"
+  ],
+  "requests": {
+    "batch": {
+      "steps": "[Self]!",
+      "stop_on_error": "boolean = true"
+    },
+    "click": {
+      "button": "MouseButton = \"left\"",
+      "client_area": "boolean = false",
+      "double": "boolean = false",
+      "frame_id": "null|string",
+      "hold_ms": "integer = 80",
+      "relative_to_hwnd": "integer|null",
+      "relative_to_process": "null|string",
+      "run_id": "null|string",
+      "x": "integer!",
+      "y": "integer!"
+    },
+    "clipboard_get": {
+      "image": "boolean"
+    },
+    "clipboard_set": {
+      "image": "boolean",
+      "text": "null|string"
+    },
+    "control": {
+      "action": "ControlAction = \"status\"",
+      "hwnd": "integer|null",
+      "pid": "integer|null",
+      "process_name": "null|string",
+      "run_id": "null|string",
+      "title_contains": "null|string",
+      "wait_ms": "integer"
+    },
+    "drag": {
+      "button": "MouseButton = \"left\"",
+      "client_area": "boolean = false",
+      "duration_ms": "integer = 250",
+      "frame_id": "null|string",
+      "relative_to_hwnd": "integer|null",
+      "relative_to_process": "null|string",
+      "run_id": "null|string",
+      "steps": "integer = 15",
+      "x1": "integer!",
+      "x2": "integer!",
+      "y1": "integer!",
+      "y2": "integer!"
+    },
+    "exec": {
+      "command": "string!",
+      "shell": "ExecShell = \"auto\"",
+      "timeout_ms": "integer = 30000",
+      "working_dir": "null|string"
+    },
+    "focus": {
+      "hwnd": "integer|null",
+      "process_name": "null|string",
+      "run_id": "null|string",
+      "title_contains": "null|string"
+    },
+    "gamepad": {
+      "disconnect": "boolean",
+      "hold": "boolean",
+      "hwnd": "integer|null",
+      "lease_ms": "integer = 5000",
+      "pid": "integer|null",
+      "process_name": "null|string",
+      "release_on_disconnect": "boolean",
+      "reset": "boolean",
+      "run_id": "null|string",
+      "slot": "integer = 0",
+      "steps": "[GamepadStep]",
+      "title_contains": "null|string"
+    },
+    "gpu_memory": {},
+    "key": {
+      "delay_ms": "integer = 60",
+      "focus_process": "null|string",
+      "frame_id": "null|string",
+      "hold_ms": "integer = 80",
+      "keys": "[string]!",
+      "run_id": "null|string"
+    },
+    "key_down": {
+      "focus_process": "null|string",
+      "frame_id": "null|string",
+      "keys": "[string]!",
+      "lease_ms": "integer = 5000",
+      "release_on_disconnect": "boolean",
+      "run_id": "null|string"
+    },
+    "key_up": {
+      "focus_process": "null|string",
+      "keys": "[string]",
+      "run_id": "null|string"
+    },
+    "kill": {
+      "pid": "integer|null",
+      "process_name": "null|string",
+      "run_id": "null|string"
+    },
+    "launch": {
+      "args": "[string]",
+      "capture_output": "boolean",
+      "context": "LaunchContext|null",
+      "crash_monitor": "boolean",
+      "env": "map[string]",
+      "exe": "string!",
+      "gamepad": "boolean",
+      "handover_ms": "integer|null",
+      "hide_rdp": "boolean = false",
+      "input": "InputSource",
+      "instance": "Instance|null",
+      "label": "null|string",
+      "log_files": "[string]",
+      "run_as_invoker": "boolean = false",
+      "steam": "boolean",
+      "timeout_ms": "integer = 0",
+      "wait_process": "null|string",
+      "working_dir": "null|string"
+    },
+    "live_input": {
+      "area": "Area = \"client\"",
+      "control_lease_ms": "integer|null",
+      "events": "[LiveEvent]",
+      "hwnd": "integer!",
+      "lease_ms": "integer = 3000",
+      "run_id": "null|string"
+    },
+    "mouse_move": {
+      "client_area": "boolean = false",
+      "frame_id": "null|string",
+      "relative_to_hwnd": "integer|null",
+      "relative_to_process": "null|string",
+      "run_id": "null|string",
+      "x": "integer!",
+      "y": "integer!"
+    },
+    "mouse_move_relative": {
+      "duration_ms": "integer = 0",
+      "dx": "integer!",
+      "dy": "integer!",
+      "focus_process": "null|string",
+      "frame_id": "null|string",
+      "run_id": "null|string",
+      "steps": "integer = 1"
+    },
+    "ping": {},
+    "process_status": {
+      "pid": "integer|null",
+      "process_name": "null|string"
+    },
+    "receipt": {
+      "request_id": "string!"
+    },
+    "run_health": {
+      "format": "ImageFormat = \"png\"",
+      "include_frame": "boolean",
+      "label": "null|string",
+      "max_width": "integer|null",
+      "run_id": "null|string",
+      "tail_lines": "integer = 20"
+    },
+    "run_output": {
+      "run_id": "string!",
+      "tail_lines": "integer = 200"
+    },
+    "run_perf": {
+      "label": "null|string",
+      "reset": "boolean",
+      "run_id": "null|string",
+      "window_ms": "integer|null"
+    },
+    "runs": {
+      "label": "null|string",
+      "run_id": "null|string"
+    },
+    "runs_forget": {
+      "all": "boolean",
+      "older_than_days": "integer|null",
+      "run_ids": "[string]"
+    },
+    "screenshot": {
+      "client_area": "boolean = false",
+      "format": "ImageFormat = \"png\"",
+      "hwnd": "integer|null",
+      "max_width": "integer|null",
+      "method": "CaptureMethod = \"auto\"",
+      "process_name": "null|string",
+      "quality": "integer|null",
+      "run_id": "null|string",
+      "since_frame": "null|string",
+      "title_contains": "null|string",
+      "transient": "boolean"
+    },
+    "scroll": {
+      "client_area": "boolean = false",
+      "delta": "integer!",
+      "frame_id": "null|string",
+      "horizontal": "boolean = false",
+      "relative_to_hwnd": "integer|null",
+      "relative_to_process": "null|string",
+      "run_id": "null|string",
+      "x": "integer|null",
+      "y": "integer|null"
+    },
+    "shutdown": {},
+    "status": {},
+    "stop": {
+      "grace_ms": "integer = 3000",
+      "label": "null|string",
+      "run_id": "null|string"
+    },
+    "subscribe": {
+      "after_seq": "integer|null",
+      "contains": "null|string",
+      "kinds": "[EventKind]",
+      "log_paths": "[string]",
+      "process_name": "null|string",
+      "quiet_ms": "integer|null",
+      "run_id": "null|string",
+      "title_contains": "null|string"
+    },
+    "type_text": {
+      "delay_ms": "integer = 25",
+      "focus_process": "null|string",
+      "frame_id": "null|string",
+      "hold_ms": "integer = 20",
+      "run_id": "null|string",
+      "text": "string!"
+    },
+    "ui_act": {
+      "action": "UiAction = \"invoke\"",
+      "control_type": "null|string",
+      "exact": "boolean = false",
+      "hwnd": "integer|null",
+      "name": "null|string",
+      "process_name": "null|string",
+      "run_id": "null|string",
+      "title_contains": "null|string",
+      "value": "null|string"
+    },
+    "ui_tree": {
+      "control_type": "null|string",
+      "hwnd": "integer|null",
+      "max_depth": "integer = 12",
+      "max_nodes": "integer = 300",
+      "name": "null|string",
+      "process_name": "null|string",
+      "run_id": "null|string",
+      "title_contains": "null|string"
+    },
+    "unsubscribe": {
+      "sub": "integer!"
+    },
+    "wait_visual": {
+      "condition": "VisualCondition!",
+      "hwnd": "integer|null",
+      "process_name": "null|string",
+      "quiet_ms": "integer = 500",
+      "run_id": "null|string",
+      "threshold": "null|number",
+      "timeout_ms": "integer = 15000",
+      "title_contains": "null|string"
+    },
+    "wait_window": {
+      "gone": "boolean = false",
+      "process_name": "null|string",
+      "run_id": "null|string",
+      "timeout_ms": "integer = 15000",
+      "title_contains": "null|string"
+    },
+    "windows": {
+      "only_visible": "boolean = false"
+    }
+  },
+  "request_types": {
+    "AgentRequest": {
+      "(value)": "EventFilter|object"
+    },
+    "Area": {
+      "(value)": "\"client\"|\"frame_bounds\"|\"screen\"|\"window\""
+    },
+    "CaptureMethod": {
+      "(value)": "\"auto\"|\"dxgi\"|\"gdi\"|\"print_window\"|\"wgc\""
+    },
+    "ControlAction": {
+      "(value)": "\"release\"|\"status\""
+    },
+    "EventFilter": {
+      "after_seq": "integer|null",
+      "contains": "null|string",
+      "kinds": "[EventKind]",
+      "log_paths": "[string]",
+      "process_name": "null|string",
+      "quiet_ms": "integer|null",
+      "run_id": "null|string",
+      "title_contains": "null|string"
+    },
+    "EventKind": {
+      "(value)": "\"foreground\"|\"log\"|\"process\"|\"screen\"|\"window\""
+    },
+    "ExecShell": {
+      "(value)": "\"auto\"|\"cmd\"|\"powershell\"|\"pwsh\""
+    },
+    "GamepadStep": {
+      "buttons": "[string]",
+      "delay_ms": "integer = 60",
+      "hold_ms": "integer = 100",
+      "lt": "null|number",
+      "lx": "null|number",
+      "ly": "null|number",
+      "rt": "null|number",
+      "rx": "null|number",
+      "ry": "null|number"
+    },
+    "Hello": {
+      "features": "[string]",
+      "protocol": "integer!",
+      "vink_version": "string!"
+    },
+    "ImageFormat": {
+      "(value)": "\"jpeg\"|\"png\""
+    },
+    "InitialState": {
+      "id": "null|string",
+      "kind": "StartedFrom!",
+      "name": "null|string",
+      "note": "null|string"
+    },
+    "InputSource": {
+      "(value)": "\"session\"|\"shim\""
+    },
+    "Instance": {
+      "folders": "[string]",
+      "name": "string!",
+      "objects": "[string]"
+    },
+    "Keep": {
+      "(value)": "\"dump\"|\"frame\"|\"output\""
+    },
+    "LaunchContext": {
+      "generation": "null|string",
+      "generation_changed": "boolean",
+      "initial_state": "InitialState|null",
+      "keep": "[Keep]|null",
+      "profile": "null|string",
+      "profile_sha256": "null|string"
+    },
+    "LiveEvent": {
+      "button.button": "MouseButton!",
+      "button.double": "boolean",
+      "button.down": "boolean!",
+      "key.down": "boolean!",
+      "key.extended": "boolean",
+      "key.scancode": "integer!",
+      "move.x": "integer!",
+      "move.y": "integer!",
+      "move_by.dx": "integer!",
+      "move_by.dy": "integer!",
+      "text.text": "string!",
+      "wheel.horizontal": "boolean",
+      "wheel.units": "integer!"
+    },
+    "MouseButton": {
+      "(value)": "\"left\"|\"middle\"|\"right\"|\"x1\"|\"x2\""
+    },
+    "RequestEnvelope": {
+      "deadline_ms": "integer|null",
+      "id": "null|string",
+      "seq": "integer|null"
+    },
+    "StartedFrom": {
+      "(value)": "\"empty\"|\"inherited\"|\"saved\"|\"unknown\""
+    },
+    "UiAction": {
+      "(value)": "\"click\"|\"focus\"|\"invoke\"|\"set_value\""
+    },
+    "VisualCondition": {
+      "(value)": "\"changed\"|\"non_black\"|\"stable\""
+    }
+  },
+  "reply_data": {
+    "batch": {
+      "completed": "integer!",
+      "elapsed_ms": "integer!",
+      "failed_step": "integer|null!",
+      "steps": "[BatchStep]!"
+    },
+    "clipboard_get": {
+      "(value)": "Contents"
+    },
+    "clipboard_set": {
+      "image": "[integer; 2]|null!",
+      "sequence": "integer!",
+      "text_chars": "integer|null!"
+    },
+    "control": {
+      "(value)": "ControlReport"
+    },
+    "drag": {
+      "client_area": "boolean",
+      "frame_id": "string",
+      "from": "[integer; 2]!",
+      "to": "[integer; 2]!",
+      "window_points": "[[integer; 2]]"
+    },
+    "exec": {
+      "(value)": "ExecResult"
+    },
+    "focus": {
+      "(value)": "WindowInfo"
+    },
+    "gamepad_disconnected": {
+      "connected": "boolean!",
+      "pid": "integer!",
+      "shim_attached": "boolean!",
+      "slot": "integer!"
+    },
+    "gamepad_reset": {
+      "connected": "boolean!",
+      "pid": "integer!",
+      "reset": "boolean!",
+      "shim_attached": "boolean!",
+      "slot": "integer!"
+    },
+    "gamepad_steps": {
+      "connected": "boolean!",
+      "holding": "boolean!",
+      "lease_ms": "integer|null!",
+      "pid": "integer!",
+      "shim_attached": "boolean!",
+      "slot": "integer!",
+      "steps_executed": "integer!"
+    },
+    "gpu_memory": {
+      "(value)": "GpuMemoryReport"
+    },
+    "key": {
+      "sent": "[string]!"
+    },
+    "key_down": {
+      "held": "[string]!",
+      "held_count": "integer!",
+      "lease_ms": "integer!"
+    },
+    "key_up": {
+      "released": "[string]!",
+      "released_count": "integer!",
+      "remaining_held": "integer!"
+    },
+    "kill": {
+      "killed_pids": "[integer]!"
+    },
+    "kill_run": {
+      "(value)": "StopResult"
+    },
+    "launch": {
+      "(value)": "LaunchResult"
+    },
+    "live_input": {
+      "(value)": "LiveInputReply"
+    },
+    "mouse_move_or_click": {
+      "client_area": "boolean",
+      "frame_id": "string",
+      "screen_x": "integer!",
+      "screen_y": "integer!",
+      "window_points": "[[integer; 2]]"
+    },
+    "mouse_move_relative": {
+      "dx": "integer!",
+      "dy": "integer!",
+      "steps": "integer!"
+    },
+    "ping": {
+      "pong": "boolean!"
+    },
+    "process_status": {
+      "(value)": "ProcessStatusResult"
+    },
+    "receipt": {
+      "receipt": "Receipt!",
+      "response": "AgentResponse|null!"
+    },
+    "run_health": {
+      "(value)": "RunHealthReport"
+    },
+    "run_output": {
+      "(value)": "RunOutput"
+    },
+    "run_perf": {
+      "crashed": "boolean!",
+      "hung": "boolean!",
+      "label": "null|string!",
+      "perf": "PerfSnapshot!",
+      "run_id": "string!",
+      "running": "boolean!"
+    },
+    "runs": {
+      "runs": "[RunInfo]!"
+    },
+    "runs_forget": {
+      "(value)": "Forgotten"
+    },
+    "runs_one": {
+      "(value)": "RunInfo"
+    },
+    "screenshot": {
+      "(value)": "CaptureResult"
+    },
+    "scroll": {
+      "at": "null|tuple[integer, integer]!",
+      "client_area": "boolean",
+      "delta": "integer!",
+      "frame_id": "string",
+      "horizontal": "boolean!",
+      "window_points": "[[integer; 2]]"
+    },
+    "shutdown": {
+      "shutting_down": "boolean!"
+    },
+    "status": {
+      "child_session_id": "integer|null!",
+      "console_session_id": "integer!",
+      "elevated": "boolean!",
+      "event_seq": "integer!",
+      "exec_enabled": "boolean!",
+      "gpu_adapters": "[string]!",
+      "is_isolated_session": "boolean!",
+      "lanes": "LaneStatus!",
+      "launch_restricted": "boolean!",
+      "pid": "integer!",
+      "protocol_version": "integer!",
+      "screen_height": "integer!",
+      "screen_width": "integer!",
+      "session_id": "integer!",
+      "vink_version": "string!"
+    },
+    "stop": {
+      "stopped": "[StopResult]!"
+    },
+    "subscribe": {
+      "seq": "integer!",
+      "sub": "integer!"
+    },
+    "type_text": {
+      "typed_chars": "integer!"
+    },
+    "ui_act": {
+      "(value)": "ActResult"
+    },
+    "ui_tree": {
+      "(value)": "TreeResult"
+    },
+    "unsubscribe": {
+      "unsubscribed": "integer!"
+    },
+    "wait_visual": {
+      "(value)": "WaitVisualResult"
+    },
+    "wait_window_found": {
+      "found": "boolean!",
+      "window": "WindowInfo!"
+    },
+    "wait_window_gone": {
+      "gone": "boolean!"
+    },
+    "windows": {
+      "(value)": "[WindowInfo]"
+    }
+  },
+  "response_status": {
+    "error": {
+      "code": "null|string",
+      "message": "string!"
+    },
+    "ok": {
+      "data": "any!"
+    }
+  },
+  "response_types": {
+    "ActResult": {
+      "action": "PerformedAction!",
+      "control": "UiNode!"
+    },
+    "AgentRequest": {
+      "(value)": "EventFilter|object"
+    },
+    "AgentResponse": {
+      "(value)": "object"
+    },
+    "Area": {
+      "(value)": "\"client\"|\"frame_bounds\"|\"screen\"|\"window\""
+    },
+    "BatchStep": {
+      "done.data": "any!",
+      "done.ms": "integer!",
+      "done.ok": "boolean!",
+      "done.op": "string!",
+      "failed.code": "null|string!",
+      "failed.error": "string!",
+      "failed.ms": "integer!",
+      "failed.ok": "boolean!",
+      "failed.op": "string!",
+      "wait_timed_out.data": "any!",
+      "wait_timed_out.error": "string!",
+      "wait_timed_out.ms": "integer!",
+      "wait_timed_out.ok": "boolean!",
+      "wait_timed_out.op": "string!"
+    },
+    "CaptureMethod": {
+      "(value)": "\"auto\"|\"dxgi\"|\"gdi\"|\"print_window\"|\"wgc\""
+    },
+    "CaptureResult": {
+      "blank": "boolean!",
+      "changed_region": "Rect|null",
+      "frame": "FrameInfo|null",
+      "height": "integer!",
+      "method_used": "string!",
+      "non_black_ratio": "number!",
+      "orig_height": "integer!",
+      "orig_width": "integer!",
+      "unchanged": "boolean",
+      "width": "integer!"
+    },
+    "Contents": {
+      "image": "null|tuple[integer, integer]",
+      "sequence": "integer!",
+      "text": "null|string"
+    },
+    "ControlAction": {
+      "(value)": "\"release\"|\"status\""
+    },
+    "ControlReport": {
+      "apps": "[ControlState]!",
+      "free": "boolean!",
+      "released": "integer"
+    },
+    "ControlState": {
+      "controller": "Controller!",
+      "for_ms": "integer|null",
+      "lease_left_ms": "integer|null",
+      "pid": "integer|null",
+      "run_id": "null|string",
+      "run_label": "null|string"
+    },
+    "Controller": {
+      "(value)": "\"agent\"|\"person\""
+    },
+    "CoveringWindow": {
+      "covered_pct": "integer!",
+      "hwnd": "integer!",
+      "pid": "integer!",
+      "process_name": "string!",
+      "title": "string!"
+    },
+    "CrashReport": {
+      "access_violation": "null|string",
+      "at_ms": "integer!",
+      "exception_address": "null|string",
+      "exception_code": "string!",
+      "exception_name": "null|string",
+      "faulting_module": "null|string",
+      "faulting_offset": "null|string",
+      "last_frame_path": "null|string",
+      "location": "null|string",
+      "minidump_error": "null|string",
+      "minidump_path": "null|string",
+      "minidump_size_bytes": "integer|null",
+      "pid": "integer!",
+      "process_name": "string!",
+      "source": "string!",
+      "summary": "string!",
+      "thread_id": "integer|null"
+    },
+    "Environment": {
+      "elevated": "boolean!",
+      "gpu": "[string]!",
+      "screen": "string!",
+      "windows": "string!"
+    },
+    "ErrorCode": {
+      "(value)": "\"busy\"|\"control_changed\"|\"expired\"|\"id_reused\"|\"indeterminate\"|\"person_in_control\"|\"stale_frame\"|\"timeout\"|\"unknown_id\"|\"unknown_sub\""
+    },
+    "EventFilter": {
+      "after_seq": "integer|null",
+      "contains": "null|string",
+      "kinds": "[EventKind]",
+      "log_paths": "[string]",
+      "process_name": "null|string",
+      "quiet_ms": "integer|null",
+      "run_id": "null|string",
+      "title_contains": "null|string"
+    },
+    "EventFrame": {
+      "event": "any!",
+      "sub": "integer!"
+    },
+    "EventKind": {
+      "(value)": "\"foreground\"|\"log\"|\"process\"|\"screen\"|\"window\""
+    },
+    "EventStamp": {
+      "at_ms": "integer!",
+      "seq": "integer!"
+    },
+    "Evidence": {
+      "failed_state": "null|string",
+      "logs": "[LogSpan]",
+      "missing": "[string]",
+      "output": "null|string"
+    },
+    "ExecResult": {
+      "exit_code": "integer|null",
+      "shell_used": "string!",
+      "stderr": "string!",
+      "stderr_truncated": "boolean",
+      "stdout": "string!",
+      "stdout_truncated": "boolean",
+      "timed_out": "boolean!"
+    },
+    "ExecShell": {
+      "(value)": "\"auto\"|\"cmd\"|\"powershell\"|\"pwsh\""
+    },
+    "Forgotten": {
+      "freed_bytes": "integer!",
+      "kept": "[Kept]",
+      "removed": "[string]!"
+    },
+    "FrameInfo": {
+      "client_area": "boolean!",
+      "content_seq": "integer|null",
+      "generation": "integer|null",
+      "hwnd": "integer|null",
+      "id": "string!",
+      "origin": "[integer; 2]!",
+      "pid": "integer|null",
+      "qpc": "integer!",
+      "scale": "[number; 2]!",
+      "session_id": "integer!"
+    },
+    "FrametimeSummary": {
+      "avg": "number!",
+      "max": "number!",
+      "p50": "number!",
+      "p95": "number!",
+      "p99": "number!"
+    },
+    "GamepadStep": {
+      "buttons": "[string]",
+      "delay_ms": "integer!",
+      "hold_ms": "integer!",
+      "lt": "null|number",
+      "lx": "null|number",
+      "ly": "null|number",
+      "rt": "null|number",
+      "rx": "null|number",
+      "ry": "null|number"
+    },
+    "GpuMemoryReport": {
+      "adapter": "null|string",
+      "free_mb": "null|number",
+      "note": "null|string",
+      "runs": "[RunGpuMemory]",
+      "source": "string!",
+      "total_mb": "null|number",
+      "used_mb": "null|number"
+    },
+    "GpuUsage": {
+      "adapter_vram_free_mb": "null|number",
+      "adapter_vram_total_mb": "null|number",
+      "gpu_util_pct": "null|number",
+      "pdh_note": "null|string",
+      "vram_dedicated_mb": "null|number",
+      "vram_shared_mb": "null|number"
+    },
+    "HealthFrame": {
+      "available": "boolean!",
+      "height": "integer|null",
+      "mime_type": "null|string",
+      "saved_path": "null|string",
+      "source": "null|string",
+      "width": "integer|null"
+    },
+    "Hello": {
+      "features": "[string]!",
+      "protocol": "integer!",
+      "vink_version": "string!"
+    },
+    "HelloError": {
+      "error": "HelloErrorMessage!"
+    },
+    "HelloErrorMessage": {
+      "message": "string!"
+    },
+    "HelloFrame": {
+      "hello": "Hello!"
+    },
+    "HungWindow": {
+      "hwnd": "integer!",
+      "pid": "integer!",
+      "process_name": "string!",
+      "title": "string!"
+    },
+    "ImageFormat": {
+      "(value)": "\"jpeg\"|\"png\""
+    },
+    "InitialState": {
+      "id": "null|string",
+      "kind": "StartedFrom!",
+      "name": "null|string",
+      "note": "null|string"
+    },
+    "InputSource": {
+      "(value)": "\"session\"|\"shim\""
+    },
+    "Instance": {
+      "folders": "[string]",
+      "name": "string!",
+      "objects": "[string]"
+    },
+    "Keep": {
+      "(value)": "\"dump\"|\"frame\"|\"output\""
+    },
+    "Kept": {
+      "reason": "string!",
+      "run_id": "string!"
+    },
+    "Lane": {
+      "(value)": "\"exec\"|\"free\"|\"input\""
+    },
+    "LaneCounts": {
+      "busy": "integer!",
+      "size": "integer!",
+      "waiting": "integer!"
+    },
+    "LaneStatus": {
+      "exec": "LaneCounts!",
+      "input": "LaneCounts!"
+    },
+    "LaunchContext": {
+      "generation": "null|string",
+      "generation_changed": "boolean",
+      "initial_state": "InitialState|null",
+      "keep": "[Keep]|null",
+      "profile": "null|string",
+      "profile_sha256": "null|string"
+    },
+    "LaunchResult": {
+      "args": "[string]",
+      "env": "map[string]",
+      "instance_files": "null|string",
+      "instance_program": "null|string",
+      "launched_pid": "integer!",
+      "run_id": "null|string",
+      "shim_injected": "boolean!",
+      "shim_note": "null|string",
+      "target_hwnd": "integer|null!",
+      "target_ownership": "Ownership|null",
+      "target_pid": "integer|null!",
+      "warnings": "[string]"
+    },
+    "LiveEvent": {
+      "button.button": "MouseButton!",
+      "button.double": "boolean",
+      "button.down": "boolean!",
+      "key.down": "boolean!",
+      "key.extended": "boolean",
+      "key.scancode": "integer!",
+      "move.x": "integer!",
+      "move.y": "integer!",
+      "move_by.dx": "integer!",
+      "move_by.dy": "integer!",
+      "text.text": "string!",
+      "wheel.horizontal": "boolean",
+      "wheel.units": "integer!"
+    },
+    "LiveInputReply": {
+      "controller": "Controller|null",
+      "cursor_confined": "boolean!",
+      "cursor_hidden": "boolean!",
+      "has_control": "boolean",
+      "held": "integer!",
+      "own_input": "boolean!",
+      "sent": "integer!"
+    },
+    "LogSince": {
+      "exists": "boolean!",
+      "lines": "[string]!",
+      "overwritten": "boolean",
+      "path": "string!",
+      "rewritten": "boolean",
+      "truncated": "boolean"
+    },
+    "LogSpan": {
+      "from": "integer!",
+      "path": "string!",
+      "to": "integer|null"
+    },
+    "MouseButton": {
+      "(value)": "\"left\"|\"middle\"|\"right\"|\"x1\"|\"x2\""
+    },
+    "Origin": {
+      "env_names": "[string]",
+      "environment": "Environment!",
+      "generation": "null|string!",
+      "generation_changed": "boolean",
+      "initial_state": "InitialState!",
+      "profile": "null|string",
+      "profile_sha256": "null|string",
+      "vink_version": "string!"
+    },
+    "OwnInput": {
+      "pid": "integer!",
+      "read_through": "[string]",
+      "warning": "null|string"
+    },
+    "Ownership": {
+      "(value)": "\"inferred\"|\"job\""
+    },
+    "PerfSnapshot": {
+      "etw_note": "null|string",
+      "fps_1pct_low": "null|number",
+      "fps_avg": "null|number",
+      "frametime_ms": "FrametimeSummary|null",
+      "gpu": "GpuUsage!",
+      "present_vs_capture": "PresentVsCapture!",
+      "sample_frames": "integer!",
+      "stalls": "StallSummary|null",
+      "timing_source": "string!"
+    },
+    "PerformedAction": {
+      "(value)": "\"click\"|\"expand\"|\"focus\"|\"invoke\"|\"select\"|\"set_value\"|\"toggle\""
+    },
+    "PresentVsCapture": {
+      "capture_active": "boolean!",
+      "capture_error": "null|string",
+      "capture_hwnd": "integer|null",
+      "diagnosis": "string!",
+      "dwm_refresh_hz": "null|number",
+      "last_capture_frame_ago_ms": "integer|null",
+      "last_capture_read_ago_ms": "integer|null",
+      "last_input_ago_ms": "integer|null",
+      "last_present_ago_ms": "integer|null"
+    },
+    "ProcessStatusResult": {
+      "exit_code": "integer|null",
+      "pids": "[integer]!",
+      "running": "boolean!"
+    },
+    "Receipt": {
+      "id": "string!",
+      "lane": "Lane!",
+      "op": "string!",
+      "queued_ms": "integer!",
+      "replayed": "boolean",
+      "run_ms": "integer|null",
+      "state": "State!"
+    },
+    "Rect": {
+      "height": "integer!",
+      "width": "integer!",
+      "x": "integer!",
+      "y": "integer!"
+    },
+    "RequestEnvelopeRef": {
+      "deadline_ms": "integer|null",
+      "id": "null|string",
+      "seq": "integer!"
+    },
+    "ResponseEnvelope": {
+      "receipt": "Receipt|null",
+      "seq": "integer|null!"
+    },
+    "RunGpuMemory": {
+      "dedicated_mb": "null|number",
+      "label": "null|string",
+      "run_id": "string!"
+    },
+    "RunHealthReport": {
+      "alive": "boolean!",
+      "controller": "Controller|null",
+      "covered_by": "[CoveringWindow]",
+      "crash": "CrashReport|null",
+      "crash_monitor_pids": "[integer]!",
+      "crashed": "boolean!",
+      "exe": "string!",
+      "exit_code": "integer|null",
+      "frame": "HealthFrame!",
+      "hung": "boolean!",
+      "hung_windows": "[HungWindow]",
+      "label": "null|string",
+      "last_lines": "RunOutput!",
+      "own_input": "[OwnInput]",
+      "performance": "PerfSnapshot!",
+      "processes": "[RunProcess]!",
+      "run_id": "string!",
+      "started_ms": "integer!",
+      "state": "string!",
+      "uptime_ms": "integer!"
+    },
+    "RunInfo": {
+      "args": "[string]",
+      "controller": "Controller|null",
+      "covered_by": "[CoveringWindow]",
+      "crash": "CrashReport|null",
+      "ended_ms": "integer|null",
+      "env": "map[string]",
+      "evidence": "Evidence|null",
+      "exe": "string!",
+      "exit_code": "integer|null",
+      "from_history": "boolean",
+      "hung": "boolean",
+      "hung_windows": "[HungWindow]",
+      "instance": "null|string",
+      "label": "null|string",
+      "log_files": "[string]",
+      "origin": "Origin|null",
+      "output_captured": "boolean!",
+      "own_input": "[OwnInput]",
+      "processes": "[RunProcess]!",
+      "result": "RunResult|null",
+      "result_note": "null|string",
+      "run_id": "string!",
+      "running": "boolean!",
+      "started_ms": "integer!",
+      "warnings": "[string]"
+    },
+    "RunOutput": {
+      "debug_output": "[string]",
+      "logs": "[LogSince]",
+      "output_captured": "boolean!",
+      "run_id": "string!",
+      "stderr": "[string]",
+      "stdout": "[string]",
+      "truncated": "boolean"
+    },
+    "RunProcess": {
+      "cpu_ms": "integer|null",
+      "exit_code": "integer|null",
+      "memory_mb": "null|number",
+      "name": "string!",
+      "ownership": "Ownership!",
+      "pid": "integer!",
+      "running": "boolean!"
+    },
+    "RunResult": {
+      "(value)": "\"crashed\"|\"exited\"|\"killed\"|\"stopped\"|\"unknown\""
+    },
+    "StallSummary": {
+      "count": "integer!",
+      "longest_ms": "number!",
+      "threshold_ms": "number!"
+    },
+    "StartedFrom": {
+      "(value)": "\"empty\"|\"inherited\"|\"saved\"|\"unknown\""
+    },
+    "State": {
+      "(value)": "\"done\"|\"expired\"|\"indeterminate\"|\"queued\"|\"started\""
+    },
+    "StopResult": {
+      "closed": "[integer]!",
+      "run_id": "string!",
+      "terminated": "[integer]!",
+      "warnings": "[string]"
+    },
+    "TreeResult": {
+      "coordinates": "string!",
+      "nodes": "[UiNode]!",
+      "truncated": "boolean!"
+    },
+    "UiAction": {
+      "(value)": "\"click\"|\"focus\"|\"invoke\"|\"set_value\""
+    },
+    "UiNode": {
+      "automation_id": "string",
+      "center_x": "integer!",
+      "center_y": "integer!",
+      "class_name": "string",
+      "depth": "integer!",
+      "enabled": "boolean!",
+      "height": "integer!",
+      "name": "string!",
+      "type": "string!",
+      "width": "integer!",
+      "x": "integer!",
+      "y": "integer!"
+    },
+    "VisualCondition": {
+      "(value)": "\"changed\"|\"non_black\"|\"stable\""
+    },
+    "WaitVisualResult": {
+      "change": "null|number",
+      "checks": "integer!",
+      "condition": "VisualCondition!",
+      "content": "null|number",
+      "elapsed_ms": "integer!",
+      "hwnd": "integer|null",
+      "met": "boolean!",
+      "note": "null|string",
+      "quiet_for_ms": "integer|null",
+      "region": "Rect|null"
+    },
+    "WindowEvent": {
+      "hwnd": "integer!",
+      "pid": "integer!",
+      "process_name": "string!",
+      "run_id": "null|string",
+      "run_label": "null|string",
+      "title": "string!"
+    },
+    "WindowInfo": {
+      "client_height": "integer!",
+      "client_left": "integer!",
+      "client_top": "integer!",
+      "client_width": "integer!",
+      "controller": "Controller|null",
+      "height": "integer!",
+      "hwnd": "integer!",
+      "left": "integer!",
+      "pid": "integer!",
+      "process_name": "string!",
+      "run_id": "null|string",
+      "run_label": "null|string",
+      "title": "string!",
+      "top": "integer!",
+      "visible": "boolean!",
+      "width": "integer!"
+    }
+  },
+  "events": {
+    "foreground": {
+      "hwnd": "integer!",
+      "pid": "integer!",
+      "process_name": "string!",
+      "run_id": "null|string",
+      "run_label": "null|string",
+      "title": "string!"
+    },
+    "log_line": {
+      "line": "string!",
+      "path": "string!"
+    },
+    "process_crashed": {
+      "exception_code": "string!",
+      "exception_name": "null|string!",
+      "last_frame_path": "null|string!",
+      "location": "null|string!",
+      "minidump_path": "null|string!",
+      "pid": "integer!",
+      "process_name": "string!",
+      "run_id": "string!",
+      "run_label": "null|string!",
+      "summary": "string!"
+    },
+    "process_exited": {
+      "exit_code": "integer|null!",
+      "pid": "integer!",
+      "process_name": "string!",
+      "run_id": "string!",
+      "run_label": "null|string!"
+    },
+    "run_ended": {
+      "exit_code": "integer|null!",
+      "process_name": "null|string!",
+      "run_id": "string!",
+      "run_label": "null|string!"
+    },
+    "screen_changed": {
+      "hwnd": "integer|null!",
+      "quiet_ms": "integer!"
+    },
+    "screen_stable": {
+      "hwnd": "integer|null!",
+      "quiet_ms": "integer!"
+    },
+    "window_closed": {
+      "hwnd": "integer!",
+      "pid": "integer!",
+      "process_name": "string!",
+      "run_id": "null|string",
+      "run_label": "null|string",
+      "title": "string!"
+    },
+    "window_shown": {
+      "hwnd": "integer!",
+      "pid": "integer!",
+      "process_name": "string!",
+      "run_id": "null|string",
+      "run_label": "null|string",
+      "title": "string!"
+    }
+  }
+}

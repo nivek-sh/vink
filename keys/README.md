@@ -1,11 +1,12 @@
 # Release signing keys
 
-`minisign.pub` is the public key that official vink builds embed (see `build.rs`).
-`vink update` refuses a release whose `SHA256SUMS.txt.minisig` is missing or
+`minisign.pub` is the public key that official vink builds embed (see `build.rs`),
+and `install.ps1` carries a copy that a test compares with it. Both `vink update`
+and `install.ps1` refuse a release whose `SHA256SUMS.txt.minisig` is missing or
 does not verify against it.
 
-Until `minisign.pub` exists, builds embed no key and only the SHA-256 checksum
-is checked. To start signing releases:
+Until `minisign.pub` exists, builds embed no key and `vink update` only checks
+the SHA-256 checksum. To start signing releases:
 
 ```powershell
 cargo run -p vink-release -- keygen $env:TEMP\vink-keys

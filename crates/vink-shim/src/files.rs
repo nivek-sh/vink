@@ -17,8 +17,8 @@
 //! - Original files are never opened with rights that could change them.
 //!
 //! Every Win32 file function ends in the `Nt*` functions hooked here.
-//! Programs (`.exe`) always start from the original folder, and 32-bit
-//! processes get no shim, so they use the original folders.
+//! Programs start in `programs.rs`. 32-bit processes get no shim, so they use
+//! the original folders.
 
 use std::cell::Cell;
 use std::collections::BTreeMap;

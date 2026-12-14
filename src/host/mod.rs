@@ -4,9 +4,11 @@
 //! - [`apps`]: cached app list for the tray menu and viewer launch helpers.
 //! - [`window`]: the preview window, tray icon and `vink preview` messages.
 //! - [`rdp`]: the MsTscAx client and its COM plumbing.
+//! - [`startup`]: keeps the user's startup programs out of the session.
 
 mod apps;
 mod rdp;
+mod startup;
 mod window;
 
 use std::sync::Arc;
@@ -36,6 +38,8 @@ pub struct HostOptions {
     pub background: bool,
     pub audio: bool,
     pub clipboard: bool,
+    /// Let Windows start the user's startup programs in the session.
+    pub startup_apps: bool,
     pub start_agent: bool,
     pub custom_shell: Option<String>,
 }
@@ -103,9 +107,20 @@ fn run_host_inner(opts: &HostOptions) -> Result<()> {
     eprintln!(
         "[vink-host] System tray icon active (closing the window hides to tray; use `vink shutdown` or Tray -> Shutdown to terminate)."
     );
-    client.connect()?;
-
     let stop_monitor = Arc::new(AtomicBool::new(false));
+    // An autostart from an older version made the agent a startup program too.
+    let agent_is_one = crate::autostart::starts_with_the_startup_programs(opts.port);
+    if agent_is_one && !opts.startup_apps {
+        eprintln!(
+            "[vink-host] Your startup programs also open in the session, because an older vink registered its agent as one of them. Run `vink autostart install` once to change that."
+        );
+    }
+    let startup = startup::watch(opts.startup_apps || agent_is_one, stop_monitor.clone());
+    if let Err(e) = client.connect() {
+        stop_monitor.store(true, Ordering::SeqCst);
+        return Err(e);
+    }
+
     let monitor = spawn_session_monitor(opts.port, stop_monitor.clone());
     let app_watcher = apps::AppWatcher::start(opts.port);
     window::set_app_cache(Some(app_watcher.cache()));
@@ -116,6 +131,7 @@ fn run_host_inner(opts: &HostOptions) -> Result<()> {
     app_watcher.stop();
     stop_monitor.store(true, Ordering::SeqCst);
     let _ = monitor.join();
+    let _ = startup.join();
     let active_sid = child_session_id();
 
     if full_shutdown {

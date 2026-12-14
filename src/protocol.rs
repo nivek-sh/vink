@@ -118,11 +118,19 @@ pub enum AgentRequest {
         timeout_ms: u64,
         #[serde(default)]
         run_as_invoker: bool,
+        /// Keep administrator rights. Only an elevated agent has them to
+        /// give; without this, it starts the app with the user's standard
+        /// rights.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        elevated: bool,
         #[serde(default)]
         hide_rdp: bool,
         /// Inject `vink_shim.dll` with XInput virtual gamepad hooks enabled at launch.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         gamepad: bool,
+        /// Where the app's keyboard and mouse come from.
+        #[serde(default, skip_serializing_if = "InputSource::is_session")]
+        input: InputSource,
         /// Connect the game to the Steam client on the user's desktop.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         steam: bool,
@@ -150,6 +158,10 @@ pub enum AgentRequest {
         /// `None` uses the default; `Some(0)` disables the check.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         handover_ms: Option<u64>,
+        /// What the client knows of the launch, for the history of runs. The
+        /// agent only writes it down (feature `run_history`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        context: Option<Box<crate::history::LaunchContext>>,
     },
     Exec {
         command: String,
@@ -412,6 +424,17 @@ pub enum AgentRequest {
         #[serde(default)]
         label: Option<String>,
     },
+    /// Deletes runs from the agent's history with what was kept of them:
+    /// the ones named, the ones that ended so many days ago, or all. Runs
+    /// that have not ended stay (feature `run_history`).
+    RunsForget {
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        run_ids: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        older_than_days: Option<u64>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        all: bool,
+    },
     /// What a run wrote: its stdout and stderr (with `capture_output`) and
     /// the lines its `log_files` gained since the launch.
     RunOutput {
@@ -498,6 +521,12 @@ pub enum AgentRequest {
     KeyUp {
         #[serde(default)]
         keys: Vec<String>,
+        /// The app they are held in, when it has a keyboard of its own.
+        /// Without one, they are released everywhere.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        focus_process: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        run_id: Option<String>,
     },
     /// Send relative mouse motion (`MOUSEEVENTF_MOVE` without `ABSOLUTE`),
     /// for 3D game cameras and raw mouse input.
@@ -587,6 +616,111 @@ pub enum AgentRequest {
     /// Dedicated GPU memory of the adapter this session renders on: total,
     /// system-wide usage, free, and usage per live run (feature `gpu_memory`).
     GpuMemory,
+    /// The mouse and keyboard of a person who watches a window, as they
+    /// happen (feature `live_input`, see `live_input.rs`). What goes down
+    /// stays down until it goes up, the lease ends or the connection closes.
+    /// Every request renews the lease; one without events does only that, and
+    /// says what the app does with the cursor.
+    LiveInput {
+        hwnd: isize,
+        /// The window must belong to this run.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        run_id: Option<String>,
+        /// The part of the window that points are relative to.
+        #[serde(default)]
+        area: crate::provenance::Area,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        events: Vec<LiveEvent>,
+        /// Clamped to 100..=60000 ms.
+        #[serde(default = "default_live_lease_ms")]
+        lease_ms: u64,
+        /// The first press, wheel turn, text or relative movement takes
+        /// control of the app from the agent (feature `control_turns`, see
+        /// `turns.rs`) until it is given back, the connection closes or no
+        /// request arrives for this long. Clamped to 1000..=600000 ms. Without
+        /// it the app is shared.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        control_lease_ms: Option<u64>,
+    },
+    /// Who controls an app, the agent or a person at a live view, and giving
+    /// it back to the agent (feature `control_turns`, see `turns.rs`).
+    Control {
+        #[serde(default)]
+        action: ControlAction,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        run_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pid: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        process_name: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        title_contains: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        hwnd: Option<isize>,
+        /// With `status`: wait up to this long until no person has control.
+        #[serde(default, skip_serializing_if = "is_zero_ms")]
+        wait_ms: u64,
+    },
+    /// Named mutexes, events, semaphores and sections in the agent's session
+    /// and the global namespace and, with a run, the ones its processes hold
+    /// (feature `named_objects`, see `named_objects.rs`).
+    NamedObjects {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        run_id: Option<String>,
+        /// Only what the run holds, without the namespace lists.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        held_only: bool,
+    },
+}
+
+/// What a `control` request does.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum ControlAction {
+    /// Says who controls the app, or which apps a person controls when the
+    /// request names none.
+    #[default]
+    Status,
+    /// Gives the app back to the agent, or everything this connection
+    /// controls when the request names none.
+    Release,
+}
+
+fn is_zero_ms(ms: &u64) -> bool {
+    *ms == 0
+}
+
+/// One thing a hand did with the mouse or the keyboard.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum LiveEvent {
+    /// The cursor is at this pixel of the area.
+    Move { x: i32, y: i32 },
+    /// The mouse moved by this many counts.
+    MoveBy { dx: i32, dy: i32 },
+    Button {
+        button: MouseButton,
+        down: bool,
+        /// The second press of a double click.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        double: bool,
+    },
+    /// One notch of the wheel is 120 units.
+    Wheel {
+        units: i32,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        horizontal: bool,
+    },
+    Key {
+        scancode: u16,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        extended: bool,
+        down: bool,
+    },
+    /// Characters that no key made, such as those of an emoji panel.
+    Text { text: String },
 }
 
 /// One step of a virtual XInput gamepad input sequence.
@@ -620,6 +754,22 @@ pub struct GamepadStep {
     /// Neutral pause in ms before the next step (default 60).
     #[serde(default = "default_gamepad_delay_ms")]
     pub delay_ms: u64,
+}
+
+/// Reads steps that a person or an agent wrote, refusing what they ignore.
+/// The agent does ignore it: a newer vink may send more.
+pub fn strict_gamepad_steps<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Vec<GamepadStep>, D::Error> {
+    use serde::de::Error;
+    const TAKES: &[&str] = &[
+        "buttons", "lx", "ly", "rx", "ry", "lt", "rt", "hold_ms", "delay_ms",
+    ];
+    let steps = Vec::<serde_json::Map<String, serde_json::Value>>::deserialize(d)?;
+    for step in &steps {
+        crate::known::check("A gamepad step", step, TAKES).map_err(D::Error::custom)?;
+    }
+    serde_json::from_value(steps.into()).map_err(D::Error::custom)
 }
 
 /// What `wait_visual` waits for.
@@ -734,12 +884,16 @@ fn default_exec_timeout_ms() -> u64 {
     30_000
 }
 
-fn default_grace_ms() -> u64 {
+pub(crate) fn default_grace_ms() -> u64 {
     3_000
 }
 
 fn default_tail_lines() -> usize {
     200
+}
+
+fn default_live_lease_ms() -> u64 {
+    crate::live_input::DEFAULT_LEASE_MS
 }
 
 fn default_key_lease_ms() -> u64 {
@@ -807,7 +961,27 @@ impl ImageFormat {
     }
 }
 
-#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, clap::ValueEnum)]
+/// Where a launched app's keyboard and mouse come from.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum InputSource {
+    /// The session's, which every app shares and only the foreground window gets.
+    #[default]
+    Session,
+    /// Its own, through `vink_shim.dll`: several apps can be driven at once.
+    Shim,
+}
+
+impl InputSource {
+    pub fn is_session(&self) -> bool {
+        *self == Self::Session
+    }
+}
+
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize, clap::ValueEnum,
+)]
 #[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum MouseButton {
@@ -815,6 +989,16 @@ pub enum MouseButton {
     Left,
     Right,
     Middle,
+    X1,
+    X2,
+}
+
+impl MouseButton {
+    /// Side buttons (back / forward); agents before `mouse_x_buttons` do not
+    /// know them.
+    pub fn is_x(self) -> bool {
+        matches!(self, Self::X1 | Self::X2)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -839,6 +1023,9 @@ pub struct WindowInfo {
     /// Label of that run (profile name or `<profile>@<instance>`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run_label: Option<String>,
+    /// Set to `person` while a person controls the app from a live view.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub controller: Option<crate::turns::Controller>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -925,6 +1112,9 @@ pub struct LaunchResult {
     pub shim_injected: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub shim_note: Option<String>,
+    /// The app runs with administrator rights.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub elevated: bool,
     /// The run that holds the launched process and its descendants.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run_id: Option<String>,
@@ -941,6 +1131,10 @@ pub struct LaunchResult {
     /// Where the instance keeps its version of the separated folders.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub instance_files: Option<String>,
+    /// The instance's own version of the program, when that is the one that
+    /// runs (feature `instance_programs`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instance_program: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
 }
@@ -1006,7 +1200,6 @@ impl AgentResponse {
     }
 
     /// The machine-readable reason of an error.
-    #[cfg(test)]
     pub fn code(&self) -> Option<&str> {
         match self {
             Self::Error { code, .. } => code.as_deref(),
@@ -1017,7 +1210,17 @@ impl AgentResponse {
     pub fn err_code(code: ErrorCode, msg: impl Into<String>) -> Self {
         Self::Error {
             message: msg.into(),
-            code: Some(serde_json::to_value(code).unwrap().as_str().unwrap().into()),
+            code: Some(code.name()),
+        }
+    }
+
+    /// What it answered, or its error with the code.
+    pub fn into_data(self) -> anyhow::Result<serde_json::Value> {
+        match self {
+            Self::Ok { data } => Ok(data),
+            Self::Error { message, code } => {
+                Err(crate::failure::Failure::of_agent(&message, code).into())
+            }
         }
     }
 }
@@ -1041,8 +1244,10 @@ mod tests {
                 wait_process: Some("notepad.exe".into()),
                 timeout_ms: 1_000,
                 run_as_invoker: true,
+                elevated: false,
                 hide_rdp: false,
                 gamepad: true,
+                input: InputSource::Shim,
                 steam: true,
                 instance: Some(Instance {
                     name: "b".into(),
@@ -1054,6 +1259,7 @@ mod tests {
                 log_files: vec![r"C:\Temp\np.log".into()],
                 crash_monitor: false,
                 handover_ms: Some(5_000),
+                context: Some(Default::default()),
             },
             AgentRequest::Exec {
                 command: "echo hi".into(),
@@ -1248,6 +1454,8 @@ mod tests {
             },
             AgentRequest::KeyUp {
                 keys: vec!["W".into()],
+                focus_process: Some("a.exe".into()),
+                run_id: Some("r1-2".into()),
             },
             AgentRequest::MouseMoveRelative {
                 dx: -120,
@@ -1297,6 +1505,55 @@ mod tests {
                 format: ImageFormat::Jpeg,
             },
             AgentRequest::GpuMemory,
+            AgentRequest::LiveInput {
+                hwnd: 9,
+                run_id: Some("r1-2".into()),
+                area: crate::provenance::Area::FrameBounds,
+                events: vec![
+                    LiveEvent::Move { x: 4, y: 5 },
+                    LiveEvent::MoveBy { dx: -3, dy: 2 },
+                    LiveEvent::Button {
+                        button: MouseButton::Right,
+                        down: true,
+                        double: true,
+                    },
+                    LiveEvent::Button {
+                        button: MouseButton::X1,
+                        down: true,
+                        double: false,
+                    },
+                    LiveEvent::Button {
+                        button: MouseButton::X2,
+                        down: false,
+                        double: false,
+                    },
+                    LiveEvent::Wheel {
+                        units: -30,
+                        horizontal: true,
+                    },
+                    LiveEvent::Key {
+                        scancode: 0x1D,
+                        extended: true,
+                        down: false,
+                    },
+                    LiveEvent::Text { text: "ñ".into() },
+                ],
+                lease_ms: 900,
+                control_lease_ms: Some(5_000),
+            },
+            AgentRequest::Control {
+                action: ControlAction::Release,
+                run_id: Some("r1-2".into()),
+                pid: Some(4),
+                process_name: Some("a.exe".into()),
+                title_contains: Some("A".into()),
+                hwnd: Some(9),
+                wait_ms: 250,
+            },
+            AgentRequest::NamedObjects {
+                run_id: Some("r1-2".into()),
+                held_only: true,
+            },
         ]
     }
 
@@ -1361,7 +1618,7 @@ mod tests {
     #[test]
     fn every_request_round_trips_through_the_envelope() {
         let reqs = all_requests();
-        assert_eq!(reqs.len(), 36, "add new request kinds to all_requests()");
+        assert_eq!(reqs.len(), 39, "add new request kinds to all_requests()");
         for req in reqs {
             let sent = wire(&req);
             assert_eq!(sent["seq"], 7);
@@ -1416,7 +1673,10 @@ mod tests {
                 "gamepad",
                 "run_perf",
                 "run_health",
-                "gpu_memory"
+                "gpu_memory",
+                "live_input",
+                "control",
+                "named_objects"
             ]
         );
     }
@@ -1439,6 +1699,49 @@ mod tests {
                 assert!(hold_ms > 0);
             }
             other => panic!("unexpected {other:?}"),
+        }
+
+        // As an older view asks, which shares the app.
+        let env: RequestEnvelope =
+            serde_json::from_value(json!({"op": "live_input", "hwnd": 1})).unwrap();
+        assert!(matches!(
+            env.req,
+            AgentRequest::LiveInput {
+                control_lease_ms: None,
+                ..
+            }
+        ));
+        let env: RequestEnvelope = serde_json::from_value(json!({"op": "control"})).unwrap();
+        assert!(matches!(
+            env.req,
+            AgentRequest::Control {
+                action: ControlAction::Status,
+                wait_ms: 0,
+                ..
+            }
+        ));
+
+        for (name, expected) in [("x1", MouseButton::X1), ("x2", MouseButton::X2)] {
+            let env: RequestEnvelope =
+                serde_json::from_value(json!({"op": "click", "x": 1, "y": 2, "button": name}))
+                    .unwrap();
+            assert!(matches!(
+                env.req,
+                AgentRequest::Click { button, .. } if button == expected
+            ));
+            let env: RequestEnvelope = serde_json::from_value(json!({
+                "op": "drag",
+                "x1": 1,
+                "y1": 2,
+                "x2": 3,
+                "y2": 4,
+                "button": name
+            }))
+            .unwrap();
+            assert!(matches!(
+                env.req,
+                AgentRequest::Drag { button, .. } if button == expected
+            ));
         }
 
         let env: RequestEnvelope =

@@ -6,12 +6,14 @@
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use windows::Win32::Foundation::{CloseHandle, HANDLE, HLOCAL, LocalFree};
+use windows::Win32::Foundation::{
+    CloseHandle, ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION, HANDLE, HLOCAL, LocalFree,
+};
 use windows::Win32::Security::Authorization::{GetNamedSecurityInfoW, SE_FILE_OBJECT};
 use windows::Win32::Security::{
     AccessCheck, DACL_SECURITY_INFORMATION, GENERIC_MAPPING, GROUP_SECURITY_INFORMATION,
@@ -250,7 +252,7 @@ impl RunningState {
         }
     }
 
-    fn is_running(&self, profile: Option<&str>, app_key: &str, instance: &str) -> bool {
+    pub(crate) fn is_running(&self, profile: Option<&str>, app_key: &str, instance: &str) -> bool {
         let inst = instance.to_lowercase();
         if let Some(p) = profile
             && self
@@ -266,7 +268,7 @@ impl RunningState {
 
 /// Whether `error` says that no agent serves the pipe, rather than that one
 /// is there and did not answer.
-fn no_agent(error: &anyhow::Error) -> bool {
+pub(crate) fn no_agent(error: &anyhow::Error) -> bool {
     use windows::Win32::Foundation::ERROR_FILE_NOT_FOUND;
     error.chain().any(|cause| {
         cause
@@ -277,7 +279,37 @@ fn no_agent(error: &anyhow::Error) -> bool {
 
 /// Root directory of all instance stores (`%LOCALAPPDATA%\vink\instances`).
 pub fn stores_root() -> Result<PathBuf> {
+    #[cfg(test)]
+    if let Some(root) = elsewhere::root() {
+        return Ok(root);
+    }
     Ok(known_folder("localappdata")?.join(r"vink\instances"))
+}
+
+/// Lets a test keep instances, states, generations and cases in a folder of
+/// its own, instead of with the user's.
+#[cfg(test)]
+pub(crate) mod elsewhere {
+    use std::cell::RefCell;
+    use std::path::{Path, PathBuf};
+
+    thread_local!(static ROOT: RefCell<Option<PathBuf>> = const { RefCell::new(None) });
+
+    pub fn root() -> Option<PathBuf> {
+        ROOT.with_borrow(Clone::clone)
+    }
+
+    /// Runs `work` as if `%LOCALAPPDATA%\vink` were `home`, in this thread.
+    pub fn with<T>(home: &Path, work: impl FnOnce() -> T) -> T {
+        struct Back(Option<PathBuf>);
+        impl Drop for Back {
+            fn drop(&mut self) {
+                ROOT.replace(self.0.take());
+            }
+        }
+        let _back = Back(ROOT.replace(Some(home.join("instances"))));
+        work()
+    }
 }
 
 /// Configured total store size warning limit in MiB (`VINK_INSTANCES_WARN_MB`,
@@ -289,7 +321,7 @@ pub fn configured_warn_limit_mb() -> u64 {
         .unwrap_or(DEFAULT_WARN_LIMIT_MB)
 }
 
-fn now_ms() -> u64 {
+pub(crate) fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
@@ -302,7 +334,7 @@ fn time_to_ms(t: SystemTime) -> u64 {
         .unwrap_or(0)
 }
 
-fn is_reparse_point(meta: &std::fs::Metadata) -> bool {
+pub(crate) fn is_reparse_point(meta: &std::fs::Metadata) -> bool {
     use std::os::windows::fs::MetadataExt;
     meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
 }
@@ -323,7 +355,7 @@ pub struct Files {
 }
 
 /// `path` as `C:\...`, without `\\?\`, `..` or a final `\`.
-fn plain(path: &Path) -> Result<PathBuf> {
+pub(crate) fn plain(path: &Path) -> Result<PathBuf> {
     let full = std::path::absolute(path)
         .with_context(|| format!("{} is not a valid path", path.display()))?;
     let text = full.to_string_lossy();
@@ -333,7 +365,7 @@ fn plain(path: &Path) -> Result<PathBuf> {
 
 /// What an app's instances are kept under: its name, to recognize it, and
 /// its path, because two apps can share a name.
-fn app_key(exe: &Path) -> Result<String> {
+pub(crate) fn app_key(exe: &Path) -> Result<String> {
     let exe = plain(exe)?;
     let hash = Sha256::digest(exe.to_string_lossy().to_lowercase().as_bytes());
     let name: String = exe
@@ -356,7 +388,11 @@ fn app_key(exe: &Path) -> Result<String> {
 /// so a multi-character name never collides with them and `vink_shim.dll`'s
 /// file hook ignores it even when a parent folder such as `{localappdata}` is
 /// separated.
-const INSTANCE_DATA_SUBDIR: &str = "data";
+pub(crate) const INSTANCE_DATA_SUBDIR: &str = "data";
+
+/// Added to the name of an original that the instance must not see. The
+/// shim's `files.rs` writes and reads these marks.
+pub(crate) const DELETED_MARK: &str = ".vink-deleted";
 
 /// Where `%LOCALAPPDATA%\vink\instances` lives.
 fn store_in(base: &Path, exe: &Path, name: &str) -> Result<PathBuf> {
@@ -384,8 +420,29 @@ pub fn forget(exe: &Path, name: &str) -> Result<()> {
     forget_dir(&store_dir(exe, name)?)
 }
 
+/// How long to insist: Windows lets go of the files of an app a moment after
+/// it ends, and later if it crashed.
+const FORGET_WAIT: Duration = Duration::from_secs(10);
+
 pub(crate) fn forget_dir(store: &Path) -> Result<()> {
-    remove_store(store)
+    let deadline = Instant::now() + FORGET_WAIT;
+    loop {
+        match remove_store(store) {
+            Err(e) if in_use(&e) && Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            done => return done,
+        }
+    }
+}
+
+/// Whether somebody has a file open, or a program runs from it.
+fn in_use(e: &anyhow::Error) -> bool {
+    let code = e
+        .downcast_ref::<std::io::Error>()
+        .and_then(|e| e.raw_os_error());
+    let codes = [ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION];
+    codes.iter().any(|c| code == Some(c.0 as i32))
 }
 
 /// Values available to `{variable}` placeholders in `[instances]` settings.
@@ -401,7 +458,7 @@ pub struct InstanceVars<'a> {
     pub dir: &'a Path,
 }
 
-fn known_folder(variable: &str) -> Result<PathBuf> {
+pub(crate) fn known_folder(variable: &str) -> Result<PathBuf> {
     let id = match variable {
         "documents" => FOLDERID_Documents,
         "appdata" => FOLDERID_RoamingAppData,
@@ -413,10 +470,14 @@ fn known_folder(variable: &str) -> Result<PathBuf> {
             "{{{variable}}} is not known: use {{app_dir}}, {{documents}}, {{appdata}}, {{localappdata}}, {{locallow}}, {{saved_games}} or {{user}}"
         ),
     };
+    known_folder_path(&id).with_context(|| format!("Windows has no folder for {{{variable}}}"))
+}
+
+/// Where a Windows known folder is.
+pub(crate) fn known_folder_path(id: &windows::core::GUID) -> Result<PathBuf> {
     // SAFETY: the returned text is copied before it is freed.
     unsafe {
-        let path = SHGetKnownFolderPath(&id, KF_FLAG_DEFAULT, None)
-            .with_context(|| format!("Windows has no folder for {{{variable}}}"))?;
+        let path = SHGetKnownFolderPath(id, KF_FLAG_DEFAULT, None)?;
         let text = path.to_string();
         CoTaskMemFree(Some(path.as_ptr().cast()));
         Ok(PathBuf::from(text?))
@@ -532,21 +593,33 @@ impl Files {
     /// of them with the other copies.
     pub fn of(exe: &Path, instance: &Instance) -> Result<Option<Self>> {
         instance.check()?;
-        if instance.folders.is_empty() {
+        Self::in_store(&store_dir(exe, &instance.name)?, exe, &instance.folders)
+    }
+
+    /// The same for `folders` of the app `exe`, kept in `store`.
+    pub fn in_store(store: &Path, exe: &Path, folders: &[String]) -> Result<Option<Self>> {
+        if folders.is_empty() {
             return Ok(None);
         }
-        let store = store_dir(exe, &instance.name)?;
-        let folders = instance
-            .folders
-            .iter()
-            .map(|f| expand(f, exe))
-            .collect::<Result<_>>()?;
-        Ok(Some(Self { store, folders }))
+        Ok(Some(Self {
+            store: store.to_path_buf(),
+            folders: folders
+                .iter()
+                .map(|f| expand(f, exe))
+                .collect::<Result<_>>()?,
+        }))
     }
 
     /// Creates the separated folders in the store, and returns the
     /// environment that tells the shim about them.
     pub fn prepare(&self) -> Result<[(&'static str, String); 2]> {
+        // The client puts it right before it asks for a launch. This side
+        // may be the elevated agent, which moves nothing in here.
+        ensure!(
+            !crate::swap::interrupted(&self.store),
+            "A change to the files in {} was interrupted. `vink run` and `vink launch` with this instance undo it before they start the app: update vink if yours does not",
+            self.store.display()
+        );
         let mut lines = Vec::new();
         for folder in &self.folders {
             let stored = self.stored(folder).context("Not a separated folder")?;
@@ -594,7 +667,7 @@ impl Files {
 
     /// Deletes the instance's files: it starts from the originals again.
     pub fn forget(&self) -> Result<()> {
-        remove_store(&self.store)
+        forget_dir(&self.store)
     }
 
     /// Fails unless a standard user can change every separated folder.
@@ -1442,6 +1515,24 @@ mod tests {
     }
 
     #[test]
+    fn an_interrupted_change_keeps_the_app_from_starting() {
+        let store = std::env::temp_dir().join(format!("vink-prepare-{}", std::process::id()));
+        let files = Files {
+            store: store.clone(),
+            folders: vec![PathBuf::from(r"C:\Saves")],
+        };
+        let journal = store.join(r".vink-swap\journal.json");
+        std::fs::create_dir_all(journal.parent().unwrap()).unwrap();
+        files.prepare().unwrap();
+        std::fs::remove_dir_all(store.join("C")).unwrap();
+        std::fs::write(&journal, "[]").unwrap();
+        let refused = files.prepare().unwrap_err();
+        assert!(refused.to_string().contains("interrupted"), "{refused}");
+        assert!(!store.join("C").exists());
+        remove_store(&store).unwrap();
+    }
+
+    #[test]
     fn folders_come_from_variables_or_full_paths() {
         let exe = Path::new(r"D:\Games\My Game\bin\game.exe");
         let expanded = |f: &str| expand(f, exe).map(|p| p.display().to_string());
@@ -2025,6 +2116,27 @@ mod tests {
         files.forget().unwrap();
         assert!(!store2.exists());
         assert_eq!(std::fs::read(&secret).unwrap(), b"must survive");
+    }
+
+    /// A crashed app has just ended, and Windows still has its files.
+    #[test]
+    fn an_instance_is_forgotten_once_windows_lets_go_of_it() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let tmp = TempRoot::new("busy");
+        let files = [(r"C\Game\mod.dll", &b"mod"[..])];
+        let store = make_store(&tmp.0, "game-cafebabe", "b", &files, None);
+        let held = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(store.join(r"C\Game\mod.dll"))
+            .unwrap();
+        let let_go = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            drop(held);
+        });
+        forget_dir(&store).unwrap();
+        assert!(!store.exists());
+        let_go.join().unwrap();
     }
 
     #[test]

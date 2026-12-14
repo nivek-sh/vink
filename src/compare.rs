@@ -699,10 +699,7 @@ pub fn compose_side_by_side(left: &Image, right: &Image, highlight: Option<&Imag
 // ---------------------------------------------------------------------------
 
 fn agent_ok(port: u16, req: &AgentRequest) -> Result<serde_json::Value> {
-    match send_request(port, req)? {
-        AgentResponse::Ok { data } => Ok(data),
-        AgentResponse::Error { message, .. } => bail!("Agent error: {message}"),
-    }
+    send_request(port, req)?.into_data()
 }
 
 fn fetch_health(port: u16, run_id: &str, tail: usize) -> Result<RunHealthReport> {
@@ -715,10 +712,7 @@ fn fetch_health(port: u16, run_id: &str, tail: usize) -> Result<RunHealthReport>
         format: ImageFormat::Png,
     };
     let reply = crate::client::request(port, &req, Duration::from_secs(5))?;
-    let data = match reply.resp {
-        AgentResponse::Ok { data } => data,
-        AgentResponse::Error { message, .. } => bail!("Agent error: {message}"),
-    };
+    let data = reply.resp.into_data()?;
     serde_json::from_value(data)
         .with_context(|| format!("Invalid health response from agent for run '{run_id}'"))
 }
@@ -1317,20 +1311,9 @@ mod tests {
                 .and_then(|l| l.rsplit_once('@'))
                 .map(|(_, i)| i.to_string()),
             exe: "game.exe".into(),
-            args: Vec::new(),
-            env: Default::default(),
-            started_ms: 0,
-            ended_ms: None,
             running,
             exit_code: (!running).then_some(0),
-            processes: Vec::new(),
-            output_captured: false,
-            log_files: Vec::new(),
-            warnings: Vec::new(),
-            crash: None,
-            hung: false,
-            hung_windows: Vec::new(),
-            covered_by: Vec::new(),
+            ..Default::default()
         }
     }
 
@@ -1382,6 +1365,8 @@ mod tests {
             }),
             hung_windows: Vec::new(),
             covered_by: Vec::new(),
+            own_input: Vec::new(),
+            controller: None,
             performance: PerfSnapshot {
                 timing_source: if f.fps.is_some() {
                     "wgc_frame_timing".into()

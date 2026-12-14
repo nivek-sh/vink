@@ -128,6 +128,35 @@ impl Connection {
         Ok(())
     }
 
+    /// Fails with a clear message when `req` uses a feature this agent lacks,
+    /// so an older agent is not handed JSON it cannot parse.
+    pub(crate) fn check_request(&self, req: &AgentRequest) -> Result<()> {
+        if uses_mouse_x_buttons(req) {
+            self.require("mouse_x_buttons")?;
+        }
+        if matches!(req, AgentRequest::Control { .. }) {
+            self.require("control_turns")?;
+        }
+        if matches!(req, AgentRequest::RunsForget { .. }) {
+            self.require(crate::history::FEATURE)?;
+        }
+        if matches!(req, AgentRequest::NamedObjects { .. }) {
+            self.require(crate::named_objects::FEATURE)?;
+        }
+        if let Some(uses) = LaunchUses::of(req) {
+            self.check_launch(&uses)?;
+        }
+        Ok(())
+    }
+
+    fn check_launch(&self, uses: &LaunchUses) -> Result<()> {
+        for (what, feature) in uses.features() {
+            self.require(feature)
+                .with_context(|| format!("Cannot launch with {what}"))?;
+        }
+        Ok(())
+    }
+
     /// Stops the reader, so the pipe closes once the last handle to this
     /// connection is dropped.
     #[cfg(test)]
@@ -218,6 +247,70 @@ impl Connection {
     }
 }
 
+/// What a launch asks for that an older agent leaves out without a word: it
+/// would start the app in another way than it was told.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct LaunchUses {
+    pub env: bool,
+    /// Input of its own, not the session's.
+    pub own_input: bool,
+    pub gamepad: bool,
+    pub crash_monitor: bool,
+    pub steam: bool,
+    pub instance: bool,
+}
+
+impl LaunchUses {
+    fn of(req: &AgentRequest) -> Option<Self> {
+        let AgentRequest::Launch {
+            env,
+            input,
+            gamepad,
+            crash_monitor,
+            steam,
+            instance,
+            ..
+        } = req
+        else {
+            return None;
+        };
+        Some(Self {
+            env: !env.is_empty(),
+            own_input: !input.is_session(),
+            gamepad: *gamepad,
+            crash_monitor: *crash_monitor,
+            steam: *steam,
+            instance: instance.is_some(),
+        })
+    }
+
+    /// What it uses, and a feature of every agent that has it. Some came
+    /// without a feature of their own: an agent of the version in between is
+    /// refused too, rather than asked for something it may not do.
+    fn features(&self) -> impl Iterator<Item = (&'static str, &'static str)> {
+        [
+            (self.env, "environment variables", "launch_env"),
+            (self.own_input, "its own input", "app_input"),
+            (self.gamepad, "a gamepad", "oracles"),
+            (self.crash_monitor, "the crash monitor", "oracles"),
+            (self.steam, "Steam", "launch_env"),
+            (self.instance, "an instance name", "launch_env"),
+        ]
+        .into_iter()
+        .filter_map(|(used, what, feature)| used.then_some((what, feature)))
+    }
+}
+
+/// Fails if the agent at `port` would leave out something of a launch. To
+/// know it before anything is stopped or copied for it.
+pub fn check_launch(port: u16, uses: &LaunchUses) -> Result<()> {
+    if uses.features().next().is_none() {
+        return Ok(());
+    }
+    let (conn, _) = connection(port, Duration::from_secs(3))?;
+    conn.check_launch(uses)
+}
+
 /// Events a `subscribe` streams, until dropped.
 pub struct EventStream {
     conn: Arc<Connection>,
@@ -231,7 +324,7 @@ impl EventStream {
     /// The next event, or `None` when none came within `timeout`.
     pub fn next(&self, timeout: Duration) -> Result<Option<Value>> {
         match self.events.recv_timeout(timeout) {
-            Ok(event) => Ok(Some(event)),
+            Ok(event) => Ok(Some(crate::events::modern(event))),
             Err(RecvTimeoutError::Timeout) => Ok(None),
             Err(RecvTimeoutError::Disconnected) => {
                 bail!("vink-agent closed the connection; the event stream ended")
@@ -284,9 +377,9 @@ pub fn subscribe(port: u16, filter: crate::protocol::EventFilter) -> Result<Even
             sub,
             events,
         }),
-        Ok(AgentResponse::Error { message, .. }) => {
+        Ok(refused) => {
             lock(&conn.streams).remove(&sub);
-            bail!("Agent error: {message}")
+            Err(refused.into_data().unwrap_err())
         }
         Err(e) => {
             lock(&conn.streams).remove(&sub);
@@ -380,6 +473,9 @@ fn read_timeout(req: &AgentRequest) -> Duration {
         | AgentRequest::WaitVisual { timeout_ms, .. } => {
             Duration::from_millis(timeout_ms.saturating_add(15_000)).max(Duration::from_secs(60))
         }
+        AgentRequest::Control { wait_ms, .. } => {
+            Duration::from_millis(wait_ms.saturating_add(15_000)).max(Duration::from_secs(60))
+        }
         AgentRequest::MouseMoveRelative { duration_ms, .. } => {
             Duration::from_millis(duration_ms.saturating_add(15_000)).max(Duration::from_secs(60))
         }
@@ -411,6 +507,20 @@ pub fn request(port: u16, req: &AgentRequest, connect_timeout: Duration) -> Resu
     request_with(port, req, &[], connect_timeout)
 }
 
+fn uses_mouse_x_buttons(req: &AgentRequest) -> bool {
+    match req {
+        AgentRequest::Click { button, .. } | AgentRequest::Drag { button, .. } => button.is_x(),
+        AgentRequest::LiveInput { events, .. } => events.iter().any(|e| {
+            matches!(
+                e,
+                crate::protocol::LiveEvent::Button { button, .. } if button.is_x()
+            )
+        }),
+        AgentRequest::Batch { steps, .. } => steps.iter().any(uses_mouse_x_buttons),
+        _ => false,
+    }
+}
+
 /// `request` with binary data for the agent, such as an image to copy.
 pub fn request_with(
     port: u16,
@@ -432,9 +542,11 @@ pub fn request_with(
         req,
     })?;
 
+    let before = crate::recorder::before(port, req);
     let mut retried = false;
     let incoming = loop {
         let (conn, fresh) = connection(port, connect_timeout)?;
+        conn.check_request(req)?;
         match conn.call(envelope.clone(), attachment, read_timeout) {
             Ok(incoming) => break incoming,
             // The kept connection broke (the agent restarted, say) before
@@ -448,7 +560,7 @@ pub fn request_with(
                     && let Some(resp) = recover_from_receipt(port, id, read_timeout)?
                 {
                     if let AgentResponse::Ok { data } = &resp {
-                        crate::recorder::record(port, req, data);
+                        crate::recorder::record(port, req, data, before);
                     }
                     return Ok(Reply {
                         resp,
@@ -463,7 +575,7 @@ pub fn request_with(
     let resp: AgentResponse = serde_json::from_value(incoming.json.clone())
         .with_context(|| format!("Invalid response from agent: {}", incoming.json))?;
     if let AgentResponse::Ok { data } = &resp {
-        crate::recorder::record(port, req, data);
+        crate::recorder::record(port, req, data, before);
     }
     Ok(Reply {
         resp,
@@ -475,6 +587,67 @@ pub fn request_with(
 mod tests {
     use super::*;
     use crate::transport::{PipeAccess, PipeListener};
+
+    /// Each agent takes what it has and is not even asked for the rest: it
+    /// would start the app without it, and say that all went well.
+    #[test]
+    fn a_launch_asks_an_older_agent_only_for_what_it_has() {
+        use crate::fake_agent::{Answer, FakeAgent, alpha_16};
+        let alpha_11 = ["receipts", "lanes", "attachments", "events"];
+        let alpha_13 = [&alpha_11[..], &["game_input", "oracles"]].concat();
+        let alpha_16: wire::Hello =
+            serde_json::from_value(alpha_16()["hello"]["hello"].clone()).unwrap();
+        let alpha_16: Vec<&str> = alpha_16.features.iter().map(String::as_str).collect();
+        let all = [
+            ("env", serde_json::json!({ "A": "b" })),
+            ("input", "shim".into()),
+            ("gamepad", true.into()),
+            ("crash_monitor", true.into()),
+            ("steam", true.into()),
+            ("instance", serde_json::json!({ "name": "b" })),
+        ];
+        for (version, features, takes) in [
+            ("0.1.0-alpha.11", &alpha_11[..], &[][..]),
+            ("0.1.0-alpha.13", &alpha_13, &["gamepad", "crash_monitor"]),
+            // It has the last two, but does not say so.
+            ("0.1.0-alpha.15", &alpha_13, &["gamepad", "crash_monitor"]),
+            (
+                "0.1.0-alpha.16",
+                &alpha_16,
+                &all.each_ref().map(|(k, _)| *k),
+            ),
+        ] {
+            let hello = wire::Hello {
+                protocol: crate::protocol::PROTOCOL_VERSION,
+                vink_version: version.into(),
+                features: features.iter().map(|f| f.to_string()).collect(),
+            };
+            let agent = FakeAgent::of(&hello, |_| Answer::ok(serde_json::json!({})));
+            let launch = |key: Option<&(&str, Value)>| {
+                let mut req = serde_json::json!({ "op": "launch", "exe": "x.exe" });
+                if let Some((key, value)) = key {
+                    req[key] = value.clone();
+                }
+                send_request(agent.port, &serde_json::from_value(req).unwrap())
+            };
+            launch(None).unwrap();
+            assert_eq!(agent.requests().len(), 1);
+            for field in &all {
+                let sent = launch(Some(field));
+                assert_eq!(
+                    sent.is_ok(),
+                    takes.contains(&field.0),
+                    "{version} {field:?}"
+                );
+                assert_eq!(agent.requests().len(), usize::from(sent.is_ok()));
+                if let Err(e) = sent {
+                    let why = format!("{e:#}");
+                    assert!(why.contains("Cannot launch with"), "{why}");
+                    assert!(why.contains(version), "{why}");
+                }
+            }
+        }
+    }
 
     #[test]
     fn missing_feature_in_agent_hello_fails_with_update_message() {
@@ -508,6 +681,74 @@ mod tests {
         assert!(err.contains("run_target"), "{err}");
         assert!(err.contains("0.1.0-alpha.14"), "{err}");
         assert!(err.contains("Update the agent"), "{err}");
+
+        use crate::protocol::{LiveEvent, MouseButton};
+        let click = |button| AgentRequest::Click {
+            x: 1,
+            y: 2,
+            button,
+            double: false,
+            relative_to_process: None,
+            relative_to_hwnd: None,
+            run_id: None,
+            client_area: false,
+            hold_ms: 60,
+            frame_id: None,
+        };
+        let drag = |button| AgentRequest::Drag {
+            x1: 1,
+            y1: 2,
+            x2: 3,
+            y2: 4,
+            button,
+            steps: 5,
+            duration_ms: 100,
+            relative_to_process: None,
+            relative_to_hwnd: None,
+            run_id: None,
+            client_area: false,
+            frame_id: None,
+        };
+        let live = |button| AgentRequest::LiveInput {
+            hwnd: 1,
+            run_id: None,
+            area: crate::provenance::Area::Client,
+            events: vec![LiveEvent::Button {
+                button,
+                down: true,
+                double: false,
+            }],
+            lease_ms: 1000,
+            control_lease_ms: None,
+        };
+        // Older buttons still work against an older agent.
+        for b in [MouseButton::Left, MouseButton::Right, MouseButton::Middle] {
+            conn.check_request(&click(b)).unwrap();
+            conn.check_request(&drag(b)).unwrap();
+            conn.check_request(&live(b)).unwrap();
+        }
+        // Side buttons fail clearly before being sent.
+        for b in [MouseButton::X1, MouseButton::X2] {
+            for req in [
+                click(b),
+                drag(b),
+                live(b),
+                AgentRequest::Batch {
+                    steps: vec![click(b)],
+                    stop_on_error: true,
+                },
+            ] {
+                let err = conn.check_request(&req).unwrap_err().to_string();
+                assert!(err.contains("mouse_x_buttons"), "{err}");
+                assert!(err.contains("0.1.0-alpha.14"), "{err}");
+            }
+        }
+
+        let control = serde_json::from_value(serde_json::json!({ "op": "control" })).unwrap();
+        let err = conn.check_request(&control).unwrap_err().to_string();
+        assert!(err.contains("control_turns"), "{err}");
+        assert!(err.contains("0.1.0-alpha.14"), "{err}");
+
         conn.close();
         drop(conn);
         server.join().unwrap();

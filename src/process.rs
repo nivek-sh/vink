@@ -24,23 +24,26 @@ use windows::Win32::System::RemoteDesktop::{
     WTSFreeMemory,
 };
 use windows::Win32::System::Threading::{
-    AttachThreadInput, CREATE_SUSPENDED, CreateProcessW, DEBUG_PROCESS,
-    DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT, GetCurrentThreadId,
-    GetExitCodeProcess, InitializeProcThreadAttributeList, IsWow64Process,
-    LPPROC_THREAD_ATTRIBUTE_LIST, OpenProcess, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
-    PROCESS_CREATION_FLAGS, PROCESS_INFORMATION, PROCESS_NAME_WIN32,
-    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE, QueryFullProcessImageNameW, ResumeThread,
-    STARTF_USESTDHANDLES, STARTUPINFOEXW, STARTUPINFOW, TerminateProcess,
-    UpdateProcThreadAttribute,
+    AttachThreadInput, CREATE_NEW_PROCESS_GROUP, CREATE_SUSPENDED, CreateProcessAsUserW,
+    CreateProcessW, DEBUG_PROCESS, DETACHED_PROCESS, DeleteProcThreadAttributeList,
+    EXTENDED_STARTUPINFO_PRESENT, GetCurrentThreadId, GetExitCodeProcess,
+    InitializeProcThreadAttributeList, IsWow64Process, LPPROC_THREAD_ATTRIBUTE_LIST, OpenProcess,
+    PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROCESS_CREATION_FLAGS, PROCESS_INFORMATION,
+    PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
+    QueryFullProcessImageNameW, ResumeThread, STARTF_USESTDHANDLES, STARTUPINFOEXW, STARTUPINFOW,
+    TerminateProcess, UpdateProcThreadAttribute,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     BringWindowToTop, EnumWindows, GetClientRect, GetForegroundWindow, GetWindowRect,
-    GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
-    SW_RESTORE, SetForegroundWindow, ShowWindow,
+    GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow,
+    IsWindowVisible, SW_RESTORE, SetForegroundWindow, ShowWindow,
 };
 use windows::core::{BOOL, PCWSTR, PWSTR};
 
-use crate::protocol::{ExecResult, ExecShell, LaunchResult, ProcessStatusResult, WindowInfo};
+use crate::history::{LaunchContext, Origin};
+use crate::protocol::{
+    ExecResult, ExecShell, InputSource, LaunchResult, ProcessStatusResult, WindowInfo,
+};
 
 const CREATE_NO_WINDOW_FLAG: u32 = 0x0800_0000;
 
@@ -148,6 +151,7 @@ pub fn window_info(hwnd: isize) -> Option<WindowInfo> {
             client_height: (client_rect.bottom - client_rect.top).max(0),
             run_id: None,
             run_label: None,
+            controller: None,
         })
     }
 }
@@ -194,6 +198,7 @@ pub fn list_windows(only_visible: bool) -> Vec<WindowInfo> {
     if !pid_runs.is_empty() {
         attach_run_info(&mut ctx.windows, &pid_runs);
     }
+    crate::turns::mark_windows(&mut ctx.windows);
     ctx.windows
 }
 
@@ -292,9 +297,12 @@ pub fn focus_window(hwnd_val: isize) -> Result<()> {
     if target_pid == 0 {
         bail!("Window {hwnd_val} no longer exists");
     }
-    for attempt in 0..3 {
+    // Right after logon Windows keeps every window from the front for a
+    // moment, so it goes on trying for a while.
+    let deadline = std::time::Instant::now() + crate::input::input_wait();
+    for attempt in 0u64.. {
         try_focus_window(hwnd);
-        thread::sleep(Duration::from_millis(30 * (attempt + 1)));
+        thread::sleep(Duration::from_millis(30 * (attempt.min(2) + 1)));
         let fg = unsafe { GetForegroundWindow() };
         let mut fg_pid = 0u32;
         if !fg.0.is_null() {
@@ -302,6 +310,17 @@ pub fn focus_window(hwnd_val: isize) -> Result<()> {
         }
         if fg == hwnd || fg_pid == target_pid {
             return Ok(());
+        }
+        let gone = unsafe { !IsWindow(Some(hwnd)).as_bool() };
+        let disconnected = crate::input::disconnected_session();
+        if let Some(session) = disconnected.filter(|_| !gone) {
+            return Err(crate::input::disconnected_error(
+                session,
+                &format!("window {hwnd_val} could not come to the front, so input was not sent"),
+            ));
+        }
+        if gone || attempt >= 2 && std::time::Instant::now() >= deadline {
+            break;
         }
     }
     bail!("Could not bring window {hwnd_val} to the foreground; input was not sent")
@@ -342,10 +361,30 @@ fn try_focus_window(hwnd: HWND) {
 
 pub fn find_pids_by_name(name: &str) -> Vec<u32> {
     let target = name.to_lowercase();
-    let mut pids = Vec::new();
+    processes()
+        .into_iter()
+        .filter(|p| {
+            let exe = p.name.to_lowercase();
+            exe == target || exe.strip_suffix(".exe") == Some(target.as_str())
+        })
+        .map(|p| p.pid)
+        .collect()
+}
+
+pub(crate) struct ProcessEntry {
+    pub pid: u32,
+    /// The process that started it, which may be gone.
+    pub parent: u32,
+    /// File name of its executable.
+    pub name: String,
+}
+
+/// Every process of every session.
+pub(crate) fn processes() -> Vec<ProcessEntry> {
+    let mut out = Vec::new();
     unsafe {
         let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else {
-            return pids;
+            return out;
         };
         let mut entry = PROCESSENTRY32W {
             dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
@@ -358,10 +397,11 @@ pub fn find_pids_by_name(name: &str) -> Vec<u32> {
                     .iter()
                     .position(|&c| c == 0)
                     .unwrap_or(entry.szExeFile.len());
-                let exe = String::from_utf16_lossy(&entry.szExeFile[..len]).to_lowercase();
-                if exe == target || exe.strip_suffix(".exe") == Some(target.as_str()) {
-                    pids.push(entry.th32ProcessID);
-                }
+                out.push(ProcessEntry {
+                    pid: entry.th32ProcessID,
+                    parent: entry.th32ParentProcessID,
+                    name: String::from_utf16_lossy(&entry.szExeFile[..len]),
+                });
                 if Process32NextW(snap, &mut entry).is_err() {
                     break;
                 }
@@ -369,7 +409,7 @@ pub fn find_pids_by_name(name: &str) -> Vec<u32> {
         }
         let _ = CloseHandle(snap);
     }
-    pids
+    out
 }
 
 /// `(pid, session)` for every process. WTS reports the session without
@@ -430,6 +470,14 @@ pub(crate) fn ensure_in_current_session(pid: u32) -> Result<()> {
 pub(crate) fn resolve_shim_dll_path() -> Option<PathBuf> {
     let exe = std::env::current_exe().ok()?;
     let candidate = exe.parent()?.join("vink_shim.dll");
+    // Cargo keeps tests in a folder below the one `cargo build` writes to.
+    #[cfg(test)]
+    let candidate = exe
+        .ancestors()
+        .skip(1)
+        .map(|dir| dir.join("vink_shim.dll"))
+        .find(|dll| dll.exists())
+        .unwrap_or(candidate);
     if !candidate.exists() {
         return None;
     }
@@ -543,6 +591,43 @@ struct Spawned {
     shim_note: Option<String>,
 }
 
+/// Starts a process that outlives this one and gets none of our handles.
+/// `std::process` always hands over the inheritable ones, which are not only
+/// our output: a program that starts vink may leave a pipe of its own in it.
+/// The new process would keep it open, and whoever reads it (`vink up | tee`,
+/// CI, the SDKs) would wait until that process exits.
+pub fn spawn_detached(exe: &Path, args: &[&str]) -> Result<u32> {
+    let exe = exe.to_string_lossy();
+    let line = std::iter::once(exe.as_ref()).chain(args.iter().copied());
+    let line = line.map(quote_win_arg).collect::<Vec<_>>().join(" ");
+    let wide = |s: &str| -> Vec<u16> { s.encode_utf16().chain(std::iter::once(0)).collect() };
+    let (exe, mut line) = (wide(&exe), wide(&line));
+    let si = STARTUPINFOW {
+        cb: std::mem::size_of::<STARTUPINFOW>() as u32,
+        // With no output at all. Windows would otherwise copy ours.
+        dwFlags: STARTF_USESTDHANDLES,
+        ..Default::default()
+    };
+    let mut pi = PROCESS_INFORMATION::default();
+    unsafe {
+        CreateProcessW(
+            PCWSTR(exe.as_ptr()),
+            Some(PWSTR(line.as_mut_ptr())),
+            None,
+            None,
+            false,
+            DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP,
+            None,
+            PCWSTR::null(),
+            &si,
+            &mut pi,
+        )?;
+        let _ = CloseHandle(pi.hThread);
+        let _ = CloseHandle(pi.hProcess);
+    }
+    Ok(pi.dwProcessId)
+}
+
 /// An inheritable pipe whose read end stays with the agent.
 fn output_pipe() -> Result<(HANDLE, HANDLE)> {
     let sa = SECURITY_ATTRIBUTES {
@@ -586,6 +671,9 @@ fn null_input() -> Result<HANDLE> {
 /// the shim when asked, optionally attaches the in-agent crash mini-debugger,
 /// and lets it run. With `capture_output`, stdout and stderr go to the run's
 /// buffers; only those two pipe ends are inherited.
+///
+/// `program` is the instance's own version of `exe_path`, which then runs as
+/// if it were there. `own_programs` does the same for what the app starts.
 #[allow(clippy::too_many_arguments)]
 fn spawn_run(
     exe_path: &Path,
@@ -593,13 +681,18 @@ fn spawn_run(
     cwd: Option<&Path>,
     hide_rdp: bool,
     gamepad: bool,
+    input: InputSource,
     capture_output: bool,
     label: Option<String>,
     crash_monitor: bool,
     instance: Option<String>,
     files: Option<&crate::instances::Files>,
+    own_programs: bool,
+    program: Option<&Path>,
     extra_env: &[(String, String)],
     recorded_env: &BTreeMap<String, String>,
+    context: &LaunchContext,
+    standard_rights: bool,
 ) -> Result<Spawned> {
     let started_ft = crate::runs::launch_time();
     // Backslashes in the program's own name: cmd.exe reads switches anywhere
@@ -610,7 +703,8 @@ fn spawn_run(
         cmdline.push_str(&quote_win_arg(a));
     }
     let cmd_wide: Vec<u16> = cmdline.encode_utf16().chain(std::iter::once(0)).collect();
-    let app_wide: Vec<u16> = exe_path
+    let app_wide: Vec<u16> = program
+        .unwrap_or(exe_path)
         .to_string_lossy()
         .encode_utf16()
         .chain(std::iter::once(0))
@@ -660,10 +754,26 @@ fn spawn_run(
         }
     };
 
-    let exe_display = exe_path.display().to_string();
+    let exe_display = program.unwrap_or(exe_path).display().to_string();
+    // Kept until the process exists. As a number, to reach the debugger thread.
+    let standard_token = if standard_rights {
+        match crate::rights::standard_token() {
+            Ok(token) => Some(token),
+            Err(e) => {
+                close_read_pipes();
+                return Err(e.context(format!(
+                    "{exe_display} was not started: it would have run with administrator rights. Set elevated = true in its profile (or pass --elevated) if it needs them"
+                )));
+            }
+        }
+    } else {
+        None
+    };
+    let token_raw = standard_token.as_ref().map(|t| t.handle().0 as usize);
     // The shim is injected while the process is suspended, which a debugger
     // created with it would block: attach the debugger after resuming instead.
-    let use_debug_create = crash_monitor && !hide_rdp && !gamepad && instance.is_none();
+    let use_debug_create =
+        crash_monitor && !hide_rdp && !gamepad && input.is_session() && instance.is_none();
 
     let spawn_suspended = move |extra_flags: u32| -> Result<(usize, usize, u32)> {
         let mut cmd_wide = cmd_wide;
@@ -732,22 +842,40 @@ fn spawn_run(
         }
 
         let mut pi = PROCESS_INFORMATION::default();
+        let environment = env_block.as_ref().map(|b| b.as_ptr() as *const c_void);
+        let cwd = cwd_wide
+            .as_ref()
+            .map(|w| PCWSTR(w.as_ptr()))
+            .unwrap_or(PCWSTR::null());
         let create_res = unsafe {
-            CreateProcessW(
-                PCWSTR(app_wide.as_ptr()),
-                Some(PWSTR(cmd_wide.as_mut_ptr())),
-                None,
-                None,
-                child_pipes.is_some(),
-                PROCESS_CREATION_FLAGS(flags),
-                env_block.as_ref().map(|b| b.as_ptr() as *const c_void),
-                cwd_wide
-                    .as_ref()
-                    .map(|w| PCWSTR(w.as_ptr()))
-                    .unwrap_or(PCWSTR::null()),
-                &si.StartupInfo,
-                &mut pi,
-            )
+            match token_raw {
+                // A restricted copy of the agent's own token: no privilege needed.
+                Some(token) => CreateProcessAsUserW(
+                    Some(HANDLE(token as *mut _)),
+                    PCWSTR(app_wide.as_ptr()),
+                    Some(PWSTR(cmd_wide.as_mut_ptr())),
+                    None,
+                    None,
+                    child_pipes.is_some(),
+                    PROCESS_CREATION_FLAGS(flags),
+                    environment,
+                    cwd,
+                    &si.StartupInfo,
+                    &mut pi,
+                ),
+                None => CreateProcessW(
+                    PCWSTR(app_wide.as_ptr()),
+                    Some(PWSTR(cmd_wide.as_mut_ptr())),
+                    None,
+                    None,
+                    child_pipes.is_some(),
+                    PROCESS_CREATION_FLAGS(flags),
+                    environment,
+                    cwd,
+                    &si.StartupInfo,
+                    &mut pi,
+                ),
+            }
         };
         if !si.lpAttributeList.0.is_null() {
             unsafe { DeleteProcThreadAttributeList(si.lpAttributeList) };
@@ -756,6 +884,11 @@ fn spawn_run(
         // The child now has its own copies of the write/input ends (or failed).
         close_child_ends();
         if let Err(e) = create_res {
+            if e.code() == ERROR_ELEVATION_REQUIRED.to_hresult() && token_raw.is_some() {
+                bail!(
+                    "{exe_display} asks to run as administrator. The elevated agent starts apps with your standard rights unless they need administrator rights. If it does not really need them, set run_as_invoker = true in its profile (or pass --run-as-invoker); if it does, set elevated = true (or pass --elevated)."
+                );
+            }
             if e.code() == ERROR_ELEVATION_REQUIRED.to_hresult() {
                 bail!(
                     "{exe_display} asks to run as administrator, and this agent runs without administrator rights. If the app does not really need them, set run_as_invoker = true in its profile (or pass --run-as-invoker). Otherwise use the elevated agent: run `vink autostart install --elevated` and `vink allow add <profile or exe>`, set elevated = true in the profile, then restart the session with `vink shutdown` and `vink up`."
@@ -812,12 +945,32 @@ fn spawn_run(
         }
     };
 
+    if program.is_some() {
+        let original = exe_path.to_string_lossy().replace('/', "\\");
+        // SAFETY: just created, and suspended.
+        if let Err(e) = unsafe { crate::early::run_as(pi_proc.0, &original) } {
+            unsafe {
+                let _ = TerminateProcess(pi_proc, 1);
+                let _ = CloseHandle(pi_thread);
+                let _ = CloseHandle(pi_proc);
+            }
+            close_read_pipes();
+            bail!("The instance's own version of {original} could not start: {e}");
+        }
+    }
+
     let mut shim_flags = 0usize;
+    if own_programs && files.is_some() {
+        shim_flags |= crate::shim::FLAG_OWN_PROGRAMS;
+    }
     if hide_rdp {
         shim_flags |= crate::shim::FLAG_HIDE_RDP;
     }
     if gamepad {
         shim_flags |= crate::shim::FLAG_XINPUT;
+    }
+    if !input.is_session() {
+        shim_flags |= crate::shim::FLAG_INPUT;
     }
     // Without an instance, it keeps this copy from finding those that have one.
     if instance.is_some() || shim_flags != 0 {
@@ -873,6 +1026,8 @@ fn spawn_run(
         instance,
         output: pipes.map(|((out_r, _), (err_r, _), _)| (out_r, err_r)),
         started_ft,
+        origin: Origin::of(context, recorded_env),
+        keep: crate::history::keep(context.keep.as_ref()),
     });
     if let Some(tx) = dbg_start_tx {
         let _ = tx.send(run_id.clone());
@@ -989,14 +1144,23 @@ pub struct LaunchSpec<'a> {
     pub wait_process: Option<&'a str>,
     pub timeout_ms: u64,
     pub run_as_invoker: bool,
+    /// Keep administrator rights. An elevated agent otherwise starts the app
+    /// with the user's standard rights (see [`crate::rights`]).
+    pub elevated: bool,
     pub hide_rdp: bool,
     pub gamepad: bool,
+    pub input: InputSource,
     pub steam: bool,
     pub instance: Option<&'a crate::protocol::Instance>,
+    /// Run the instance's own versions of programs, where it has them. Not
+    /// for an agent that only starts the files an administrator allowed.
+    pub own_programs: bool,
     pub capture_output: bool,
     pub label: Option<String>,
     pub crash_monitor: bool,
     pub handover_ms: Option<u64>,
+    /// What the client knows of the launch, for its history.
+    pub context: LaunchContext,
 }
 
 pub fn launch_app(spec: LaunchSpec) -> Result<LaunchResult> {
@@ -1008,17 +1172,40 @@ pub fn launch_app(spec: LaunchSpec) -> Result<LaunchResult> {
         wait_process,
         timeout_ms,
         run_as_invoker,
+        elevated,
         hide_rdp,
         gamepad,
+        input,
         steam,
         instance,
+        own_programs,
         capture_output,
         label,
         crash_monitor,
         handover_ms,
+        context,
     } = spec;
+    let standard_rights = crate::rights::drops_rights(elevated);
     let exe_path = Path::new(exe);
-    if !exe_path.exists() {
+    let files = match instance {
+        Some(instance) => crate::instances::Files::of(exe_path, instance)?,
+        None => None,
+    };
+    let own = files
+        .as_ref()
+        .and_then(|f| f.stored(exe_path))
+        .filter(|p| p.is_file());
+    let shared = own.as_deref().and_then(|own| {
+        if !own_programs {
+            Some("this agent only starts the files an administrator allowed")
+        } else if !crate::early::is_64_bit(own) {
+            Some("it is not a 64-bit program")
+        } else {
+            None
+        }
+    });
+    let program = own.filter(|_| shared.is_none());
+    if program.is_none() && !exe_path.exists() {
         bail!("Executable not found: {exe}");
     }
     let exe_name = exe_path
@@ -1044,10 +1231,11 @@ pub fn launch_app(spec: LaunchSpec) -> Result<LaunchResult> {
     } else {
         Default::default()
     };
-    let files = match instance {
-        Some(instance) => crate::instances::Files::of(exe_path, instance)?,
-        None => None,
-    };
+    if let Some(why) = shared {
+        warnings.push(format!(
+            "The instance has its own version of {exe_name}, but the original one was started: {why}"
+        ));
+    }
     // Order matters: later entries win for the same variable name.
     // Profile/instance env overrides steam and run_as_invoker; vink's own
     // shim variables come last so the shim always sees what it expects.
@@ -1092,14 +1280,28 @@ pub fn launch_app(spec: LaunchSpec) -> Result<LaunchResult> {
         cwd_owned.as_deref(),
         hide_rdp,
         gamepad,
+        input,
         capture_output,
         label,
         crash_monitor,
         instance.map(|i| i.name.clone()),
         files.as_ref(),
+        own_programs,
+        program.as_deref(),
         &env,
         user_env,
+        &context,
+        standard_rights,
     )?;
+    if !input.is_session() && !crate::app_input::has_own_input(spawned.pid) {
+        warnings.push(format!(
+            "The app has no keyboard and mouse of its own, so it shares the session's: {}",
+            spawned
+                .shim_note
+                .as_deref()
+                .unwrap_or("vink_shim.dll could not set them up")
+        ));
+    }
     if instance.is_some() && !spawned.shim_injected {
         warnings.push(format!(
             "The instance is not separated from other copies of the app: {}",
@@ -1117,11 +1319,13 @@ pub fn launch_app(spec: LaunchSpec) -> Result<LaunchResult> {
         target_hwnd: None,
         shim_injected: spawned.shim_injected,
         shim_note: spawned.shim_note,
+        elevated: crate::setup::is_current_process_elevated() && !standard_rights,
         run_id: Some(spawned.run_id.clone()),
         target_ownership: None,
         args: args.to_vec(),
         env: user_env.clone(),
         instance_files: files.map(|f| f.store.display().to_string()),
+        instance_program: program.map(|p| p.display().to_string()),
         warnings,
     };
 
@@ -1327,8 +1531,13 @@ pub fn kill_process(pid: Option<u32>, process_name: Option<&str>) -> Result<Vec<
         bail!("No matching processes found to terminate");
     }
 
+    Ok(crate::runs::killing(&targets, || terminate(&targets)))
+}
+
+/// Ends each of `pids` and returns the ones it could end.
+fn terminate(pids: &[u32]) -> Vec<u32> {
     let mut killed = Vec::new();
-    for p in targets {
+    for &p in pids {
         unsafe {
             if let Ok(handle) = OpenProcess(PROCESS_TERMINATE, false, p) {
                 if TerminateProcess(handle, 1).is_ok() {
@@ -1338,7 +1547,7 @@ pub fn kill_process(pid: Option<u32>, process_name: Option<&str>) -> Result<Vec<
             }
         }
     }
-    Ok(killed)
+    killed
 }
 
 pub fn wait_for_window(
@@ -1364,13 +1573,14 @@ pub fn wait_for_window(
         }
 
         if Instant::now() >= deadline {
-            if gone {
-                bail!("Timed out after {timeout_ms}ms waiting for window to disappear");
-            } else {
-                bail!("Timed out after {timeout_ms}ms waiting for window to appear");
-            }
+            let what = if gone { "disappear" } else { "appear" };
+            return Err(crate::failure::Failure::timeout(format!(
+                "Timed out after {timeout_ms}ms waiting for window to {what}"
+            ))
+            .into());
         }
-        thread::sleep(Duration::from_millis(150));
+        // Inside a batch, ends when a person takes control.
+        crate::turns::pause(Duration::from_millis(150))?;
     }
 }
 
@@ -1647,14 +1857,18 @@ mod tests {
             wait_process: None,
             timeout_ms: 5_000,
             run_as_invoker: false,
+            elevated: false,
             hide_rdp: false,
             gamepad: false,
+            input: InputSource::Session,
             steam: false,
             instance: None,
+            own_programs: false,
             capture_output: true,
             label: Some("env-launch-test".into()),
             crash_monitor: false,
             handover_ms: None,
+            context: Default::default(),
         })
         .unwrap();
 
@@ -1678,6 +1892,145 @@ mod tests {
             assert!(Instant::now() < deadline, "cmd.exe did not exit in time");
             thread::sleep(Duration::from_millis(20));
         }
+    }
+
+    const OWN_PROGRAM: &str = "VINK_TEST_OWN_PROGRAM";
+
+    /// Not a test on its own: the app of the next one. Says which file it is
+    /// and which one it believes to be, and starts the program next to it.
+    #[test]
+    fn app_that_starts_another() {
+        let Ok(starts) = std::env::var(OWN_PROGRAM) else {
+            return;
+        };
+        let me = std::env::current_exe().unwrap();
+        let name = me.file_name().unwrap().to_string_lossy();
+        let real = process_image_path_for_pid(std::process::id()).unwrap();
+        println!("{name} is {} as {}", real.display(), me.display());
+        let mut commands = vec![Command::new(me.with_file_name("inner.exe"))];
+        if starts == "by name" {
+            commands.push(Command::new("inner.exe"));
+        }
+        if starts != "nothing" {
+            for mut command in commands {
+                let out = command
+                    .args(std::env::args().skip(1))
+                    .env(OWN_PROGRAM, "nothing")
+                    .output()
+                    .unwrap();
+                print!("{}", String::from_utf8_lossy(&out.stdout));
+            }
+        }
+    }
+
+    #[test]
+    fn an_instance_runs_its_own_programs() {
+        if resolve_shim_dll_path().is_none_or(|dll| !dll.exists()) {
+            eprintln!("skipped: `cargo build -p vink-shim` makes the DLL it needs");
+            return;
+        }
+        let root = std::env::temp_dir().join(format!("vink_own_{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let me = std::env::current_exe().unwrap();
+        let outer = root.join("outer.exe");
+        for name in ["outer.exe", "inner.exe"] {
+            std::fs::copy(&me, root.join(name)).unwrap();
+        }
+        let instance = crate::protocol::Instance {
+            name: "own".into(),
+            objects: Vec::new(),
+            folders: vec!["{app_dir}".into()],
+        };
+        let files = crate::instances::Files::of(&outer, &instance)
+            .unwrap()
+            .unwrap();
+        let own = |name: &str| files.stored(&root.join(name)).unwrap();
+        let args = [
+            "--exact",
+            "process::tests::app_that_starts_another",
+            "--nocapture",
+        ]
+        .map(String::from);
+        let run = |starts: &str, own_programs: bool| {
+            let env = BTreeMap::from([(OWN_PROGRAM.to_string(), starts.to_string())]);
+            let launch = launch_app(LaunchSpec {
+                exe: &outer.display().to_string(),
+                args: &args,
+                env: &env,
+                working_dir: None,
+                wait_process: None,
+                timeout_ms: 5_000,
+                run_as_invoker: false,
+                elevated: false,
+                hide_rdp: false,
+                gamepad: false,
+                input: InputSource::Session,
+                steam: false,
+                instance: Some(&instance),
+                own_programs,
+                capture_output: true,
+                label: None,
+                crash_monitor: false,
+                handover_ms: None,
+                context: Default::default(),
+            })
+            .unwrap();
+            let run_id = launch.run_id.clone().unwrap();
+            let deadline = Instant::now() + Duration::from_secs(60);
+            while crate::runs::info(&run_id).unwrap().running {
+                assert!(Instant::now() < deadline, "it did not end");
+                thread::sleep(Duration::from_millis(20));
+            }
+            let out = crate::runs::output(&run_id, 50).unwrap();
+            let said: Vec<String> = out
+                .stdout
+                .into_iter()
+                .filter(|line| line.contains(" as "))
+                .collect();
+            (launch, said)
+        };
+        let says = |name: &str, from: &Path| {
+            let (from, to) = (from.join(name), root.join(name));
+            format!("{name} is {} as {}", from.display(), to.display())
+        };
+        let store = own("inner.exe").parent().unwrap().to_path_buf();
+
+        let mut seen = vec![run("by path", true)];
+        std::fs::create_dir_all(&store).unwrap();
+        std::fs::copy(&me, own("inner.exe")).unwrap();
+        seen.push(run("by name", true));
+        std::fs::copy(&me, own("outer.exe")).unwrap();
+        seen.push(run("by name", true));
+        seen.push(run("by path", false));
+        // Windows may hold a program for a moment after it ended.
+        let until = std::time::Instant::now() + Duration::from_secs(10);
+        while let Err(e) = std::fs::remove_file(&outer) {
+            assert!(std::time::Instant::now() < until, "{e}");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        seen.push(run("nothing", true));
+        let _ = files.forget();
+        let _ = std::fs::remove_dir(files.store.parent().unwrap());
+        let _ = std::fs::remove_dir_all(&root);
+
+        let said: Vec<_> = seen.iter().map(|(_, said)| said.clone()).collect();
+        let (outer, inner) = (|at| says("outer.exe", at), |at| says("inner.exe", at));
+        assert_eq!(said[0], [outer(&root), inner(&root)]);
+        assert_eq!(said[1], [outer(&root), inner(&store), inner(&store)]);
+        assert_eq!(said[2], [outer(&store), inner(&store), inner(&store)]);
+        assert_eq!(said[3], [outer(&root), inner(&root)]);
+        assert_eq!(said[4], [outer(&store)]);
+        let programs: Vec<bool> = seen
+            .iter()
+            .map(|(launch, _)| launch.instance_program.is_some())
+            .collect();
+        assert_eq!(programs, [false, false, true, false, true]);
+        let warnings = &seen[3].0.warnings;
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.contains("the original one was started"))
+        );
     }
 
     #[test]
@@ -1722,6 +2075,24 @@ mod tests {
             assert!(kill_process(Some(pid), None).is_err());
             assert!(query_process_status(Some(pid), None).is_err());
         }
+    }
+
+    #[test]
+    fn a_detached_process_does_not_keep_the_pipes_of_others_open() {
+        use std::io::Read;
+        use std::os::windows::io::FromRawHandle;
+        let (read, write) = output_pipe().unwrap();
+        let ping = Path::new(r"C:\Windows\System32\PING.EXE");
+        let pid = spawn_detached(ping, &["-n", "30", "127.0.0.1"]).unwrap();
+        unsafe { CloseHandle(write) }.unwrap();
+        // Nobody else has the other end, so this does not wait for it.
+        let mut pipe = unsafe { std::fs::File::from_raw_handle(read.0) };
+        let (done, ended) = std::sync::mpsc::channel();
+        std::thread::spawn(move || done.send(pipe.read_to_end(&mut Vec::new())));
+        let ended = ended.recv_timeout(Duration::from_secs(10));
+        let running = kill_process(Some(pid), None).is_ok();
+        assert!(ended.is_ok_and(|e| e.is_ok()));
+        assert!(running, "it has to run while the pipe is read");
     }
 
     #[test]
@@ -1777,6 +2148,7 @@ mod tests {
             client_height: h,
             run_id: None,
             run_label: None,
+            controller: None,
         }
     }
 

@@ -2,10 +2,12 @@
 //! agent as one `batch` request.
 
 use anyhow::{Result, bail};
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer};
+use serde_json::Value;
 
+use crate::failure::Details;
 use crate::ops::ResolvedTarget;
-use crate::protocol::{AgentRequest, GamepadStep, MouseButton, VisualCondition};
+use crate::protocol::{AgentRequest, ErrorCode, GamepadStep, MouseButton, VisualCondition};
 use crate::uia::UiAction;
 
 /// Which pixels x/y refer to.
@@ -27,9 +29,74 @@ pub struct Coords {
     pub frame_id: Option<String>,
 }
 
+/// What each kind of step takes, next to `do`.
+const TAKES: &[(&str, &[&str])] = &[
+    (
+        "click",
+        &["x", "y", "button", "double", "coord_space", "frame_id"],
+    ),
+    ("move", &["x", "y", "coord_space", "frame_id"]),
+    (
+        "drag",
+        &["x1", "y1", "x2", "y2", "button", "coord_space", "frame_id"],
+    ),
+    (
+        "scroll",
+        &["delta", "x", "y", "horizontal", "coord_space", "frame_id"],
+    ),
+    ("key", &["keys"]),
+    ("type", &["text"]),
+    ("paste", &["text"]),
+    ("focus", &[]),
+    ("ui", &["name", "control_type", "action", "value", "exact"]),
+    ("wait", &["until", "quiet_ms", "threshold", "timeout_ms"]),
+    ("wait_window", &["gone", "timeout_ms"]),
+    ("key_down", &["keys", "lease_ms"]),
+    ("key_up", &["keys"]),
+    ("mouse_move_relative", &["dx", "dy", "steps", "duration_ms"]),
+    (
+        "gamepad",
+        &[
+            "buttons",
+            "lx",
+            "ly",
+            "rx",
+            "ry",
+            "lt",
+            "rt",
+            "hold_ms",
+            "delay_ms",
+            "slot",
+            "hold",
+            "lease_ms",
+            "reset",
+            "disconnect",
+        ],
+    ),
+];
+
+impl<'de> Deserialize<'de> for Step {
+    /// Refuses what the kind of step does not read: a `hold_ms` that a click
+    /// ignores would not hold anything.
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        use serde::de::Error;
+        let value = Value::deserialize(d)?;
+        let kind = value["do"].as_str().unwrap_or_default();
+        if let Some((_, takes)) = TAKES.iter().find(|(name, _)| *name == kind)
+            && let Some(fields) = value.as_object()
+        {
+            let mut fields = fields.clone();
+            fields.retain(|name, _| name != "do");
+            crate::known::check(&format!("The step {kind}"), &fields, takes)
+                .map_err(D::Error::custom)?;
+        }
+        Step::deserialize(value).map_err(D::Error::custom)
+    }
+}
+
 /// One step of a plan. Every step acts on the plan's target window.
 #[derive(Deserialize, Clone, Debug)]
-#[serde(tag = "do", rename_all = "snake_case")]
+#[serde(tag = "do", rename_all = "snake_case", remote = "Self")]
 pub enum Step {
     Click {
         x: i32,
@@ -51,6 +118,8 @@ pub enum Step {
         y1: i32,
         x2: i32,
         y2: i32,
+        #[serde(default)]
+        button: MouseButton,
         #[serde(flatten)]
         coords: Coords,
     },
@@ -143,7 +212,10 @@ pub fn requests(
         bail!("The plan has no steps");
     }
     let (mut reqs, mut origin) = (Vec::new(), Vec::new());
+    let mut in_front = false;
     for (i, step) in steps.into_iter().enumerate() {
+        check_reach(t, i, &step, in_front)?;
+        in_front |= matches!(step, Step::Focus | Step::Ui { .. } | Step::Click { .. });
         let mut push = |r: AgentRequest| {
             reqs.push(r);
             origin.push(i);
@@ -181,13 +253,14 @@ pub fn requests(
                 y1,
                 x2,
                 y2,
+                button,
                 coords,
             } => push(AgentRequest::Drag {
                 x1,
                 y1,
                 x2,
                 y2,
-                button: MouseButton::Left,
+                button,
                 steps: 15,
                 duration_ms: 250,
                 relative_to_process: t.process.clone(),
@@ -311,7 +384,11 @@ pub fn requests(
                     release_on_disconnect: false,
                 })
             }
-            Step::KeyUp { keys } => push(AgentRequest::KeyUp { keys }),
+            Step::KeyUp { keys } => push(AgentRequest::KeyUp {
+                keys,
+                focus_process: t.process.clone(),
+                run_id: t.run_id.clone(),
+            }),
             Step::MouseMoveRelative {
                 dx,
                 dy,
@@ -379,6 +456,41 @@ pub fn requests(
     Ok((reqs, origin))
 }
 
+/// The agent finds the window of a click by process, window or run, and that
+/// of a key by process or run. A step whose target says less would act
+/// somewhere else than on the window the plan names.
+fn check_reach(t: &ResolvedTarget, i: usize, step: &Step, in_front: bool) -> Result<()> {
+    if t.process.is_some() || t.run_id.is_some() || (t.hwnd.is_none() && t.title.is_none()) {
+        return Ok(());
+    }
+    match step {
+        Step::Click { coords, .. }
+        | Step::Move { coords, .. }
+        | Step::Drag { coords, .. }
+        | Step::Scroll { coords, .. }
+            if t.hwnd.is_none()
+                && coords.frame_id.is_none()
+                && !matches!(coords.coord_space, CoordSpace::Image) =>
+        {
+            bail!(
+                "Step {i}: a title does not say where to click, move or scroll. Pass process, hwnd or run_id, or the frame_id of a screenshot."
+            )
+        }
+        Step::Key { .. }
+        | Step::Type { .. }
+        | Step::Paste { .. }
+        | Step::KeyDown { .. }
+        | Step::MouseMoveRelative { .. }
+            if !in_front =>
+        {
+            bail!(
+                "Step {i}: it goes to the window in front, which may be another one. Put a focus step before it, or pass process or run_id."
+            )
+        }
+        _ => Ok(()),
+    }
+}
+
 /// Runs `steps` as one batch and reports each step in the plan's numbering.
 pub fn run(
     t: &ResolvedTarget,
@@ -391,10 +503,7 @@ pub fn run(
         steps,
         stop_on_error,
     };
-    let mut data = match crate::agent::send_request(t.port, &req)? {
-        crate::protocol::AgentResponse::Ok { data } => data,
-        crate::protocol::AgentResponse::Error { message, .. } => bail!("Agent error: {message}"),
-    };
+    let mut data = crate::agent::send_request(t.port, &req)?.into_data()?;
     if let Some(results) = data["steps"].as_array_mut() {
         for (r, i) in results.iter_mut().zip(&origin) {
             r["step"] = (*i).into();
@@ -408,6 +517,24 @@ pub fn run(
         .map(|r| completed_steps(r, &origin))
         .into();
     Ok(data)
+}
+
+/// What a program gets of the first step that failed in what [`run`] gives.
+pub fn failure(data: &serde_json::Value) -> Option<Details> {
+    let failed = data["steps"]
+        .as_array()?
+        .iter()
+        .find(|r| r["ok"] == false)?;
+    let code = match failed["code"].as_str() {
+        Some(code) => code.to_string(),
+        // Its wait ended with an answer: not yet.
+        None if failed["data"]["met"] == false => ErrorCode::Timeout.name(),
+        None => return None,
+    };
+    Some(Details {
+        code,
+        after_seq: None,
+    })
 }
 
 /// Plan steps whose requests all succeeded.
@@ -432,6 +559,48 @@ fn completed_steps(results: &[serde_json::Value], origin: &[usize]) -> usize {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_step_does_not_act_on_another_window_than_the_one_named() {
+        let plan = |title: bool, hwnd: bool, steps: serde_json::Value| {
+            let t = ResolvedTarget {
+                run_id: None,
+                process: None,
+                title: title.then(|| "Notes".to_string()),
+                hwnd: hwnd.then_some(7),
+                ..target()
+            };
+            let steps = serde_json::from_value(steps).unwrap();
+            requests(&t, steps, &|c| Ok(c.frame_id.clone())).is_ok()
+        };
+        let click = json!({ "do": "click", "x": 1, "y": 1 });
+        let on_frame = json!({ "do": "click", "x": 1, "y": 1, "frame_id": "f" });
+        let key = json!({ "do": "key", "keys": ["A"] });
+        let focus = json!({ "do": "focus" });
+        for (title, hwnd, steps, works) in [
+            (true, false, json!([click]), false),
+            (true, false, json!([focus, click]), false),
+            (true, false, json!([on_frame]), true),
+            (false, true, json!([click, key]), true),
+            (true, false, json!([key]), false),
+            (false, true, json!([key]), false),
+            (true, false, json!([focus, key]), true),
+            (
+                true,
+                false,
+                json!([{ "do": "wait", "until": "stable" }]),
+                true,
+            ),
+            // Nothing was named: the screen, and the window in front.
+            (false, false, json!([click, key]), true),
+        ] {
+            assert_eq!(
+                plan(title, hwnd, steps.clone()),
+                works,
+                "{title} {hwnd} {steps}"
+            );
+        }
+    }
 
     fn target() -> ResolvedTarget {
         ResolvedTarget {
@@ -507,11 +676,89 @@ mod tests {
     }
 
     #[test]
+    fn a_step_refuses_what_its_kind_does_not_read() {
+        let schema = crate::mcp::tools::find("vink_act").unwrap().definition();
+        let props = &schema["inputSchema"]["properties"]["steps"]["items"]["properties"];
+        let kinds: Vec<&str> = props["do"]["enum"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|k| k.as_str().unwrap())
+            .collect();
+        assert_eq!(kinds, TAKES.iter().map(|(k, _)| *k).collect::<Vec<_>>());
+        let parse = |step: Value| serde_json::from_value::<Step>(step);
+        for (kind, takes) in TAKES {
+            let sample = |name: &str| match &props[name] {
+                p if p["enum"].is_array() => p["enum"][0].clone(),
+                p if p["type"] == "string" => json!("x"),
+                p if p["type"] == "array" => json!(["x"]),
+                p if p["type"] == "boolean" => json!(true),
+                _ => json!(1),
+            };
+            let mut step = json!({ "do": kind });
+            for name in *takes {
+                step[name] = sample(name);
+            }
+            parse(step.clone()).unwrap_or_else(|e| panic!("{kind}: {e}"));
+            for name in props.as_object().unwrap().keys().filter(|n| *n != "do") {
+                let mut step = step.clone();
+                step[name] = json!({ "of": "no type" });
+                let why = parse(step).unwrap_err().to_string();
+                // What it takes, it reads: the wrong type is what fails then.
+                let refused = why.contains(&format!("does not take `{name}`"));
+                assert_eq!(
+                    refused,
+                    !takes.contains(&name.as_str()),
+                    "{kind}.{name}: {why}"
+                );
+            }
+        }
+        let why = parse(json!({ "do": "click", "x": 1, "y": 1, "hold_ms": 500 })).unwrap_err();
+        assert!(
+            why.to_string()
+                .contains("The step click does not take `hold_ms`")
+        );
+    }
+
+    #[test]
     fn empty_and_bad_plans_are_refused() {
         assert!(requests(&target(), vec![], &no_frame).is_err());
         let steps = vec![Step::Key { keys: vec![] }];
         assert!(requests(&target(), steps, &no_frame).is_err());
         assert!(serde_json::from_value::<Step>(json!({ "do": "fly" })).is_err());
+    }
+
+    #[test]
+    fn click_and_drag_steps_accept_x_buttons() {
+        let steps: Vec<Step> = serde_json::from_value(json!([
+            { "do": "click", "x": 10, "y": 20, "button": "x1", "double": true },
+            { "do": "drag", "x1": 1, "y1": 2, "x2": 3, "y2": 4, "button": "x2" },
+            { "do": "drag", "x1": 5, "y1": 6, "x2": 7, "y2": 8 },
+        ]))
+        .unwrap();
+        let (reqs, _) = requests(&target(), steps, &no_frame).unwrap();
+        assert!(matches!(
+            reqs[0],
+            AgentRequest::Click {
+                button: MouseButton::X1,
+                double: true,
+                ..
+            }
+        ));
+        assert!(matches!(
+            reqs[1],
+            AgentRequest::Drag {
+                button: MouseButton::X2,
+                ..
+            }
+        ));
+        assert!(matches!(
+            reqs[2],
+            AgentRequest::Drag {
+                button: MouseButton::Left,
+                ..
+            }
+        ));
     }
 
     #[test]

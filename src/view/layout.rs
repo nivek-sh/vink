@@ -59,6 +59,10 @@ impl Rect {
         self.y + self.height
     }
 
+    pub const fn contains(self, (x, y): (i32, i32)) -> bool {
+        x >= self.x && x < self.right() && y >= self.y && y < self.bottom()
+    }
+
     pub const fn is_empty(self) -> bool {
         self.width <= 0 || self.height <= 0
     }
@@ -145,8 +149,10 @@ pub fn build_target_specs(
     Ok(specs)
 }
 
-/// Formats one target's display label: `run_label` when known, else process
-/// name and window title, else `fallback`.
+/// Formats one target's display label: `run_label` when known, else the
+/// process name, else the window title, else `fallback`. The title is left
+/// out next to a process: many apps keep changing it, and the details panel
+/// shows it.
 pub fn format_target_label(
     run_label: Option<&str>,
     process_name: Option<&str>,
@@ -159,8 +165,7 @@ pub fn format_target_label(
     let proc = process_name.map(str::trim).filter(|s| !s.is_empty());
     let title = title.map(str::trim).filter(|s| !s.is_empty());
     match (proc, title) {
-        (Some(p), Some(t)) => format!("{p} - {t}"),
-        (Some(p), None) => p.to_string(),
+        (Some(p), _) => p.to_string(),
         (None, Some(t)) => t.to_string(),
         (None, None) => fallback.to_string(),
     }
@@ -250,6 +255,20 @@ pub fn choose_grid_dimensions(
     }
     let (_, _, cols, rows) = best.unwrap_or((0, 0, count, 1));
     (cols, rows)
+}
+
+impl GridLayout {
+    /// The same cells below something `by` pixels high.
+    pub fn moved_down(mut self, by: i32) -> Self {
+        for cell in &mut self.cells {
+            cell.outer.y += by;
+            cell.content.y += by;
+            if let Some(header) = &mut cell.header {
+                header.y += by;
+            }
+        }
+        self
+    }
 }
 
 /// Computes cell rectangles for `count` targets inside `(canvas_w, canvas_h)`.
@@ -631,6 +650,7 @@ mod tests {
             client_height: (h - 38).max(0),
             run_id: run_id.map(str::to_string),
             run_label: run_label.map(str::to_string),
+            controller: None,
         }
     }
 
@@ -713,7 +733,7 @@ mod tests {
         );
         assert_eq!(
             format_target_label(None, Some("notepad.exe"), Some("notes.txt"), "hwnd 1"),
-            "notepad.exe - notes.txt"
+            "notepad.exe"
         );
         assert_eq!(
             format_target_label(Some("  "), Some("game.exe"), Some(""), "hwnd 1"),

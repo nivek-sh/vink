@@ -9,6 +9,9 @@ target_process = "FL_2027.exe"
 wait_timeout_ms = 45000
 hide_rdp = true
 run_as_invoker = false
+# Its launcher asks for administrator rights. The elevated agent starts apps
+# with standard rights unless the profile asks for more.
+elevated = true
 stop_processes = ["FL_2027.exe", "sider.exe", "FL 2027 start.exe"]
 
 [session]

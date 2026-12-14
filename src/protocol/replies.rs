@@ -79,6 +79,7 @@ pub enum ReplyData<'a> {
         runs: &'a [crate::runs::RunInfo],
     },
     RunsOne(&'a crate::runs::RunInfo),
+    RunsForget(&'a crate::history::Forgotten),
     RunOutput(&'a crate::runs::RunOutput),
     UiTree(&'a crate::uia::TreeResult),
     UiAct(&'a crate::uia::ActResult),
@@ -139,6 +140,9 @@ pub enum ReplyData<'a> {
     },
     RunHealth(&'a crate::health::RunHealthReport),
     GpuMemory(&'a crate::perf::GpuMemoryReport),
+    NamedObjects(&'a crate::named_objects::NamedObjectsReport),
+    LiveInput(&'a crate::live_input::LiveInputReply),
+    Control(&'a crate::turns::ControlReport),
     Receipt {
         receipt: &'a Receipt,
         response: Option<&'a AgentResponse>,
@@ -187,15 +191,28 @@ pub enum BatchStep {
 }
 
 /// Codes this agent emits. The response reader accepts unfamiliar strings.
-#[derive(Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum ErrorCode {
     Busy,
+    /// A person took control after the request arrived, and gave it back.
+    ControlChanged,
     Expired,
     IdReused,
     Indeterminate,
+    /// A person controls the app; see `control`.
+    PersonInControl,
     StaleFrame,
+    /// What a `wait_window` waited for did not come in time.
+    Timeout,
     UnknownId,
     UnknownSub,
+}
+
+impl ErrorCode {
+    /// As it travels.
+    pub fn name(self) -> String {
+        serde_json::to_value(self).unwrap().as_str().unwrap().into()
+    }
 }

@@ -1,7 +1,7 @@
 use anyhow::{Context, Result, bail};
 use serde::Serialize;
 use windows::Win32::Foundation::{CloseHandle, ERROR_SUCCESS, HANDLE, HLOCAL, LocalFree};
-use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory1};
+use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIDevice, IDXGIFactory1};
 use windows::Win32::Security::Authorization::ConvertSidToStringSidW;
 use windows::Win32::Security::{
     GetTokenInformation, LookupAccountNameW, PSID, SID_NAME_USE, TOKEN_ELEVATION, TOKEN_QUERY,
@@ -13,12 +13,13 @@ use windows::Win32::System::Registry::{
 };
 use windows::Win32::System::RemoteDesktop::{
     ProcessIdToSessionId, WTS_CURRENT_SERVER_HANDLE, WTS_INFO_CLASS, WTS_SESSION_INFOW, WTSActive,
-    WTSDisconnected, WTSDomainName, WTSEnableChildSessions, WTSEnumerateSessionsW, WTSFreeMemory,
-    WTSGetActiveConsoleSessionId, WTSGetChildSessionId, WTSIsChildSessionsEnabled,
-    WTSLogoffSession, WTSQuerySessionInformationW, WTSUserName,
+    WTSConnectState, WTSDisconnected, WTSDomainName, WTSEnableChildSessions, WTSEnumerateSessionsW,
+    WTSFreeMemory, WTSGetActiveConsoleSessionId, WTSGetChildSessionId, WTSINFOW,
+    WTSIsChildSessionsEnabled, WTSLogoffSession, WTSQuerySessionInformationW, WTSSessionInfo,
+    WTSUserName,
 };
 use windows::Win32::System::Threading::{GetCurrentProcess, GetCurrentProcessId, OpenProcessToken};
-use windows::core::{BOOL, PCWSTR, PWSTR, w};
+use windows::core::{BOOL, Interface, PCWSTR, PWSTR, w};
 
 const TS_POLICY_SUBKEY: PCWSTR = w!(r"SOFTWARE\Policies\Microsoft\Windows NT\Terminal Services");
 const WINSTATIONS_SUBKEY: PCWSTR =
@@ -138,6 +139,54 @@ fn session_info_string(session: u32, class: WTS_INFO_CLASS) -> Option<String> {
     }
 }
 
+/// Whether `session` is disconnected: its windows keep running, but Windows
+/// refuses input there until a client connects again. `None` when Windows
+/// does not say.
+pub fn session_disconnected(session: u32) -> Option<bool> {
+    unsafe {
+        let mut buf = PWSTR::null();
+        let mut bytes = 0u32;
+        WTSQuerySessionInformationW(
+            Some(WTS_CURRENT_SERVER_HANDLE),
+            session,
+            WTSConnectState,
+            &mut buf,
+            &mut bytes,
+        )
+        .ok()?;
+        if buf.is_null() {
+            return None;
+        }
+        let state = (bytes as usize >= std::mem::size_of::<i32>()).then(|| *buf.0.cast::<i32>());
+        WTSFreeMemory(buf.0.cast());
+        state.map(|s| s == WTSDisconnected.0)
+    }
+}
+
+/// When a client last connected to `session`, as a Windows file time. It
+/// changes each time the session is connected again.
+pub fn session_connect_time(session: u32) -> Option<i64> {
+    unsafe {
+        let mut buf = PWSTR::null();
+        let mut bytes = 0u32;
+        WTSQuerySessionInformationW(
+            Some(WTS_CURRENT_SERVER_HANDLE),
+            session,
+            WTSSessionInfo,
+            &mut buf,
+            &mut bytes,
+        )
+        .ok()?;
+        if buf.is_null() {
+            return None;
+        }
+        let time = (bytes as usize >= std::mem::size_of::<WTSINFOW>())
+            .then(|| (*buf.0.cast::<WTSINFOW>()).ConnectTime);
+        WTSFreeMemory(buf.0.cast());
+        time
+    }
+}
+
 /// String SID of the account logged on to `session`, or `None` when nobody is.
 fn session_account_sid(session: u32) -> Option<String> {
     let user = session_info_string(session, WTSUserName).filter(|u| !u.is_empty())?;
@@ -240,7 +289,57 @@ pub fn is_current_process_elevated() -> bool {
     }
 }
 
+/// One DXGI adapter, as `vink status` and `vink doctor` show it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GpuAdapter {
+    pub name: String,
+    pub vram_mb: u64,
+    /// `software`, `display+render` or `render-only`.
+    pub role: &'static str,
+    /// The user-mode driver version Windows reports, as `a.b.c.d`.
+    pub driver: Option<String>,
+}
+
+impl GpuAdapter {
+    /// Name, VRAM and role: the form `gpu_adapters` in `vink status` uses.
+    pub fn label(&self) -> String {
+        format!("{} ({} MB VRAM, {})", self.name, self.vram_mb, self.role)
+    }
+
+    /// [`label`](Self::label) with the driver version, when Windows gives one.
+    pub fn label_with_driver(&self) -> String {
+        match &self.driver {
+            Some(d) => format!(
+                "{} ({} MB VRAM, {}, driver {d})",
+                self.name, self.vram_mb, self.role
+            ),
+            None => self.label(),
+        }
+    }
+
+    pub fn is_software(&self) -> bool {
+        self.role == "software"
+    }
+}
+
+/// A driver version from `IDXGIAdapter::CheckInterfaceSupport`: four 16-bit
+/// parts, most significant first, as Device Manager shows it.
+pub fn format_driver_version(raw: i64) -> String {
+    let v = raw as u64;
+    format!(
+        "{}.{}.{}.{}",
+        (v >> 48) & 0xFFFF,
+        (v >> 32) & 0xFFFF,
+        (v >> 16) & 0xFFFF,
+        v & 0xFFFF
+    )
+}
+
 pub fn enumerate_gpu_adapters() -> Vec<String> {
+    gpu_adapters().iter().map(GpuAdapter::label).collect()
+}
+
+pub fn gpu_adapters() -> Vec<GpuAdapter> {
     let mut adapters = Vec::new();
     let mut seen_luids = Vec::new();
     unsafe {
@@ -258,7 +357,7 @@ pub fn enumerate_gpu_adapters() -> Vec<String> {
                     .position(|&c| c == 0)
                     .unwrap_or(desc.Description.len());
                 let name = String::from_utf16_lossy(&desc.Description[..len]);
-                let vram_mb = desc.DedicatedVideoMemory / (1024 * 1024);
+                let vram_mb = (desc.DedicatedVideoMemory / (1024 * 1024)) as u64;
 
                 // In RDP WDDM sessions, DXGI exposes both the WDDM indirect display adapter
                 // backed by the physical GPU (with an output) and the raw PCI adapter.
@@ -274,7 +373,18 @@ pub fn enumerate_gpu_adapters() -> Vec<String> {
                     "render-only"
                 };
                 seen_luids.push(luid);
-                adapters.push(format!("{name} ({vram_mb} MB VRAM, {role})"));
+                // Answers for IDXGIDevice with the user-mode driver version.
+                let driver = adapter
+                    .CheckInterfaceSupport(&IDXGIDevice::IID)
+                    .ok()
+                    .filter(|&v| v != 0)
+                    .map(format_driver_version);
+                adapters.push(GpuAdapter {
+                    name,
+                    vram_mb,
+                    role,
+                    driver,
+                });
             }
             idx += 1;
         }
@@ -484,5 +594,31 @@ mod tests {
             Some("S-1-5-18")
         );
         assert_eq!(account_sid_string("", "vink-no-such-account-xyz"), None);
+    }
+
+    #[test]
+    fn driver_versions_read_as_device_manager_shows_them() {
+        let raw = (32i64 << 48) | (15 << 16) | 6614;
+        assert_eq!(format_driver_version(raw), "32.0.15.6614");
+        assert_eq!(format_driver_version(-1), "65535.65535.65535.65535");
+    }
+
+    #[test]
+    fn adapter_labels_add_the_driver_only_when_known() {
+        let mut gpu = GpuAdapter {
+            name: "Some GPU".into(),
+            vram_mb: 8000,
+            role: "display+render",
+            driver: None,
+        };
+        assert_eq!(gpu.label(), "Some GPU (8000 MB VRAM, display+render)");
+        assert_eq!(gpu.label_with_driver(), gpu.label());
+        gpu.driver = Some("1.2.3.4".into());
+        assert_eq!(gpu.label(), "Some GPU (8000 MB VRAM, display+render)");
+        assert_eq!(
+            gpu.label_with_driver(),
+            "Some GPU (8000 MB VRAM, display+render, driver 1.2.3.4)"
+        );
+        assert!(!gpu.is_software());
     }
 }

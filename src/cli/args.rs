@@ -147,9 +147,12 @@ pub enum Commands {
         /// Share clipboard between host and Child Session
         #[arg(long)]
         clipboard: bool,
+        /// Also start your startup programs (Task Manager > Startup apps) in the session; skipped by default. One that is already open on your desktop may show its window there
+        #[arg(long)]
+        startup_apps: bool,
         /// Max milliseconds to wait for vink-agent to come online
         #[arg(long, default_value_t = 25000)]
-        wait_ms: u64,
+        timeout_ms: u64,
         /// If a session is open but its agent is gone or from another vink version, log it off and start a new one (closes apps running in it)
         #[arg(long)]
         repair: bool,
@@ -273,6 +276,20 @@ pub enum Commands {
         /// With --instance: stop it and delete its own files ([instances] folders and {instance_dir}), so it starts clean
         #[arg(long, requires = "instance")]
         fresh: bool,
+        /// With --instance: stop it and put this saved state back first (see `vink state`). Runs after --fresh and before --deploy
+        #[arg(long, value_name = "NAME", requires = "instance")]
+        state: Option<String>,
+        /// With --instance: stop it and delete only its [state] paths (saves, settings, caches), keeping what was deployed
+        #[arg(long, requires = "instance")]
+        clean_state: bool,
+        /// With --instance: stop it and give it the files of this generation first: an id or its start, an alias, or latest (see `vink generation`). Runs after --clean-state and before --state
+        #[arg(
+            long,
+            value_name = "ID",
+            requires = "instance",
+            conflicts_with_all = ["deploy", "force_deploy"]
+        )]
+        generation: Option<String>,
         /// Override [instances] vram for this launch: warn, refuse, or off
         #[arg(long, value_enum)]
         vram: Option<crate::profile::VramPolicy>,
@@ -281,16 +298,16 @@ pub enum Commands {
         handover_ms: Option<u64>,
     },
 
-    /// Stop a run, or the runs a profile launched, without closing the session
+    /// Stop a run, or every copy a profile launched, without closing the session
     ///
     /// Windows get WM_CLOSE first; whatever is still running after the grace
     /// period is terminated. Only processes that belong to the run are touched.
-    #[command(group(clap::ArgGroup::new("stop_what").required(true).args(["profile", "run"])))]
+    #[command(group(clap::ArgGroup::new("stop_what").required(true).multiple(true).args(["profile", "run"])))]
     Stop {
         /// Profile name (e.g. fl27) or path to a .toml profile
         #[arg(short = 'P', long)]
         profile: Option<String>,
-        /// Run id returned by launch (e.g. r1234-1)
+        /// Run id returned by launch (e.g. rmlq2z8f1-1)
         #[arg(long = "run", value_name = "RUN_ID")]
         run: Option<String>,
         /// Stop only this instance of the profile (e.g. b), not its other copies
@@ -323,12 +340,22 @@ pub enum Commands {
     },
 
     /// Tail log files configured in a profile's `[logs]` section, or the stdout/stderr of a run launched with --capture-output
-    #[command(group(clap::ArgGroup::new("logs_of").required(true).args(["profile", "run"])))]
+    ///
+    /// With --profile, reads the newest run of its unnamed copy, or of the only named one.
+    #[command(group(clap::ArgGroup::new("logs_of").required(true).multiple(true).args(["profile", "run"])))]
     Logs {
         /// Profile name (e.g. fl27) or path to a .toml profile
         #[arg(short = 'P', long)]
         profile: Option<String>,
-        /// Run id returned by launch (e.g. r1234-1)
+        /// With --profile: read the newest run of this named copy (e.g. b)
+        #[arg(
+            long,
+            value_name = "NAME",
+            requires = "profile",
+            conflicts_with = "run"
+        )]
+        instance: Option<String>,
+        /// Run id returned by launch (e.g. rmlq2z8f1-1)
         #[arg(long = "run", value_name = "RUN_ID")]
         run: Option<String>,
         /// Number of trailing lines to read per log file or stream
@@ -338,7 +365,7 @@ pub enum Commands {
         #[arg(long)]
         file: Option<String>,
         /// With --profile: the end of each log file, not only what the newest run wrote
-        #[arg(long)]
+        #[arg(long, conflicts_with_all = ["run", "instance"])]
         history: bool,
     },
 
@@ -361,12 +388,18 @@ pub enum Commands {
         /// Set __COMPAT_LAYER=RunAsInvoker to bypass unnecessary UAC manifests
         #[arg(long)]
         run_as_invoker: bool,
+        /// Keep administrator rights: the elevated agent otherwise starts the app with your standard rights
+        #[arg(long)]
+        elevated: bool,
         /// Inject vink_shim.dll so the app does not detect the remote session (SM_REMOTESESSION). Use only for apps that refuse to run otherwise
         #[arg(long)]
         hide_rdp: bool,
         /// Inject vink_shim.dll with virtual XInput gamepad hooks enabled at launch
         #[arg(long)]
         gamepad: bool,
+        /// Where its keyboard and mouse come from. `shim` injects vink_shim.dll and gives the app its own, so it needs no focus and several apps can be driven at once
+        #[arg(long, value_enum, default_value_t)]
+        input: crate::protocol::InputSource,
         /// Let a Steam game use the Steam client open on your desktop. Steam stays there
         #[arg(long)]
         steam: bool,
@@ -382,7 +415,7 @@ pub enum Commands {
         /// Keep the process's stdout and stderr (read them with `vink logs --run`). The process gets no console window
         #[arg(long)]
         capture_output: bool,
-        /// Label for the run, used to find or stop it later (`vink runs --label`)
+        /// Label for the run, to find it later with `vink runs --label`
         #[arg(long)]
         label: Option<String>,
         /// A log file the app writes (repeatable): `vink logs --run` then shows only the lines this launch added
@@ -393,25 +426,42 @@ pub enum Commands {
         crash_monitor: bool,
     },
 
-    /// List the runs the agent launched, or show one: state, exit code and process tree
+    /// List the runs the agent launched, or show one: state, result, exit code and process tree. With --history, also the ones of earlier agents
+    #[command(args_conflicts_with_subcommands = true)]
     Runs {
-        /// Show only this run
-        #[arg(long = "run", value_name = "RUN_ID")]
+        #[command(subcommand)]
+        action: Option<RunsCommand>,
+        /// Show only this run, from the agent or from the history
+        #[arg(long = "run", value_name = "RUN_ID", conflicts_with_all = ["label", "history"])]
         run: Option<String>,
         /// Show only runs with this label
         #[arg(long)]
         label: Option<String>,
+        /// Add the runs the agent no longer has, newest last. It works without an agent
+        #[arg(long)]
+        history: bool,
+        /// With --history: show only this many, the newest ones
+        #[arg(long, value_name = "N", requires = "history", default_value_t = crate::history::DEFAULT_SHOWN)]
+        limit: usize,
     },
 
     /// Terminate a process, or every process of a run, inside the Child Session
+    #[command(group(clap::ArgGroup::new("kill_what").required(true).multiple(true).args(["pid", "process", "run", "profile"])))]
     Kill {
-        #[arg(long)]
+        #[arg(long, conflicts_with = "process")]
         pid: Option<u32>,
+        /// Every process with this name, of any copy
         #[arg(long)]
         process: Option<String>,
         /// Terminate every process of this run (and nothing else)
         #[arg(long = "run", value_name = "RUN_ID", conflicts_with_all = ["pid", "process"])]
         run: Option<String>,
+        /// Profile whose copy to terminate: the only one that runs, or the unnamed one. With --pid, --process or --run, only gives the port of its agent
+        #[arg(short = 'P', long)]
+        profile: Option<String>,
+        /// With --profile: terminate this named copy (e.g. b)
+        #[arg(long, value_name = "NAME", requires = "profile", conflicts_with_all = ["run", "pid", "process"])]
+        instance: Option<String>,
     },
 
     /// Execute a shell command inside the Child Session (hidden, no console window) and return stdout/stderr/exit_code
@@ -444,9 +494,9 @@ pub enum Commands {
         /// Show status of this run (from `vink launch` or `vink run`)
         #[arg(long = "run", value_name = "RUN_ID")]
         run: Option<String>,
-        #[arg(long)]
+        #[arg(long, conflicts_with_all = ["run", "instance"])]
         pid: Option<u32>,
-        #[arg(long)]
+        #[arg(long, conflicts_with_all = ["run", "instance"])]
         process: Option<String>,
     },
 
@@ -545,8 +595,8 @@ pub enum Commands {
         #[arg(long = "kind", value_enum)]
         kinds: Vec<crate::protocol::EventKind>,
         /// Only events of this type, such as window_shown or screen_stable (repeatable)
-        #[arg(long = "type")]
-        types: Vec<String>,
+        #[arg(long = "type", value_enum)]
+        types: Vec<crate::events::EventType>,
         /// Stream new lines of this file (repeatable)
         #[arg(long = "log")]
         logs: Vec<String>,
@@ -565,6 +615,38 @@ pub enum Commands {
         /// Stop after this long; with --count, fail when fewer events came
         #[arg(long)]
         timeout_ms: Option<u64>,
+    },
+
+    /// Say who controls an app, the agent or a person at a live view, or give it back to the agent
+    ///
+    /// The first click or key of a person in `vink view --control` takes control of that app: input from commands and MCP tools is refused, and what was queued or half done is cancelled, until the person gives it back. Without a target, `status` lists the apps that a person controls.
+    Control {
+        #[arg(value_enum, default_value_t = crate::protocol::ControlAction::Status)]
+        action: crate::protocol::ControlAction,
+        #[arg(short = 'P', long)]
+        profile: Option<String>,
+        /// With --profile: the running copy launched as this instance (e.g. b)
+        #[arg(
+            long,
+            value_name = "NAME",
+            requires = "profile",
+            conflicts_with = "run"
+        )]
+        instance: Option<String>,
+        /// The app of this run (from `vink launch` or `vink run`)
+        #[arg(long = "run", value_name = "RUN_ID")]
+        run: Option<String>,
+        #[arg(long)]
+        pid: Option<u32>,
+        #[arg(long)]
+        hwnd: Option<isize>,
+        #[arg(long)]
+        process: Option<String>,
+        #[arg(long)]
+        title: Option<String>,
+        /// With `status`: wait up to this long for the person to give control back, and fail if they do not
+        #[arg(long, value_name = "MS", default_value_t = 0)]
+        wait: u64,
     },
 
     /// Focus a window inside the Child Session
@@ -945,7 +1027,7 @@ pub enum Commands {
         find: Option<String>,
     },
 
-    /// Run scenario files (TOML) against the Child Session; exits with 1 if any fails
+    /// Run scenario files (TOML) against the Child Session; exits with 1 if any fails, and with 2 if the [limits] of one could not be checked
     Test {
         /// Scenario files or folders of *.toml scenarios
         #[arg(required = true)]
@@ -967,18 +1049,39 @@ pub enum Commands {
         action: RecordCommand,
     },
 
-    /// Send a recording's requests to the agent again, with the same pacing
+    /// Do a recording's steps again on the new runs and windows of the same apps, stopping at the first difference
+    ///
+    /// Each step waits for its window, control and checks instead of for its recorded time.
+    /// Recordings made before vink noted runs and windows are sent at their recorded times.
     Replay {
         file: std::path::PathBuf,
-        /// Playback speed; 2 plays twice as fast, 0 sends requests back to back
-        #[arg(long, default_value_t = 1.0)]
-        speed: f64,
-        /// Continue after a failed request
+        /// Also keep the recorded pauses; 2 plays them twice as fast, 0 sends each step as soon as its conditions hold
+        #[arg(long, value_name = "FACTOR")]
+        speed: Option<f64>,
+        /// Skip a step that fails or cannot be tied to its app, and go on with the next
         #[arg(long)]
         keep_going: bool,
         /// Send to this agent instance instead of the recorded one
         #[arg(long = "to-port")]
         to_port: Option<u16>,
+        /// Longest wait for each window, control and check (default: the recording's, else 15000)
+        #[arg(long, value_name = "MS")]
+        timeout_ms: Option<u64>,
+        /// How long a window must stay unchanged before the next input, waiting at most the recorded pause; 0 turns it off
+        #[arg(long, value_name = "MS", default_value_t = crate::replay::DEFAULT_SETTLE_MS)]
+        settle_ms: u64,
+        /// Pixels a side a window may differ from its recorded size before a click in it counts as a difference
+        #[arg(long, value_name = "PX", default_value_t = crate::replay::DEFAULT_SIZE_TOLERANCE)]
+        size_tolerance: u32,
+        /// Use this running run for a recorded one, named by its recorded id or label (repeatable)
+        #[arg(long = "link", value_name = "RECORDED=RUN_ID", value_parser = crate::replay::parse_link)]
+        links: Vec<(String, String)>,
+        /// Accept an app's only window even if its title is not the recorded one
+        #[arg(long)]
+        any_title: bool,
+        /// Also send steps that name no app, or only an id or handle of the recorded session, exactly as recorded
+        #[arg(long)]
+        allow_unlinked: bool,
     },
 
     /// Compare two PNG screenshots pixel by pixel; exits with code 1 when more than --max-ratio of the pixels changed
@@ -1026,6 +1129,9 @@ pub enum Commands {
         /// Share clipboard between host and Child Session (disabled by default for isolation)
         #[arg(long)]
         clipboard: bool,
+        /// Let Windows start the user's startup programs in the session
+        #[arg(long)]
+        startup_apps: bool,
         /// Do NOT set StartProgram to auto-launch vink agent (boots full desktop instead)
         #[arg(long)]
         no_start_agent: bool,
@@ -1211,9 +1317,17 @@ pub enum Commands {
         /// Run id returned by launch or run (defaults to newest run, or newest run of --profile)
         #[arg(long = "run", value_name = "RUN_ID")]
         run: Option<String>,
-        /// Profile name or path (selects its newest run)
+        /// Profile name or path: the newest run of its unnamed copy, or of the only named one
         #[arg(short = 'P', long)]
         profile: Option<String>,
+        /// With --profile: the newest run of this named copy (e.g. b)
+        #[arg(
+            long,
+            value_name = "NAME",
+            requires = "profile",
+            conflicts_with = "run"
+        )]
+        instance: Option<String>,
         /// Trailing lines per output stream and log file
         #[arg(long, default_value_t = 20)]
         tail: usize,
@@ -1225,21 +1339,34 @@ pub enum Commands {
         max_width: Option<u32>,
     },
 
-    /// Benchmark a profile (or running run) for N seconds and export average FPS, 1% low and VRAM as JSON
+    /// Measure a profile (or an open run) and export FPS, 1% low, frame times and VRAM as JSON. Checks the [limits] of the profile
+    ///
+    /// Exit code: 0 within the limits (or no limits), 1 over a limit, 2 if it cannot tell or could not measure.
     #[command(group(clap::ArgGroup::new("bench_what").required(true).args(["profile", "run"])))]
     Bench {
         /// Profile name or path to launch and benchmark
         #[arg(short = 'P', long)]
         profile: Option<String>,
+        /// With --profile: start and measure this named copy; the others stay open (e.g. b)
+        #[arg(
+            long,
+            value_name = "NAME",
+            requires = "profile",
+            conflicts_with = "run"
+        )]
+        instance: Option<String>,
         /// Existing run id to benchmark without launching or stopping it
         #[arg(long = "run", value_name = "RUN_ID")]
         run: Option<String>,
-        /// Measurement duration in seconds
-        #[arg(short = 'd', long, default_value_t = 10)]
-        seconds: u64,
-        /// Warmup seconds before measuring
-        #[arg(long, default_value_t = 2)]
-        warmup: u64,
+        /// How many times to start the app and measure it, one after the other. Default: what the profile's [limits] say (5), or 1 without limits
+        #[arg(short = 'n', long, value_parser = clap::value_parser!(u32).range(1..=crate::limits::MOST_TIMES as i64), conflicts_with = "run")]
+        times: Option<u32>,
+        /// How long each measurement takes, in seconds [default: the profile's [limits], or 10]
+        #[arg(short = 'd', long)]
+        seconds: Option<u64>,
+        /// Seconds to wait before each measurement [default: the profile's [limits], or 2]
+        #[arg(long)]
+        warmup: Option<u64>,
         /// Run the profile's [[deploy]] steps before launching
         #[arg(long)]
         deploy: bool,
@@ -1255,6 +1382,48 @@ pub enum Commands {
         /// Compare against a previous benchmark JSON file to compute FPS and VRAM deltas
         #[arg(long, value_name = "BASELINE_JSON")]
         compare: Option<std::path::PathBuf>,
+    },
+
+    /// Save, restore, list or remove the saved states of an instance: its saves, settings and caches ([state] paths)
+    State {
+        #[command(subcommand)]
+        action: StateCommand,
+    },
+
+    /// Keep complete, checked copies of what a profile deploys, and choose which one an instance uses
+    Generation {
+        #[command(subcommand)]
+        action: GenerationCommand,
+    },
+
+    /// Share a recorded run as one file that somebody else can do again, and do theirs here
+    Case {
+        #[command(subcommand)]
+        action: CaseCommand,
+    },
+
+    /// Write a page that anybody can open, offline and without vink: what failed in a case, at which step, and whether other builds still fail
+    Report {
+        /// The file of the case, or the id of one that was imported
+        case: String,
+        /// Also put in this result: the output of `vink case run --output json` saved to a file, the summary.json that `vink repeat` keeps, the report.json of `vink shadow`, or a file of `vink bench --out`. The report calls it by the name of its file, or of the folder of a summary.json or report.json (repeatable)
+        #[arg(long, value_name = "FILE")]
+        with: Vec<std::path::PathBuf>,
+        /// Page to write (HTML)
+        #[arg(long, value_name = "FILE")]
+        out: std::path::PathBuf,
+        /// Also write the same content as JSON
+        #[arg(long, value_name = "FILE")]
+        json: Option<std::path::PathBuf>,
+        /// Leave out every picture
+        #[arg(long)]
+        no_pictures: bool,
+        /// Replace the files if they exist
+        #[arg(long)]
+        force: bool,
+        /// Most the case may unpack to
+        #[arg(long, value_name = "MB", default_value_t = crate::case::DEFAULT_MAX_MB)]
+        max_mb: u64,
     },
 
     /// List or remove per-instance file stores (%LOCALAPPDATA%\vink\instances)
@@ -1317,7 +1486,22 @@ pub enum Commands {
         quality: Option<u8>,
     },
 
-    /// Watch app windows of the Child Session live, in a window on your desktop. View only: it sends no input to them
+    /// Do a case several times, each from the same start, and count how each one went: to know how often a failure comes, or whether a fix holds
+    ///
+    /// Each attempt is a `vink case run`. One that could not be done here, for example because there is no session, is reported apart and is in no rate. Exits with 0 when every attempt did what --expect says, 1 when some did not, and 2 when some could not be done or the command itself failed.
+    Repeat(Box<RepeatArgs>),
+
+    /// Find the first generation of an app that fails: it does a case with one after another, and halves what is left each time
+    ///
+    /// Each attempt is a `vink case run` with another generation. One that fails makes a generation bad; a good one has to go well as many times as it takes for the failure to show. Both ends are tried first, and the last good one and the first bad one are tried again at the end. Exits with 0 when it was found, 1 when the attempts do not say which one it is, and 2 when they could not be done or the command itself failed.
+    Bisect(Box<BisectArgs>),
+
+    /// Experimental: do the steps of a recording in two running copies at once, and find the first one after which they differ
+    ///
+    /// Both copies need a keyboard and mouse of their own (`--input shim`). Exits with 0 when they are the same, 1 when they differ and 2 when that cannot be told. Ctrl+C lets go of everything both hold.
+    Shadow(Box<crate::shadow::Options>),
+
+    /// Watch app windows of the Child Session live, in a window on your desktop. With --control, your mouse and keyboard drive them
     ///
     /// One target fills the window; several share it in a grid. It ends when you close the window or when every app closed.
     View {
@@ -1351,7 +1535,64 @@ pub enum Commands {
         /// Capture the window with WGC or PrintWindow. Auto tries WGC first
         #[arg(long, value_enum, default_value_t = crate::view::ViewCaptureMethod::Auto)]
         method: crate::view::ViewCaptureMethod,
+        /// Send your mouse and keyboard to the app while the view is in front; with several, to the one you click. The menu of the view's title bar turns it on and off too
+        #[arg(long)]
+        control: bool,
+        /// When to keep the mouse and send its movement instead of its position, for games with a camera
+        #[arg(long, value_enum, default_value_t = crate::view::control::PointerMode::Auto)]
+        pointer: crate::view::control::PointerMode,
+        /// Keys that give you the mouse back, or capture it
+        #[arg(long, value_name = "KEYS", default_value = crate::view::control::DEFAULT_RELEASE_KEY)]
+        release_key: crate::view::control::Shortcut,
+        /// Start with the details panel shown over each app: its window title, run, who has control and the view's keys
+        #[arg(long)]
+        details: bool,
+        /// Keys that show or hide the details panel
+        #[arg(long, value_name = "KEYS", default_value = crate::view::control::DEFAULT_DETAILS_KEY)]
+        details_key: crate::view::control::Shortcut,
+        /// Your first click or key takes control of the app from the agent, until you give it back in the menu of the view's title bar or close the view. If the view hangs, the agent gets it back after this many ms (1000..=600000). 0 shares the app with the agent
+        #[arg(long, value_name = "MS", default_value_t = crate::turns::DEFAULT_LEASE_MS, value_parser = parse_control_lease)]
+        control_lease: u64,
+        #[command(flatten)]
+        record: ViewRecordArgs,
     },
+}
+
+/// Recording what a person does at a view (`view/record.rs`).
+#[derive(clap::Args)]
+pub struct ViewRecordArgs {
+    /// Let you record what you do in the app to FILE, for `vink replay`. It only starts when you choose Record > Start recording in the menu of the view's title bar
+    #[arg(
+        long,
+        value_name = "FILE",
+        requires = "control",
+        conflicts_with = "window_frame"
+    )]
+    record: Option<std::path::PathBuf>,
+    /// With --record: overwrite FILE if it exists
+    #[arg(long, requires = "record")]
+    force: bool,
+    /// What to do with the keys that make text. The Record menu changes it too
+    #[arg(long, value_enum, requires = "record", default_value_t = crate::view::record::steps::Typing::Hide)]
+    record_typing: crate::view::record::steps::Typing,
+}
+
+impl From<ViewRecordArgs> for crate::view::record::RecordOptions {
+    fn from(a: ViewRecordArgs) -> Self {
+        Self {
+            file: a.record,
+            force: a.force,
+            typing: a.record_typing,
+        }
+    }
+}
+
+fn parse_control_lease(text: &str) -> Result<u64, String> {
+    use crate::turns::{MAX_LEASE_MS, MIN_LEASE_MS};
+    match text.parse() {
+        Ok(ms) if ms == 0 || (MIN_LEASE_MS..=MAX_LEASE_MS).contains(&ms) => Ok(ms),
+        _ => Err(format!("use 0, or {MIN_LEASE_MS} to {MAX_LEASE_MS}")),
+    }
 }
 
 #[derive(Subcommand)]
@@ -1462,6 +1703,63 @@ pub enum MetricsAction {
     Clear,
 }
 
+#[derive(clap::Args)]
+#[command(group(clap::ArgGroup::new("check").required(true).args(["text", "ui", "ui_type", "image", "state"]).multiple(true)))]
+pub struct ExpectArgs {
+    #[arg(short = 'P', long)]
+    pub profile: Option<String>,
+    /// With --profile: the running copy launched as this instance (e.g. b)
+    #[arg(
+        long,
+        value_name = "NAME",
+        requires = "profile",
+        conflicts_with = "run"
+    )]
+    pub instance: Option<String>,
+    /// Only consider windows belonging to this run
+    #[arg(long = "run", value_name = "RUN_ID")]
+    pub run: Option<String>,
+    #[arg(long)]
+    pub process: Option<String>,
+    #[arg(long)]
+    pub title: Option<String>,
+    #[arg(long)]
+    pub hwnd: Option<isize>,
+    /// Text that OCR finds in the window
+    #[arg(long, conflicts_with_all = ["ui", "ui_type", "image", "state"])]
+    pub text: Option<String>,
+    /// OCR language tag, such as en-US (default: your Windows languages)
+    #[arg(long, requires = "text")]
+    pub lang: Option<String>,
+    /// Name (or part of it) of a UI Automation control
+    #[arg(long, value_name = "NAME", conflicts_with_all = ["image", "state"])]
+    pub ui: Option<String>,
+    /// Type of the control, such as button or edit
+    #[arg(long, value_name = "TYPE", conflicts_with_all = ["image", "state"])]
+    pub ui_type: Option<String>,
+    /// What the window shows now, saved as a PNG next to the recording
+    #[arg(long, conflicts_with = "state")]
+    pub image: bool,
+    /// With --image: compare only the window's client area
+    #[arg(long, requires = "image")]
+    pub client_area: bool,
+    /// With --image: largest per-channel difference (0-255) still counted as equal
+    #[arg(long, requires = "image", default_value_t = crate::recorder::DEFAULT_THRESHOLD)]
+    pub threshold: u8,
+    /// With --image: largest share of changed pixels (0.0-1.0) that still counts as a match
+    #[arg(long, requires = "image", default_value_t = crate::recorder::DEFAULT_MAX_RATIO)]
+    pub max_ratio: f64,
+    /// With --image: region to ignore, as x,y,width,height (repeatable)
+    #[arg(long, value_name = "X,Y,W,H", requires = "image")]
+    pub mask: Vec<crate::imagediff::Rect>,
+    /// Health of the app's run
+    #[arg(long, value_enum)]
+    pub state: Option<crate::recorder::RunState>,
+    /// Longest wait for it in a replay (default 15000)
+    #[arg(long, value_name = "MS")]
+    pub timeout_ms: Option<u64>,
+}
+
 #[derive(Subcommand)]
 pub enum RecordCommand {
     /// Start recording to FILE
@@ -1471,13 +1769,56 @@ pub enum RecordCommand {
         #[arg(long)]
         force: bool,
     },
+    /// Add a check to the active recording: the replay waits until it holds before going on
+    Expect(Box<ExpectArgs>),
     /// Stop the active recording
     Stop,
     /// Show whether a recording is active
     Status,
+    /// Write a test for `vink test` from a recording, to read, change and keep
+    ///
+    /// The file is TOML, with the pictures it compares with next to it. Clicks are written by
+    /// position unless --learn looks for what is under them. What the recording does not have,
+    /// such as hidden text, becomes a step that fails until you write it.
+    ToScenario {
+        /// A recording made with `vink record` or `vink view`
+        recording: std::path::PathBuf,
+        /// Where to write the scenario (default: the recording's name with .toml)
+        #[arg(long, short)]
+        out: Option<std::path::PathBuf>,
+        /// Do the steps again in the running session, as `vink replay` does, to find each click by its control, text or picture
+        #[arg(long)]
+        learn: bool,
+        /// Profile of the recorded app, so that the test can start it
+        #[arg(short = 'P', long)]
+        profile: Option<String>,
+        /// Also write texts, pictures and window titles that may show hidden text
+        #[arg(long)]
+        include_private: bool,
+        /// Overwrite the scenario and its pictures if they exist
+        #[arg(long)]
+        force: bool,
+    },
 }
 
 #[derive(Subcommand)]
+pub enum RunsCommand {
+    /// Delete runs from the history, with the dumps, images and output kept of them. Runs that have not ended stay
+    #[command(group(clap::ArgGroup::new("runs_rm_what").required(true).args(["runs", "older_than", "all"])))]
+    Rm {
+        /// The runs to delete
+        #[arg(value_name = "RUN_ID")]
+        runs: Vec<String>,
+        /// Delete the runs that ended at least this many days ago
+        #[arg(long, value_name = "DAYS")]
+        older_than: Option<u64>,
+        /// Delete every run
+        #[arg(long)]
+        all: bool,
+    },
+}
+
+#[derive(Subcommand, Debug)]
 pub enum InstancesCommand {
     /// List all per-instance file stores (default when no subcommand is given)
     List,
@@ -1500,6 +1841,344 @@ pub enum InstancesCommand {
         #[arg(long)]
         dry_run: bool,
     },
+    /// Launch a profile's app once, watch the files it writes, the named objects it creates and the registry keys it changes, and propose its [instances] block
+    ///
+    /// No copy of the app may be running. The app is stopped at the end, so
+    /// what it writes when it closes counts too.
+    Discover {
+        /// Profile name (e.g. vlc) or path to a .toml profile
+        #[arg(value_name = "PROFILE")]
+        profile: String,
+        /// How long to let the app run, counted from when its launch returned
+        #[arg(long, value_name = "SECONDS", default_value_t = crate::discover::DEFAULT_SECONDS)]
+        seconds: u64,
+        /// Start the Child Session first if vink-agent is not running yet
+        #[arg(long)]
+        up: bool,
+        /// Leave the app running at the end (what it writes when it closes is then not seen)
+        #[arg(long)]
+        keep_running: bool,
+        /// How long the app gets to close by itself before it is ended
+        #[arg(long, value_name = "MS", default_value_t = crate::discover::DEFAULT_GRACE_MS)]
+        grace_ms: u64,
+        /// Another folder to watch, proposed as a whole if the app writes in it: a full path or one starting with {app_dir}, {documents}, {appdata}, {localappdata}, {locallow}, {saved_games} or {user} (repeatable)
+        #[arg(long = "root", value_name = "FOLDER")]
+        roots: Vec<String>,
+        /// Folder names to leave out wherever they are, such as a cache (e.g. "MyApp/Cache"; repeatable). vink's own folders, Temp and GPU shader caches are always left out
+        #[arg(long = "skip", value_name = "FOLDER")]
+        skips: Vec<String>,
+        /// A named object never to propose; * matches any text (repeatable)
+        #[arg(long = "ignore-object", value_name = "NAME")]
+        ignore_objects: Vec<String>,
+        /// Do not compare HKCU\Software before and after
+        #[arg(long)]
+        no_registry: bool,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum StateCommand {
+    /// Save what an instance has in its [state] paths under a name (%LOCALAPPDATA%\vink\states)
+    Save {
+        /// Name of the state (letters, digits, -, _ and .)
+        name: String,
+        /// Profile name (e.g. fl27) or path to a .toml profile
+        #[arg(short = 'P', long)]
+        profile: String,
+        /// Instance to save it from (e.g. b)
+        #[arg(long, value_name = "NAME")]
+        instance: String,
+        /// Replace a saved state with the same name
+        #[arg(long)]
+        force: bool,
+    },
+    /// Put a saved state back into a stopped instance. A state saved from one instance can go into another of the same app
+    Restore {
+        /// Name of the saved state
+        name: String,
+        /// Profile name (e.g. fl27) or path to a .toml profile
+        #[arg(short = 'P', long)]
+        profile: String,
+        /// Instance to put it into (e.g. b)
+        #[arg(long, value_name = "NAME")]
+        instance: String,
+    },
+    /// List saved states, newest first, including those kept after a crash (failed-<run>)
+    List {
+        /// Only the states of this profile's app
+        #[arg(short = 'P', long)]
+        profile: Option<String>,
+    },
+    /// Remove a saved state
+    Rm {
+        /// Name of the saved state
+        name: String,
+        /// Profile name (e.g. fl27) or path to a .toml profile
+        #[arg(short = 'P', long)]
+        profile: String,
+    },
+}
+
+/// Parses `NAME=VALUE`.
+fn parse_env(s: &str) -> Result<(String, String), String> {
+    match s.split_once('=') {
+        Some((name, value)) if !name.trim().is_empty() => Ok((name.into(), value.into())),
+        _ => Err(format!("expected NAME=VALUE, got '{s}'")),
+    }
+}
+
+#[derive(clap::Args)]
+pub struct RepeatArgs {
+    /// Id of an imported case, or its start
+    pub case: String,
+    /// How many times
+    #[arg(short = 'n', long, value_name = "N", default_value_t = crate::case::DEFAULT_TIMES, value_parser = clap::value_parser!(u32).range(1..))]
+    pub times: u32,
+    /// What each attempt should do: `same` as the case, or go well (`passed`), to check a fix
+    #[arg(long, value_enum, default_value_t)]
+    pub expect: crate::case::Expect,
+    /// Stop at the first attempt that does not go well
+    #[arg(long)]
+    pub until_failure: bool,
+    /// Give up after this many attempts in a row that could not be done here; 0 never gives up
+    #[arg(long, value_name = "N", default_value_t = crate::case::DEFAULT_SETUP_FAILURES)]
+    pub max_setup_failures: u32,
+    /// Start no more attempts after this long; 0 sets no limit
+    #[arg(long, value_name = "MS", default_value_t = 0)]
+    pub max_ms: u64,
+    /// Folder for the results (default: vink\repeat in the temporary folder). Each time gets a new one in it
+    #[arg(long, value_name = "DIR")]
+    pub out: Option<std::path::PathBuf>,
+    /// Use this generation instead of the case's, to try a fix: an id or its start, an alias, or latest
+    #[arg(long, value_name = "GENERATION")]
+    pub generation: Option<String>,
+    #[command(flatten)]
+    pub how: CaseHow,
+}
+
+#[derive(clap::Args)]
+pub struct BisectArgs {
+    /// Id of an imported case, or its start
+    pub case: String,
+    /// A generation that does not fail: an id or its start, an alias, or latest
+    #[arg(long, value_name = "GENERATION")]
+    pub good: String,
+    /// A later one that does (default: the one of the case)
+    #[arg(long, value_name = "GENERATION")]
+    pub bad: Option<String>,
+    /// The ones between them, the oldest first (repeatable, or with commas; default: all that were made after the good one and before the bad one)
+    #[arg(long, value_name = "GENERATION", value_delimiter = ',')]
+    pub among: Vec<String>,
+    /// How many times a generation has to go well, at least, to be good. It is more when the failure does not always come
+    #[arg(short = 'n', long, value_name = "N", default_value_t = crate::case::DEFAULT_BISECT_TIMES, value_parser = clap::value_parser!(u32).range(1..))]
+    pub times: u32,
+    /// Give up when that would be more than this, or when the bad one did not fail in this many
+    #[arg(long, value_name = "N", default_value_t = crate::case::DEFAULT_MAX_TIMES, value_parser = clap::value_parser!(u32).range(1..))]
+    pub max_times: u32,
+    /// Any failure makes a generation bad, not only the one of the case
+    #[arg(long)]
+    pub any_failure: bool,
+    /// Try every generation, to see if the failure came more than once
+    #[arg(long)]
+    pub all: bool,
+    /// Leave a generation after this many attempts in a row that could not be done here
+    #[arg(long, value_name = "N", default_value_t = crate::case::DEFAULT_SETUP_FAILURES, value_parser = clap::value_parser!(u32).range(1..))]
+    pub max_setup_failures: u32,
+    /// Start no more attempts after this long; 0 sets no limit
+    #[arg(long, value_name = "MS", default_value_t = 0)]
+    pub max_ms: u64,
+    /// Folder for the results (default: vink\bisect in the temporary folder). Each time gets a new one in it
+    #[arg(long, value_name = "DIR")]
+    pub out: Option<std::path::PathBuf>,
+    #[command(flatten)]
+    pub how: CaseHow,
+}
+
+/// How a case is done.
+#[derive(clap::Args)]
+pub struct CaseHow {
+    /// Open the session first if there is none
+    #[arg(long)]
+    pub up: bool,
+    /// Value for a variable that the case came without (repeatable)
+    #[arg(long = "env", value_name = "NAME=VALUE", value_parser = parse_env)]
+    pub env: Vec<(String, String)>,
+    /// Run it even if the app here is another version
+    #[arg(long)]
+    pub allow_other_base: bool,
+    /// Longest wait for each window, control and check, and for the end (default: the recording's, else 15000)
+    #[arg(long, value_name = "MS")]
+    pub timeout_ms: Option<u64>,
+    /// Also keep the recorded pauses; 2 plays them twice as fast
+    #[arg(long, value_name = "FACTOR")]
+    pub speed: Option<f64>,
+    /// How long a window must stay unchanged before the next input; 0 turns it off
+    #[arg(long, value_name = "MS", default_value_t = crate::replay::DEFAULT_SETTLE_MS)]
+    pub settle_ms: u64,
+    /// Pixels a side a window may differ from its recorded size
+    #[arg(long, value_name = "PX", default_value_t = crate::replay::DEFAULT_SIZE_TOLERANCE)]
+    pub size_tolerance: u32,
+    /// Accept the app's only window even if its title is not the recorded one
+    #[arg(long)]
+    pub any_title: bool,
+    /// Also send steps that name no app, exactly as recorded
+    #[arg(long)]
+    pub allow_unlinked: bool,
+}
+
+#[derive(Subcommand)]
+pub enum CaseCommand {
+    /// Show everything a case would have, and write it once that is reviewed
+    Export {
+        /// The recording, made with `vink record start` before `vink run`
+        recording: std::path::PathBuf,
+        /// File to write (a ZIP)
+        #[arg(long, value_name = "FILE")]
+        out: std::path::PathBuf,
+        /// Profile of the app (default: the one the run had)
+        #[arg(short = 'P', long)]
+        profile: Option<String>,
+        /// Run to export (default: the last one that the recording starts)
+        #[arg(long, value_name = "RUN_ID")]
+        run: Option<String>,
+        /// Also put in what may be private or large (repeatable)
+        #[arg(long, value_name = "WHAT", value_delimiter = ',')]
+        include: Vec<crate::case::Extra>,
+        /// Leave out the last image before the crash
+        #[arg(long)]
+        no_frame: bool,
+        /// Write it: the id that the same command showed, once you looked at what it has
+        #[arg(long, value_name = "CASE_ID")]
+        reviewed: Option<String>,
+        /// Replace the file if it exists
+        #[arg(long)]
+        force: bool,
+    },
+    /// Show what a case has, without running anything
+    Show {
+        /// The file, or the id of a case that was imported
+        case: String,
+        /// Most the case may unpack to
+        #[arg(long, value_name = "MB", default_value_t = crate::case::DEFAULT_MAX_MB)]
+        max_mb: u64,
+    },
+    /// Check a case and the app installed here, and keep it (%LOCALAPPDATA%\vink\cases). Nothing in it runs
+    Import {
+        file: std::path::PathBuf,
+        /// The app here, when it is not where the case had it
+        #[arg(long, value_name = "PATH")]
+        exe: Option<std::path::PathBuf>,
+        /// Keep it even if the app here is another version
+        #[arg(long)]
+        allow_other_base: bool,
+        /// Most the case may unpack to
+        #[arg(long, value_name = "MB", default_value_t = crate::case::DEFAULT_MAX_MB)]
+        max_mb: u64,
+    },
+    /// Say that you looked at a case and that its steps may be done on this computer
+    Trust {
+        /// Id of the case, or its start
+        case: String,
+        /// Take it back
+        #[arg(long)]
+        revoke: bool,
+    },
+    /// Do a case again, in an instance of its own, and say whether it ended the same; exits with 1 when it did not
+    Run {
+        /// Id of the case, or its start
+        case: String,
+        /// Leave the app open at the end
+        #[arg(long)]
+        keep_open: bool,
+        /// Use this generation instead of the case's, to try a fix: an id or its start, an alias, or latest
+        #[arg(long, value_name = "GENERATION")]
+        generation: Option<String>,
+        #[command(flatten)]
+        how: CaseHow,
+    },
+    /// List the cases kept here
+    List,
+    /// Remove a case, and the saved state that came with it
+    Rm {
+        /// Id of the case, or its start
+        case: String,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum GenerationCommand {
+    /// Run the profile's [[deploy]] steps into a new generation (%LOCALAPPDATA%\vink\generations), without touching any instance
+    Create {
+        /// Profile name (e.g. fl27) or path to a .toml profile
+        #[arg(short = 'P', long)]
+        profile: String,
+        /// Also make this alias name it (e.g. stable)
+        #[arg(long, value_name = "NAME")]
+        alias: Option<String>,
+    },
+    /// Give a stopped instance the files of a generation. Its [state] paths stay as they are
+    Use {
+        /// Id or its start, alias, or latest
+        generation: String,
+        /// Profile name (e.g. fl27) or path to a .toml profile
+        #[arg(short = 'P', long)]
+        profile: String,
+        /// Instance that gets it (e.g. b)
+        #[arg(long, value_name = "NAME")]
+        instance: String,
+    },
+    /// Give a stopped instance the generation it had before. Run it again to go further back
+    Rollback {
+        /// Profile name (e.g. fl27) or path to a .toml profile
+        #[arg(short = 'P', long)]
+        profile: String,
+        /// Instance to take back (e.g. b)
+        #[arg(long, value_name = "NAME")]
+        instance: String,
+    },
+    /// List generations, the last one built first
+    List {
+        /// Only the generations of this profile's app
+        #[arg(short = 'P', long)]
+        profile: Option<String>,
+    },
+    /// Make an alias name a generation, such as stable
+    Alias {
+        /// The alias (letters, digits, -, _ and .)
+        alias: String,
+        /// Id or its start, another alias, or latest
+        generation: String,
+        /// Profile name (e.g. fl27) or path to a .toml profile
+        #[arg(short = 'P', long)]
+        profile: String,
+    },
+    /// Delete the generations that no instance, alias or saved state needs. The last one built stays
+    Clean {
+        /// Only the generations of this profile's app
+        #[arg(short = 'P', long)]
+        profile: Option<String>,
+        /// Only the ones last built at least this many days ago
+        #[arg(long, value_name = "DAYS")]
+        older_than: Option<u64>,
+        /// How many of the last ones built to keep for each app [default: 1]
+        #[arg(long, value_name = "N")]
+        keep: Option<usize>,
+        /// Print what would be deleted, what would stay and why, without deleting anything
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Remove a generation that no instance, alias or saved state uses, or only an alias
+    Rm {
+        /// Id or its start, or latest
+        #[arg(required_unless_present = "alias")]
+        generation: Option<String>,
+        /// Remove only this alias. The generation stays
+        #[arg(long, value_name = "NAME", conflicts_with = "generation")]
+        alias: Option<String>,
+        /// Profile name (e.g. fl27) or path to a .toml profile
+        #[arg(short = 'P', long)]
+        profile: String,
+    },
 }
 
 #[cfg(test)]
@@ -1509,8 +2188,46 @@ mod tests {
     use super::Cli;
 
     #[test]
+    fn runs_shows_or_deletes_but_not_both() {
+        let parse = |args: &[&str]| {
+            let all = ["vink", "runs"].iter().chain(args);
+            Cli::try_parse_from(all).is_ok()
+        };
+        for good in [
+            &[][..],
+            &["--label", "game"],
+            &["--run", "r1-1"],
+            &["--history"],
+            &["--history", "--limit", "5", "--label", "game@b"],
+            &["rm", "r1-1", "r1-2"],
+            &["rm", "--older-than", "0"],
+            &["rm", "--all"],
+        ] {
+            assert!(parse(good), "{good:?}");
+        }
+        for bad in [
+            &["--limit", "5"][..],
+            &["--run", "r1-1", "--history"],
+            &["rm"],
+            &["rm", "r1-1", "--all"],
+            &["--history", "rm", "--all"],
+        ] {
+            assert!(!parse(bad), "{bad:?}");
+        }
+    }
+
+    #[test]
     fn the_cli_definition_is_consistent() {
         Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn only_an_app_that_bench_starts_is_measured_several_times() {
+        let parse = |args: &str| Cli::try_parse_from(args.split(' ')).is_ok();
+        assert!(parse("vink bench -P game --times 5 --seconds 3 --warmup 0"));
+        assert!(parse("vink bench --run r1-1 --seconds 3"));
+        assert!(!parse("vink bench --run r1-1 --times 5"));
+        assert!(!parse("vink bench -P game --times 0"));
     }
 
     #[test]
@@ -1557,12 +2274,21 @@ mod tests {
     }
 
     #[test]
-    fn stop_and_logs_take_a_profile_or_a_run_but_not_both() {
+    fn up_waits_for_timeout_ms_like_the_other_commands() {
+        let up = Cli::try_parse_from(["vink", "up", "--timeout-ms", "5"]).unwrap();
+        assert!(matches!(
+            up.command,
+            crate::cli::Commands::Up { timeout_ms: 5, .. }
+        ));
+        assert!(Cli::try_parse_from(["vink", "up", "--wait-ms", "5"]).is_err());
+    }
+
+    #[test]
+    fn stop_and_logs_take_a_profile_or_a_run() {
         let parse = |args: &[&str]| Cli::try_parse_from(args).is_ok();
         assert!(parse(&["vink", "stop", "-P", "fl27"]));
         assert!(parse(&["vink", "stop", "--run", "r1-1"]));
         assert!(!parse(&["vink", "stop"]));
-        assert!(!parse(&["vink", "stop", "-P", "fl27", "--run", "r1-1"]));
         assert!(parse(&["vink", "logs", "--run", "r1-1", "--tail", "5"]));
         assert!(!parse(&["vink", "logs"]));
         assert!(!parse(&["vink", "kill", "--run", "r1-1", "--pid", "3"]));
@@ -1575,6 +2301,17 @@ mod tests {
             "2000"
         ]));
         assert!(parse(&["vink", "key-up"]));
+        assert!(parse(&["vink", "click", "10", "20", "--button", "x1"]));
+        assert!(parse(&[
+            "vink", "click", "10", "20", "--button", "x2", "--double"
+        ]));
+        assert!(parse(&[
+            "vink", "drag", "1", "2", "3", "4", "--button", "x1"
+        ]));
+        assert!(parse(&[
+            "vink", "drag", "1", "2", "3", "4", "--button", "x2"
+        ]));
+        assert!(!parse(&["vink", "click", "10", "20", "--button", "x3"]));
         assert!(parse(&[
             "vink",
             "mouse-move-relative",

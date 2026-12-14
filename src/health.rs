@@ -10,10 +10,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 
 use crate::capture::{CaptureRequest, RawImage, capture_frame, encode_raw_image};
-use crate::protocol::{AgentRequest, AgentResponse, CaptureMethod, ImageFormat};
+use crate::protocol::{CaptureMethod, ImageFormat};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(test, derive(schemars::JsonSchema))]
@@ -54,6 +53,12 @@ pub struct RunHealthReport {
     /// Windows of processes outside every run that are on top of the app.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub covered_by: Vec<crate::cover::CoveringWindow>,
+    /// Processes with their own keyboard and mouse, and how they read them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub own_input: Vec<crate::app_input::OwnInput>,
+    /// Who controls it while it runs: the agent, or a person at a live view.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub controller: Option<crate::turns::Controller>,
     pub performance: crate::perf::PerfSnapshot,
     pub processes: Vec<crate::runs::RunProcess>,
     /// Processes of the run the crash monitor is debugging (empty when it is
@@ -139,6 +144,8 @@ pub fn build(
         crash: info.crash,
         hung_windows: info.hung_windows,
         covered_by: info.covered_by,
+        own_input: info.own_input,
+        controller: info.controller,
         performance,
         processes: info.processes,
         crash_monitor_pids: crate::crash::watched_of(&pids),
@@ -274,39 +281,6 @@ fn resolve_frame(
         },
         Vec::new(),
     )
-}
-
-/// Client-side helper shared by `vink health` (CLI) and `vink_health` (MCP).
-pub fn query(
-    default_port: u16,
-    profile: Option<&str>,
-    run_id: Option<&str>,
-    tail_lines: usize,
-    include_frame: bool,
-    max_width: Option<u32>,
-    format: ImageFormat,
-) -> Result<(Value, Vec<u8>)> {
-    let (port, label) = match profile {
-        Some(spec) => {
-            let (_, prof) = crate::profile::load_profile(spec)?;
-            (prof.effective_port(default_port), Some(prof.app.name))
-        }
-        None => (default_port, None),
-    };
-    crate::client::require(port, "oracles")?;
-    let req = AgentRequest::RunHealth {
-        run_id: run_id.map(str::to_string),
-        label,
-        tail_lines,
-        include_frame,
-        max_width,
-        format,
-    };
-    let reply = crate::client::request(port, &req, Duration::from_secs(3))?;
-    match reply.resp {
-        AgentResponse::Ok { data } => Ok((data, reply.attachment)),
-        AgentResponse::Error { message, .. } => bail!("Agent error: {message}"),
-    }
 }
 
 #[cfg(test)]

@@ -2,17 +2,19 @@
 
 mod admin;
 mod args;
+mod case;
 mod control;
 pub mod output;
 
 use std::time::Instant;
 
+use crate::generation;
 use anyhow::{Context, Result};
 use clap::{CommandFactory, FromArgMatches};
 
 pub use args::{
-    AllowCommand, AuthAction, Cli, Commands, InstancesCommand, MetricsAction, ProfileCommand,
-    RecordCommand,
+    AllowCommand, AuthAction, Cli, Commands, ExpectArgs, GenerationCommand, InstancesCommand,
+    MetricsAction, ProfileCommand, RecordCommand, StateCommand,
 };
 
 fn print_json(value: &impl serde::Serialize) -> Result<()> {
@@ -106,6 +108,36 @@ fn diff(
     Ok(())
 }
 
+fn record_expect(port: u16, a: ExpectArgs) -> Result<serde_json::Value> {
+    use crate::recorder::Expect;
+    let target = crate::ops::WindowTarget {
+        profile: a.profile,
+        instance: a.instance,
+        run_id: a.run,
+        process: a.process,
+        title: a.title,
+        hwnd: a.hwnd,
+        client_area: a.client_area.then_some(true),
+    };
+    let on = match (a.text, a.state) {
+        (Some(text), _) => Expect::Text { text, lang: a.lang },
+        (None, Some(state)) => Expect::Health { state },
+        (None, None) if a.image => Expect::Image {
+            file: Default::default(),
+            client_area: a.client_area,
+            threshold: a.threshold,
+            max_ratio: a.max_ratio,
+            masks: a.mask,
+        },
+        (None, None) => Expect::Ui {
+            name: a.ui,
+            control_type: a.ui_type,
+            exact: false,
+        },
+    };
+    crate::recorder::expect(port, target, on, a.timeout_ms)
+}
+
 fn dispatch(cli: Cli) -> Result<()> {
     let port = cli.port;
 
@@ -128,7 +160,7 @@ fn dispatch(cli: Cli) -> Result<()> {
                 let report = crate::scenario::run_file(&file, &opts)?;
                 eprintln!(
                     "[{}] {} ({} ms)",
-                    if report.passed { "PASS" } else { "FAIL" },
+                    report.outcome(),
                     report.name,
                     report.duration_ms
                 );
@@ -137,35 +169,68 @@ fn dispatch(cli: Cli) -> Result<()> {
             if let Some(path) = junit {
                 std::fs::write(&path, crate::scenario::junit(&reports))?;
             }
-            let failed = reports.iter().filter(|r| !r.passed).count();
+            let inconclusive = reports.iter().filter(|r| r.inconclusive()).count();
+            let failed = reports.iter().filter(|r| !r.passed).count() - inconclusive;
             print_json(&serde_json::json!({
-                "passed": failed == 0,
+                "passed": failed + inconclusive == 0,
                 "scenarios": reports.len(),
                 "failed": failed,
+                "inconclusive": inconclusive,
                 "reports": reports,
             }))?;
-            if failed > 0 {
-                std::process::exit(1);
+            match (failed, inconclusive) {
+                (0, 0) => Ok(()),
+                (0, _) => std::process::exit(2),
+                _ => std::process::exit(1),
             }
-            Ok(())
         }
         C::Record { action } => print_json(&match action {
             RecordCommand::Start { file, force } => crate::recorder::start(&file, force)?,
+            RecordCommand::Expect(args) => record_expect(port, *args)?,
             RecordCommand::Stop => crate::recorder::stop()?,
             RecordCommand::Status => crate::recorder::status(),
+            RecordCommand::ToScenario {
+                recording,
+                out,
+                learn,
+                profile,
+                include_private,
+                force,
+            } => crate::scenario::compile::to_scenario(
+                &recording,
+                &crate::scenario::compile::Options {
+                    out,
+                    learn,
+                    profile,
+                    include_private,
+                    force,
+                },
+            )?,
         }),
         C::Replay {
             file,
             speed,
             keep_going,
             to_port,
+            timeout_ms,
+            settle_ms,
+            size_tolerance,
+            links,
+            any_title,
+            allow_unlinked,
         } => {
-            let out = crate::recorder::replay(
+            let out = crate::replay::replay(
                 &file,
-                &crate::recorder::ReplayOptions {
+                &crate::replay::ReplayOptions {
                     speed,
                     port: to_port,
                     keep_going,
+                    timeout_ms,
+                    settle_ms,
+                    size_tolerance,
+                    links,
+                    any_title,
+                    allow_unlinked,
                 },
             )?;
             print_json(&out)?;
@@ -312,7 +377,8 @@ fn dispatch(cli: Cli) -> Result<()> {
             visible,
             audio,
             clipboard,
-            wait_ms,
+            startup_apps,
+            timeout_ms,
             repair,
         } => print_json(&crate::ops::up(
             port,
@@ -323,7 +389,8 @@ fn dispatch(cli: Cli) -> Result<()> {
                 visible,
                 audio,
                 clipboard,
-                wait_ms,
+                startup_apps,
+                timeout_ms,
                 repair,
             },
         )?),
@@ -336,6 +403,9 @@ fn dispatch(cli: Cli) -> Result<()> {
             no_hide_rdp,
             instance,
             fresh,
+            state,
+            clean_state,
+            generation,
             vram,
             handover_ms,
         } => print_json(&crate::ops::run_profile(
@@ -349,6 +419,9 @@ fn dispatch(cli: Cli) -> Result<()> {
                 no_hide_rdp,
                 instance,
                 fresh,
+                state,
+                clean_state,
+                generation,
                 vram,
                 handover_ms,
             },
@@ -358,23 +431,13 @@ fn dispatch(cli: Cli) -> Result<()> {
             run,
             instance,
             grace_ms,
-        } => match (run, profile) {
-            (Some(run_id), _) => control::send(
-                port,
-                crate::protocol::AgentRequest::Stop {
-                    run_id: Some(run_id),
-                    label: None,
-                    grace_ms,
-                },
-            ),
-            (None, Some(profile)) => print_json(&crate::ops::stop_profile(
-                port,
-                &profile,
-                instance.as_deref(),
-                std::time::Duration::from_millis(grace_ms),
-            )?),
-            (None, None) => unreachable!("clap requires --profile or --run"),
-        },
+        } => print_json(&crate::copies::stop(
+            port,
+            profile.as_deref(),
+            instance.as_deref(),
+            run.as_deref(),
+            std::time::Duration::from_millis(grace_ms),
+        )?),
         C::Deploy {
             profile,
             force,
@@ -390,17 +453,21 @@ fn dispatch(cli: Cli) -> Result<()> {
         }
         C::Logs {
             profile,
+            instance,
             run,
             tail,
             file,
             history,
-        } => print_json(&crate::ops::logs(
+        } => print_json(&crate::copies::logs(
             port,
-            profile.as_deref(),
-            run.as_deref(),
-            tail,
-            file.as_deref(),
-            history,
+            &crate::copies::LogsQuery {
+                profile: profile.as_deref(),
+                instance: instance.as_deref(),
+                run_id: run.as_deref(),
+                tail,
+                file: file.as_deref(),
+                history,
+            },
         )?),
         C::Host {
             width,
@@ -408,6 +475,7 @@ fn dispatch(cli: Cli) -> Result<()> {
             background,
             audio,
             clipboard,
+            startup_apps,
             no_start_agent,
             shell,
         } => crate::host::run_child_session_host(crate::host::HostOptions {
@@ -417,6 +485,7 @@ fn dispatch(cli: Cli) -> Result<()> {
             background,
             audio,
             clipboard,
+            startup_apps,
             start_agent: !no_start_agent,
             custom_shell: shell,
         }),
@@ -430,6 +499,7 @@ fn dispatch(cli: Cli) -> Result<()> {
         C::Health {
             run,
             profile,
+            instance,
             tail,
             out,
             max_width,
@@ -438,14 +508,17 @@ fn dispatch(cli: Cli) -> Result<()> {
                 .as_deref()
                 .map(crate::frames::format_for_path)
                 .unwrap_or_default();
-            let (mut report, frame_bytes) = crate::health::query(
+            let (mut report, frame_bytes) = crate::copies::health(
                 port,
-                profile.as_deref(),
-                run.as_deref(),
-                tail,
-                out.is_some(),
-                max_width,
-                format,
+                &crate::copies::HealthQuery {
+                    profile: profile.as_deref(),
+                    instance: instance.as_deref(),
+                    run_id: run.as_deref(),
+                    tail_lines: tail,
+                    include_frame: out.is_some(),
+                    max_width,
+                    format,
+                },
             )?;
             if let Some(out_path) = out
                 && !frame_bytes.is_empty()
@@ -457,7 +530,9 @@ fn dispatch(cli: Cli) -> Result<()> {
         }
         C::Bench {
             profile,
+            instance,
             run,
+            times,
             seconds,
             warmup,
             deploy,
@@ -465,11 +540,12 @@ fn dispatch(cli: Cli) -> Result<()> {
             keep_running,
             out,
             compare,
-        } => print_json(&crate::bench::run(
-            port,
-            &crate::bench::BenchOptions {
+        } => {
+            let opts = crate::bench::BenchOptions {
                 profile,
+                instance,
                 run_id: run,
+                times,
                 seconds,
                 warmup,
                 deploy,
@@ -477,8 +553,151 @@ fn dispatch(cli: Cli) -> Result<()> {
                 keep_running,
                 out,
                 compare,
-            },
-        )?),
+            };
+            let mut progress = |m: &crate::limits::Measurement| {
+                eprintln!("{}  {}", m.measurement, m.progress());
+            };
+            let code = match crate::bench::run(port, &opts, &mut progress) {
+                Ok(report) => {
+                    output::print_with(&report, crate::bench::text)?;
+                    crate::bench::exit_code(&report)
+                }
+                // 1 says that the app is over a limit.
+                Err(e) => {
+                    eprintln!("Error: {e:#}");
+                    2
+                }
+            };
+            std::process::exit(code);
+        }
+        C::State { action } => match action {
+            StateCommand::Save {
+                name,
+                profile,
+                instance,
+                force,
+            } => {
+                let report = crate::state::save(port, &profile, &instance, &name, force)?;
+                output::print_with(&report, |_| Some(crate::state::render_save_text(&report)))
+            }
+            StateCommand::Restore {
+                name,
+                profile,
+                instance,
+            } => {
+                let outcome = crate::state::restore(port, &profile, &instance, &name)?;
+                output::print_with(&outcome, |_| {
+                    Some(crate::state::render_restore_text(&outcome))
+                })
+            }
+            StateCommand::List { profile } => {
+                let report = crate::state::list(profile.as_deref())?;
+                output::print_with(&report, |_| Some(crate::state::render_list_text(&report)))
+            }
+            StateCommand::Rm { name, profile } => {
+                let report = crate::state::remove(&profile, &name)?;
+                output::print_with(&report, |_| {
+                    Some(format!(
+                        "Removed state {} ({}).\n",
+                        report.removed, report.dir
+                    ))
+                })
+            }
+        },
+        C::Case { action } => case::run(port, action),
+        C::Report {
+            case,
+            with,
+            out,
+            json,
+            no_pictures,
+            force,
+            max_mb,
+        } => {
+            let written = crate::report::write(&crate::report::Options {
+                case,
+                with,
+                out,
+                json,
+                no_pictures,
+                force,
+                max_mb,
+            })?;
+            output::print_with(&written, |_| Some(written.text()))
+        }
+        C::Generation { action } => match action {
+            GenerationCommand::Create { profile, alias } => {
+                let report = generation::create(&profile, alias.as_deref())?;
+                output::print_with(&report, |_| Some(generation::render_create_text(&report)))
+            }
+            GenerationCommand::Use {
+                generation,
+                profile,
+                instance,
+            } => {
+                let report = generation::use_one(port, &profile, &instance, &generation)?;
+                output::print_with(&report, |_| Some(generation::render_use_text(&report)))
+            }
+            GenerationCommand::Rollback { profile, instance } => {
+                let report = generation::rollback(port, &profile, &instance)?;
+                output::print_with(&report, |_| Some(generation::render_use_text(&report)))
+            }
+            GenerationCommand::List { profile } => {
+                let report = generation::list(profile.as_deref())?;
+                output::print_with(&report, |_| Some(generation::render_list_text(&report)))
+            }
+            GenerationCommand::Alias {
+                alias,
+                generation,
+                profile,
+            } => {
+                let report = generation::name(&profile, &alias, &generation)?;
+                output::print_with(&report, |_| {
+                    Some(format!("{} is now {}.\n", report.alias, report.id))
+                })
+            }
+            GenerationCommand::Clean {
+                profile,
+                older_than,
+                keep,
+                dry_run,
+            } => {
+                let what = generation::Cleaning {
+                    older_than_days: older_than,
+                    keep,
+                    dry_run,
+                };
+                let report = generation::clean(profile.as_deref(), &what)?;
+                output::print_with(&report, |_| Some(generation::render_clean_text(&report)))
+            }
+            GenerationCommand::Rm {
+                alias: Some(alias),
+                profile,
+                ..
+            } => {
+                let report = generation::unname(&profile, &alias)?;
+                output::print_with(&report, |_| {
+                    Some(format!(
+                        "Removed the alias {}. {} stays.\n",
+                        report.removed_alias, report.id
+                    ))
+                })
+            }
+            GenerationCommand::Rm {
+                generation,
+                profile,
+                ..
+            } => {
+                let generation = generation.context("Give the generation to remove")?;
+                let report = generation::remove(&profile, &generation)?;
+                output::print_with(&report, |_| {
+                    Some(format!(
+                        "Removed generation {} ({}).\n",
+                        report.removed, report.dir
+                    ))
+                })
+            }
+        },
         C::Instances { warn_mb, action } => match action {
             None | Some(InstancesCommand::List) => {
                 let report = crate::instances::list_stores(port, warn_mb)?;
@@ -499,6 +718,30 @@ fn dispatch(cli: Cli) -> Result<()> {
                 output::print_with(&report, |_| {
                     Some(crate::instances::render_remove_text(&report))
                 })
+            }
+            Some(InstancesCommand::Discover {
+                profile,
+                seconds,
+                up,
+                keep_running,
+                grace_ms,
+                roots,
+                skips,
+                ignore_objects,
+                no_registry,
+            }) => {
+                let opts = crate::discover::DiscoverOptions {
+                    seconds,
+                    up,
+                    keep_running,
+                    grace_ms,
+                    roots,
+                    skips,
+                    ignore_objects,
+                    registry: !no_registry,
+                };
+                let report = crate::discover::discover(port, &profile, &opts)?;
+                output::print_with(&report, |_| Some(crate::discover::render_text(&report)))
             }
         },
         C::Compare {
@@ -550,6 +793,37 @@ fn dispatch(cli: Cli) -> Result<()> {
                 Some(crate::compare::render_text(&outcome.report))
             })
         }
+        C::Repeat(args) => {
+            let code = case::repeat(port, *args).unwrap_or_else(|e| {
+                // 1 says that the attempts went in another way.
+                eprintln!("Error: {e:#}");
+                2
+            });
+            std::process::exit(code);
+        }
+        C::Bisect(args) => {
+            let code = case::bisect(port, *args).unwrap_or_else(|e| {
+                // 1 says that the attempts did not tell.
+                eprintln!("Error: {e:#}");
+                2
+            });
+            std::process::exit(code);
+        }
+        C::Shadow(opts) => {
+            crate::shadow::stop_on_ctrl_c();
+            let code = match crate::shadow::run(port, &opts) {
+                Ok(out) => {
+                    output::print_with(&out, |_| Some(crate::shadow::render_text(&out)))?;
+                    crate::shadow::exit_code(&out)
+                }
+                // 1 says that the copies differ.
+                Err(e) => {
+                    eprintln!("Error: {e:#}");
+                    2
+                }
+            };
+            std::process::exit(code);
+        }
         C::View {
             profiles,
             instances,
@@ -561,6 +835,13 @@ fn dispatch(cli: Cli) -> Result<()> {
             format,
             quality,
             method,
+            control,
+            pointer,
+            release_key,
+            details,
+            details_key,
+            control_lease,
+            record,
         } => {
             let report = crate::view::run(
                 port,
@@ -575,6 +856,17 @@ fn dispatch(cli: Cli) -> Result<()> {
                     format,
                     quality,
                     method,
+                    control: crate::view::control::ControlOptions {
+                        on: control,
+                        pointer,
+                        release_key,
+                        lease_ms: control_lease,
+                    },
+                    record: record.into(),
+                    details: crate::view::DetailsOptions {
+                        shown: details,
+                        key: details_key,
+                    },
                 },
             )?;
             output::print_with(&report, |_| Some(crate::view::render_text(&report)))

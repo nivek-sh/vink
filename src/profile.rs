@@ -10,6 +10,7 @@ use crate::process::exec_command;
 use crate::protocol::{DEFAULT_PORT, ExecShell};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Profile {
     pub app: AppSection,
     #[serde(default)]
@@ -20,11 +21,23 @@ pub struct Profile {
     pub logs: LogsSection,
     #[serde(default, skip_serializing_if = "InstancesSection::is_empty")]
     pub instances: InstancesSection,
+    #[serde(default, skip_serializing_if = "StateSection::is_empty")]
+    pub state: StateSection,
+    #[serde(default, skip_serializing_if = "GenerationsSection::is_empty")]
+    pub generations: GenerationsSection,
+    #[serde(default, skip_serializing_if = "HistorySection::is_empty")]
+    pub history: HistorySection,
+    #[serde(default, skip_serializing_if = "ShadowSection::is_empty")]
+    pub shadow: ShadowSection,
+    /// What `vink bench` checks (`[limits]`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limits: Option<crate::limits::Limits>,
     #[serde(default)]
     pub deploy: Vec<DeployEntry>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AppSection {
     pub name: String,
     #[serde(default)]
@@ -43,6 +56,13 @@ pub struct AppSection {
     /// Inject `vink_shim.dll` with XInput virtual gamepad hooks at launch.
     #[serde(default)]
     pub gamepad: bool,
+    /// `"shim"` gives the app a keyboard and mouse of its own, so it can be
+    /// driven without the focus and at the same time as others.
+    #[serde(
+        default,
+        skip_serializing_if = "crate::protocol::InputSource::is_session"
+    )]
+    pub input: crate::protocol::InputSource,
     /// Connect the game to the Steam client on the user's desktop.
     #[serde(default)]
     pub steam: bool,
@@ -54,6 +74,10 @@ pub struct AppSection {
     pub elevated: bool,
     #[serde(default)]
     pub stop_processes: Vec<String>,
+    /// How long vink waits for a stopped copy to end, after the agent
+    /// stopped it, before giving up without changing its files (default 10000).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop_timeout_ms: Option<u64>,
     /// Run the app under vink's in-agent mini-debugger for crash forensics
     /// (minidump, `<module>+0x<offset>`). Off by default: a debugger changes
     /// how some apps behave. On x64, an exception that escapes a window
@@ -64,6 +88,7 @@ pub struct AppSection {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SessionSection {
     #[serde(default = "default_width")]
     pub width: i32,
@@ -75,6 +100,9 @@ pub struct SessionSection {
     pub audio: bool,
     #[serde(default)]
     pub clipboard: bool,
+    /// Let Windows start the user's startup programs in the session.
+    #[serde(default)]
+    pub startup_apps: bool,
     #[serde(default)]
     pub port: Option<u16>,
 }
@@ -87,12 +115,14 @@ impl Default for SessionSection {
             background: true,
             audio: false,
             clipboard: false,
+            startup_apps: false,
             port: None,
         }
     }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CaptureSection {
     #[serde(default = "default_true")]
     pub client_area: bool,
@@ -110,6 +140,7 @@ impl Default for CaptureSection {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct LogsSection {
     #[serde(default)]
     pub files: Vec<String>,
@@ -142,6 +173,7 @@ impl VramPolicy {
 
 /// How to run several copies of the app at once (`vink run --instance`).
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct InstancesSection {
     /// Named objects the app uses to find its other copies. Each instance
     /// gets its own; `*` matches any text.
@@ -179,6 +211,76 @@ pub struct InstancesSection {
     pub handover_ms: Option<u64>,
 }
 
+/// What part of an instance is its state (`vink state`, `vink run --state`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StateSection {
+    /// Folders or files of the instance that hold its state: saves,
+    /// settings, caches. Each must be inside `[instances] folders` or
+    /// `{instance_dir}`. Empty: all of the instance's own files.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub paths: Vec<String>,
+    /// How many states left by crashes to keep per app (default 5; 0 keeps none).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keep_failures: Option<usize>,
+}
+
+/// What the history keeps of the app's runs (`vink runs --history`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HistorySection {
+    /// Files to keep besides the record of each run: `dump`, `frame`,
+    /// `output`. Empty keeps none. Unset: what the agent keeps by default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keep: Option<Vec<crate::history::Keep>>,
+}
+
+/// When two copies of the app count as the same (`vink shadow`).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ShadowSection {
+    /// Regions of the window that may differ, such as clocks, counters and
+    /// animations: `x,y,width,height` in its client area.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ignore: Vec<String>,
+    /// Largest difference per color channel (0-255) that still counts as the
+    /// same (default 8).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub threshold: Option<u8>,
+    /// Largest share of changed pixels (0-1) in the same picture (default
+    /// 0.01).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_ratio: Option<f64>,
+    /// How long to wait until both copies are ready for a step, and the same
+    /// after it (default 15000).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_ms: Option<u64>,
+    /// How long both must stay the same before the next step (default 500).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settle_ms: Option<u64>,
+    /// The titles of the windows may differ.
+    #[serde(default)]
+    pub any_title: bool,
+}
+
+impl ShadowSection {
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+impl HistorySection {
+    pub fn is_empty(&self) -> bool {
+        self.keep.is_none()
+    }
+}
+
+impl StateSection {
+    pub fn is_empty(&self) -> bool {
+        self.paths.is_empty() && self.keep_failures.is_none()
+    }
+}
+
 impl InstancesSection {
     pub fn is_empty(&self) -> bool {
         self.objects.is_empty()
@@ -197,9 +299,36 @@ impl InstancesSection {
     }
 }
 
-/// One `[[deploy]]` step: either copy `from` -> `to`, or `run` a shell command
-/// on the host (e.g. a build or install script). Steps run in order.
+/// What a generation of the app records besides its files (`vink generation`).
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GenerationsSection {
+    /// Original files or folders the build needs as they are now, besides
+    /// the app's executable. Full paths, or starting with `{app_dir}` or
+    /// another folder variable.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub base: Vec<String>,
+    /// Git folder the build comes from: its commit is noted down.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    /// Space that this app's generations may take, in MiB. One that does not
+    /// fit is not created. Unset or 0: no limit but `VINK_GENERATIONS_MB`,
+    /// which is for all apps together.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_mb: Option<u64>,
+}
+
+impl GenerationsSection {
+    pub fn is_empty(&self) -> bool {
+        self.base.is_empty() && self.source.is_none() && self.max_mb.is_none()
+    }
+}
+
+/// One `[[deploy]]` step: copy `from` -> `to`, `run` a shell command on the
+/// host (e.g. a build or install script), or `remove` an original from what
+/// an instance sees. Steps run in order.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct DeployEntry {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub from: Option<String>,
@@ -208,6 +337,10 @@ pub struct DeployEntry {
     /// Shell command to run on the host instead of copying files.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run: Option<String>,
+    /// File the instance must not see, or folder whose files it must not
+    /// see. The original stays, so it has to be in `[instances] folders`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remove: Option<String>,
     /// Shell for `run`: auto (pwsh, falling back to powershell), pwsh, powershell, or cmd.
     #[serde(default)]
     pub shell: ExecShell,
@@ -269,6 +402,9 @@ pub struct DeployReport {
     pub commands: Vec<DeployCommandReport>,
     pub copied: Vec<String>,
     pub skipped: Vec<String>,
+    /// Originals the instance no longer sees (`remove` steps).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub removed: Vec<String>,
     pub bytes_copied: u64,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
@@ -436,6 +572,15 @@ impl LogMark {
             self.start = Pos::default();
         }
         self.end = Some(Pos::end_of(&mut f).unwrap_or_default());
+    }
+
+    /// Where the run's part is, for its history.
+    pub fn span(&self) -> crate::history::LogSpan {
+        crate::history::LogSpan {
+            path: self.path.clone(),
+            from: self.start.offset,
+            to: self.end.as_ref().map(|end| end.offset),
+        }
     }
 }
 
@@ -614,9 +759,25 @@ pub fn load_profile(spec: &str) -> Result<(PathBuf, Profile)> {
     let path = resolve_profile_path(spec)?;
     let content = fs::read_to_string(&path)
         .with_context(|| format!("Failed reading profile {}", path.display()))?;
-    let profile: Profile = toml::from_str(&content)
+    let profile = parse_profile(&content)
         .with_context(|| format!("Failed parsing TOML profile {}", path.display()))?;
     Ok((path, profile))
+}
+
+/// Reads the text of a profile. A key that no section has is an error, so
+/// that a misspelt one is not ignored: the message gives its line and the
+/// name that was probably meant.
+pub fn parse_profile(text: &str) -> Result<Profile> {
+    toml::from_str(text).map_err(|e| {
+        let line = e
+            .span()
+            .map(|span| format!("line {}: ", text[..span.start].matches('\n').count() + 1))
+            .unwrap_or_default();
+        anyhow::anyhow!(
+            "{line}{}",
+            crate::known::propose_field(e.message().trim_end())
+        )
+    })
 }
 
 pub fn list_profiles() -> Vec<ProfileSummary> {
@@ -635,7 +796,7 @@ pub fn list_profiles() -> Vec<ProfileSummary> {
             let Ok(content) = fs::read_to_string(&path) else {
                 continue;
             };
-            let Ok(prof) = toml::from_str::<Profile>(&content) else {
+            let Ok(prof) = parse_profile(&content) else {
                 continue;
             };
             let key = prof.app.name.to_lowercase();
@@ -945,6 +1106,119 @@ fn deploy_destination(from: &Path, to: &Path, instance: Option<&DeployInstance>)
     }
 }
 
+/// Hides `path` from the instance, or every file in it when it is a folder.
+/// The originals stay as they are.
+fn remove_for_instance(
+    path: &str,
+    profile: &Profile,
+    instance: Option<&DeployInstance>,
+    dry_run: bool,
+    report: &mut DeployReport,
+) -> Result<()> {
+    fn originals(path: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
+        let Ok(meta) = fs::symlink_metadata(path) else {
+            return Ok(());
+        };
+        if meta.is_dir() && !crate::instances::is_reparse_point(&meta) {
+            for entry in
+                fs::read_dir(path).with_context(|| format!("Could not list {}", path.display()))?
+            {
+                originals(&entry?.path(), out)?;
+            }
+        } else {
+            out.push(path.to_path_buf());
+        }
+        Ok(())
+    }
+    let name = instance.map_or("", |i| i.name.as_str());
+    // Where the original is, not the instance's version of it.
+    let path = PathBuf::from(resolve_step(
+        &path.replace("{instance}", name),
+        profile,
+        None,
+    )?);
+    let own = instance
+        .and_then(|i| i.files.as_ref())
+        .and_then(|f| Some((f, f.stored(&path)?)));
+    let Some((files, stored)) = own else {
+        bail!(
+            "`remove` never deletes originals: {} has to be inside [instances] folders, and the deploy has to be for an instance (--instance) or a generation",
+            path.display()
+        );
+    };
+    let mut found = Vec::new();
+    originals(&path, &mut found)?;
+    ensure!(
+        !found.is_empty() || stored.exists(),
+        "There is no {} to remove",
+        path.display()
+    );
+    if !dry_run {
+        crate::instances::remove_store(&stored)?;
+    }
+    for original in found {
+        if !dry_run {
+            let stored = files.stored(&original).context("Not a separated folder")?;
+            let mut mark = stored.into_os_string();
+            mark.push(crate::instances::DELETED_MARK);
+            let mark = PathBuf::from(mark);
+            if let Some(parent) = mark.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            fs::write(&mark, []).with_context(|| format!("Could not write {}", mark.display()))?;
+        }
+        report.removed.push(original.display().to_string());
+    }
+    Ok(())
+}
+
+/// Fails when a step of a deploy made for no particular instance would
+/// depend on one, or copy something outside `target`'s folders. Returns what
+/// it cannot tell.
+pub(crate) fn check_deploy_stays_inside(
+    profile: &Profile,
+    target: &DeployInstance,
+) -> Result<Vec<String>> {
+    let store = target.files.as_ref().map(|f| f.store.as_path());
+    let mut warnings = Vec::new();
+    for (i, entry) in profile.deploy.iter().enumerate() {
+        let texts = [
+            &entry.run,
+            &entry.from,
+            &entry.to,
+            &entry.remove,
+            &entry.cwd,
+        ];
+        ensure!(
+            !texts
+                .into_iter()
+                .flatten()
+                .any(|t| t.contains("{instance}")),
+            "[[deploy]] step #{} uses {{instance}}, and a generation is the same for all of them",
+            i + 1
+        );
+        if let (Some(from), Some(to)) = (&entry.from, &entry.to) {
+            let to = resolve_step(to, profile, Some(target))?;
+            let to = deploy_destination(Path::new(from), Path::new(&to), Some(target));
+            ensure!(
+                store.is_some_and(|s| to.starts_with(s)),
+                "[[deploy]] step #{} copies to {}, which is not inside [instances] folders, so a generation cannot hold it",
+                i + 1,
+                to.display()
+            );
+        }
+        if let Some(cmd) = &entry.run
+            && !cmd.contains("{app_dir}")
+        {
+            warnings.push(format!(
+                "[[deploy]] step #{} does not use {{app_dir}}. If it installs files, they went to the original folders and the generation does not have them: {cmd}",
+                i + 1
+            ));
+        }
+    }
+    Ok(warnings)
+}
+
 pub fn run_deploy(
     profile: &Profile,
     force: bool,
@@ -954,6 +1228,10 @@ pub fn run_deploy(
     let launch = if dry_run {
         Some(profile.resolve_launch(instance.map(|i| i.name.as_str()))?)
     } else {
+        // Undoing it later would take what this copies with it.
+        if let Some(files) = instance.and_then(|i| i.files.as_ref()) {
+            crate::swap::recover(&files.store)?;
+        }
         None
     };
     let mut report = DeployReport {
@@ -961,6 +1239,7 @@ pub fn run_deploy(
         commands: Vec::new(),
         copied: Vec::new(),
         skipped: Vec::new(),
+        removed: Vec::new(),
         bytes_copied: 0,
         warnings: Vec::new(),
         launch,
@@ -968,8 +1247,8 @@ pub fn run_deploy(
 
     let resolve = |text: &str| resolve_step(text, profile, instance);
     for (i, entry) in profile.deploy.iter().enumerate() {
-        match (&entry.run, &entry.from, &entry.to) {
-            (Some(cmd), None, None) => {
+        match (&entry.run, &entry.from, &entry.to, &entry.remove) {
+            (Some(cmd), None, None, None) => {
                 if let Some(b) = instance.filter(|i| i.files.is_some()) {
                     if !cmd.contains("{app_dir}") {
                         report.warnings.push(format!(
@@ -986,14 +1265,18 @@ pub fn run_deploy(
                 let cmd_report = run_deploy_command(&entry, &resolve(cmd)?, dry_run)?;
                 report.commands.push(cmd_report);
             }
-            (None, Some(from), Some(to)) => {
+            (None, Some(from), Some(to), None) => {
                 let (from, to) = (resolve(from)?, resolve(to)?);
                 let from = Path::new(&from);
                 let to = deploy_destination(from, Path::new(&to), instance);
                 copy_path_recursive(from, &to, force, dry_run, &mut report)?;
             }
+            (None, None, None, Some(path)) => {
+                remove_for_instance(path, profile, instance, dry_run, &mut report)
+                    .with_context(|| format!("[[deploy]] step #{}", i + 1))?;
+            }
             _ => bail!(
-                "Invalid [[deploy]] entry #{}: set either `run`, or both `from` and `to`.",
+                "Invalid [[deploy]] entry #{}: set either `run`, both `from` and `to`, or `remove`.",
                 i + 1
             ),
         }
@@ -1063,8 +1346,8 @@ mod tests {
             let path = entry.unwrap().path();
             if path.extension().is_some_and(|e| e == "toml") {
                 let text = std::fs::read_to_string(&path).unwrap();
-                let prof: Profile =
-                    toml::from_str(&text).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+                let prof =
+                    parse_profile(&text).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
                 assert!(!prof.app.name.is_empty(), "{}", path.display());
                 assert_eq!(
                     path.file_stem().unwrap().to_string_lossy(),
@@ -1076,6 +1359,76 @@ mod tests {
         }
         assert!(count >= 2);
     }
+    #[test]
+    fn a_key_that_no_section_has_is_refused() {
+        let app = "[app]\nname = \"g\"\nlaunch_exe = \"g.exe\"\n";
+        parse_profile(app).unwrap();
+        for (extra, line, why) in [
+            ("lauch_dir = \"x\"\n", 4, "`lauch_dir`"),
+            (
+                "crash_monitr = true\n",
+                4,
+                "`crash_monitr` (did you mean `crash_monitor`?)",
+            ),
+            (
+                "[sesion]\nwidth = 800\n",
+                4,
+                "`sesion` (did you mean `session`?)",
+            ),
+            (
+                "[session]\nwidht = 800\n",
+                5,
+                "`widht` (did you mean `width`?)",
+            ),
+            (
+                "[capture]\nmax_widht = 800\n",
+                5,
+                "`max_widht` (did you mean `max_width`?)",
+            ),
+            ("[logs]\nfile = []\n", 5, "`file` (did you mean `files`?)"),
+            (
+                "[instances]\nfolder = []\n",
+                5,
+                "`folder` (did you mean `folders`?)",
+            ),
+            ("[state]\npath = []\n", 5, "`path` (did you mean `paths`?)"),
+            (
+                "[history]\nkeeps = []\n",
+                5,
+                "`keeps` (did you mean `keep`?)",
+            ),
+            (
+                "[shadow]\nany_titles = true\n",
+                5,
+                "`any_titles` (did you mean `any_title`?)",
+            ),
+            (
+                "[generations]\nsources = \"x\"\n",
+                5,
+                "`sources` (did you mean `source`?)",
+            ),
+            (
+                "[limits]\nmin_fsp = 30\n",
+                5,
+                "`min_fsp` (did you mean `min_fps`?)",
+            ),
+            (
+                "[[deploy]]\nform = \"a\"\nto = \"b\"\n",
+                5,
+                "`form` (did you mean `from`?)",
+            ),
+        ] {
+            let err = parse_profile(&format!("{app}{extra}"))
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.starts_with(&format!("line {line}: unknown field ")),
+                "{err}"
+            );
+            assert!(err.contains(why), "{extra}: {err}");
+        }
+    }
+
     #[test]
     fn parses_profile_toml_with_defaults() {
         let raw = r#"
@@ -1118,16 +1471,23 @@ files = ["C:\\Games\\sider.log"]
                 wait_timeout_ms: 5000,
                 hide_rdp: true,
                 gamepad: false,
+                input: Default::default(),
                 steam: false,
                 run_as_invoker: false,
                 elevated: false,
                 stop_processes: vec![],
+                stop_timeout_ms: None,
                 crash_monitor: false,
             },
             session: SessionSection::default(),
             capture: CaptureSection::default(),
             logs: LogsSection::default(),
             instances: Default::default(),
+            state: Default::default(),
+            history: Default::default(),
+            shadow: Default::default(),
+            limits: None,
+            generations: Default::default(),
             deploy: vec![DeployEntry {
                 from: Some(src_dir.display().to_string()),
                 to: Some(dst_dir.display().to_string()),
@@ -1404,15 +1764,22 @@ files = ["C:\\Games\\sider.log"]
                 wait_timeout_ms: 5000,
                 hide_rdp: true,
                 gamepad: false,
+                input: Default::default(),
                 steam: false,
                 run_as_invoker: false,
                 elevated: false,
                 stop_processes: vec![],
+                stop_timeout_ms: None,
                 crash_monitor: false,
             },
             session: SessionSection::default(),
             capture: CaptureSection::default(),
             instances: Default::default(),
+            state: Default::default(),
+            history: Default::default(),
+            shadow: Default::default(),
+            limits: None,
+            generations: Default::default(),
             logs: LogsSection {
                 files: vec![tmp.display().to_string(), r"C:\does\not\exist.log".into()],
             },

@@ -21,6 +21,7 @@ use serde_json::{Value, json};
 use anyhow::Context;
 
 use super::base64_encode;
+use crate::failure::{Details, Failure};
 pub use crate::frames::Shot;
 use crate::frames::{self, Frame};
 use crate::imagediff::{self, DiffOptions, Image};
@@ -83,7 +84,7 @@ fn image_content(img: &Image) -> Result<Value> {
     ))
 }
 
-fn encoded_content(bytes: &[u8], format: ImageFormat) -> Value {
+pub fn encoded_content(bytes: &[u8], format: ImageFormat) -> Value {
     json!({
         "type": "image",
         "data": base64_encode(bytes),
@@ -91,11 +92,74 @@ fn encoded_content(bytes: &[u8], format: ImageFormat) -> Value {
     })
 }
 
-fn text_content(v: &Value) -> Value {
-    json!({
-        "type": "text",
-        "text": serde_json::to_string_pretty(v).unwrap_or_default(),
-    })
+/// What a tool answers: everything it says in one text, and its images.
+#[derive(Debug)]
+pub struct Reply {
+    pub data: Value,
+    pub images: Vec<Value>,
+    /// Without indentation: every token of it counts.
+    pub compact: bool,
+    /// The caller did not get what it asked for, though `data` says how far
+    /// it came.
+    pub is_error: bool,
+    pub details: Option<Details>,
+}
+
+/// Where a result has the [`Details`] of its error.
+const META_ERROR: &str = "vink/error";
+
+/// The result of a tool that failed: why, for a person or a model to read,
+/// and the details for a program.
+pub fn error_result(e: &anyhow::Error) -> Value {
+    let mut result = json!({
+        "content": [{ "type": "text", "text": format!("{e:#}") }],
+        "isError": true,
+    });
+    add_details(&mut result, Failure::details(e));
+    result
+}
+
+fn add_details(result: &mut Value, details: Option<&Details>) {
+    if let Some(details) = details {
+        result["_meta"] = json!({ META_ERROR: details });
+    }
+}
+
+impl Reply {
+    pub fn new(data: Value, images: Vec<Value>) -> Self {
+        Self {
+            data,
+            images,
+            compact: false,
+            is_error: false,
+            details: None,
+        }
+    }
+
+    pub fn into_result(self) -> Value {
+        let text = if self.compact {
+            self.data.to_string()
+        } else {
+            serde_json::to_string_pretty(&self.data).unwrap_or_else(|_| self.data.to_string())
+        };
+        let mut content = vec![json!({ "type": "text", "text": text })];
+        content.extend(self.images);
+        let mut result = json!({ "content": content, "isError": self.is_error });
+        add_details(&mut result, self.details.as_ref());
+        result
+    }
+
+    /// Adds what `shot` shows now: its image, and under `screenshot` what is
+    /// known of it or why there is none. The rest stays either way.
+    pub fn add_screenshot(&mut self, shot: &Shot, format: ImageFormat) {
+        self.data["screenshot"] = match screenshot(shot, None, false, format, None) {
+            Ok(taken) => {
+                self.images.extend(taken.images);
+                taken.data
+            }
+            Err(e) => json!({ "error": format!("{e:#}") }),
+        };
+    }
 }
 
 /// What changed between two frames: the changed region as an image (or
@@ -166,8 +230,7 @@ pub fn screenshot(
     diff: bool,
     format: ImageFormat,
     quality: Option<u8>,
-) -> Result<Value> {
-    let mut content = Vec::new();
+) -> Result<Reply> {
     if diff {
         let previous = last(shot);
         let since = previous.as_ref().and_then(|r| r.frame_id.as_deref());
@@ -175,6 +238,7 @@ pub fn screenshot(
         let path = captured.bytes.is_some().then(|| captured.path.clone());
         let meta = captured.meta.clone();
         let mut info = capture_info(meta, path);
+        let mut images = Vec::new();
         match Frame::decode(captured)? {
             // The agent saw no new frame: nothing to capture or compare.
             None => info["diff"] = json!({ "change": "none" }),
@@ -182,12 +246,11 @@ pub fn screenshot(
                 remember(shot, &frame.image, frame.frame_id.clone());
                 let before = previous.map(|r| r.image);
                 let (image, change) = change_contents(before.as_ref(), &frame.image)?;
-                content.extend(image);
+                images.extend(image);
                 info["diff"] = change;
             }
         }
-        content.push(text_content(&info));
-        return Ok(json!({ "content": content, "isError": false }));
+        return Ok(Reply::new(info, images));
     }
 
     let captured = frames::request(shot, out_path, format, quality, None)?;
@@ -200,12 +263,10 @@ pub fn screenshot(
         // Diffs compare lossless frames; the next one starts over.
         ImageFormat::Jpeg => forget(shot),
     }
-    content.push(encoded_content(&bytes, format));
-    content.push(text_content(&capture_info(
-        captured.meta,
-        Some(captured.path),
-    )));
-    Ok(json!({ "content": content, "isError": false }))
+    Ok(Reply::new(
+        capture_info(captured.meta, Some(captured.path)),
+        vec![encoded_content(&bytes, format)],
+    ))
 }
 
 /// Bytes of new log output read per file at most.
@@ -253,7 +314,7 @@ pub fn observed(
     profile: Option<&Profile>,
     settle: Duration,
     action: impl FnOnce() -> Result<Value>,
-) -> Result<Value> {
+) -> Result<Reply> {
     // The last remembered frame serves as "before" when the target has not
     // drawn anything since.
     let previous = last(shot);
@@ -288,9 +349,7 @@ pub fn observed(
     if let (Some(p), Some(lb)) = (profile, logs_before.as_deref()) {
         info["new_log_lines"] = new_log_lines(p, lb);
     }
-    let mut content: Vec<Value> = image.into_iter().collect();
-    content.push(text_content(&info));
-    Ok(json!({ "content": content, "isError": false }))
+    Ok(Reply::new(info, image.into_iter().collect()))
 }
 
 /// When `vink_observe` attaches an image.
@@ -376,7 +435,7 @@ pub fn observe(
     language: Option<&str>,
     policy: ImagePolicy,
     max_width: Option<u32>,
-) -> Result<Value> {
+) -> Result<Reply> {
     // Client-area pixels at full size: OCR boxes then match UI Automation
     // coordinates and click points.
     let mut shot = Shot::new(t, None, crate::protocol::CaptureMethod::Auto);
@@ -469,32 +528,26 @@ pub fn observe(
         &info["change"],
         (image.width, image.height),
     );
-    let mut content = Vec::new();
+    let mut images = Vec::new();
     match attach {
         "region" => {
             let r: imagediff::Rect =
                 serde_json::from_value(info["change"]["image_region"].clone())?;
-            content.push(image_content(&imagediff::crop(&image, r)?)?);
+            images.push(image_content(&imagediff::crop(&image, r)?)?);
         }
         "full" => {
             // Downscaled for the model; frame_id still maps clicks.
             let small = Shot::new(t, max_width, crate::protocol::CaptureMethod::Auto);
-            let frame = screenshot(&small, None, false, ImageFormat::Jpeg, Some(80))?;
-            content.extend(
-                frame["content"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter(|c| c["type"] == "image")
-                    .cloned(),
-            );
+            images = screenshot(&small, None, false, ImageFormat::Jpeg, Some(80))?.images;
         }
         _ => {}
     }
     info["image"] = json!({ "attached": attach, "reason": reason });
-    // Compact: this text replaces an image, so every token counts.
-    content.insert(0, json!({ "type": "text", "text": info.to_string() }));
-    Ok(json!({ "content": content, "isError": false }))
+    // This text replaces an image.
+    Ok(Reply {
+        compact: true,
+        ..Reply::new(info, images)
+    })
 }
 
 #[cfg(test)]

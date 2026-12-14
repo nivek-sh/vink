@@ -1,44 +1,47 @@
 # Roadmap
 
-vink is in alpha. This page says what is done, what comes next, and what will only be built if people need it. Open an issue to argue for or against anything here.
+The goal is to let a developer or coding agent run two Windows builds from the same starting state, find the first change that caused a regression and verify the fix while the developer keeps using their desktop.
 
-## Done so far
+## Available in 0.1.0-alpha.20
 
-Released, up to 0.1.0-alpha.14:
-
-- **Reliability and safety**: the agent restarts itself after a crash, `vink up --repair` rebuilds a broken session, and the shim that hides Remote Desktop from apps is off unless a profile turns it on.
-- **Runs**: every launch is a run with its own processes, exit code, output and logs. `vink stop` never touches a process outside the run.
+- **Reliability and safety**: the agent restarts itself after a crash, `vink up --repair` rebuilds a broken session, `vink up` connects a disconnected session again without closing its apps, and the shim that hides Remote Desktop from apps is off unless a profile turns it on.
+- **Runs**: every launch is a run with its own processes, exit code, output and logs. Use `vink stop --run <id>` to target one run.
 - **Fast capture**: a persistent capture engine (7 to 20 ms per window), and clicks that are checked against the frame they were aimed at.
 - **Agent loop**: plans of several actions in one call (`vink act`), waits on what the screen does instead of sleeps, clipboard, one merged observation (UI Automation, OCR and what changed), and `vink verify` to restart, deploy, launch and check a build in one call.
 - **Game input**: held keys, relative mouse and a virtual gamepad that needs no driver.
 - **Diagnosis**: crash location with a minidump and the last frame, hangs, FPS and VRAM per run, `vink health` and `vink bench`.
 - **Tests**: `vink test` scenarios with JUnit output, record and replay, screenshot comparison and a GitHub Action.
 - **SDKs** for Python and TypeScript, a profile gallery and compatibility reports.
-
-On `main`, in the next alpha:
-
-- **Steam games** use the Steam client that is open on your desktop.
-- **Two copies of the same app** at once, each with its own build of a mod, settings and saved games, from one installation.
+- **Multiple copies** can share one installation and keep changes to selected folders separate. Copies still share executables and registry settings.
+- **Copies side by side**: select, list and clean up copies, compare two with `vink compare` and check the free GPU memory before launching another.
+- **Live view**: watch one window or a grid of them with `vink view`, and drive the app from it. Supported apps can have their own keyboard and mouse. A panel over the picture lists the view's keys and says when your input did not reach the app. We tested the view's control with a physical mouse and keyboard on a small test app; a game that captures the mouse still needs testing.
+- **Saved states**: save and restore an instance's files by name, start from a clean state and keep what a crash left. A restore changes everything or nothing.
+- **Verified installation**: `install.ps1` and `vink update` check the release signature before they replace any file.
+- **Run history**: every run leaves a record with how it ended, what it was made of and where its dump, image and output are. It outlives the agent, and each run has an id of its own.
+- **Generations**: keep complete copies of what you deploy, choose which one an instance runs and go back. Saves and settings stay.
+- **Replay by conditions**: a recording finds its new window and waits for what the recording saw, instead of its times. `vink view` can record what you do by hand, and `vink record to-scenario` makes a test from it.
+- **Cases**: share a run as one file, do it again on another PC, repeat it to see how often it fails and write an offline HTML report.
+- **Find what changed**: `vink shadow` (experimental) does the same steps in two copies and finds the first difference, and `vink bisect` finds the first generation that fails.
+- **Performance limits** per profile or scenario, with a verdict for `vink bench` and `vink test`.
+- **Taking turns**: your input in a live view takes control of that app, and the agent waits until you give it back.
+- **A written contract**: [protocol 3 and the MCP tools](PROTOCOL.md) have a reference, and tests that tell when they change.
+- **Steam** games can use the client already running on the main desktop.
+- **Standard rights**: the elevated agent starts apps with your normal user rights. A profile that needs administrator rights sets `elevated = true`.
 
 ## Next
 
-In this order:
+1. **Try it outside this PC.** [Document compatibility](../COMPATIBILITY.md) for 20 apps across multiple PCs, run two external pilots and have somebody else reproduce a shared case. So far, cases were only tested on the PC that made them.
+2. **Prepare 0.1.0.** Test startup and recovery, demonstrate the full fix and verification loop, and check a clean installation and an update. From 0.1.0 on, the names in [PROTOCOL.md](PROTOCOL.md) stay; until then an alpha may change them. Submit Scoop and winget packages after the stable release.
 
-1. **Finish the copies**: choose a copy by name in every command, list and clean them, compare two of them in one call, and warn when the GPU has no room for another one.
-2. **See an app, or two side by side**, in its own window from the tray, instead of the whole session.
-3. **Input per process**, so two copies take keyboard and mouse input at the same time.
-4. **Reproducible runs**: saved app state, deploys you can roll back, and a package of a failed run that someone else can repeat.
-5. **Signed releases** (Authenticode) and more apps in [COMPATIBILITY.md](../COMPATIBILITY.md).
-6. **A stable 0.1.0**: freeze protocol 3 and the MCP tool names, then publish to Scoop and winget.
+We are investigating Authenticode signing and tracking Defender detections separately. The stable release can ship without Authenticode if a suitable signing option is unavailable. We will document exactly what users can verify.
 
-The working plans, with every item and its state, are in [docs/plans](plans/) (in Spanish).
+See the [working roadmap in Spanish](plans/ROADMAP-V2.md#orden-de-trabajo) for dependencies, acceptance tests and known gaps.
 
-## Experiments
+## Experiments after 0.1.0
 
-- **Time control**: freeze the app's clock while the agent thinks, and step it forward.
-- **No Child Session**: apps on a hidden desktop of your own session, which would also work on Windows 11 Home.
-- **A VM with the GPU shared** (GPU-PV), for apps that cannot share a session: kernel anti-cheat, their own drivers.
-- **Other session backends** (Windows Server with Remote Desktop Services, future Microsoft sandboxes), behind the same CLI, MCP tools and profiles.
+- Test whether pausing an app helps agents that cannot keep up with real-time input.
+- Evaluate hidden desktops for Windows Home, then other session backends and GPU sharing in VMs if teams need stronger isolation.
+- Explore deeper graphics diagnostics, agent evaluation and a shared native automation protocol when an external integration needs them.
 
 Several sessions on one PC through extra local accounts turned out not to be possible: Windows allows one connected Child Session per machine. See the [session backends research](research/session-backends.md).
 

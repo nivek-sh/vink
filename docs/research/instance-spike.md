@@ -1,6 +1,6 @@
 # Spike — Instancias paralelas de la misma app (10-dic-2026)
 
-Spike de descubrimiento de la [fase 2c](../plans/PLAN-SESSION-BACKENDS.md#fase-2c--instancias-paralelas-de-la-misma-app-m-34-semanas-tras-la-fase-2-decide-un-spike). Pregunta: ¿se puede abrir la misma app o juego dos veces en la Child Session, cada una con sus archivos, solo con configuración y sin código específico de la app?
+Spike de descubrimiento de la [fase 2c](../plans/PLAN-SESSION-BACKENDS.md#fase-2c--varias-copias-de-la-misma-app). Pregunta: ¿se puede abrir la misma app o juego dos veces en la Child Session, cada una con sus archivos, solo con configuración y sin código específico de la app?
 
 **Respuesta: sí, en la mayoría de los casos.** De 10 apps, 6 corren dos instancias solo con configuración. Las otras 4 comprueban si ya están abiertas, y la comprobación está identificada: 3 con un mutex con nombre y 1 (Skyrim) con `FindWindow`. Los hooks genéricos del shim que las resolverían aún no existen, así que esas 4 no se han visto funcionar con dos instancias. La creación del overlay, la VRAM y Steam marcan el diseño (ver [Decisiones](#decisiones-para-la-fase-2c)).
 
@@ -63,7 +63,7 @@ Equipo: RTX 4060 Ti 8 GB, 424 GB libres, Windows 11 26300, agente vink 0.1.0-alp
 - **`steam_appid.txt`** junto al exe del overlay evita el reinicio por Steam (necesario porque el exe del overlay está fuera de `steamapps`).
 - **`--hide-rdp`** hace falta para los juegos que rechazan el escritorio remoto (Skyrim: *"This application cannot be run from remote desktop"*; Little Nightmares).
 - **Argumentos por instancia.** BeamNG se resolvió con un argumento (`-userpath`), sin hooks. Muchas apps tienen algo así (`-userpath`, `--user-data-dir`, `-profile`, variables de entorno). El perfil debe poder pasar argumentos y variables con plantillas por instancia (`{instance_dir}`, `{instance}`), que es más barato y robusto que redirigir carpetas con el shim.
-- **Windows Defender** marcó como `Trojan:Win32/Bearfoos.A!ml` (heurística por comportamiento) el `vink.exe` sin firmar justo cuando inyectaba el shim en Skyrim (DRM de Steam), lo puso en cuarentena y mató el agente. Es un falso positivo. Para desarrollo se resolvió con exclusiones de Defender limitadas a `%LOCALAPPDATA%\vink-dev` y `target\`. Para usuarios hay que **firmar con Authenticode** antes de la versión estable y enviar el falso positivo a Microsoft. Las instancias paralelas usan el shim más que nunca, así que esto es un requisito.
+- **Windows Defender** marcó como `Trojan:Win32/Bearfoos.A!ml` (heurística por comportamiento) el `vink.exe` sin firmar justo cuando inyectaba el shim en Skyrim (DRM de Steam), lo puso en cuarentena y mató el agente. En desarrollo se usaron exclusiones limitadas a `%LOCALAPPDATA%\vink-dev` y `target\`. La decisión vigente sobre el análisis de la detección y la firma se recoge en [E8.7](../plans/ROADMAP-V2.md#e87--confianza-y-firma).
 
 ## Puente a Steam: usar el Steam del escritorio desde la Child Session
 

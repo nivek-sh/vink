@@ -2,7 +2,7 @@
 members = [".", "crates/vink-shim", "crates/vink-release"]
 
 [workspace.package]
-version = "0.1.0-alpha.15"
+version = "0.1.0-alpha.20"
 license = "AGPL-3.0-or-later"
 repository = "https://github.com/nivek-sh/vink"
 
@@ -23,6 +23,7 @@ semver = "1.0.28"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = { version = "1.0", features = ["preserve_order"] }
 sha2 = "0.11.3"
+strsim = "0.11"
 toml = "0.8"
 ureq = { version = "3.6.0", default-features = false, features = ["native-tls-no-default", "gzip", "json"] }
 windows-core = "0.62"
@@ -80,11 +81,19 @@ features = [
     "Win32_System_WinRT_Graphics_Capture",
     "Win32_UI_Accessibility",
     "Win32_UI_HiDpi",
+    "Win32_UI_Input_Ime",
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ]
 
 [dev-dependencies]
+# For the shim's hooks, which the tests of app_input.rs run as well.
+iced-x86 = { version = "1.22", default-features = false, features = ["std", "decoder", "block_encoder"] }
 minisign = "0.10"
 schemars = { version = "1", default-features = false, features = ["derive", "std"] }
+
+# DirectInput, which the tests of app_input.rs read.
+[dev-dependencies.windows]
+version = "0.62"
+features = ["Win32_Devices_HumanInterfaceDevice"]
