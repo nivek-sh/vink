@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <title>vink</title>
+  <path fill="#0C0E19" d="M112 0 H400 Q512 0 512 112 V400 Q512 512 400 512 H112 Q0 512 0 400 V112 Q0 0 112 0 Z"/>
+  <path fill="#C394FF" d="M51 134 H154 L233 291 L175 378 Z"/>
+  <path fill="#781AFF" d="M173 374 L290 134 H461 L337 378 H175 Z"/>
+  <path fill="#FFFFFF" d="M294 165 L394 264 H348 L365 308 L343 317 L325 275 L294 306 Z"/>
+</svg>

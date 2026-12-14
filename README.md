@@ -1,94 +1,138 @@
-# vink
+# <img src="assets/vink.png" alt="" width="44" align="center"> vink
 
-<img src="assets/vink.png" alt="vink logo" width="96">
+**Run and test Windows apps and games on a second desktop while you keep using your PC.**
 
-**vink** runs and automates Windows desktop apps in the background. It opens a Windows Child Session with its own desktop, window focus, and keyboard and mouse input. An agent can launch an app, capture screenshots, and interact with it while you keep using your PC.
+vink opens a Windows Child Session with its own windows, focus, keyboard and mouse input. An agent inside the session can launch a build, interact with it and capture what happened. Control it from PowerShell, watch it from the system tray or let an AI coding agent drive it over the Model Context Protocol (MCP).
 
-vink is designed for testing software, games, and mods. It uses the host GPU through Windows Remote Desktop Services and shares the host's resources and file system. Manage a session from PowerShell, the Windows notification area, or an MCP client.
+[Install](#installation) · [First run](#quick-start) · [Try the DirectX demo](examples/demo/README.md) · [Connect an AI agent](#connect-an-mcp-client) · [Compatibility](COMPATIBILITY.md) · [Troubleshooting](docs/TROUBLESHOOTING.md)
 
-> [!WARNING]
-> **Microsoft Defender may block vink and quarantine `vink.exe`.** When that happens, `vink` stops working: commands fail with "access denied" or "not found", and the agent does not start. [What to do](#microsoft-defender-blocks-vink).
->
-> **When it has happened so far**
-> - Right after installing the elevated agent (`vink init --elevated` or `vink autostart install --elevated`), reported as `Behavior:Win32/Persistence.A!ml`.
-> - While vink was injecting its DLL into a game with Steam DRM, reported as `Trojan:Win32/Bearfoos.A!ml`.
->
-> **Why:** the alpha binaries do not have a Windows code signature (Authenticode) yet, and vink does things that malware also does. It registers a task that starts by itself as administrator, injects a DLL into the apps it tests, captures windows, and sends keyboard and mouse input. Names that end in `!ml` come from Defender's machine learning, not from a match with a known virus. We are [evaluating signing options](docs/ROADMAP.md#next). We have no confirmed date for signed binaries.
+## Which build broke the game?
+
+Two copies of a DirectX 11 app get the same seven keystrokes. The last one moves a square across the edge of the map. Build 2 keeps running. Build 4 crashes.
+
+![Animated summary of a demo run. Build 4 crashes on the last keypress, bisect identifies build 3 as the first failure, and build 5 passes three times.](assets/regression.gif)
+
+*Animated illustration of a real run. [See the original frames and pixel diff](examples/demo/README.md#the-story).*
+
+- [`vink shadow`](#the-same-steps-in-both-copies) replays the recording in both copies and captures the first difference. Here it caught an access violation in `demo_mod.dll`.
+- [`vink bisect`](#find-the-build-that-broke-it) tries the saved builds and finds the first one that reproduces the crash. In this run it took 14 attempts to narrow it down to **build 3**.
+- [`vink repeat`](#repeat-a-case) runs the same case against the fix. **Build 5 passed 3 out of 3 times.** [`vink report`](#report-what-failed) puts the evidence in an HTML file you can open offline.
+
+**[Run the demo yourself](examples/demo/README.md)** with the included app and five builds of a mod. Allow 4–6 minutes after compilation. Use **alpha.21 or later** for the crash detection fix in `vink case run`.
+
+## What can I do with vink?
+
+| I want to… | Start here |
+| --- | --- |
+| Test a desktop app without losing focus in my editor | [Launch Notepad, type and take a screenshot](#quick-start). Open one app or the entire session from the tray. |
+| Check a local build or mod after a change | [Deploy and verify](#check-a-change-in-one-command) in one command. Inspect the settled frame, new log lines and process health. |
+| Let an AI agent use a GUI | [Connect via MCP](#connect-an-mcp-client). Read controls with UI Automation, find text with OCR and request only the part of the image that changed. |
+| Test a game with a controller or run two copies | Try [held keys, relative mouse and virtual gamepad](#game-input-held-keys-relative-mouse-and-virtual-gamepad), [Steam support](#steam-games) or [two copies with separate saves](#two-copies-of-the-same-app). [Discover which folders to separate](#find-what-a-new-app-needs). |
+| Turn a manual bug report into a test | [Record what you do](#record-what-you-do-yourself), [generate a scenario](#make-a-test-from-a-recording) or [export a reproducible case](#share-a-run-as-a-case). |
+| Catch regressions in CI | [Run TOML scenarios](#automated-tests) with screenshot checks and JUnit output on a self-hosted Windows runner. Set [performance limits](#performance-limits) or use the [Python and TypeScript SDKs](#python-and-typescript-sdks). |
 
 ## Compatibility
 
-- This alpha targets **Windows 11 Pro x64**. Initial setup requires administrator privileges. Hardware acceleration requires a WDDM-compatible graphics driver.
-- Windows 10 and other Windows editions are unverified. This alpha ships Windows x64 binaries only.
-- vink includes profiles for Notepad and **SP Football Life 2027** (see the [profile gallery](profiles/README.md)). Graphics and input compatibility vary by app. When you run two games at once, they share GPU capacity and VRAM.
+- **Windows 11 Pro x64** is the target for this alpha. Other Windows editions and Windows 10 are unverified. Setup needs administrator approval and your Windows account password. Hardware acceleration requires a WDDM-compatible driver. [See tested apps and GPUs](COMPATIBILITY.md).
+- **The session shares your Windows account, files, registry and GPU.** Treat apps, profiles and automation as code running on your PC. The separate desktop provides no security sandbox. [Security model](SECURITY.md) · [Windows Child Sessions](https://learn.microsoft.com/en-us/windows/win32/api/wtsapi32/nf-wtsapi32-wtsenablechildsessions) · [GPU acceleration in RDS](https://learn.microsoft.com/en-us/windows-server/remote/remote-desktop-services/rds-supported-config#support-for-graphics-processing-unit-gpu-acceleration)
+- **Game support varies.** Some features use the optional `vink_shim.dll`. Avoid these features in online games with anti-cheat. Two copies share GPU time and VRAM.
 
-Microsoft documents the APIs and graphics support vink uses. [Windows Child Sessions](https://learn.microsoft.com/en-us/windows/win32/api/wtsapi32/nf-wtsapi32-wtsenablechildsessions) · [GPU acceleration in RDS](https://learn.microsoft.com/en-us/windows-server/remote/remote-desktop-services/rds-supported-config#support-for-graphics-processing-unit-gpu-acceleration)
+> [!WARNING]
+> The alpha binaries lack an Authenticode signature. Microsoft Defender has quarantined `vink.exe` during elevated setup and when loading the shim in a game. [Check a Defender alert](#microsoft-defender-blocks-vink) · [Verify the installer before running it](#verify-the-installer-before-running-it)
 
 ## Installation
 
-1. Install vink from a regular **PowerShell** window. No administrator rights are needed.
+Install from a regular PowerShell window. The command below runs the current installer from the repository's `main` branch. To inspect and authenticate the script first, use the [verification instructions](#verify-the-installer-before-running-it).
 
-   ```powershell
-   irm https://raw.githubusercontent.com/nivek-sh/vink/main/install.ps1 | iex
-   ```
+```powershell
+irm https://raw.githubusercontent.com/nivek-sh/vink/main/install.ps1 | iex
+```
 
-   The script downloads the latest release, checks the signature of its checksums against the release key it carries ([`keys/minisign.pub`](keys/minisign.pub)), checks the archive's SHA-256, and only then installs it to `%LOCALAPPDATA%\Programs\vink`, and adds that folder to your user `PATH`. It also copies the example profiles to `%APPDATA%\vink\profiles` without overwriting existing ones. Open a new terminal afterwards so `vink` works from any folder.
+The installer verifies the signed checksums and the archive's SHA-256, installs to `%LOCALAPPDATA%\Programs\vink` and adds it to your user `PATH`. It copies example profiles to `%APPDATA%\vink\profiles` and preserves existing ones. [Release key](keys/minisign.pub) · [Installer options](#installer-options)
 
-   This checks what the script downloads, not the script itself: you run whatever `main` contains at that moment, trusting GitHub and this repository. To check the installer first, see [Verify the installer before running it](#verify-the-installer-before-running-it).
+Run the setup command in a **new** PowerShell window.
 
-2. In a new regular PowerShell window, run the setup. Windows asks once for administrator approval.
+```powershell
+vink init
+```
 
-   ```powershell
-   vink init
-   ```
+Approve the Windows prompt. `init` enables Child Sessions and the GPU policy, registers the standard agent, saves your credentials in Windows Credential Manager and runs `vink doctor`. **Restart Windows after the first setup** so the session can use your GPU. Run `vink doctor` again if anything fails.
 
-   `init` enables Child Sessions and the GPU policy (`vink setup`), registers the agent to start in the Child Session (`vink autostart install`), saves your credentials in Windows Credential Manager (`vink auth save`), and finishes with `vink doctor`. You can also run those commands yourself; commands that need administrator rights, such as `setup`, ask Windows for approval themselves, so a normal PowerShell is enough.
+## Quick start
 
-   This standard agent starts through a Scheduled Task of your own account, `vink-child-agent-<your SID>`, which needs no administrator rights and exits at once on your normal desktop. Your startup programs (Task Manager > Startup apps) do not open a second time in the Child Session; `vink up --startup-apps` or `startup_apps = true` in a profile's `[session]` starts them there too. Some programs that are already open on your desktop, such as Docker Desktop, then show their window on it. Your startup settings and your normal logon stay as they are. Versions up to 0.1.0-alpha.15 registered the standard agent as one of those startup programs, so all of them opened in the session: run `vink autostart install` once after updating to change that. `vink autostart status` shows what is registered, and `vink autostart remove` removes it.
+With the standard agent, try the bundled Notepad profile. The session starts hidden. Run these commands from a writable folder and look for `frame.png` there.
 
-3. Restart Windows if this was the first setup, so Child Sessions use your GPU. Run `vink doctor` at any time to check the installation; it prints the command that fixes each problem.
+```powershell
+vink up --profile notepad
+vink run --profile notepad
+vink key Ctrl+N --profile notepad    # Start in a fresh tab
+vink type "Testing vink" --profile notepad
+vink screenshot --profile notepad --out frame.png
+```
 
-4. Some apps ask for administrator rights. Many launchers ask without needing them: try `run_as_invoker = true` in the profile (or `vink launch --run-as-invoker`) first, which starts them without elevation.
+Open `frame.png` to check that it shows **Testing vink**. Right-click the vink tray icon and choose Notepad to see just that window. Use `vink preview show` for the whole desktop. Closing the preview leaves the session running.
 
-   An app that really needs administrator rights needs the elevated agent. That agent still starts apps with your standard rights, unless the profile has `elevated = true` (or you pass `vink launch --elevated`): only then does the app run elevated, including the processes it starts. Install it with `vink init --elevated`, or with `vink autostart install --elevated` when vink is already set up (Windows asks for administrator approval; [Defender may block this step](#microsoft-defender-blocks-vink)). This copies vink to `%ProgramFiles%\vink`, which only administrators can change, and registers a Scheduled Task that starts the agent from there. Run the same command again after `vink update` so the elevated copy matches your version.
+When you're done, save any work in the Child Session before logging it off.
 
-   Any process running as you can reach the elevated agent, so it only launches the apps you allow, and refuses `exec`. The allow list sits in `%ProgramFiles%\vink`, so changing it asks for administrator approval; the agent reads it at every launch, so no restart is needed:
+```powershell
+vink shutdown
+```
 
-   ```powershell
-   vink allow add fl27                           # a profile: its launch_exe, args and working_dir
-   vink allow add fl27 --instance b              # also the copy b, with the profile's [instances] args
-   vink allow add "C:\Tools\tool.exe"            # an executable, without arguments
-   vink allow list                               # what is allowed, and what changed since
-   vink allow remove fl27
-   ```
+**Next steps** · [Create a profile for your app](#test-football-life-2027-or-another-app) · [Connect an MCP client](#connect-an-mcp-client) · [Run the demo](examples/demo/README.md) · [Try a real bug](docs/PILOTS.md)
 
-   vink records each allowed app's SHA-256 and refuses to launch it after it changes; run `vink allow add` again after you update the app. Mark such profiles with `elevated = true`: `vink run` then says what is missing before it launches, and `vink doctor` checks them.
+## Setup reference
 
-   Two options change what the elevated agent accepts: `vink autostart install --elevated --allow-exec` also allows `exec` (commands run as administrator), and `--admin-clients-only` lifts the limits but only lets elevated clients connect.
+<details>
+<summary>Startup apps, permissions, elevated agents and allowed apps</summary>
+
+`vink init` runs `vink setup`, `vink autostart install`, `vink auth save` and `vink doctor`. You can also run those commands individually from a regular PowerShell window.
+
+The standard agent starts through a Scheduled Task of your own account, `vink-child-agent-<your SID>`, which needs no administrator rights and exits at once on your normal desktop. Your startup programs (Task Manager > Startup apps) do not open a second time in the Child Session; `vink up --startup-apps` or `startup_apps = true` in a profile's `[session]` starts them there too. Some programs that are already open on your desktop, such as Docker Desktop, then show their window on it. Your startup settings and your normal logon stay as they are. Versions up to 0.1.0-alpha.15 registered the standard agent as one of those startup programs, so all of them opened in the session: run `vink autostart install` once after updating to change that. `vink autostart status` shows what is registered, and `vink autostart remove` removes it.
+
+Some apps ask for administrator rights. Many launchers ask without needing them: try `run_as_invoker = true` in the profile (or `vink launch --run-as-invoker`) first, which starts them without elevation.
+
+An app that really needs administrator rights needs the elevated agent. That agent still starts apps with your standard rights, unless the profile has `elevated = true` (or you pass `vink launch --elevated`): only then does the app run elevated, including the processes it starts. Install it with `vink init --elevated`, or with `vink autostart install --elevated` when vink is already set up (Windows asks for administrator approval; [Defender may block this step](#microsoft-defender-blocks-vink)). This copies vink to `%ProgramFiles%\vink`, which only administrators can change, and registers a Scheduled Task that starts the agent from there. Run the same command again after `vink update` so the elevated copy matches your version.
+
+Any process running as you can reach the elevated agent, so it only launches the apps you allow, and refuses `exec`. The allow list sits in `%ProgramFiles%\vink`, so changing it asks for administrator approval; the agent reads it at every launch, so no restart is needed:
+
+```powershell
+vink allow add fl27                           # a profile: its launch_exe, args and working_dir
+vink allow add fl27 --instance b              # also the copy b, with the profile's [instances] args
+vink allow add "C:\Tools\tool.exe"            # an executable, without arguments
+vink allow list                               # what is allowed, and what changed since
+vink allow remove fl27
+```
+
+vink records each allowed app's SHA-256 and refuses to launch it after it changes; run `vink allow add` again after you update the app. Mark such profiles with `elevated = true`: `vink run` then says what is missing before it launches, and `vink doctor` checks them.
+
+Two options change what the elevated agent accepts: `vink autostart install --elevated --allow-exec` also allows `exec` (commands run as administrator), and `--admin-clients-only` lifts the limits but only lets elevated clients connect.
 
 The agent listens on a named pipe, `\\.\pipe\vink\<your SID>\<port>`, that only your Windows account can open; other accounts and low-integrity processes such as browser sandboxes are rejected, and clients refuse a pipe served by another account. Any process running as you can still send requests, and commands run through `exec` inherit the agent's privileges. Use elevated autostart only on a trusted machine when a test app requires it.
 
+</details>
+
+<details>
+<summary>Microsoft Defender alerts and quarantined files</summary>
+
 ### Microsoft Defender blocks vink
 
-1. **Check what was blocked.** Open **Windows Security** > **Virus & threat protection** > **Protection history**. The entry should name a file in one of vink's own folders, listed below. If it names something else, do not allow it.
+If commands suddenly fail with “access denied” or “not found”, check whether Defender quarantined the executable. Reports so far include `Behavior:Win32/Persistence.A!ml` during elevated setup and `Trojan:Win32/Bearfoos.A!ml` while loading the shim in a Steam game.
+
+1. **Check what was blocked.** Open **Windows Security** > **Virus & threat protection** > **Protection history**. The entry should name a file in `%LOCALAPPDATA%\Programs\vink` or, for the elevated agent, `%ProgramFiles%\vink`. If it names something else, do not allow it.
 2. **Check where your copy came from.** Use only [this repository's releases](https://github.com/nivek-sh/vink/releases). `install.ps1` and `vink update` verify the release signature and the SHA-256 checksum of what they download. That is not the Windows signature (Authenticode) that Defender looks at.
-3. **Decide whether to exclude vink's folders.** Defender stops scanning an excluded folder, so anything that gets into it later goes unnoticed too. If you accept that, run this in an administrator PowerShell window:
+3. **Review the detection before reinstalling.** If you think the alert is a false positive, [submit the file to Microsoft](https://www.microsoft.com/wdsi/filesubmission). Keep protection enabled. A folder exclusion would also cover other programs written there later. If you cannot verify the file, leave it quarantined.
 
-   ```powershell
-   Add-MpPreference -ExclusionPath "$env:LOCALAPPDATA\Programs\vink"   # the vink command
-   Add-MpPreference -ExclusionPath "$env:ProgramFiles\vink"            # only for the elevated agent
-   ```
+</details>
 
-   Only administrators can change the second folder. Any program you run can write to the first one, so it carries more risk. If you approve the administrator prompt with a different account, write the first path in full. Do not exclude whole drives or your user folder, and do not turn Defender off.
-4. **Install again**, because the quarantined file is gone: run the installer, and `vink autostart install --elevated` if you use the elevated agent.
-
-If you would rather not add exclusions, do not use vink until signed releases are available. You can report the file to Microsoft as a [false positive](https://www.microsoft.com/wdsi/filesubmission). To remove the exclusions later, run the same commands with `Remove-MpPreference`.
+<details>
+<summary>Verify a release, choose an installer version or update vink</summary>
 
 ### Verify the installer before running it
 
 From `v0.1.0-alpha.16` on, each release includes its installer as `vink-<tag>-install.ps1`, and as `install.ps1` with the same contents. Download it without running it:
 
 ```powershell
-$tag = 'v0.1.0-alpha.21'   # the release you want
+$tag = 'v0.1.0-alpha.22'   # the release you want
 $base = "https://github.com/nivek-sh/vink/releases/download/$tag"
 Invoke-WebRequest "$base/vink-$tag-install.ps1" -OutFile "vink-$tag-install.ps1"
 ```
@@ -127,7 +171,7 @@ powershell -ExecutionPolicy Bypass -File "vink-$tag-install.ps1" -Version $tag
 To pass options with the one-liner, run the script as a script block:
 
 ```powershell
-& ([scriptblock]::Create((irm https://raw.githubusercontent.com/nivek-sh/vink/main/install.ps1))) -Version v0.1.0-alpha.21
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/nivek-sh/vink/main/install.ps1))) -Version v0.1.0-alpha.22
 ```
 
 | Option | Effect |
@@ -154,23 +198,16 @@ While you run an alpha or beta, `vink update` follows prereleases. Stable versio
 
 `vink update` checks the signature of the release checksums and the archive's SHA-256 before it stops the session or replaces any file, and refuses unsigned releases, like `install.ps1`. It replaces the files in place, so autostart keeps pointing at the same `vink.exe`. It refuses to update while a session is running unless you pass `--restart`. Other vink processes, such as an MCP client running `vink mcp`, keep the previous version until you restart them. Each step (download, signature and checksum, stopping the session, installing, starting it again) is printed to stderr as it happens; with `--output json` (or when stdout is piped) a JSON summary goes to stdout. If you use elevated autostart and did not run the update as administrator, the elevated agent keeps the old version: `vink update` prints the exact `vink autostart install --elevated ...` command to run (it asks Windows for administrator approval), with your instance, `--allow-*` options and allowed apps (by profile name when a profile launches them), and warns about allowed apps that changed since they were allowed. `vink doctor` and `vink autostart status` show the same command.
 
-## Quick start
+</details>
 
-```powershell
-vink profile list
-vink up --profile notepad
-vink run --profile notepad
-vink key Ctrl+N --profile notepad    # a new tab: Notepad reopens the tabs of your last session
-vink type "Testing vink" --profile notepad
-vink screenshot --profile notepad --out frame.png
-vink preview show
-vink preview hide
-vink shutdown
-```
+## Command reference
 
-`up` opens the session with its preview hidden. Right-clicking the vink icon in the Windows notification area lists the apps open in the Child Session (vink runs by their label, such as `fl27` or `fl27@b`, and other windows by process name and title). Picking an app opens a separate `vink view` window for it without a console; when two or more runs are open, **Show side by side** opens them together. The menu also lets you show or hide the full RDP preview window (clicking **X** hides it and keeps the session running) or shut down and log off the Child Session. `stop --profile notepad` closes the app, while `shutdown` also logs off the Child Session.
+Run `vink --help` to list commands, or `vink profile list` to see the available profiles. The tray menu lists runs by label (such as `fl27@b`) and other windows by process and title. Select an app to open `vink view`, or choose **Show side by side** when two or more runs are open. `vink stop --profile notepad` closes just the app. `vink shutdown` logs off the whole Child Session.
 
 At a terminal, commands print readable text. When stdout is piped or redirected they print JSON, so scripts can parse it. `--output text` or `--output json` (or the `VINK_OUTPUT` environment variable) picks one explicitly. The MCP server always answers in JSON.
+
+<details>
+<summary>Profiles, deployment, runs, logs, crash reports and performance</summary>
 
 ## Test Football Life 2027 or another app
 
@@ -371,6 +408,11 @@ The start counts when the window shows something that is not all of one color, s
 
 To measure at a certain point of the app, such as inside a level, put the same `[limits]` in a scenario of [`vink test`](#automated-tests).
 
+</details>
+
+<details>
+<summary>Events, waits, multi-step actions, clipboard, game input and Steam</summary>
+
 ### Events
 
 `vink events` streams what happens in the Child Session as JSON lines, so a script can wait for something instead of polling:
@@ -490,6 +532,11 @@ vink launch "C:\Program Files (x86)\Steam\steamapps\common\MyGame\game.exe" --st
 ```
 
 Point it at the game's own executable, not at Steam. The game runs with your account, so your profile shows it as being played. It needs no administrator rights and changes nothing in the game. Steam runs with your standard rights and cannot follow a game that runs as administrator, so leave `elevated` off for Steam games. The Steam overlay (Shift+Tab) does not open: Steam loads it into the game but does not start its window, probably because the client and the game are in different sessions. Steam Input is untested; vink's own virtual gamepad works. If the game is not in a Steam library folder (a copy, for example), put a `steam_appid.txt` with its app id next to the executable, or it may open on your desktop.
+
+</details>
+
+<details>
+<summary>Multiple copies, shadow comparisons, discovery, saved states and generations</summary>
 
 ### Two copies of the same app
 
@@ -735,9 +782,14 @@ Some limits:
 - Both copies must fit in your GPU's memory. Before starting another copy of a profile, `vink run` checks free dedicated VRAM against `[instances] vram_mb` (or the largest running copy of that profile) plus `[instances] vram_margin_mb` (default 512 MB). By default it warns (`[instances] vram = "warn"`); set `vram = "refuse"` or `"off"`, or override for one launch with `--vram warn|refuse|off`. Set `[instances] max = N` to cap how many live copies of the profile can run at once. If a second copy exits with code 0 within `[instances] handover_ms` (default 5000 ms, override with `--handover-ms`, `0` disables) without showing a window while another copy is running, `vink run` warns that the app probably handed the launch over to the running copy.
 - This uses `vink_shim.dll`, so do not use it with online games that have anti-cheat.
 
+</details>
+
+<details>
+<summary>MCP setup, screenshots, OCR, UI Automation and resources</summary>
+
 ## Connect an MCP client
 
-Register `vink mcp` as a local server over `stdio`. Adjust the configuration for your client.
+Register `vink mcp` as a local server over `stdio` in a trusted client. After setup, try asking the agent to “Open Notepad in vink, create a new tab, type 'Hello from vink' and return a screenshot.” Adjust the configuration for your client.
 
 ```json
 {
@@ -777,6 +829,11 @@ vink also offers MCP resources, which a client can read or watch instead of poll
 A client that opens `subscriptions/listen` with `resourceSubscriptions` gets `notifications/resources/updated` when one changes. Window changes come from the agent's events, a run's logs from new lines in its log files, and the status from runs ending or the session going down. Changes closer together than 250 ms are announced once.
 
 To cut tool calls, `vink_act` runs a plan of input and waits in one call, `vink_wait_visual` replaces fixed sleeps, `vink_clipboard` pastes long text, `vink_verify_change` restarts, deploys, launches and checks an app in one call, `vink_health` summarizes run status, crash forensics, FPS/VRAM, logs and the last frame, `vink_bench` exports and compares JSON performance reports and checks the profile's `[limits]`, and `vink_compare` captures and compares two running copies side by side with pixel diff, FPS/VRAM deltas and one-sided log errors. `vink_shadow` (experimental) does a recording's steps in two copies and finds where they part ways, and `vink_report` writes a page about a case for somebody without vink (see the sections above).
+
+</details>
+
+<details>
+<summary>Automated scenarios, visual checks and GitHub Actions</summary>
 
 ## Automated tests
 
@@ -843,13 +900,18 @@ It measures the app that the last `run` or `launch` step started, and closes it 
 For CI, the repository is also a GitHub Action. Child Sessions need Windows 11 Pro, Enterprise or Education, so use a self-hosted runner where `vink doctor` passes:
 
 ```yaml
-- uses: nivek-sh/vink@v0.1.0-alpha.21
+- uses: nivek-sh/vink@v0.1.0-alpha.22
   with:
     scenarios: tests/vink
-    version: v0.1.0-alpha.21
+    version: v0.1.0-alpha.22
 ```
 
 The runner must run in your signed-in Windows session (start it with `run.cmd`, for example from a logon task), not as a Windows service: a service runs in session 0, which cannot open a Child Session. GitHub does not charge for self-hosted runners. On a public repository, anyone who opens a pull request could run code on that machine, so only trigger the job on pushes to your branches or by hand (`workflow_dispatch`), never on `pull_request` from forks.
+
+</details>
+
+<details>
+<summary>Record, replay and turn manual steps into a test</summary>
 
 ## Record and replay
 
@@ -961,6 +1023,11 @@ text = "Saved"
 - Custom-drawn lists and sliders whose picture changes with their value are found by position.
 - A picture stops matching when the theme, the scaling or the font changes.
 - Files that the app had when you recorded (saved states, generations) are not part of the scenario.
+
+</details>
+
+<details>
+<summary>Export a case, repeat it, bisect builds and create an HTML report</summary>
 
 ### Share a run as a case
 
@@ -1097,6 +1164,11 @@ vink report c-4f0c --with broken.json --with fixed.json --out report.html
 
 Some limits: each picture may have up to 40 million pixels, only the last 256 KB of each log go in, and `vink case run` keeps no pictures or logs of its own, so those are from the original run. A result of `vink case run` is about one run: a crash that depends on timing may stay away without a fix, so give the report a `vink repeat` too. MCP clients have `vink_report`.
 
+</details>
+
+<details>
+<summary>SDK examples and optional local usage metrics</summary>
+
 ## Python and TypeScript SDKs
 
 To drive vink from your own test code, use the [Python SDK](sdk/python/README.md) or the [TypeScript SDK](sdk/typescript/README.md). Both start `vink mcp` and call its tools, so they have every capability described above and the same security checks:
@@ -1113,7 +1185,9 @@ with Vink() as vink:
 
 ## Usage metrics (optional, local)
 
-vink records nothing by default. `vink metrics enable` starts writing one line per CLI command and MCP tool call to `%LOCALAPPDATA%\vink\metrics.jsonl`: its name, whether it succeeded, and how long it took. No arguments, paths or error messages are recorded, and nothing is sent anywhere. `vink metrics show` summarizes calls, failures and p50/p95 durations per command; `vink metrics disable` stops recording and `vink metrics clear` deletes the log.
+Usage metrics are off by default. `vink metrics enable` starts writing one line per CLI command and MCP tool call to `%LOCALAPPDATA%\vink\metrics.jsonl`: its name, whether it succeeded, and how long it took. No arguments, paths or error messages are recorded, and nothing is sent anywhere. `vink metrics show` summarizes calls, failures and p50/p95 durations per command; `vink metrics disable` stops recording and `vink metrics clear` deletes the log.
+
+</details>
 
 ## Documentation
 
@@ -1137,7 +1211,9 @@ cargo build --workspace --release --locked
 .\target\release\vink.exe --version
 ```
 
-Cargo builds `target\release\vink.exe` and `target\release\vink_shim.dll`. `vink update` does not update a build inside `target\`; pull and rebuild instead. GitHub Actions builds and publishes the Windows x64 ZIP, its `SHA256SUMS.txt`, and `install.ps1` when you push a tag that matches the Cargo version, such as `v0.1.0-alpha.2`.
+Cargo builds `vink.exe`, the windowless launcher `vinkw.exe` and `vink_shim.dll` under `target\release`. To update a local build, pull and rebuild. GitHub Actions publishes the Windows x64 ZIP, installer and signed checksums when a version tag matches the Cargo version.
+
+Both executables embed [the Windows icon](assets/vink.ico). After editing [the vector source](assets/vink.svg), run `pwsh -File assets/build-icon.ps1` on Windows to regenerate the PNG and ICO before building. The smallest sizes use a wider pointer for the notification area.
 
 ## License
 
