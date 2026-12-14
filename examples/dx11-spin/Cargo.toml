@@ -8,7 +8,9 @@ description = "Small Direct3D 11 app with continuous animation, used as a vink b
 
 # Not part of the vink workspace: build it on its own.
 [workspace]
-members = [".", "crash-mod"]
+members = [".", "crash-mod", "demo-mod"]
+# demo-mod is built only on request (examples/demo/build.ps1), so a plain
+# build has no mod next to the app.
 default-members = [".", "crash-mod"]
 
 [dependencies.windows]

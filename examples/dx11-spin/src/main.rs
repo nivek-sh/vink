@@ -44,6 +44,11 @@
 //!   these starts, such as `2,5`. The file counts them, so keep it where no
 //!   instance has its own.
 //!
+//! For the demo of two builds (`examples/demo`):
+//! - `--mod <FILE>`: load a mod (`demo-mod`), from the app's folder unless the
+//!   path is absolute. The app tells it each move of the green square, draws
+//!   the edge of its map and ends the title with the mod's build number.
+//!
 //! `--form` opens a window with controls and text instead (see `form.rs`).
 
 #![windows_subsystem = "windows"]
@@ -247,6 +252,55 @@ impl ModDll {
             f(delay_ms);
         } else if delay_ms > 0 {
             std::thread::sleep(Duration::from_millis(u64::from(delay_ms)));
+        }
+    }
+}
+
+/// A mod loaded with `--mod` (see `demo-mod`).
+struct GameMod {
+    _module: HMODULE,
+    player_moved: extern "C" fn(i32, i32) -> u32,
+    build: Option<u32>,
+    map_width: Option<i32>,
+}
+
+impl GameMod {
+    /// `None` when the file is missing or is not such a mod.
+    fn load(file: &str) -> Option<Self> {
+        let mut path = PathBuf::from(file);
+        if path.is_relative() {
+            path = std::env::current_exe().ok()?.parent()?.join(path);
+        }
+        if !path.is_file() {
+            return None;
+        }
+        let wide = HSTRING::from(path.as_os_str());
+        let module = unsafe { LoadLibraryW(&wide) }.ok()?;
+        let export = |name| unsafe { GetProcAddress(module, name) };
+        let player_moved = export(s!("mod_player_moved"))?;
+        let build = export(s!("mod_build"));
+        let map_width = export(s!("mod_map_width"));
+        // SAFETY: the signatures are those that `demo-mod` exports.
+        unsafe {
+            Some(Self {
+                _module: module,
+                player_moved: std::mem::transmute::<
+                    unsafe extern "system" fn() -> isize,
+                    extern "C" fn(i32, i32) -> u32,
+                >(player_moved),
+                build: build.map(|f| {
+                    std::mem::transmute::<
+                        unsafe extern "system" fn() -> isize,
+                        extern "C" fn() -> u32,
+                    >(f)()
+                }),
+                map_width: map_width.map(|f| {
+                    std::mem::transmute::<
+                        unsafe extern "system" fn() -> isize,
+                        extern "C" fn() -> i32,
+                    >(f)()
+                }),
+            })
         }
     }
 }
@@ -537,6 +591,22 @@ fn main() -> Result<()> {
         debug_log(&format!("dx11-spin: {tag} started"));
     }
 
+    let mod_file = opt_str("--mod");
+    let game_mod = mod_file.as_deref().and_then(GameMod::load);
+    // Ends the title when there is `--mod`, so that the plain app's stays as it was.
+    let mod_title = match (&mod_file, &game_mod) {
+        (None, _) => String::new(),
+        (Some(file), None) => {
+            debug_log(&format!("dx11-spin: no mod in {file}"));
+            " | mod missing".into()
+        }
+        (Some(file), Some(m)) => {
+            let build = m.build.map_or("?".into(), |b| b.to_string());
+            debug_log(&format!("dx11-spin: mod {file} build {build} loaded"));
+            format!(" | mod build {build}")
+        }
+    };
+
     unsafe {
         let instance = GetModuleHandleW(None)?;
         let class = w!("VinkDx11Spin");
@@ -591,6 +661,9 @@ fn main() -> Result<()> {
         // What input did, as it is drawn: player, click and inputs.
         let mut shown = INPUT.with_borrow(|i| (i.player, i.click, i.inputs));
         let mut changed_at: Option<Instant> = None;
+        // Where the mod last saw the green square. It is told from this loop,
+        // not from the window procedure, so that a crash in it is not lost.
+        let mut mod_saw = INPUT.with_borrow(|i| i.player);
 
         loop {
             while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
@@ -728,6 +801,19 @@ fn main() -> Result<()> {
                         std::mem::take(&mut i.dirty),
                     )
                 });
+            if let Some(m) = &game_mod
+                && player != mod_saw
+            {
+                mod_saw = player;
+                (m.player_moved)(player.0, player.1);
+            }
+            if let Some(edge) = game_mod.as_ref().and_then(|m| m.map_width) {
+                gpu.ctx.ClearView(
+                    &rtv,
+                    &[0.85, 0.85, 0.85, 1.0],
+                    Some(&[rect(edge, 0, 2, (ch - CELL - 8).max(0))]),
+                );
+            }
             let now = (player, click, inputs);
             if shown == now {
                 changed_at = None;
@@ -803,7 +889,7 @@ fn main() -> Result<()> {
                 let mut cursor = POINT::default();
                 let _ = GetCursorPos(&mut cursor);
                 let pad_flag = if pad_connected { "on" } else { "off" };
-                let title = format!(
+                let mut title = format!(
                     "vink dx11-spin | frame {frame} | {:.0} fps | player {},{} | click {click} | input {inputs} | {}s | rdp {rdp} | held {held_count} vk=0x{last_vk:02X} | raw {},{} | pad {pad_flag} cur=0x{:04X} last=0x{:04X} lx={} rt={} hits={pad_hits} | polled L{} R{} U{} D{} cursor {},{} front {} moves {moves} lost {lost_focus} | buttons R{} M{} X1 {} X2 {} | wheel {},{}",
                     fps_mark.2,
                     player.0,
@@ -829,6 +915,7 @@ fn main() -> Result<()> {
                     wheel.0 / WHEEL_DELTA as i32,
                     wheel.1 / WHEEL_DELTA as i32,
                 );
+                title.push_str(&mod_title);
                 let _ = SetWindowTextW(hwnd, &HSTRING::from(title));
             }
         }

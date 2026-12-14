@@ -24,6 +24,10 @@ Oracle test switches (for verifying crash forensics, hang detection, `OutputDebu
 - `--differ-from-input <N>`: draws a blue block from the `N`-th input on, as a build with a bug would. With the two above, it tests `vink shadow`.
 - `--fail-on-starts <LIST>` (`--starts-file <PATH>`): the crash or hang above happens only in these starts, such as `2,5`, to test `vink repeat`. The file counts the starts. Keep it out of the folders that an instance has of its own, or each one counts for itself.
 
+For the demo of two builds ([examples/demo](../demo/README.md)):
+
+- `--mod <FILE>`: loads a mod (`demo-mod`, built only on request), from the app's folder unless the path is absolute. The app tells it each move of the green square, draws the right edge of its map as a grey line, and ends the title with `mod build N`. Without `--mod` nothing changes.
+
 `--form` opens a plain window with controls instead of the animation, to test what finds things in an app (`vink record to-scenario --learn`). It has a field named "Name", a button, the painted text "Play level" and a drawing, and a line at the bottom says what it did last. The button writes what the field has in that line.
 
 - `--form-button <TEXT>`: what the button says (default "Save").

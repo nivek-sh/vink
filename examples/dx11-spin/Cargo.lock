@@ -7,6 +7,10 @@ name = "crash-mod"
 version = "0.1.0"
 
 [[package]]
+name = "demo-mod"
+version = "0.1.0"
+
+[[package]]
 name = "dx11-spin"
 version = "0.1.0"
 dependencies = [

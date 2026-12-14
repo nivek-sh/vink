@@ -1359,6 +1359,27 @@ mod tests {
         }
         assert!(count >= 2);
     }
+
+    /// The template of `examples/demo`, with the paths that its build.ps1 puts in.
+    #[test]
+    fn demo_profile_parses() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("examples")
+            .join("demo")
+            .join("dx11-spin-demo.toml");
+        let text = std::fs::read_to_string(&path)
+            .unwrap()
+            .replace("@APP_EXE@", "C:/demo/app/dx11-spin.exe")
+            .replace("@STAGING@", "C:/demo/staging");
+        let prof = parse_profile(&text).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        assert_eq!(prof.app.name, "dx11-spin-demo");
+        assert_eq!(prof.app.input, crate::protocol::InputSource::Shim);
+        assert!(prof.app.crash_monitor);
+        assert!(prof.app.stop_processes.is_empty());
+        assert_eq!(prof.instances.folders, ["{app_dir}"]);
+        assert_eq!(prof.deploy.len(), 1);
+    }
+
     #[test]
     fn a_key_that_no_section_has_is_refused() {
         let app = "[app]\nname = \"g\"\nlaunch_exe = \"g.exe\"\n";
