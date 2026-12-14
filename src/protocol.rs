@@ -661,6 +661,16 @@ pub enum AgentRequest {
         #[serde(default, skip_serializing_if = "is_zero_ms")]
         wait_ms: u64,
     },
+    /// Named mutexes, events, semaphores and sections in the agent's session
+    /// and the global namespace and, with a run, the ones its processes hold
+    /// (feature `named_objects`, see `named_objects.rs`).
+    NamedObjects {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        run_id: Option<String>,
+        /// Only what the run holds, without the namespace lists.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        held_only: bool,
+    },
 }
 
 /// What a `control` request does.
@@ -1540,6 +1550,10 @@ mod tests {
                 hwnd: Some(9),
                 wait_ms: 250,
             },
+            AgentRequest::NamedObjects {
+                run_id: Some("r1-2".into()),
+                held_only: true,
+            },
         ]
     }
 
@@ -1604,7 +1618,7 @@ mod tests {
     #[test]
     fn every_request_round_trips_through_the_envelope() {
         let reqs = all_requests();
-        assert_eq!(reqs.len(), 38, "add new request kinds to all_requests()");
+        assert_eq!(reqs.len(), 39, "add new request kinds to all_requests()");
         for req in reqs {
             let sent = wire(&req);
             assert_eq!(sent["seq"], 7);
@@ -1661,7 +1675,8 @@ mod tests {
                 "run_health",
                 "gpu_memory",
                 "live_input",
-                "control"
+                "control",
+                "named_objects"
             ]
         );
     }

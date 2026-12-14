@@ -31,23 +31,23 @@ const OBJECTS: [&str; 5] = [
 ];
 
 #[repr(C)]
-struct UnicodeString {
-    length: u16,
-    maximum_length: u16,
-    buffer: *mut u16,
+pub(crate) struct UnicodeString {
+    pub(crate) length: u16,
+    pub(crate) maximum_length: u16,
+    pub(crate) buffer: *mut u16,
 }
 
 #[repr(C)]
-struct ObjectAttributes {
-    length: u32,
-    root_directory: *mut c_void,
-    object_name: *const UnicodeString,
-    attributes: u32,
-    security_descriptor: *const c_void,
-    security_quality_of_service: *const c_void,
+pub(crate) struct ObjectAttributes {
+    pub(crate) length: u32,
+    pub(crate) root_directory: *mut c_void,
+    pub(crate) object_name: *const UnicodeString,
+    pub(crate) attributes: u32,
+    pub(crate) security_descriptor: *const c_void,
+    pub(crate) security_quality_of_service: *const c_void,
 }
 
-const OBJ_CASE_INSENSITIVE: u32 = 0x40;
+pub(crate) const OBJ_CASE_INSENSITIVE: u32 = 0x40;
 const SYMBOLIC_LINK_QUERY: u32 = 0x1;
 const SYMBOLIC_LINK_ALL_ACCESS: u32 = 0xF_0001;
 const STATUS_OBJECT_NAME_COLLISION: i32 = 0xC000_0035_u32 as i32;
@@ -74,7 +74,7 @@ unsafe extern "system" {
 }
 
 /// Text as a `UNICODE_STRING` that borrows `buf`.
-fn unicode(buf: &mut [u16]) -> UnicodeString {
+pub(crate) fn unicode(buf: &mut [u16]) -> UnicodeString {
     let bytes = std::mem::size_of_val(buf) as u16;
     UnicodeString {
         length: bytes,
@@ -156,7 +156,7 @@ unsafe fn link_target(attributes: &ObjectAttributes) -> String {
 }
 
 /// The directory that holds a session's `Local\` objects.
-fn named_objects(session: u32) -> String {
+pub(crate) fn named_objects(session: u32) -> String {
     match session {
         0 => r"\BaseNamedObjects".into(),
         n => format!(r"\Sessions\{n}\BaseNamedObjects"),

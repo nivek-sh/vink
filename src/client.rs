@@ -140,6 +140,9 @@ impl Connection {
         if matches!(req, AgentRequest::RunsForget { .. }) {
             self.require(crate::history::FEATURE)?;
         }
+        if matches!(req, AgentRequest::NamedObjects { .. }) {
+            self.require(crate::named_objects::FEATURE)?;
+        }
         if let Some(uses) = LaunchUses::of(req) {
             self.check_launch(&uses)?;
         }

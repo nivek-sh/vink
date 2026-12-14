@@ -16,7 +16,8 @@
     "mouse_x_buttons",
     "control_turns",
     "instance_programs",
-    "run_history"
+    "run_history",
+    "named_objects"
   ],
   "requests": {
     "batch": {
@@ -164,6 +165,10 @@
       "frame_id": "null|string",
       "run_id": "null|string",
       "steps": "integer = 1"
+    },
+    "named_objects": {
+      "held_only": "boolean",
+      "run_id": "null|string"
     },
     "ping": {},
     "process_status": {
@@ -493,6 +498,9 @@
       "dy": "integer!",
       "steps": "integer!"
     },
+    "named_objects": {
+      "(value)": "NamedObjectsReport"
+    },
     "ping": {
       "pong": "boolean!"
     },
@@ -802,6 +810,13 @@
       "source": "null|string",
       "width": "integer|null"
     },
+    "HeldObject": {
+      "kind": "ObjectKind!",
+      "name": "string!",
+      "pid": "integer!",
+      "process": "string!",
+      "scope": "ObjectScope!"
+    },
     "Hello": {
       "features": "[string]!",
       "protocol": "integer!",
@@ -920,6 +935,24 @@
     },
     "MouseButton": {
       "(value)": "\"left\"|\"middle\"|\"right\"|\"x1\"|\"x2\""
+    },
+    "NamedObject": {
+      "kind": "ObjectKind!",
+      "name": "string!",
+      "scope": "ObjectScope!"
+    },
+    "NamedObjectsReport": {
+      "held": "[HeldObject]",
+      "objects": "[NamedObject]",
+      "pids": "[integer]",
+      "session_id": "integer!",
+      "warnings": "[string]"
+    },
+    "ObjectKind": {
+      "(value)": "\"event\"|\"mutex\"|\"section\"|\"semaphore\""
+    },
+    "ObjectScope": {
+      "(value)": "\"global\"|\"local\"|\"other\""
     },
     "Origin": {
       "env_names": "[string]",

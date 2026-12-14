@@ -56,6 +56,7 @@ mod limits;
 mod live_input;
 mod mcp;
 mod metrics;
+mod named_objects;
 mod ocr;
 mod ops;
 mod perf;

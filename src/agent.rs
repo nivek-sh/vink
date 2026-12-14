@@ -1973,6 +1973,14 @@ fn act(req: AgentRequest, config: &AgentConfig, conn_id: u64) -> AgentResponse {
         AgentRequest::GpuMemory => {
             AgentResponse::ok(ReplyData::GpuMemory(&crate::perf::query_gpu_memory()))
         }
+        AgentRequest::NamedObjects { run_id, held_only } => {
+            let pids = match run_id.as_deref().map(crate::runs::run_pids).transpose() {
+                Ok(pids) => pids,
+                Err(e) => return AgentResponse::err(format!("{e:#}")),
+            };
+            let report = crate::named_objects::report(pids, held_only);
+            AgentResponse::ok(ReplyData::NamedObjects(&report))
+        }
     }
 }
 
