@@ -789,7 +789,7 @@ Los siguientes trabajos quedan para después de la estable. Elegir por problemas
 - [ ] **7.6 · Evaluación de agentes (L).** Tras validar E6 y el control del tiempo, repetir episodios y exportar acciones y resultados comparables entre agentes.
 - [ ] **8.3 · Conector de Windows (M).** Si hay consumidores, comprobar el registro ODR o el empaquetado `.mcpb` con un agente del sistema que descubra y ejecute un caso.
 
-Mantener 2c.7 (descubrimiento), 2c.8 (registro por copia y 32 bits), la nube y los servicios de pago sujetos a casos reales. Para servicios de equipo, aplicar los [criterios de demanda](../ROADMAP.md#only-if-there-is-demand) y revisar la compatibilidad con la licencia y las condiciones del proveedor de firma.
+Mantener el registro por copia y el shim de 32 bits (límites decididos en [2c.8](PLAN-SESSION-BACKENDS.md#para-cerrarla-en-este-orden)), la nube y los servicios de pago sujetos a casos reales. Para servicios de equipo, aplicar los [criterios de demanda](../ROADMAP.md#only-if-there-is-demand) y revisar la compatibilidad con la licencia y las condiciones del proveedor de firma.
 
 ## Correcciones a la revisión
 

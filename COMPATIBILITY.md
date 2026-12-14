@@ -158,4 +158,8 @@ Unit tests run in CI with `cargo test --workspace`. The end-to-end tests in [tes
 ## Known not to work
 
 - Games with kernel anti-cheat usually refuse to run in a remote session, with or without the shim. Do not use the shim with online games.
+- Two copies with the same account in a game whose online service allows one session per account. Kingdom Come: Deliverance refuses the second (error 427). Each copy needs its own account.
+- Separate copies of 32-bit apps. The shim is 64-bit only, so 32-bit processes share the original folders and named objects.
+- An app's own services or drivers, and checks tied to the machine or the install path. Copies share them.
+- Copies share the registry. Unity games keep their settings there, so a setting changed in one copy reaches the others. The limits at the end of [Two copies of the same app](README.md#two-copies-of-the-same-app) say more.
 - See [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md#known-limitations) for other limitations.
