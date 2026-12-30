@@ -124,4 +124,6 @@ No es un fallo de vink, pero deja a vink sin sesión hasta 10 minutos.
 | `alpha.24` | FS10–FS14 | Un juego con proceso auxiliar se puede volver a arrancar sin intervención. |
 | `alpha.25` | FS15–FS18 | Volver a medir las tareas de [la línea base](../benchmarks/baseline.md): llamadas, tokens y errores. |
 
+*Decidido el 30-dic-2026:* los tres grupos salen juntos en `alpha.23`. Los criterios de cierre siguen siendo los de la tabla.
+
 Cada punto anota qué se probó con pruebas unitarias, qué en una sesión real y qué quedó sin probar.
