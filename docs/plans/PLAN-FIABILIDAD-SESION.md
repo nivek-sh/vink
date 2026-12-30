@@ -78,10 +78,10 @@ No es un fallo de vink, pero deja a vink sin sesión hasta 10 minutos.
   - Probar con una app de prueba que deja un proceso auxiliar, y con un lanzador que entrega el control a otro proceso (no debe terminar antes de tiempo).
   - *Hecho (30-dic-2026).* `vink runs` da `target_process`, `target_gone` y `linger_ms`. Una ejecución así no ocupa plaza en `[instances] max` ni gana a la copia viva cuando se elige por perfil. `ends_with_target` y `linger_ms` (5000) van en `[app]`. Mientras el arranque espera a `target_process` no se mira si terminó, así que un lanzador tiene ese tiempo para entregar el control, y una app que se reinicia sola dentro de `linger_ms` sigue.
   - `vink kill -P <perfil> --all` termina todas las copias. `vink stop -P <perfil>` ya las paraba todas, así que no lleva `--all`: sería una opción sin efecto. *Probado en vivo* con dos copias.
-  - *Probado:* con procesos reales en una prueba unitaria: el auxiliar solo, el principal que se une y muere, con cierre y sin él. *Sin probar en vivo:* un juego con su proceso auxiliar en la sesión.
+  - *Probado:* con procesos reales en una prueba unitaria: el auxiliar solo, el principal que se une y muere, con cierre y sin él. *Probado en vivo* con `alpha.24` y un juego que deja un proceso auxiliar: al terminar solo el juego, la ejecución da `target_gone` y `vink run` abre otra copia sin intervención. `vink stop -P` cierra después las dos ejecuciones.
 - [x] **FS11 · El mando dice lo que importa (S).** `shim_attached` dice si la app tiene el mando, no si se puso en esa llamada. Se añaden `injected_now` (si lo puso esta llamada) y `polled_ms_ago` (cuándo leyó el juego ese mando por última vez, o nulo si nunca).
   - *Hecho (30-dic-2026).* El plan quería cambiar el nombre `shim_attached`. El contrato de `0.1` no deja quitar un campo, así que conserva el nombre y se corrige el valor.
-  - *Probado en vivo* con `alpha.23` y `dx11-spin`: `polled_ms_ago` da 0 mientras la app lee el mando. *Sin probar:* con un juego.
+  - *Probado en vivo* con `alpha.23` y `dx11-spin`: `polled_ms_ago` da 0 mientras la app lee el mando. *Probado en vivo* con `alpha.24` y un juego: da nulo mientras carga y 0 cuando empieza a leer el mando, y una pulsación mueve el menú.
 - [x] **FS12 · Avisar de la ventana que no acepta entrada (S).** Antes de un clic o una tecla, mirar a qué proceso pertenece la ventana de destino. Si tiene más privilegio que el agente o es del sistema, devolver un aviso en vez de un éxito sin efecto. Confirmar primero el caso con un diálogo de error del sistema.
   - *Hecho (30-dic-2026).* El aviso va en `warning`, junto al resultado, también en los pasos de `vink act`. Compara el nivel de integridad del proceso de la ventana con el del agente, que es la regla de Windows.
   - *Probado:* con el proceso del núcleo, uno propio y uno terminado. *Sin probar en vivo:* una ventana real con más privilegio. Un programa al que le falta una DLL no abre el diálogo dentro de vink: termina y su ejecución da `STATUS_DLL_NOT_FOUND`.
@@ -106,7 +106,7 @@ No es un fallo de vink, pero deja a vink sin sesión hasta 10 minutos.
 - [x] **FS18 · Menos herramientas MCP a la vista (M).** Un conjunto principal por defecto, de unas 10 a 12 herramientas, y el resto bajo demanda (`vink mcp --tools`, y la configuración). Se apoya en `tools.listChanged` del diseño de 7.3. Medir los tokens del listado antes y después.
   - *Hecho (30-dic-2026).* `vink mcp --tools core|all|nombres` y la variable `VINK_MCP_TOOLS`. Por defecto se listan 12 herramientas; la última, `vink_more`, nombra, describe y ejecuta las demás. Se eligió en lugar de `tools.listChanged` porque sirve en cualquier cliente. `vink_more` no ejecuta `vink_exec`: hay que nombrarla en la lista. `tools/call` sigue aceptando todas, y los SDK piden la lista completa.
   - *Medido:* el listado pasa de 81 540 a 21 210 bytes, de unos 20 400 a unos 5 300 tokens (4 bytes por token).
-  - *Probado:* con pruebas unitarias, y el servidor y los dos SDK con el binario nuevo. *Sin medir:* las tareas de la línea base.
+  - *Probado:* con pruebas unitarias, y el servidor y los dos SDK con el binario nuevo. *Medido* con `alpha.24`: [las tareas de la línea base](../benchmarks/baseline.md#alpha24-2026-12-30).
   - Cambia lo que ve un cliente al actualizar: anotarlo en las notas.
 
 ## Fase 5 — Lo que salió en las pruebas en vivo de `alpha.23`
@@ -120,6 +120,11 @@ No es un fallo de vink, pero deja a vink sin sesión hasta 10 minutos.
   - *Hecho (30-dic-2026).* *Probado:* con pruebas unitarias, y en vivo con `alpha.24`.
 - [x] **FS23 · El motivo de `wait_log` (S).** Si la app escribió mensajes de depuración, el aviso de tiempo agotado no puede decir que no se capturó nada.
   - *Hecho (30-dic-2026).* *Probado:* con pruebas unitarias.
+
+## Fase 6 — Lo que salió con un juego real
+
+- [x] **FS24 · Un proceso terminado, una sola vez (S).** Windows sigue dando en el job un proceso que se está cerrando. Cada consulta de la ejecución lo añadía otra vez a `processes`, sin nombre: el juego terminado salía cuatro veces.
+  - *Hecho (30-dic-2026).* Mientras vink tiene abierto un proceso, Windows no da su pid a otro, así que no se vuelve a añadir. *Probado:* con procesos reales en una prueba unitaria, que falla sin el arreglo. *Sin probar en vivo:* el arreglo, que sale en la próxima versión.
 
 ## Defender
 

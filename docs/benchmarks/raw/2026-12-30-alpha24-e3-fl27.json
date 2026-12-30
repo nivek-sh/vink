@@ -1,0 +1,30 @@
+{
+  "date": "2026-12-30T20:24:01.709Z",
+  "runs": 2,
+  "agent": {
+    "elevated": true,
+    "version": "0.1.0-alpha.24"
+  },
+  "fl27": {
+    "task": "Restart the game after a mod change and check its first screen, logs and processes",
+    "before": {
+      "calls": 5,
+      "images": 1,
+      "image_tokens": 786,
+      "text_chars": 6346,
+      "ms": 44955
+    },
+    "after": {
+      "calls": 1,
+      "images": 1,
+      "image_tokens": 786,
+      "text_chars": 6046,
+      "ms": 37075
+    },
+    "reduction_pct": {
+      "calls": 80,
+      "image_tokens": 0,
+      "ms": 18
+    }
+  }
+}

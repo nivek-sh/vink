@@ -1,0 +1,29 @@
+{
+  "date": "2026-12-30T20:21:21.169Z",
+  "runs": 6,
+  "agent": {
+    "elevated": true
+  },
+  "dx11": {
+    "task": "Launch a D3D11 app, wait for its first frame, press a key, click, and check each reaction",
+    "before": {
+      "calls": 7,
+      "images": 3,
+      "image_tokens": 2397,
+      "text_chars": 3866,
+      "ms": 755
+    },
+    "after": {
+      "calls": 2,
+      "images": 1,
+      "image_tokens": 799,
+      "text_chars": 2753,
+      "ms": 852
+    },
+    "reduction_pct": {
+      "calls": 71,
+      "image_tokens": 67,
+      "ms": -13
+    }
+  }
+}

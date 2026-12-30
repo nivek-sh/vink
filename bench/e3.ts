@@ -270,6 +270,7 @@ working_dir = '${home}'
 target_process = "FL_2027.exe"
 wait_timeout_ms = 60000
 hide_rdp = true
+elevated = true
 stop_processes = ["FL_2027.exe", "sider.exe", "FL 2027 start.exe"]
 
 [capture]
@@ -315,7 +316,7 @@ async function main() {
   const report: Record<string, unknown> = { date: new Date().toISOString(), runs };
   try {
     const status: any = (await vink.status()).data;
-    report.agent = { elevated: status?.agent?.elevated, version: status?.agent?.version };
+    report.agent = { elevated: status?.agent?.elevated, version: status?.agent?.vink_version };
     const all: Record<string, Scenario> = { notepad, dx11, verify, fl27 };
     for (const name of scenarios) {
       const s = all[name];
