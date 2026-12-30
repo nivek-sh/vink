@@ -237,3 +237,44 @@ Además, `stable` nunca se cumplía en la pantalla de título: el «ENTER» parp
 `vink verify` espera como mucho 10 s (o 4 × `quiet_ms`) a que se asiente una ventana que ya muestra algo. Si sigue animada, la devuelve tal cual con una nota en vez de un problema.
 
 **Resultado:** el objetivo de E3 (−50 % de llamadas MCP y de tokens de imagen) se cumple en el total y en llamadas en cada escenario. En tokens de imagen, `verify` y `fl27` quedan igual porque su única captura es la prueba de que la app arrancó bien.
+
+## alpha.24 (2026-12-30)
+
+Las mismas mediciones con la versión publicada `0.1.0-alpha.24`, agente elevado y sesión a 1280×720. La GPU es ahora una RTX 5070 Ti; la línea base tenía una RTX 4060 Ti, así que los tiempos no se comparan directamente. Las llamadas y los tokens sí.
+
+### Tareas de E3
+
+| Tarea | Llamadas MCP | Tokens de imagen | Texto devuelto | Tiempo | Repeticiones |
+|---|---|---|---|---|---|
+| `dx11` | 7 → **2** (−71 %) | 2397 → **799** (−67 %) | 3,9 K → 2,8 K car. | 0,76 s → 0,85 s | 6 |
+| `fl27` | 5 → **1** (−80 %) | 786 → 786 (0 %) | 6,3 K → 6,0 K car. | 45,0 s → **37,1 s** | 2 |
+
+Son las mismas reducciones que en E3. `notepad` y `verify` no se repitieron.
+
+### Listado de herramientas MCP
+
+| | Herramientas | Tamaño |
+|---|---:|---:|
+| Todas (`--tools all`) | 51 | 81 540 bytes |
+| Por defecto (`core`) | 12 | **21 210 bytes** (−74 %) |
+
+Describir una herramienta que no está en la lista con `vink_more` devuelve unos 2 500 caracteres. Pedirle los nombres de todas, 8 270.
+
+### Capturas y entrada
+
+30 repeticiones por serie.
+
+| Medida | p50 ms | p95 ms |
+|---|---:|---:|
+| `desktop`, 1024 px | 18,6 | 23,1 |
+| `desktop`, ancho nativo | 20,8 | 23,0 |
+| `desktop`, `diff` sin cambios | 0,8 | 1,1 |
+| `dx11`, ancho nativo | 10,9 | 15,4 |
+| `dx11`, `diff` animando | 14,4 | 20,7 |
+| `vink_key` → la app lo recibe | 163 | 175 |
+| `vink_click` → la app lo recibe | 179 | 193 |
+
+- Clics en coordenadas de ventana: 8 de 8 exactos. Clics leídos de la captura reducida con `coord_space: "image"`: 5 de 5; sin él, 0 de 5.
+- No se perdió ninguna de las 20 teclas. La app da 64 FPS.
+
+Datos: [`baseline`](raw/2026-12-30-alpha24-baseline.json), [`e3-dx11`](raw/2026-12-30-alpha24-e3-dx11.json) y [`e3-fl27`](raw/2026-12-30-alpha24-e3-fl27.json).
