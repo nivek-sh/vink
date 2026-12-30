@@ -140,6 +140,7 @@ pub fn run(port: u16, command: Commands) -> Result<()> {
                     log_files,
                     crash_monitor,
                     handover_ms: None,
+                    linger_ms: None,
                     context: None,
                 },
             )
@@ -194,6 +195,7 @@ pub fn run(port: u16, command: Commands) -> Result<()> {
             run,
             profile,
             instance,
+            all,
         } => super::print_json(&crate::copies::kill(
             port,
             crate::copies::KillTarget {
@@ -202,6 +204,7 @@ pub fn run(port: u16, command: Commands) -> Result<()> {
                 run_id: run,
                 pid,
                 process,
+                all,
             },
         )?),
         C::WaitWindow {

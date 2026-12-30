@@ -313,7 +313,7 @@ pub enum Commands {
         /// Run id returned by launch (e.g. rmlq2z8f1-1)
         #[arg(long = "run", value_name = "RUN_ID")]
         run: Option<String>,
-        /// Stop only this instance of the profile (e.g. b), not its other copies
+        /// Stop only this instance of the profile (e.g. b). Without it, every copy of the profile is stopped
         #[arg(
             long,
             value_name = "NAME",
@@ -468,6 +468,9 @@ pub enum Commands {
         /// With --profile: terminate this named copy (e.g. b)
         #[arg(long, value_name = "NAME", requires = "profile", conflicts_with_all = ["run", "pid", "process"])]
         instance: Option<String>,
+        /// With --profile: terminate every copy of it, named or not
+        #[arg(long, requires = "profile", conflicts_with_all = ["run", "pid", "process", "instance"])]
+        all: bool,
     },
 
     /// Execute a shell command inside the Child Session (hidden, no console window) and return stdout/stderr/exit_code

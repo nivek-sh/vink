@@ -66,6 +66,8 @@ const TERMINATED_EXIT_CODE: u32 = 1;
 /// How long a run has to be without processes before the watcher says it
 /// ended, so that the job, which knows more, says it first.
 const QUIET: Duration = Duration::from_secs(2);
+/// How long the windows of what a target process left behind have to close.
+const LEFTOVER_GRACE: Duration = Duration::from_secs(3);
 /// How long to wait for the last output of a run that ended.
 const LAST_OUTPUT: Duration = Duration::from_secs(1);
 
@@ -138,6 +140,17 @@ pub struct RunInfo {
     pub ended_ms: Option<u64>,
     /// Some process of the run is still running.
     pub running: bool,
+    /// The process the launch was for (`[app] target_process`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_process: Option<String>,
+    /// The target process ended and others of the run go on, such as a crash
+    /// reporter or a launcher. Such a run is no longer a copy of the app.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub target_gone: bool,
+    /// What is left ends this long after the target process
+    /// (`[app] ends_with_target`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub linger_ms: Option<u64>,
     /// Exit code of the launched process, once it exited.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exit_code: Option<u32>,
@@ -319,6 +332,52 @@ impl Proc {
     }
 }
 
+/// The process a launch was for.
+struct Target {
+    name: String,
+    /// End the rest of the run this long after it.
+    linger: Option<Duration>,
+    /// It ran in this run.
+    seen: bool,
+    /// Since when no process with that name runs, once one did.
+    gone_since: Option<Instant>,
+    /// vink is already ending the rest.
+    ending: bool,
+}
+
+impl Target {
+    fn new(name: String, linger: Option<Duration>) -> Self {
+        Self {
+            name,
+            linger,
+            seen: false,
+            gone_since: None,
+            ending: false,
+        }
+    }
+
+    /// Looks for it in `procs`. A launcher that has not started it yet, or an
+    /// app that starts itself again, is not a target that is gone.
+    fn refresh(&mut self, procs: &[Proc]) {
+        let mut own = procs
+            .iter()
+            .filter(|p| crate::process::process_name_matches(&p.name, &self.name))
+            .peekable();
+        self.seen |= own.peek().is_some();
+        if !self.seen || own.any(Proc::running) {
+            (self.gone_since, self.ending) = (None, false);
+        } else {
+            self.gone_since.get_or_insert_with(Instant::now);
+        }
+    }
+
+    /// The rest of the run has stayed for longer than it may.
+    fn overstayed(&self) -> bool {
+        let gone = self.gone_since.map(|t| t.elapsed());
+        !self.ending && self.linger.is_some_and(|l| gone.is_some_and(|g| g >= l))
+    }
+}
+
 struct Run {
     id: String,
     key: usize,
@@ -334,6 +393,8 @@ struct Run {
     job: Option<Handle>,
     /// The launched process first.
     procs: Vec<Proc>,
+    /// Known once the launch has finished waiting for it.
+    target: Option<Target>,
     output: Option<Arc<Output>>,
     /// `OutputDebugString` lines captured for this run's processes.
     debug_output: Arc<Mutex<Ring>>,
@@ -366,6 +427,9 @@ impl Run {
         for p in &mut self.procs {
             p.refresh();
         }
+        if let Some(target) = &mut self.target {
+            target.refresh(&self.procs);
+        }
         if !self.running() && self.ended_ms.is_none() {
             self.ended_ms = Some(now_ms());
         }
@@ -373,6 +437,10 @@ impl Run {
 
     fn running(&self) -> bool {
         self.procs.iter().any(Proc::running)
+    }
+
+    fn target_gone(&self) -> bool {
+        self.running() && self.target.as_ref().is_some_and(|t| t.gone_since.is_some())
     }
 
     /// No process is left, not even one the job has and no event told yet.
@@ -414,6 +482,34 @@ impl Run {
                 .get_or_insert("The launched process ended and nobody saw its exit code".into());
         }
         self.record();
+    }
+
+    /// Ends what the target process left behind, if the launch asked for it
+    /// and its time is over.
+    fn end_leftovers(&mut self) {
+        let Some(target) = self.target.as_mut().filter(|t| t.overstayed()) else {
+            return;
+        };
+        target.ending = true;
+        let left: Vec<&str> = self
+            .procs
+            .iter()
+            .filter(|p| p.running())
+            .map(|p| p.name.as_str())
+            .collect();
+        let warning = format!(
+            "{} ended, so vink ended what it left running ([app] ends_with_target): {}",
+            target.name,
+            left.join(", ")
+        );
+        self.warnings.push(warning);
+        let id = self.id.clone();
+        // It waits for their windows to close, and other runs go on.
+        std::thread::spawn(move || {
+            if let Err(e) = end(&id, LEFTOVER_GRACE, RunResult::Exited) {
+                eprintln!("[vink-agent] Could not end what is left of run {id}: {e:#}");
+            }
+        });
     }
 
     /// Hands what is known of the run over to the history.
@@ -493,6 +589,12 @@ impl Run {
             started_ms: self.started_ms,
             ended_ms: self.ended_ms,
             running: self.running(),
+            target_process: self.target.as_ref().map(|t| t.name.clone()),
+            target_gone: self.target_gone(),
+            linger_ms: self
+                .target
+                .as_ref()
+                .and_then(|t| Some(t.linger?.as_millis() as u64)),
             exit_code: self.procs.first().and_then(|p| p.exit_code),
             processes: self.procs.iter().map(Proc::report).collect(),
             output_captured: self.output.is_some(),
@@ -915,6 +1017,7 @@ pub fn register(p: NewProcess) -> String {
         started_ft: p.started_ft,
         job,
         procs: vec![root],
+        target: None,
         output,
         debug_output: Arc::new(Mutex::new(Ring::default())),
         crash: None,
@@ -980,6 +1083,10 @@ pub fn take_back(was: &RunInfo, alive: &BTreeMap<u32, u64>, keep: Vec<Keep>) {
         started_ft: filetime_of(Duration::from_millis(was.started_ms)),
         job: None,
         procs,
+        target: was
+            .target_process
+            .clone()
+            .map(|name| Target::new(name, was.linger_ms.map(Duration::from_millis))),
         output: None,
         debug_output: Arc::new(Mutex::new(Ring::default())),
         crash: was.crash.clone(),
@@ -1071,6 +1178,7 @@ pub fn settle_ended() {
     for run in reg.runs.iter_mut().filter(|r| r.result.is_none()) {
         run.refresh();
         if !run.over() {
+            run.end_leftovers();
             let mut now: Vec<u32> = run.alive().into_keys().collect();
             now.sort_unstable();
             if now != run.recorded {
@@ -1178,6 +1286,16 @@ pub fn killing(pids: &[u32], kill: impl FnOnce() -> Vec<u32>) -> Vec<u32> {
         }
     }
     killed
+}
+
+/// Says which process the run was launched for, once the launch is done
+/// waiting for it: until then, a launcher may still be handing over to it.
+pub fn set_target(run_id: &str, name: &str, linger: Option<Duration>) -> Result<()> {
+    let mut reg = registry();
+    let run = reg.get(run_id)?;
+    run.target = Some(Target::new(name.to_string(), linger));
+    run.record();
+    Ok(())
 }
 
 /// Links `pid` (the window a launch waited for) to the run. Returns how it
@@ -1826,6 +1944,82 @@ mod tests {
             "{warnings:?}"
         );
         assert!(first_alive, "stopping one copy closed the other");
+    }
+
+    /// A program that runs until it is ended, as the first process of a run.
+    fn start_run(program: &str, args: &[&str]) -> (String, u32) {
+        use std::os::windows::io::IntoRawHandle;
+        let child = std::process::Command::new(program)
+            .args(args)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        let id = register(NewProcess {
+            process: HANDLE(child.into_raw_handle()),
+            pid,
+            exe: program,
+            args: &[],
+            env: &BTreeMap::new(),
+            label: None,
+            instance: None,
+            output: None,
+            started_ft: launch_time(),
+            origin: Default::default(),
+            keep: Vec::new(),
+        });
+        (id, pid)
+    }
+
+    #[test]
+    fn a_run_ends_with_its_target_when_asked_to() {
+        const HELPER: [&str; 3] = ["/t", "60", "VinkTestNeverSent"];
+        let end_leftovers = |id: &str| registry().get(id).unwrap().end_leftovers();
+        let wait = |what: &str, done: &dyn Fn() -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !done() {
+                assert!(Instant::now() < deadline, "{what}");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        };
+        let linger = Duration::from_millis(300);
+        for ends in [false, true] {
+            // `waitfor` is what the app leaves behind: a launcher at first.
+            let (id, _) = start_run("waitfor", &HELPER);
+            set_target(&id, "PING", ends.then_some(linger)).unwrap();
+            std::thread::sleep(linger * 2);
+            end_leftovers(&id);
+            let before = info(&id).unwrap();
+
+            let mut ping = std::process::Command::new("ping")
+                .args(["-n", "60", "127.0.0.1"])
+                .stdout(std::process::Stdio::null())
+                .spawn()
+                .unwrap();
+            adopt(&id, ping.id()).expect("it started after the run");
+            let with_target = info(&id).unwrap();
+            ping.kill().unwrap();
+            ping.wait().unwrap();
+            wait("the target is not gone", &|| info(&id).unwrap().target_gone);
+            end_leftovers(&id);
+            let just_after = info(&id).unwrap();
+            std::thread::sleep(linger * 2);
+            end_leftovers(&id);
+            if ends {
+                wait("the rest goes on", &|| !info(&id).unwrap().running);
+            }
+            let last = info(&id).unwrap();
+            stop(&id, Duration::ZERO).unwrap();
+
+            assert!(before.running && !before.target_gone, "not started yet");
+            assert!(with_target.running && !with_target.target_gone);
+            assert!(just_after.running && just_after.target_gone);
+            assert_eq!(last.running, !ends);
+            assert_eq!(last.target_gone, !ends);
+            let said = last.warnings.iter().any(|w| w.contains("waitfor"));
+            assert_eq!(said, ends, "{:?}", last.warnings);
+        }
     }
 
     /// Set for the copy of this test binary that plays the launched app.

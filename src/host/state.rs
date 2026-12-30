@@ -4,9 +4,10 @@
 //! Both live in `%LOCALAPPDATA%\vink\host`, or in `VINK_HOST_DIR`. There is
 //! one host per user, because Windows has one Child Session.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use anyhow::{Context, Result};
@@ -226,13 +227,77 @@ pub fn read() -> Option<HostState> {
 }
 
 fn write(state: &HostState) -> Result<()> {
-    let path = state_path().context("LOCALAPPDATA is not set")?;
-    fs::create_dir_all(path.parent().unwrap())?;
-    // Readers see the old state or the new one, never half of it.
-    let new = path.with_extension(format!("{}.tmp", state.pid));
-    fs::write(&new, serde_json::to_vec_pretty(state)?)?;
-    fs::rename(&new, &path)?;
+    write_json(&state_path().context("LOCALAPPDATA is not set")?, state)
+}
+
+fn write_json(path: &Path, value: &impl Serialize) -> Result<()> {
+    fs::create_dir_all(path.parent().context("It has no folder")?)?;
+    // Readers see the old file or the new one, never half of it.
+    let new = path.with_extension(format!("{}.tmp", std::process::id()));
+    fs::write(&new, serde_json::to_vec_pretty(value)?)?;
+    fs::rename(&new, path)?;
     Ok(())
+}
+
+/// The profiles that were told that the session has another size, while the
+/// same agent runs in it.
+#[derive(Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct SizesTold {
+    agent_pid: u64,
+    session_id: u64,
+    /// By profile.
+    warnings: BTreeMap<String, String>,
+}
+
+impl SizesTold {
+    /// These if they are of `agent`, or none.
+    fn of(self, agent: &serde_json::Value) -> Self {
+        let id = |key: &str| agent[key].as_u64().unwrap_or(0);
+        let (agent_pid, session_id) = (id("pid"), id("session_id"));
+        if (self.agent_pid, self.session_id) == (agent_pid, session_id) {
+            return self;
+        }
+        Self {
+            agent_pid,
+            session_id,
+            warnings: BTreeMap::new(),
+        }
+    }
+
+    /// Whether `warning` is news for `profile`.
+    fn tell(&mut self, profile: &str, warning: &str) -> bool {
+        self.warnings.insert(profile.into(), warning.into()) != Some(warning.into())
+    }
+}
+
+fn sizes_path() -> Option<PathBuf> {
+    dir().map(|d| d.join("sizes-told.json"))
+}
+
+fn read_sizes(agent: &serde_json::Value) -> SizesTold {
+    sizes_path()
+        .and_then(|p| fs::read_to_string(p).ok())
+        .and_then(|text| serde_json::from_str::<SizesTold>(&text).ok())
+        .unwrap_or_default()
+        .of(agent)
+}
+
+/// Notes that `profile` is told that the session has another size. False when
+/// it was told the same before. Told again when that cannot be written down.
+pub fn tell_size(agent: &serde_json::Value, profile: &str, warning: &str) -> bool {
+    let mut told = read_sizes(agent);
+    let news = told.tell(profile, warning);
+    if news && let Some(path) = sizes_path() {
+        let _ = write_json(&path, &told);
+    }
+    news
+}
+
+/// What the profiles were told about the size of the session of `agent`.
+pub fn sizes_told(agent: &serde_json::Value) -> Vec<String> {
+    let told = read_sizes(agent).warnings.into_iter();
+    told.map(|(profile, warning)| format!("Profile {profile}: {warning}"))
+        .collect()
 }
 
 pub fn now_ms() -> u64 {
@@ -371,6 +436,18 @@ mod tests {
         for reason in [2308, 264, 516, 3] {
             assert!(Cause::of(reason, 0).is_passing(), "{reason}");
         }
+    }
+
+    #[test]
+    fn a_profile_is_told_of_the_size_once_per_session() {
+        let agent = |pid: u32| serde_json::json!({ "pid": pid, "session_id": 2 });
+        let mut told = SizesTold::default().of(&agent(7));
+        assert!(told.tell("a", "is 1280x720"));
+        assert!(told.tell("b", "is 1280x720"));
+        let mut told = told.of(&agent(7));
+        assert!(!told.tell("a", "is 1280x720"));
+        assert!(told.tell("a", "is 1920x1080"), "the profile changed");
+        assert!(told.of(&agent(8)).tell("a", "is 1920x1080"), "a new agent");
     }
 
     #[test]

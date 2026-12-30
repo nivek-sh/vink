@@ -228,6 +228,51 @@ pub struct KillTarget {
     pub run_id: Option<String>,
     pub pid: Option<u32>,
     pub process: Option<String>,
+    /// Every copy of the profile.
+    pub all: bool,
+}
+
+/// Ends every run of the profile, what an app left behind included.
+fn kill_all(port: u16, prof: &Profile) -> Result<Value> {
+    let name = &prof.app.name;
+    let running: Vec<String> = fetch_runs(port)?
+        .into_iter()
+        .filter(|r| r.running && r.label.as_deref().is_some_and(|l| is_label_of(name, l)))
+        .map(|r| r.run_id)
+        .collect();
+    ensure!(
+        !running.is_empty(),
+        "No copy of profile '{name}' is running"
+    );
+    let (mut runs, mut killed, mut failed) = (Vec::new(), Vec::new(), Vec::new());
+    for run_id in running {
+        let req = AgentRequest::Kill {
+            pid: None,
+            process_name: None,
+            run_id: Some(run_id.clone()),
+        };
+        // One that cannot be ended is no reason to leave the others.
+        match ask(port, &req) {
+            Ok(done) => {
+                killed.extend(killed_pids(&done));
+                runs.push(done);
+            }
+            Err(e) => failed.push(format!("{run_id}: {e:#}")),
+        }
+    }
+    ensure!(
+        failed.is_empty(),
+        "Killed {} of {} copies of '{name}'. {}",
+        runs.len(),
+        runs.len() + failed.len(),
+        failed.join("; ")
+    );
+    Ok(serde_json::json!({ "killed_pids": killed, "runs": runs }))
+}
+
+fn killed_pids(killed: &Value) -> Vec<Value> {
+    let pids = |key: &str| killed[key].as_array().cloned().unwrap_or_default();
+    [pids("closed"), pids("terminated")].concat()
 }
 
 /// Ends a process, or those of a run. `killed_pids` has them all.
@@ -247,6 +292,17 @@ pub fn kill(default_port: u16, t: KillTarget) -> Result<Value> {
         "Pass either a pid or a process, not both"
     );
     let (prof, port) = profile_and_port(t.profile.as_deref(), default_port)?;
+    if t.all {
+        ensure!(
+            !by_process && t.run_id.is_none() && t.instance.is_none(),
+            "All the copies of a profile: do not pass a run, an instance, a pid or a process with it"
+        );
+        return kill_all(
+            port,
+            prof.as_ref()
+                .context("To kill all the copies, pass a profile")?,
+        );
+    }
     let mut req = (t.pid, t.process, t.run_id);
     if let Some(prof) = &prof
         && !by_process
@@ -277,8 +333,7 @@ pub fn kill(default_port: u16, t: KillTarget) -> Result<Value> {
         },
     )?;
     if data.get("killed_pids").is_none() {
-        let pids = |key: &str| data[key].as_array().cloned().unwrap_or_default();
-        data["killed_pids"] = [pids("closed"), pids("terminated")].concat().into();
+        data["killed_pids"] = killed_pids(&data).into();
     }
     Ok(data)
 }

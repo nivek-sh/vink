@@ -15,16 +15,19 @@
 //! restricted copy of its own token without any extra privilege.
 
 use anyhow::{Context, Result};
-use windows::Win32::Foundation::{CloseHandle, HANDLE, HLOCAL, LUID, LocalFree};
+use windows::Win32::Foundation::{CloseHandle, E_ACCESSDENIED, HANDLE, HLOCAL, LUID, LocalFree};
 use windows::Win32::Security::Authorization::ConvertStringSidToSidW;
 use windows::Win32::Security::{
-    ACL, CreateRestrictedToken, GetLengthSid, GetSecurityDescriptorDacl, GetTokenInformation,
-    LUA_TOKEN, LUID_AND_ATTRIBUTES, LookupPrivilegeValueW, PSID, SID_AND_ATTRIBUTES,
-    SetTokenInformation, TOKEN_ADJUST_DEFAULT, TOKEN_ASSIGN_PRIMARY, TOKEN_DEFAULT_DACL,
-    TOKEN_DUPLICATE, TOKEN_MANDATORY_LABEL, TOKEN_OWNER, TOKEN_PRIVILEGES, TOKEN_QUERY,
-    TokenDefaultDacl, TokenIntegrityLevel, TokenOwner, TokenPrivileges,
+    ACL, CreateRestrictedToken, GetLengthSid, GetSecurityDescriptorDacl, GetSidSubAuthority,
+    GetSidSubAuthorityCount, GetTokenInformation, LUA_TOKEN, LUID_AND_ATTRIBUTES,
+    LookupPrivilegeValueW, PSID, SID_AND_ATTRIBUTES, SetTokenInformation, TOKEN_ADJUST_DEFAULT,
+    TOKEN_ASSIGN_PRIMARY, TOKEN_DEFAULT_DACL, TOKEN_DUPLICATE, TOKEN_MANDATORY_LABEL, TOKEN_OWNER,
+    TOKEN_PRIVILEGES, TOKEN_QUERY, TokenDefaultDacl, TokenIntegrityLevel, TokenOwner,
+    TokenPrivileges,
 };
-use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+use windows::Win32::System::Threading::{
+    GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
+};
 use windows::core::{HSTRING, PCWSTR};
 
 use crate::transport::SecurityDescriptor;
@@ -227,6 +230,44 @@ fn default_dacl_sddl(user_sid: &str) -> String {
     format!("D:(A;;GA;;;{user_sid})(A;;GA;;;SY)")
 }
 
+/// Whether Windows drops the input this process sends to the windows of `pid`:
+/// a program may not press keys in one with more rights than its own.
+pub fn refuses_input(pid: u32) -> bool {
+    let denied = |e: &windows::core::Error| e.code() == E_ACCESSDENIED;
+    let level = |process: HANDLE| -> windows::core::Result<u32> {
+        let mut token = HANDLE::default();
+        unsafe { OpenProcessToken(process, TOKEN_QUERY, &mut token) }?;
+        integrity_rid(Token(token).handle())
+    };
+    let theirs = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }
+        // Closed as a token is.
+        .and_then(|process| level(Token(process).handle()));
+    match (theirs, level(unsafe { GetCurrentProcess() })) {
+        (Ok(theirs), Ok(own)) => theirs > own,
+        // Only a process with more rights hides them. One that ended does not.
+        (Err(e), _) => denied(&e),
+        _ => false,
+    }
+}
+
+/// The integrity level of a token, as the last part of its SID.
+fn integrity_rid(token: HANDLE) -> windows::core::Result<u32> {
+    let mut buf = [0u64; 32];
+    let mut len = 0;
+    unsafe {
+        GetTokenInformation(
+            token,
+            TokenIntegrityLevel,
+            Some(buf.as_mut_ptr().cast()),
+            std::mem::size_of_val(&buf) as u32,
+            &mut len,
+        )?;
+        let label = &*(buf.as_ptr() as *const TOKEN_MANDATORY_LABEL);
+        let count = *GetSidSubAuthorityCount(label.Label.Sid);
+        Ok(*GetSidSubAuthority(label.Label.Sid, u32::from(count) - 1))
+    }
+}
+
 /// For named objects the agent shares with the apps it starts: the user,
 /// SYSTEM and Administrators get full access, and a medium-integrity app may
 /// write to it even when the agent is elevated.
@@ -246,8 +287,7 @@ mod tests {
     use super::*;
     use windows::Win32::Foundation::WAIT_OBJECT_0;
     use windows::Win32::Security::{
-        GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, TOKEN_ELEVATION,
-        TOKEN_QUERY, TokenElevation,
+        GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation,
     };
     use windows::Win32::System::Threading::{
         CREATE_NO_WINDOW, CreateProcessAsUserW, GetExitCodeProcess, OpenProcessToken,
@@ -256,21 +296,22 @@ mod tests {
     use windows::core::{PCWSTR, PWSTR};
 
     fn integrity_rid(token: HANDLE) -> u32 {
-        let mut buf = vec![0u8; 256];
-        let mut len = 0;
-        unsafe {
-            GetTokenInformation(
-                token,
-                TokenIntegrityLevel,
-                Some(buf.as_mut_ptr().cast()),
-                buf.len() as u32,
-                &mut len,
-            )
+        super::integrity_rid(token).unwrap()
+    }
+
+    #[test]
+    fn only_a_process_with_more_rights_refuses_input() {
+        assert!(!refuses_input(std::process::id()));
+        // The kernel, whose token nobody may read, and a process that is gone.
+        assert!(refuses_input(4));
+        let mut gone = std::process::Command::new("cmd")
+            .args(["/c", "exit"])
+            .spawn()
             .unwrap();
-            let label = &*(buf.as_ptr() as *const TOKEN_MANDATORY_LABEL);
-            let count = *GetSidSubAuthorityCount(label.Label.Sid);
-            *GetSidSubAuthority(label.Label.Sid, u32::from(count) - 1)
-        }
+        gone.wait().unwrap();
+        let pid = gone.id();
+        drop(gone);
+        assert!(!refuses_input(pid));
     }
 
     fn is_elevated(token: HANDLE) -> bool {

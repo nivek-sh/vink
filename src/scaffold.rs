@@ -158,6 +158,7 @@ fn detect_target_process(port: u16, exe: &Path, timeout: Duration) -> Result<Str
             log_files: Vec::new(),
             crash_monitor: false,
             handover_ms: None,
+            linger_ms: None,
             context: None,
         },
     )?;

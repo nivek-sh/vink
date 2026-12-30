@@ -786,7 +786,7 @@ fn check_session(port: u16) -> Vec<Check> {
         crate::host::state::now_ms(),
     ));
     if let Some(agent) = &agent {
-        let has_gpu = gpu_adapters().iter().any(|a| !a.is_software());
+        let has_gpu = crate::setup::has_gpu();
         checks.extend(session::session_gpu_check(agent, has_gpu));
     }
     checks

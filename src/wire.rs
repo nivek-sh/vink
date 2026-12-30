@@ -44,6 +44,7 @@ pub const FEATURES: &[&str] = &[
     "mouse_x_buttons",
     "control_turns",
     "instance_programs",
+    "ends_with_target",
     crate::history::FEATURE,
     crate::named_objects::FEATURE,
 ];

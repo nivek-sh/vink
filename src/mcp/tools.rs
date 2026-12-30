@@ -457,6 +457,8 @@ struct KillArgs {
     run_id: Option<String>,
     profile: Option<String>,
     instance: Option<String>,
+    #[serde(default)]
+    all: bool,
 }
 
 #[derive(Deserialize, Default, Clone, Copy)]
@@ -964,6 +966,7 @@ fn launch(args: Value, ctx: &Ctx) -> Result<Value> {
             log_files: a.log_files,
             crash_monitor: a.crash_monitor,
             handover_ms: None,
+            linger_ms: None,
             context: None,
         },
     )
@@ -1363,6 +1366,7 @@ fn kill(args: Value, ctx: &Ctx) -> Result<Value> {
         run_id: a.run_id,
         pid: a.pid,
         process: a.process,
+        all: a.all,
     };
     Ok(text_result(copies::kill(ctx.default_port, target)?))
 }
@@ -2452,7 +2456,8 @@ pub static TOOLS: &[Tool] = &[
             "process": { "type": "string", "description": "Every process with this name, of any copy" },
             "run_id": { "type": "string", "description": "The run to end. Not with pid, process or instance" },
             "profile": { "type": "string", "description": "End the copy that runs: the only one, or the unnamed one. With pid, process or run_id, only gives the port of its agent" },
-            "instance": { "type": "string", "description": "With profile: end this named copy (e.g. 'b')" }
+            "instance": { "type": "string", "description": "With profile: end this named copy (e.g. 'b')" },
+            "all": { "type": "boolean", "description": "With profile: end every copy of it, named or not" }
         }
     ),
     tool!(

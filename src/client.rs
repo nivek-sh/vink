@@ -281,6 +281,8 @@ pub struct LaunchUses {
     pub crash_monitor: bool,
     pub steam: bool,
     pub instance: bool,
+    /// The end of the run with its target process.
+    pub ends_with_target: bool,
 }
 
 impl LaunchUses {
@@ -292,6 +294,7 @@ impl LaunchUses {
             crash_monitor,
             steam,
             instance,
+            linger_ms,
             ..
         } = req
         else {
@@ -304,6 +307,7 @@ impl LaunchUses {
             crash_monitor: *crash_monitor,
             steam: *steam,
             instance: instance.is_some(),
+            ends_with_target: linger_ms.is_some(),
         })
     }
 
@@ -318,6 +322,11 @@ impl LaunchUses {
             (self.crash_monitor, "the crash monitor", "oracles"),
             (self.steam, "Steam", "launch_env"),
             (self.instance, "an instance name", "launch_env"),
+            (
+                self.ends_with_target,
+                "its end with the target process",
+                "ends_with_target",
+            ),
         ]
         .into_iter()
         .filter_map(|(used, what, feature)| used.then_some((what, feature)))

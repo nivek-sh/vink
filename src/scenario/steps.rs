@@ -482,6 +482,7 @@ impl Runner<'_> {
                     log_files: Vec::new(),
                     crash_monitor: false,
                     handover_ms: None,
+                    linger_ms: None,
                     context: None,
                 })?;
                 self.note_start(out["run_id"].as_str(), wait_process.clone())?;
