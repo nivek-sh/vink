@@ -709,7 +709,7 @@
       "windows": "string!"
     },
     "ErrorCode": {
-      "(value)": "\"busy\"|\"control_changed\"|\"expired\"|\"id_reused\"|\"indeterminate\"|\"person_in_control\"|\"stale_frame\"|\"timeout\"|\"unknown_id\"|\"unknown_sub\""
+      "(value)": "\"account_locked\"|\"busy\"|\"control_changed\"|\"expired\"|\"id_reused\"|\"indeterminate\"|\"logon_rejected\"|\"person_in_control\"|\"session_disconnected\"|\"stale_frame\"|\"timeout\"|\"unknown_id\"|\"unknown_sub\""
     },
     "EventFilter": {
       "after_seq": "integer|null",

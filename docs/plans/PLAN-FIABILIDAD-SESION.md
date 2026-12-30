@@ -37,29 +37,40 @@ Los puntos del informe se contrastaron con el código y con los registros de Win
 
 Va primero. Cierra las tres causas dentro de vink.
 
-- [ ] **FS1 · El host sin padre vivo (S).** `vink host --detach` se relanza a sí mismo y sale. Todos los caminos lo usan: `up`, `run`, `discover`, MCP y los SDK. El relanzamiento pide `CREATE_BREAKAWAY_FROM_JOB` y, si Windows lo rechaza, repite sin la bandera y lo dice en el resultado.
+- [x] **FS1 · El host sin padre vivo (S).** `vink host --detach` se relanza a sí mismo y sale. Todos los caminos lo usan: `up`, `run`, `discover`, MCP y los SDK. El relanzamiento pide `CREATE_BREAKAWAY_FROM_JOB` y, si Windows lo rechaza, repite sin la bandera y lo dice en el resultado.
   - Por qué no el Programador de tareas: añade una tarea permanente por usuario, puede estar prohibido por una política, y registrar tareas es lo que Defender marcó como `Behavior:Win32/Persistence.A!ml`. Queda como reserva si un job prohíbe salir de él.
   - Prueba sin ventana: un proceso de larga vida lanza un hijo así y recibe `taskkill /T /F`. El hijo sigue vivo. Repetir dentro de un job que mata al cerrarse y permite salir.
   - Prueba en vivo: abrir la sesión desde MCP, terminar el servidor MCP con su árbol y comprobar que la sesión sigue conectada.
-- [ ] **FS2 · El host escucha y deja registro (M).** Conectar los eventos del control RDP: conectando, conectado, sesión iniciada, desconectado con su motivo, error de inicio de sesión, error grave y reconexión. El host publica su estado (conectando, conectado o desconectado, con el motivo y desde cuándo) donde los demás comandos lo lean. Escribe su salida en un archivo con tamaño máximo, en una carpeta configurable.
+  - *Hecho (30-dic-2026).* El intermediario imprime el PID y sale. `host_kept_in_job` y un aviso salen cuando el job no deja salir.
+  - *Probado en vivo:* con `vink_up` por MCP y `taskkill /T /F` al servidor, la sesión siguió conectada. El padre del host ya no existía. Hay una prueba de extremo a extremo que lo mira. *Sin probar:* un job que no permite salir de él.
+- [x] **FS2 · El host escucha y deja registro (M).** Conectar los eventos del control RDP: conectando, conectado, sesión iniciada, desconectado con su motivo, error de inicio de sesión, error grave y reconexión. El host publica su estado (conectando, conectado o desconectado, con el motivo y desde cuándo) donde los demás comandos lo lean. Escribe su salida en un archivo con tamaño máximo, en una carpeta configurable.
   - Hecho cuando `vink status` dice el estado del host y el último motivo de desconexión, y `vink logs --host` muestra el registro.
-- [ ] **FS3 · Fallar al momento y con la causa (S).** Con FS2, `vink up` deja de esperar 25 segundos cuando el control ya dijo por qué no conecta. Tipos de fallo nuevos, con el texto y el paso siguiente: cuenta bloqueada (con `retry_after_s`, de la duración de bloqueo que tiene Windows), contraseña rechazada, cuenta deshabilitada y contraseña caducada.
-  - `vink up --wait-unlock` y `[session] wait_unlock_ms` esperan a que la cuenta se desbloquee y conectan. Sin la opción, falla al momento. Nunca reintenta en bucle una conexión que Windows rechazó.
-- [ ] **FS4 · Cerrar solo el host que no sirve (S).** Si la sesión está desconectada y hay un host abierto, `vink up` mira su estado (FS2). Si está conectando, lo espera. Si está desconectado, lo cierra y abre otro. Desaparece el mensaje que pide `shutdown --host-only`.
-- [ ] **FS5 · Reintentar lo pasajero (S).** El host vuelve a conectar por sí solo tras una desconexión de red, con espera creciente y un máximo configurable. No reintenta un rechazo de credenciales ni una cuenta bloqueada.
-- [ ] **FS6 · La consola y MCP hacen lo mismo (S).** `vink run` abre o reconecta la sesión por defecto, como `vink_run`. `--no-up` lo evita. Todo comando que arranca una app o envía entrada comprueba antes que la sesión está conectada: la reconecta o falla con `session_disconnected`. Ya no arranca una app en una sesión desconectada. Cambia un valor por defecto: anotarlo en las notas.
-- [ ] **FS7 · `vink doctor` mira la sesión (S).** Comprobaciones nuevas:
+  - *Hecho (30-dic-2026).* El estado está en `state.json` y el registro en `host.log`, en `%LOCALAPPDATA%\vink\host` (`VINK_HOST_DIR`, `VINK_HOST_LOG_KB`). `vink status` lo da en `connection`, con `killed` si algo terminó el host sin que pudiera cerrarse.
+  - *Probado en vivo:* conexión, inicio de sesión, desconexión desde fuera con `tsdiscon` y host terminado a la fuerza.
+- [x] **FS3 · Fallar al momento y con la causa (S).** Con FS2, `vink up` deja de esperar 25 segundos cuando el control ya dijo por qué no conecta. Tipos de fallo nuevos, con el texto y el paso siguiente: cuenta bloqueada (con `retry_after_s`, de la duración de bloqueo que tiene Windows), contraseña rechazada, cuenta deshabilitada y contraseña caducada.
+  - `vink up --wait-unlock-ms` y `[session] wait_unlock_ms` esperan a que la cuenta se desbloquee y conectan. Sin la opción, falla al momento. Nunca reintenta en bucle una conexión que Windows rechazó.
+  - *Hecho (30-dic-2026).* Códigos `account_locked`, `logon_rejected` y `session_disconnected`. Antes de conectar se pregunta a Windows si la cuenta está bloqueada, lo que no cuenta como intento.
+  - *Probado:* la clasificación de los códigos, con pruebas unitarias. *Sin probar en vivo:* un bloqueo y una contraseña rechazada de verdad, porque habría que provocarlos en la cuenta del equipo.
+- [x] **FS4 · Cerrar solo el host que no sirve (S).** Si la sesión está desconectada y hay un host abierto, `vink up` mira su estado (FS2). Si está conectando, lo espera. Si está desconectado, lo cierra y abre otro. Desaparece el mensaje que pide `shutdown --host-only`.
+  - *Hecho (30-dic-2026).* Además, un host que ya no puede conectar se cierra solo, así que no queda abierto y muerto. *Probado en vivo:* `vink up` reconecta en 1,3 s tras matar el host y tras `tsdiscon`.
+- [x] **FS5 · Reintentar lo pasajero (S).** El host vuelve a conectar por sí solo tras una desconexión de red, con espera creciente y un máximo configurable. No reintenta un rechazo de credenciales ni una cuenta bloqueada.
+  - *Hecho (30-dic-2026).* Pausas de 1, 2, 4… hasta 30 s, y `[session] reconnect_attempts` (5). El reintento propio del control se desactiva. *Probado:* las pausas y el límite, con pruebas unitarias. *Sin probar en vivo:* perder la conexión, que pide reiniciar el servicio de Escritorio remoto.
+- [x] **FS6 · La consola y MCP hacen lo mismo (S).** `vink run` abre o reconecta la sesión por defecto, como `vink_run`. `--no-up` lo evita. Todo comando que arranca una app o envía entrada comprueba antes que la sesión está conectada: la reconecta o falla con `session_disconnected`. Ya no arranca una app en una sesión desconectada. Cambia un valor por defecto: anotarlo en las notas.
+  - *Hecho (30-dic-2026).* `--up` desaparece de `vink run`, sin alias. Todo arranque pasa por la misma comprobación. La entrada la comprueba el agente, que ahora da el código `session_disconnected` (necesita el agente nuevo). `case`, `repeat`, `bisect` y `discover` conservan su `--up`: ya eran iguales en la consola y en MCP.
+  - *Probado en vivo:* un arranque en la sesión desconectada falla en 26 ms con la causa.
+- [x] **FS7 · `vink doctor` mira la sesión (S).** Comprobaciones nuevas:
   - `session`: conectada o no, host vivo y su estado.
   - `account_lockout`: la política de bloqueo, si la cuenta está bloqueada ahora y los intentos fallidos acumulados. Con permisos de administrador, qué programas causaron los últimos intentos fallidos.
   - `session_gpu`: la GPU que ve el agente en la sesión frente a la del escritorio.
   - `defender`: detecciones recientes en las carpetas de vink y si están excluidas.
+  - *Hecho (30-dic-2026).* *Probado en vivo:* las cuatro sin administrador, y `session` con la sesión desconectada. *Sin probar:* como administrador, que añade los programas culpables y las exclusiones.
 
 ## Fase 2 — La cuenta bloqueada
 
 No es un fallo de vink, pero deja a vink sin sesión hasta 10 minutos.
 
 - [x] **FS8 · Diagnóstico (S).** Hecho el 29-dic-2026. Resultado en [Qué se comprobó](#qué-se-comprobó).
-- [ ] **FS9 · Documentarlo (S).** Una entrada en [TROUBLESHOOTING.md](../TROUBLESHOOTING.md): cómo se reconoce, cómo ver qué programa lo causa y las tres salidas. Son: dar un perfil fijo al navegador automatizado (Chromium recuerda el resultado en el perfil), subir el umbral de bloqueo de Windows, o acortar su duración. La decisión es de quien administra el PC, porque el bloqueo protege la contraseña.
+- [x] **FS9 · Documentarlo (S).** Una entrada en [TROUBLESHOOTING.md](../TROUBLESHOOTING.md): cómo se reconoce, cómo ver qué programa lo causa y las tres salidas. Son: dar un perfil fijo al navegador automatizado (Chromium recuerda el resultado en el perfil), subir el umbral de bloqueo de Windows, o acortar su duración. La decisión es de quien administra el PC, porque el bloqueo protege la contraseña.
 
 ## Fase 3 — Ejecuciones y avisos
 
@@ -82,7 +93,7 @@ No es un fallo de vink, pero deja a vink sin sesión hasta 10 minutos.
 - [x] **FS19 · Script de exclusiones (S).** [`scripts/defender-exclusions.ps1`](../../scripts/defender-exclusions.ps1) excluye las carpetas donde está vink y las que se le nombren con `-Path`. `-Status` enseña lo que Defender bloqueó en ellas, `-Restore` recupera lo que puso en cuarentena y `-Remove` quita las exclusiones. Rechaza carpetas demasiado amplias, como el perfil del usuario.
   - *Probado (29-dic-2026):* `-Status` en PowerShell 5.1 y 7, con carpetas propias y sin ellas, y el rechazo de una carpeta amplia.
   - *Sin probar:* añadir, quitar y restaurar, que piden administrador.
-- [ ] **FS20 · Enlazarlo (S).** Incluir el script en el ZIP. Enlazarlo desde el README, TROUBLESHOOTING.md y PILOTS.md. La comprobación `defender` de FS7 da el comando. El envío a Microsoft sigue en [8.7a](ROADMAP-V2.md#e87--confianza-y-firma).
+- [x] **FS20 · Enlazarlo (S).** Incluir el script en el ZIP. Enlazarlo desde el README, TROUBLESHOOTING.md y PILOTS.md. La comprobación `defender` de FS7 da el comando. El envío a Microsoft sigue en [8.7a](ROADMAP-V2.md#e87--confianza-y-firma).
 
 ## Orden
 

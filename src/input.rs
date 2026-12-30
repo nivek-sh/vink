@@ -324,9 +324,13 @@ pub(crate) fn disconnected_session() -> Option<u32> {
 
 /// What to tell when input failed because the session is disconnected.
 pub(crate) fn disconnected_error(session: u32, detail: &str) -> anyhow::Error {
-    anyhow::anyhow!(
-        "Session {session} is disconnected: run `vink up` to connect it again. Its apps keep running, but Windows refuses input there ({detail})."
+    crate::failure::Failure::of_kind(
+        crate::protocol::ErrorCode::SessionDisconnected,
+        format!(
+            "Session {session} is disconnected: run `vink up` to connect it again. Its apps keep running, but Windows refuses input there ({detail})."
+        ),
     )
+    .into()
 }
 
 fn dispatch_inputs(inputs: &[INPUT]) -> Result<()> {

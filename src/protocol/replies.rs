@@ -190,19 +190,26 @@ pub enum BatchStep {
     },
 }
 
-/// Codes this agent emits. The response reader accepts unfamiliar strings.
+/// Codes this agent emits, and those vink adds on the caller's side. The
+/// response reader accepts unfamiliar strings.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum ErrorCode {
+    /// Windows locked the account after failed logons, so no session opens.
+    AccountLocked,
     Busy,
     /// A person took control after the request arrived, and gave it back.
     ControlChanged,
     Expired,
     IdReused,
     Indeterminate,
+    /// Windows refused the account's name, password or logon.
+    LogonRejected,
     /// A person controls the app; see `control`.
     PersonInControl,
+    /// Nobody is connected to the session: its apps run, but get no input.
+    SessionDisconnected,
     StaleFrame,
     /// What a `wait_window` waited for did not come in time.
     Timeout,

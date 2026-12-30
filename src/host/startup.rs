@@ -89,13 +89,13 @@ pub fn watch(startup_apps: bool, stop: Arc<AtomicBool>) -> JoinHandle<()> {
                 if startup_apps {
                     forget_startup(SESSION_INFO, session);
                 } else if let Err(e) = note_startup_done(SESSION_INFO, session) {
-                    eprintln!(
-                        "[vink-host] Warning: your startup programs may open in session {session}: {e:#}"
-                    );
+                    super::state::log(&format!(
+                        "Warning: your startup programs may open in session {session}: {e:#}"
+                    ));
                 } else {
-                    eprintln!(
-                        "[vink-host] Session {session} opens without your startup programs (`vink up --startup-apps` starts them)."
-                    );
+                    super::state::log(&format!(
+                        "Session {session} opens without your startup programs (`vink up --startup-apps` starts them)."
+                    ));
                 }
             }
             // None once it closes: the next one can get the same id.

@@ -533,7 +533,7 @@ pub fn failure(data: &serde_json::Value) -> Option<Details> {
     };
     Some(Details {
         code,
-        after_seq: None,
+        ..Details::default()
     })
 }
 

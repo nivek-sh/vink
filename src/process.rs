@@ -9,8 +9,8 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use windows::Win32::Foundation::{
-    CloseHandle, ERROR_ELEVATION_REQUIRED, HANDLE, HANDLE_FLAG_INHERIT, HANDLE_FLAGS, HWND, LPARAM,
-    POINT, RECT, STILL_ACTIVE, SetHandleInformation,
+    CloseHandle, ERROR_ACCESS_DENIED, ERROR_ELEVATION_REQUIRED, HANDLE, HANDLE_FLAG_INHERIT,
+    HANDLE_FLAGS, HWND, LPARAM, POINT, RECT, STILL_ACTIVE, SetHandleInformation,
 };
 use windows::Win32::Graphics::Gdi::ClientToScreen;
 use windows::Win32::Security::SECURITY_ATTRIBUTES;
@@ -24,14 +24,15 @@ use windows::Win32::System::RemoteDesktop::{
     WTSFreeMemory,
 };
 use windows::Win32::System::Threading::{
-    AttachThreadInput, CREATE_NEW_PROCESS_GROUP, CREATE_SUSPENDED, CreateProcessAsUserW,
-    CreateProcessW, DEBUG_PROCESS, DETACHED_PROCESS, DeleteProcThreadAttributeList,
-    EXTENDED_STARTUPINFO_PRESENT, GetCurrentThreadId, GetExitCodeProcess,
-    InitializeProcThreadAttributeList, IsWow64Process, LPPROC_THREAD_ATTRIBUTE_LIST, OpenProcess,
-    PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROCESS_CREATION_FLAGS, PROCESS_INFORMATION,
-    PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
-    QueryFullProcessImageNameW, ResumeThread, STARTF_USESTDHANDLES, STARTUPINFOEXW, STARTUPINFOW,
-    TerminateProcess, UpdateProcThreadAttribute,
+    AttachThreadInput, CREATE_BREAKAWAY_FROM_JOB, CREATE_NEW_PROCESS_GROUP, CREATE_SUSPENDED,
+    CreateProcessAsUserW, CreateProcessW, DEBUG_PROCESS, DETACHED_PROCESS,
+    DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT, GetCurrentThreadId,
+    GetExitCodeProcess, InitializeProcThreadAttributeList, IsWow64Process,
+    LPPROC_THREAD_ATTRIBUTE_LIST, OpenProcess, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+    PROCESS_CREATION_FLAGS, PROCESS_INFORMATION, PROCESS_NAME_WIN32,
+    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE, QueryFullProcessImageNameW, ResumeThread,
+    STARTF_USESTDHANDLES, STARTUPINFOEXW, STARTUPINFOW, TerminateProcess,
+    UpdateProcThreadAttribute,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     BringWindowToTop, EnumWindows, GetClientRect, GetForegroundWindow, GetWindowRect,
@@ -591,12 +592,25 @@ struct Spawned {
     shim_note: Option<String>,
 }
 
+/// A process that outlives the one that started it.
+#[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
+pub struct Detached {
+    pub pid: u32,
+    /// The job we run in does not let processes leave it, so the new one ends
+    /// when that job does.
+    pub kept_in_job: bool,
+}
+
 /// Starts a process that outlives this one and gets none of our handles.
 /// `std::process` always hands over the inheritable ones, which are not only
 /// our output: a program that starts vink may leave a pipe of its own in it.
 /// The new process would keep it open, and whoever reads it (`vink up | tee`,
 /// CI, the SDKs) would wait until that process exits.
-pub fn spawn_detached(exe: &Path, args: &[&str]) -> Result<u32> {
+///
+/// It leaves our job too, if that is allowed: some programs end everything
+/// they started by closing its job. It still has us as its parent, so
+/// `taskkill /T` on us ends it; see [`spawn_orphan`].
+pub fn spawn_detached(exe: &Path, args: &[&str]) -> Result<Detached> {
     let exe = exe.to_string_lossy();
     let line = std::iter::once(exe.as_ref()).chain(args.iter().copied());
     let line = line.map(quote_win_arg).collect::<Vec<_>>().join(" ");
@@ -609,23 +623,53 @@ pub fn spawn_detached(exe: &Path, args: &[&str]) -> Result<u32> {
         ..Default::default()
     };
     let mut pi = PROCESS_INFORMATION::default();
-    unsafe {
+    let mut create = |more: PROCESS_CREATION_FLAGS| unsafe {
         CreateProcessW(
             PCWSTR(exe.as_ptr()),
             Some(PWSTR(line.as_mut_ptr())),
             None,
             None,
             false,
-            DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP,
+            DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | more,
             None,
             PCWSTR::null(),
             &si,
             &mut pi,
-        )?;
+        )
+    };
+    let kept_in_job = match create(CREATE_BREAKAWAY_FROM_JOB) {
+        Ok(()) => false,
+        Err(e) if e.code() == ERROR_ACCESS_DENIED.to_hresult() => {
+            create(PROCESS_CREATION_FLAGS(0))?;
+            true
+        }
+        Err(e) => return Err(e.into()),
+    };
+    unsafe {
         let _ = CloseHandle(pi.hThread);
         let _ = CloseHandle(pi.hProcess);
     }
-    Ok(pi.dwProcessId)
+    Ok(Detached {
+        pid: pi.dwProcessId,
+        kept_in_job,
+    })
+}
+
+/// Starts this vink with `args`, which must make it print what
+/// [`spawn_detached`] answered and exit (`vink host --detach`). The process
+/// that stays then has no parent that runs, so ending our process tree, as
+/// some MCP clients do after each turn, does not end it.
+pub fn spawn_orphan(exe: &Path, args: &[&str]) -> Result<Detached> {
+    let out = std::process::Command::new(exe)
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW_FLAG)
+        .output()
+        .with_context(|| format!("Could not start {}", exe.display()))?;
+    if !out.status.success() {
+        bail!("{}", String::from_utf8_lossy(&out.stderr).trim());
+    }
+    serde_json::from_slice(&out.stdout).context("It did not say which process it started")
 }
 
 /// An inheritable pipe whose read end stays with the agent.
@@ -2083,7 +2127,9 @@ mod tests {
         use std::os::windows::io::FromRawHandle;
         let (read, write) = output_pipe().unwrap();
         let ping = Path::new(r"C:\Windows\System32\PING.EXE");
-        let pid = spawn_detached(ping, &["-n", "30", "127.0.0.1"]).unwrap();
+        let pid = spawn_detached(ping, &["-n", "30", "127.0.0.1"])
+            .unwrap()
+            .pid;
         unsafe { CloseHandle(write) }.unwrap();
         // Nobody else has the other end, so this does not wait for it.
         let mut pipe = unsafe { std::fs::File::from_raw_handle(read.0) };

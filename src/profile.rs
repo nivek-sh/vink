@@ -105,6 +105,17 @@ pub struct SessionSection {
     pub startup_apps: bool,
     #[serde(default)]
     pub port: Option<u16>,
+    /// How long opening the session waits while Windows has the account
+    /// locked. 0 fails at once.
+    #[serde(default)]
+    pub wait_unlock_ms: u64,
+    /// How often the host connects again by itself after losing the session.
+    #[serde(default = "default_reconnect_attempts")]
+    pub reconnect_attempts: u32,
+}
+
+pub fn default_reconnect_attempts() -> u32 {
+    5
 }
 
 impl Default for SessionSection {
@@ -117,6 +128,8 @@ impl Default for SessionSection {
             clipboard: false,
             startup_apps: false,
             port: None,
+            wait_unlock_ms: 0,
+            reconnect_attempts: default_reconnect_attempts(),
         }
     }
 }

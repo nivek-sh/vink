@@ -147,6 +147,7 @@ struct UpArgs {
     clipboard: bool,
     startup_apps: bool,
     timeout_ms: u64,
+    wait_unlock_ms: Option<u64>,
     repair: bool,
 }
 
@@ -869,6 +870,7 @@ fn up(args: Value, ctx: &Ctx) -> Result<Value> {
             clipboard: a.clipboard,
             startup_apps: a.startup_apps,
             timeout_ms: a.timeout_ms,
+            wait_unlock_ms: a.wait_unlock_ms,
             repair: a.repair,
         },
     )?;
@@ -1940,6 +1942,7 @@ pub static TOOLS: &[Tool] = &[
             "clipboard": { "type": "boolean", "default": false, "description": "Share clipboard between host and Child Session" },
             "startup_apps": { "type": "boolean", "default": false, "description": "Also start the user's startup programs in the session. Applies when the session opens" },
             "timeout_ms": { "type": "integer", "default": 25_000, "description": "Max ms to wait for vink-agent (default 25000)" },
+            "wait_unlock_ms": { "type": "integer", "description": "If Windows locked the user's account after failed logons (code account_locked), wait up to this long until it unlocks instead of failing at once (default: the profile's [session] wait_unlock_ms, else 0)" },
             "repair": { "type": "boolean", "default": false, "description": "If a session is open but its agent is gone or from another vink version, log it off and start a new one. Closes apps running in that session." }
         }
     ),
@@ -1951,7 +1954,7 @@ pub static TOOLS: &[Tool] = &[
         ["profile"],
         {
             "profile": { "type": "string", "description": "Profile name (e.g. 'fl27') or path to .toml" },
-            "up": { "type": "boolean", "default": true, "description": "Automatically run vink_up if vink-agent is not running yet" },
+            "up": { "type": "boolean", "default": true, "description": "Open the session, or connect it again, if it is not ready" },
             "deploy": { "type": "boolean", "default": false, "description": "Run the profile [[deploy]] steps (file copies and host commands such as build/install scripts) before launching; a failing command aborts the launch" },
             "force_deploy": { "type": "boolean", "default": false, "description": "Like deploy, but copy files even if unchanged" },
             "restart": { "type": "boolean", "default": false, "description": "Stop existing profile processes before launching" },

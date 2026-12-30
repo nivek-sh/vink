@@ -63,11 +63,12 @@ jobs:
       - name: Package Windows x64 binaries
         run: |
           $packageDir = 'dist/vink'
-          New-Item -ItemType Directory -Path "$packageDir/profiles", "$packageDir/assets" -Force | Out-Null
+          New-Item -ItemType Directory -Path "$packageDir/profiles", "$packageDir/assets", "$packageDir/scripts" -Force | Out-Null
           Copy-Item -LiteralPath 'target/release/vink.exe', 'target/release/vinkw.exe', 'target/release/vink_shim.dll', 'README.md', 'LICENSE' -Destination $packageDir
           Copy-Item -Path 'profiles/*.toml' -Destination "$packageDir/profiles"
           Copy-Item -LiteralPath 'profiles/LICENSE' -Destination "$packageDir/profiles"
           Copy-Item -LiteralPath 'assets/vink.png', 'assets/regression.gif' -Destination "$packageDir/assets"
+          Copy-Item -LiteralPath 'scripts/defender-exclusions.ps1' -Destination "$packageDir/scripts"
           $tag = $env:GITHUB_REF_NAME
           $archive = "dist/vink-$tag-windows-x64.zip"
           Compress-Archive -Path "$packageDir/*" -DestinationPath $archive

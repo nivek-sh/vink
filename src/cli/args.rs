@@ -153,6 +153,9 @@ pub enum Commands {
         /// Max milliseconds to wait for vink-agent to come online
         #[arg(long, default_value_t = 25000)]
         timeout_ms: u64,
+        /// If Windows locked your account after failed logons, wait up to this long until it unlocks instead of failing at once (default: the profile's [session] wait_unlock_ms, else 0)
+        #[arg(long, value_name = "MS")]
+        wait_unlock_ms: Option<u64>,
         /// If a session is open but its agent is gone or from another vink version, log it off and start a new one (closes apps running in it)
         #[arg(long)]
         repair: bool,
@@ -255,9 +258,9 @@ pub enum Commands {
         /// Profile name (e.g. fl27) or path to a .toml profile
         #[arg(short = 'P', long)]
         profile: String,
-        /// Automatically start the Child Session host (`vink up`) if vink-agent is not running yet
+        /// Do not open or connect the session (`vink up`) first; fail if it is not ready
         #[arg(long)]
-        up: bool,
+        no_up: bool,
         /// Run the profile's `[[deploy]]` steps (copies and host commands) before launching
         #[arg(long)]
         deploy: bool,
@@ -342,7 +345,7 @@ pub enum Commands {
     /// Tail log files configured in a profile's `[logs]` section, or the stdout/stderr of a run launched with --capture-output
     ///
     /// With --profile, reads the newest run of its unnamed copy, or of the only named one.
-    #[command(group(clap::ArgGroup::new("logs_of").required(true).multiple(true).args(["profile", "run"])))]
+    #[command(group(clap::ArgGroup::new("logs_of").required(true).multiple(true).args(["profile", "run", "host"])))]
     Logs {
         /// Profile name (e.g. fl27) or path to a .toml profile
         #[arg(short = 'P', long)]
@@ -367,6 +370,9 @@ pub enum Commands {
         /// With --profile: the end of each log file, not only what the newest run wrote
         #[arg(long, conflicts_with_all = ["run", "instance"])]
         history: bool,
+        /// Read the log of `vink host` instead: when the session connected, and why it disconnected
+        #[arg(long, conflicts_with_all = ["profile", "run", "instance", "file", "history"])]
+        host: bool,
     },
 
     /// Launch an executable inside the Child Session (e.g., FL 2027 start.exe)
@@ -1138,6 +1144,12 @@ pub enum Commands {
         /// Custom StartProgram command to launch inside the Child Session
         #[arg(long)]
         shell: Option<String>,
+        /// How often to connect again by itself after losing the session
+        #[arg(long, default_value_t = crate::profile::default_reconnect_attempts())]
+        reconnect_attempts: u32,
+        /// Start the host as a process of its own, print its PID and exit
+        #[arg(long)]
+        detach: bool,
     },
 
     /// Run the automation daemon INSIDE the Child Session

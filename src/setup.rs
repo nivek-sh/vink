@@ -335,6 +335,14 @@ pub fn format_driver_version(raw: i64) -> String {
     )
 }
 
+/// Whether the adapters an agent lists, by their labels, are all software.
+pub fn only_software(labels: &[serde_json::Value]) -> bool {
+    !labels.is_empty()
+        && labels
+            .iter()
+            .all(|l| l.as_str().is_some_and(|l| l.ends_with("software)")))
+}
+
 pub fn enumerate_gpu_adapters() -> Vec<String> {
     gpu_adapters().iter().map(GpuAdapter::label).collect()
 }

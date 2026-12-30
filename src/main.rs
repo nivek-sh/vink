@@ -1,5 +1,6 @@
 #![recursion_limit = "256"]
 
+mod account;
 mod agent;
 mod allow;
 mod app_input;

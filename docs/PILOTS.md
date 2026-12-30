@@ -137,7 +137,7 @@ to = "{app_dir}\\MyGame.dll"
 Launch the game in the Child Session (your main desktop stays free):
 
 ```powershell
-vink run --profile mygame --up --restart
+vink run --profile mygame --restart
 vink wait-visual non-black --profile mygame --timeout-ms 60000
 ```
 
@@ -263,7 +263,7 @@ run = 'dotnet build "C:\Path\To\MyApp\MyApp.csproj" -c Debug'
 Launch the app in the background and inspect its accessibility tree:
 
 ```powershell
-vink run --profile myapp --up --restart
+vink run --profile myapp --restart
 vink ui-tree --profile myapp
 ```
 
@@ -428,7 +428,7 @@ Follow these steps to remove vink completely after the pilot:
    Remove-Item -LiteralPath "$env:ProgramFiles\vink" -Recurse -Force -ErrorAction SilentlyContinue
    ```
 
-5. If you added Microsoft Defender exclusions during the pilot, remove them from an Administrator PowerShell window:
+5. If you added Microsoft Defender exclusions during the pilot, remove them before you delete the folder, with `scripts\defender-exclusions.ps1 -Remove`, or from an Administrator PowerShell window:
 
    ```powershell
    Remove-MpPreference -ExclusionPath "$env:LOCALAPPDATA\Programs\vink"

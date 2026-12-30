@@ -5,10 +5,12 @@
 //! - [`window`]: the preview window, tray icon and `vink preview` messages.
 //! - [`rdp`]: the MsTscAx client and its COM plumbing.
 //! - [`startup`]: keeps the user's startup programs out of the session.
+//! - [`state`]: what the host tells the other commands, and its log.
 
 mod apps;
 mod rdp;
 mod startup;
+pub mod state;
 mod window;
 
 use std::sync::Arc;
@@ -28,8 +30,19 @@ use crate::setup::{
     logoff_child_session_safe,
 };
 
+use rdp::RdpEvent;
+use state::{Cause, Disconnect, Phase, Reporter, log};
+
 pub(crate) use window::load_embedded_icon;
-pub use window::{PreviewAction, control_preview, find_running_host_hwnd, stop_running_host};
+pub use window::{
+    PreviewAction, control_preview, end_running_host, find_running_host_hwnd, running_host_pid,
+    stop_running_host,
+};
+
+/// A connection that lasted this long was a good one: the count of tries
+/// starts again.
+const STEADY: Duration = Duration::from_secs(30);
+const LONGEST_PAUSE: Duration = Duration::from_secs(30);
 
 pub struct HostOptions {
     pub width: i32,
@@ -42,6 +55,8 @@ pub struct HostOptions {
     pub startup_apps: bool,
     pub start_agent: bool,
     pub custom_shell: Option<String>,
+    /// How often to connect again by itself after losing the connection.
+    pub reconnect_attempts: u32,
 }
 
 pub fn run_child_session_host(opts: HostOptions) -> Result<()> {
@@ -63,7 +78,15 @@ pub fn run_child_session_host(opts: HostOptions) -> Result<()> {
         OleInitialize(None).context("OleInitialize(STA) failed")?;
     }
 
-    let run_res = run_host_inner(&opts);
+    let mut reporter = Reporter::start(opts.port);
+    let run_res = run_host_inner(&opts, &mut reporter);
+    match &run_res {
+        Ok(()) => reporter.phase(Phase::Closed),
+        Err(e) => {
+            log(&format!("Host ended: {e:#}"));
+            reporter.failed(e);
+        }
+    }
 
     unsafe {
         OleUninitialize();
@@ -71,7 +94,134 @@ pub fn run_child_session_host(opts: HostOptions) -> Result<()> {
     run_res
 }
 
-fn run_host_inner(opts: &HostOptions) -> Result<()> {
+/// Keeps the control connected: follows its events, and says when to
+/// connect again and when there is no use.
+struct Link {
+    attempts: u32,
+    attempt: u32,
+    connected_at: Option<Instant>,
+    /// When to connect again.
+    retry_at: Option<Instant>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Next {
+    Retry(Duration),
+    GiveUp,
+}
+
+impl Link {
+    fn new(attempts: u32) -> Self {
+        Self {
+            attempts,
+            attempt: 0,
+            connected_at: None,
+            retry_at: None,
+        }
+    }
+
+    fn connected(&mut self, now: Instant) {
+        self.connected_at.get_or_insert(now);
+        self.retry_at = None;
+    }
+
+    fn lost(&mut self, cause: Cause, now: Instant) -> Next {
+        let lasted = self.connected_at.take().map(|at| now - at);
+        if lasted.is_some_and(|l| l >= STEADY) {
+            self.attempt = 0;
+        }
+        if !cause.is_passing() || self.attempt >= self.attempts {
+            return Next::GiveUp;
+        }
+        let pause = Duration::from_secs(1 << self.attempt.min(5)).min(LONGEST_PAUSE);
+        self.attempt += 1;
+        self.retry_at = Some(now + pause);
+        Next::Retry(pause)
+    }
+
+    /// Whether it is time to connect again. Says so once.
+    fn is_due(&mut self, now: Instant) -> bool {
+        self.retry_at.take_if(|at| now >= *at).is_some()
+    }
+}
+
+/// Handles what the control said. Answers why the host has to end, if so.
+fn follow(
+    client: &rdp::RdpClient,
+    settings: &rdp::RdpSettings,
+    link: &mut Link,
+    reporter: &mut Reporter,
+) -> Option<Disconnect> {
+    while let Ok(event) = client.events.try_recv() {
+        match event {
+            RdpEvent::Connecting => log("Connecting..."),
+            RdpEvent::Connected | RdpEvent::AutoReconnected | RdpEvent::LoginComplete => {
+                if event == RdpEvent::LoginComplete {
+                    log("Logged on.");
+                } else {
+                    log("Connected.");
+                }
+                link.connected(Instant::now());
+                reporter.phase(Phase::Connected);
+            }
+            RdpEvent::AutoReconnecting { reason } => {
+                log(&format!("The control connects again (code {reason})."));
+                reporter.retrying(link.attempt);
+            }
+            RdpEvent::WarningShown => {
+                log("Windows shows a warning about the logon: see it with `vink preview show`.");
+            }
+            RdpEvent::LogonError { code } => log(&format!("Logon message from Windows: {code}.")),
+            RdpEvent::FatalError { code } => {
+                log(&format!("The RDP control failed (fatal error {code})."));
+            }
+            RdpEvent::Disconnected { reason } => {
+                let (extended, text) = client.why_disconnected(reason);
+                let why = Disconnect {
+                    at_ms: state::now_ms(),
+                    cause: Cause::of(reason, extended),
+                    reason,
+                    extended_reason: extended,
+                    text,
+                };
+                log(&format!(
+                    "Disconnected: {:?}, code {reason}, extended {extended}. {}",
+                    why.cause, why.text
+                ));
+                reporter.disconnected(why.clone());
+                match link.lost(why.cause, Instant::now()) {
+                    Next::Retry(pause) => {
+                        log(&format!(
+                            "Connecting again in {} s (try {} of {}).",
+                            pause.as_secs(),
+                            link.attempt,
+                            link.attempts
+                        ));
+                        reporter.retrying(link.attempt);
+                    }
+                    Next::GiveUp => return Some(why),
+                }
+            }
+        }
+    }
+    if link.is_due(Instant::now())
+        && let Err(e) = client.configure(settings).and_then(|()| client.connect())
+    {
+        log(&format!("Could not connect again: {e:#}"));
+        if link.lost(Cause::Lost, Instant::now()) == Next::GiveUp {
+            return Some(Disconnect {
+                at_ms: state::now_ms(),
+                cause: Cause::Lost,
+                reason: 0,
+                extended_reason: 0,
+                text: format!("{e:#}"),
+            });
+        }
+    }
+    None
+}
+
+fn run_host_inner(opts: &HostOptions, reporter: &mut Reporter) -> Result<()> {
     let hwnd = window::create_host_window(opts.width, opts.height, opts.port, opts.background)?;
     let (client_w, client_h) = window::client_size(hwnd, opts.width, opts.height);
     let client = rdp::RdpClient::create(hwnd, client_w, client_h)?;
@@ -91,28 +241,29 @@ fn run_host_inner(opts: &HostOptions) -> Result<()> {
     } else {
         None
     };
-    client.configure(&rdp::RdpSettings {
+    let settings = rdp::RdpSettings {
         width: opts.width,
         height: opts.height,
         audio: opts.audio,
         clipboard: opts.clipboard,
         start_program: start_program.as_deref(),
-    })?;
+    };
+    client.configure(&settings)?;
 
     window::activate(hwnd);
-    eprintln!(
-        "[vink-host] Connecting to Windows Child Session ({}x{}, background={})...",
+    log(&format!(
+        "Connecting to Windows Child Session ({}x{}, background={})...",
         opts.width, opts.height, opts.background
-    );
-    eprintln!(
-        "[vink-host] System tray icon active (closing the window hides to tray; use `vink shutdown` or Tray -> Shutdown to terminate)."
+    ));
+    log(
+        "System tray icon active (closing the window hides to tray; use `vink shutdown` or Tray -> Shutdown to terminate).",
     );
     let stop_monitor = Arc::new(AtomicBool::new(false));
     // An autostart from an older version made the agent a startup program too.
     let agent_is_one = crate::autostart::starts_with_the_startup_programs(opts.port);
     if agent_is_one && !opts.startup_apps {
-        eprintln!(
-            "[vink-host] Your startup programs also open in the session, because an older vink registered its agent as one of them. Run `vink autostart install` once to change that."
+        log(
+            "Your startup programs also open in the session, because an older vink registered its agent as one of them. Run `vink autostart install` once to change that.",
         );
     }
     let startup = startup::watch(opts.startup_apps || agent_is_one, stop_monitor.clone());
@@ -125,7 +276,16 @@ fn run_host_inner(opts: &HostOptions) -> Result<()> {
     let app_watcher = apps::AppWatcher::start(opts.port);
     window::set_app_cache(Some(app_watcher.cache()));
 
-    let full_shutdown = window::run_message_loop();
+    if !client.is_listening() {
+        // Nothing will say when it is.
+        reporter.phase(Phase::Connected);
+    }
+    let mut link = Link::new(opts.reconnect_attempts);
+    let mut ended = None;
+    let full_shutdown = window::run_message_loop(hwnd, || {
+        ended = follow(&client, &settings, &mut link, reporter);
+        ended.is_none()
+    });
 
     window::set_app_cache(None);
     app_watcher.stop();
@@ -142,8 +302,10 @@ fn run_host_inner(opts: &HostOptions) -> Result<()> {
         );
     }
 
-    eprintln!("[vink-host] Closing Child Session...");
-    client.disconnect();
+    if ended.is_none() {
+        log("Closing Child Session...");
+        client.disconnect();
+    }
     window::pump_messages_briefly(Duration::from_millis(200));
     drop(client);
     window::destroy(hwnd);
@@ -158,15 +320,20 @@ fn run_host_inner(opts: &HostOptions) -> Result<()> {
         }
         for sid in sids {
             if let Err(e) = logoff_child_session_safe(sid) {
-                eprintln!("[vink-host] Warning: logoff session {sid} failed: {e:#}");
+                log(&format!("Warning: logoff session {sid} failed: {e:#}"));
             } else {
-                eprintln!("[vink-host] Logged off Child Session {sid}.");
+                log(&format!("Logged off Child Session {sid}."));
             }
         }
     }
 
-    eprintln!("[vink-host] Host closed; Child Session disconnected.");
-    Ok(())
+    match ended {
+        Some(why) if why.cause != Cause::SessionEnded => Err(why.failure().into()),
+        _ => {
+            log("Host closed; Child Session disconnected.");
+            Ok(())
+        }
+    }
 }
 
 /// Logs when the Child Session and its agent come up, and hints at autostart
@@ -183,7 +350,7 @@ fn spawn_session_monitor(port: u16, stop: Arc<AtomicBool>) -> std::thread::JoinH
                 && let Some(sid) = child_session_id()
             {
                 reported_sid = Some(sid);
-                eprintln!("[vink-host] Child Session ACTIVE! Session ID = {sid}");
+                log(&format!("Child Session ACTIVE! Session ID = {sid}"));
             }
 
             if !reported_agent {
@@ -193,20 +360,15 @@ fn spawn_session_monitor(port: u16, stop: Arc<AtomicBool>) -> std::thread::JoinH
                     Duration::from_millis(350),
                 ) {
                     reported_agent = true;
-                    eprintln!(
-                        "[vink-host] vink-agent ONLINE inside Child Session (instance {port})!"
-                    );
-                    eprintln!(
-                        "[vink-host] Agent status: {}",
-                        serde_json::to_string_pretty(&data).unwrap_or_default()
-                    );
+                    log(&format!(
+                        "vink-agent ONLINE inside Child Session (instance {port})!"
+                    ));
+                    log(&format!("Agent status: {data}"));
                 } else if !warned_no_agent && started.elapsed() >= Duration::from_secs(10) {
                     warned_no_agent = true;
-                    eprintln!(
-                        "[vink-host] Notice: Child Session is open, but vink-agent is not running yet."
-                    );
-                    eprintln!(
-                        "[vink-host] Tip: Run `vink autostart install --elevated` once as Admin so vink-agent starts automatically."
+                    log("Notice: Child Session is open, but vink-agent is not running yet.");
+                    log(
+                        "Tip: Run `vink autostart install --elevated` once as Admin so vink-agent starts automatically.",
                     );
                 }
             }
@@ -219,4 +381,53 @@ fn spawn_session_monitor(port: u16, stop: Arc<AtomicBool>) -> std::thread::JoinH
             }
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_lost_connection_is_tried_again_with_longer_pauses() {
+        let mut link = Link::new(3);
+        let start = Instant::now();
+        let secs = Duration::from_secs;
+        assert_eq!(link.lost(Cause::Lost, start), Next::Retry(secs(1)));
+        assert!(!link.is_due(start));
+        assert!(link.is_due(start + secs(1)));
+        assert!(!link.is_due(start + secs(1)), "once");
+        // It came back, but only for a moment.
+        link.connected(start + secs(2));
+        assert_eq!(
+            link.lost(Cause::Lost, start + secs(3)),
+            Next::Retry(secs(2))
+        );
+        assert_eq!(
+            link.lost(Cause::Lost, start + secs(5)),
+            Next::Retry(secs(4))
+        );
+        assert_eq!(link.lost(Cause::Lost, start + secs(9)), Next::GiveUp);
+    }
+
+    #[test]
+    fn a_steady_connection_starts_the_count_again() {
+        let mut link = Link::new(1);
+        let start = Instant::now();
+        assert_ne!(link.lost(Cause::Lost, start), Next::GiveUp);
+        link.connected(start);
+        // The logon ends a bit after the connection: it still counts from it.
+        link.connected(start + STEADY);
+        assert_ne!(link.lost(Cause::Lost, start + STEADY), Next::GiveUp);
+        assert_eq!(link.lost(Cause::Lost, start + STEADY), Next::GiveUp);
+    }
+
+    #[test]
+    fn a_refused_logon_ends_the_host() {
+        let mut link = Link::new(5);
+        assert_eq!(
+            link.lost(Cause::AccountLocked, Instant::now()),
+            Next::GiveUp
+        );
+        assert!(!link.is_due(Instant::now() + LONGEST_PAUSE));
+    }
 }

@@ -379,6 +379,7 @@ fn dispatch(cli: Cli) -> Result<()> {
             clipboard,
             startup_apps,
             timeout_ms,
+            wait_unlock_ms,
             repair,
         } => print_json(&crate::ops::up(
             port,
@@ -391,12 +392,13 @@ fn dispatch(cli: Cli) -> Result<()> {
                 clipboard,
                 startup_apps,
                 timeout_ms,
+                wait_unlock_ms,
                 repair,
             },
         )?),
         C::Run {
             profile,
-            up,
+            no_up,
             deploy,
             force_deploy,
             restart,
@@ -412,7 +414,7 @@ fn dispatch(cli: Cli) -> Result<()> {
             port,
             &profile,
             &crate::ops::RunOptions {
-                up,
+                up: !no_up,
                 deploy,
                 force_deploy,
                 restart,
@@ -458,6 +460,7 @@ fn dispatch(cli: Cli) -> Result<()> {
             tail,
             file,
             history,
+            host: false,
         } => print_json(&crate::copies::logs(
             port,
             &crate::copies::LogsQuery {
@@ -469,6 +472,22 @@ fn dispatch(cli: Cli) -> Result<()> {
                 history,
             },
         )?),
+        C::Logs {
+            host: true, tail, ..
+        } => print_json(&crate::host::state::tail(tail)?),
+        C::Host { detach: true, .. } => {
+            let exe = std::env::current_exe()?;
+            let args: Vec<String> = std::env::args()
+                .skip(1)
+                .filter(|a| a != "--detach")
+                .collect();
+            let args: Vec<&str> = args.iter().map(String::as_str).collect();
+            println!(
+                "{}",
+                serde_json::to_string(&crate::process::spawn_detached(&exe, &args)?)?
+            );
+            Ok(())
+        }
         C::Host {
             width,
             height,
@@ -478,6 +497,8 @@ fn dispatch(cli: Cli) -> Result<()> {
             startup_apps,
             no_start_agent,
             shell,
+            reconnect_attempts,
+            detach: false,
         } => crate::host::run_child_session_host(crate::host::HostOptions {
             width,
             height,
@@ -488,6 +509,7 @@ fn dispatch(cli: Cli) -> Result<()> {
             startup_apps,
             start_agent: !no_start_agent,
             custom_shell: shell,
+            reconnect_attempts,
         }),
         C::Preview { action } => print_json(&crate::host::control_preview(action)?),
         C::Shutdown {

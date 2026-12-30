@@ -44,7 +44,7 @@ body:
     id: start
     attributes:
       label: Start
-      description: "`vink run -P <profile> --up` shows the app's window and a screenshot shows its picture."
+      description: "`vink run -P <profile>` shows the app's window and a screenshot shows its picture."
       options:
         - works
         - partial
