@@ -237,7 +237,7 @@ struct Tally {
 }
 
 fn rate(count: usize, of: usize) -> Option<f64> {
-    (of > 0).then(|| count as f64 / of as f64)
+    (of > 0).then_some(count as f64 / of as f64)
 }
 
 impl Tally {

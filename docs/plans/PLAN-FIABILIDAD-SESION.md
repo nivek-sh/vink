@@ -1,0 +1,95 @@
+# Plan aparte — Fiabilidad de la sesión
+
+> **Referencia en el plan principal:** [8.13](ROADMAP-V2.md#validación-desde-ahora).
+> **Origen:** el informe de un agente que usó vink durante semanas (unas 6.300 llamadas), revisado el 29-dic-2026 con `alpha.22`, el código y los registros de Windows del mismo PC.
+> **Por qué:** la sesión se desconectaba sola entre turnos, y casi todos los demás problemas venían de ahí. Un agente no puede trabajar si tiene que averiguar por qué no hay sesión.
+
+## Qué se comprobó
+
+Los puntos del informe se contrastaron con el código y con los registros de Windows. Los números son del PC donde ocurrió, desde el 13-dic-2026.
+
+| Afirmación del informe | Veredicto | Lo que se vio |
+|---|---|---|
+| `vink host` muere poco después de acabar el turno del agente | **Cierto. La causa es otra.** | 39 desconexiones con `0x8007006D`: el host murió sin cerrar la conexión. El cliente MCP termina su árbol de procesos con `taskkill /T /F`. `vink mcp` lanza el host como hijo directo, así que cae con él. Un host lanzado por un `vink up` de consola, cuyo padre ya había salido, llevaba 17 horas vivo. El job no es la causa: el de la consola del agente permite salir de él y no mata al cerrarse. |
+| Hay que lanzar el host con el Programador de tareas | **Hay una forma más simple.** | Basta con que el host no tenga un padre vivo. Ver FS1. |
+| La cuenta de Windows bloqueada da «did not connect within 25000ms» | **Cierto.** | 28 de 160 conexiones recibieron el código 3335 del control RDP. El host no escucha ningún evento del control. Su salida no se guarda en ningún sitio. |
+| No se sabe qué bloquea la cuenta | **Averiguado: no es vink.** | 992 inicios de sesión fallidos y 88 bloqueos en tres días (el registro de seguridad no guarda más). Todos vienen de navegadores basados en Chromium. Al arrancar con un perfil nuevo, Chromium prueba si la cuenta tiene la contraseña vacía con `LogonUser`. Cada arranque cuenta como un intento fallido. Windows bloquea la cuenta 10 minutos al décimo intento en 10 minutos. Ningún intento fallido viene de vink ni de la red. |
+| Con un host abierto pero muerto, `vink up` pide `shutdown --host-only` | **Cierto.** | `reconnect_session` en `src/ops.rs`. |
+| `vink run` en la consola no abre la sesión y en MCP sí | **Cierto.** | `--up` vale `false` en la CLI y `true` en `vink_run`. |
+| `vink doctor` no mira la cuenta ni la sesión | **Cierto.** | Sus 13 comprobaciones no incluyen el bloqueo, la sesión desconectada ni la GPU que ve la sesión. |
+| Si el juego sale y queda un proceso auxiliar, la ejecución sigue viva | **Cierto.** | Una ejecución vive mientras quede un proceso en su job. La siguiente da «Multiple unnamed copies», y `kill -P` también. No existe `kill --all`. |
+| `shim_attached: false` aunque el mando funciona | **Cierto.** | `src/gamepad.rs` devuelve si se inyectó en esa llamada. |
+| Falta `click --image-width` | **Ya existe otra vía.** | `click --frame <id>` toma los píxeles de la captura. El agente no la encontró. Ver FS15. |
+| `status` y `runs` no aceptan `-P`, y `key` no acepta `--title` | **Cierto.** | Ayuda de `alpha.22`. |
+| Hay demasiadas herramientas MCP | **Cierto.** | Son más de 50. |
+| El aviso de tamaño se repite | **Cierto.** | `size_mismatch_warning` avisa en cada `run`. |
+| Un clic sobre un error del sistema no hace nada y devuelve éxito | **Sin comprobar.** | Encaja con que Windows descarta la entrada hacia una ventana de más privilegio. |
+| Una vez la sesión volvió sin GPU | **Sin comprobar.** | `vink doctor` mira la GPU del escritorio y no la que ve la sesión. |
+| Defender sigue bloqueando vink | **No desde el 11-dic-2026.** | Las carpetas de vink están excluidas y no hay detecciones posteriores. Las de diciembre son de una DLL que el agente compilaba en la carpeta de un juego, que no está excluida. |
+
+## Causas
+
+1. **El host depende de quien lo lanza.** Muere con el árbol de procesos del cliente MCP.
+2. **Algo ajeno a vink bloquea la cuenta.** vink lo sufre porque la Child Session inicia sesión con la contraseña.
+3. **vink no ve lo que pasa y no lo repara.** El host no escucha al control RDP ni escribe un registro. La consola y MCP se comportan distinto. El agente recibe un tiempo agotado donde había una causa conocida.
+
+## Fase 1 — La sesión aguanta y se repara sola
+
+Va primero. Cierra las tres causas dentro de vink.
+
+- [ ] **FS1 · El host sin padre vivo (S).** `vink host --detach` se relanza a sí mismo y sale. Todos los caminos lo usan: `up`, `run`, `discover`, MCP y los SDK. El relanzamiento pide `CREATE_BREAKAWAY_FROM_JOB` y, si Windows lo rechaza, repite sin la bandera y lo dice en el resultado.
+  - Por qué no el Programador de tareas: añade una tarea permanente por usuario, puede estar prohibido por una política, y registrar tareas es lo que Defender marcó como `Behavior:Win32/Persistence.A!ml`. Queda como reserva si un job prohíbe salir de él.
+  - Prueba sin ventana: un proceso de larga vida lanza un hijo así y recibe `taskkill /T /F`. El hijo sigue vivo. Repetir dentro de un job que mata al cerrarse y permite salir.
+  - Prueba en vivo: abrir la sesión desde MCP, terminar el servidor MCP con su árbol y comprobar que la sesión sigue conectada.
+- [ ] **FS2 · El host escucha y deja registro (M).** Conectar los eventos del control RDP: conectando, conectado, sesión iniciada, desconectado con su motivo, error de inicio de sesión, error grave y reconexión. El host publica su estado (conectando, conectado o desconectado, con el motivo y desde cuándo) donde los demás comandos lo lean. Escribe su salida en un archivo con tamaño máximo, en una carpeta configurable.
+  - Hecho cuando `vink status` dice el estado del host y el último motivo de desconexión, y `vink logs --host` muestra el registro.
+- [ ] **FS3 · Fallar al momento y con la causa (S).** Con FS2, `vink up` deja de esperar 25 segundos cuando el control ya dijo por qué no conecta. Tipos de fallo nuevos, con el texto y el paso siguiente: cuenta bloqueada (con `retry_after_s`, de la duración de bloqueo que tiene Windows), contraseña rechazada, cuenta deshabilitada y contraseña caducada.
+  - `vink up --wait-unlock` y `[session] wait_unlock_ms` esperan a que la cuenta se desbloquee y conectan. Sin la opción, falla al momento. Nunca reintenta en bucle una conexión que Windows rechazó.
+- [ ] **FS4 · Cerrar solo el host que no sirve (S).** Si la sesión está desconectada y hay un host abierto, `vink up` mira su estado (FS2). Si está conectando, lo espera. Si está desconectado, lo cierra y abre otro. Desaparece el mensaje que pide `shutdown --host-only`.
+- [ ] **FS5 · Reintentar lo pasajero (S).** El host vuelve a conectar por sí solo tras una desconexión de red, con espera creciente y un máximo configurable. No reintenta un rechazo de credenciales ni una cuenta bloqueada.
+- [ ] **FS6 · La consola y MCP hacen lo mismo (S).** `vink run` abre o reconecta la sesión por defecto, como `vink_run`. `--no-up` lo evita. Todo comando que arranca una app o envía entrada comprueba antes que la sesión está conectada: la reconecta o falla con `session_disconnected`. Ya no arranca una app en una sesión desconectada. Cambia un valor por defecto: anotarlo en las notas.
+- [ ] **FS7 · `vink doctor` mira la sesión (S).** Comprobaciones nuevas:
+  - `session`: conectada o no, host vivo y su estado.
+  - `account_lockout`: la política de bloqueo, si la cuenta está bloqueada ahora y los intentos fallidos acumulados. Con permisos de administrador, qué programas causaron los últimos intentos fallidos.
+  - `session_gpu`: la GPU que ve el agente en la sesión frente a la del escritorio.
+  - `defender`: detecciones recientes en las carpetas de vink y si están excluidas.
+
+## Fase 2 — La cuenta bloqueada
+
+No es un fallo de vink, pero deja a vink sin sesión hasta 10 minutos.
+
+- [x] **FS8 · Diagnóstico (S).** Hecho el 29-dic-2026. Resultado en [Qué se comprobó](#qué-se-comprobó).
+- [ ] **FS9 · Documentarlo (S).** Una entrada en [TROUBLESHOOTING.md](../TROUBLESHOOTING.md): cómo se reconoce, cómo ver qué programa lo causa y las tres salidas. Son: dar un perfil fijo al navegador automatizado (Chromium recuerda el resultado en el perfil), subir el umbral de bloqueo de Windows, o acortar su duración. La decisión es de quien administra el PC, porque el bloqueo protege la contraseña.
+
+## Fase 3 — Ejecuciones y avisos
+
+- [ ] **FS10 · La ejecución sigue a su proceso principal (M).** Cuando muere `target_process` y quedan otros, la ejecución pasa al estado `target_gone`. `vink run` no la cuenta como copia viva. Con `ends_with_target = true` en el perfil, vink termina lo que quede tras `linger_ms`. `vink kill` y `vink stop` aceptan `--all` para todas las copias de un perfil.
+  - Probar con una app de prueba que deja un proceso auxiliar, y con un lanzador que entrega el control a otro proceso (no debe terminar antes de tiempo).
+- [ ] **FS11 · El mando dice lo que importa (S).** `shim_attached` pasa a `injected_now`. Se añaden `shim_loaded` (si el shim está en el proceso) y `polled_ms_ago` (cuándo leyó el juego ese mando por última vez). Rompe un nombre: anotarlo.
+- [ ] **FS12 · Avisar de la ventana que no acepta entrada (S).** Antes de un clic o una tecla, mirar a qué proceso pertenece la ventana de destino. Si tiene más privilegio que el agente o es del sistema, devolver un aviso en vez de un éxito sin efecto. Confirmar primero el caso con un diálogo de error del sistema.
+- [ ] **FS13 · Avisar de la sesión sin GPU (S).** `vink up`, `vink status` y `vink run` avisan cuando el agente solo ve un adaptador por software y el escritorio tiene uno físico. Confirmar primero cómo se reproduce.
+- [ ] **FS14 · El aviso de tamaño, una vez (S).** Avisar una vez por sesión y perfil. `vink status` lo conserva.
+
+## Fase 4 — Menos trabajo para el agente
+
+- [ ] **FS15 · Que se encuentre `--frame` (S).** La salida de `vink screenshot` y la descripción de `vink_screenshot` dicen que los clics pueden usar los píxeles de esa imagen con su `frame_id`. Un ejemplo en la ayuda de `click`. No añadir `--image-width`: sería una segunda forma de hacer lo mismo.
+- [ ] **FS16 · Esperas en `vink act` (S).** Pasos nuevos: `sleep` con `ms`, y `wait_log` con `contains` o `regex` y `timeout_ms`, sobre la salida de la app y los archivos de `[logs]` del perfil. Así nadie usa `wait_window` con un título inventado para hacer una pausa.
+- [ ] **FS17 · Las mismas opciones en todos los comandos (S).** Un solo bloque de opciones de destino (`-P`, `--instance`, `--run`, `--process`, `--title`, `--hwnd`) para todos los comandos de entrada. `status` y `runs` aceptan `-P`. Una prueba recorre los comandos y comprueba que lo comparten.
+- [ ] **FS18 · Menos herramientas MCP a la vista (M).** Un conjunto principal por defecto, de unas 10 a 12 herramientas, y el resto bajo demanda (`vink mcp --tools`, y la configuración). Se apoya en `tools.listChanged` del diseño de 7.3. Medir los tokens del listado antes y después.
+
+## Defender
+
+- [x] **FS19 · Script de exclusiones (S).** [`scripts/defender-exclusions.ps1`](../../scripts/defender-exclusions.ps1) excluye las carpetas donde está vink y las que se le nombren con `-Path`. `-Status` enseña lo que Defender bloqueó en ellas, `-Restore` recupera lo que puso en cuarentena y `-Remove` quita las exclusiones. Rechaza carpetas demasiado amplias, como el perfil del usuario.
+  - *Probado (29-dic-2026):* `-Status` en PowerShell 5.1 y 7, con carpetas propias y sin ellas, y el rechazo de una carpeta amplia.
+  - *Sin probar:* añadir, quitar y restaurar, que piden administrador.
+- [ ] **FS20 · Enlazarlo (S).** Incluir el script en el ZIP. Enlazarlo desde el README, TROUBLESHOOTING.md y PILOTS.md. La comprobación `defender` de FS7 da el comando. El envío a Microsoft sigue en [8.7a](ROADMAP-V2.md#e87--confianza-y-firma).
+
+## Orden
+
+| Versión | Puntos | Criterio de cierre |
+|---|---|---|
+| `alpha.23` | FS1–FS7, FS9 y FS20 | Un agente trabaja varias horas por MCP sin perder la sesión entre turnos. Con la cuenta bloqueada, `vink up` lo dice en menos de 3 segundos. |
+| `alpha.24` | FS10–FS14 | Un juego con proceso auxiliar se puede volver a arrancar sin intervención. |
+| `alpha.25` | FS15–FS18 | Volver a medir las tareas de [la línea base](../benchmarks/baseline.md): llamadas, tokens y errores. |
+
+Cada punto anota qué se probó con pruebas unitarias, qué en una sesión real y qué quedó sin probar.
