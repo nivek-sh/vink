@@ -2,7 +2,7 @@
 
 The goal is to let a developer or coding agent run two Windows builds from the same starting state, find the first change that caused a regression and verify the fix while the developer keeps using their desktop.
 
-## Available in 0.1.0-alpha.22
+## Available in 0.1.0-alpha.23
 
 - **Reliability and safety**: the agent restarts itself after a crash, `vink up --repair` rebuilds a broken session, `vink up` connects a disconnected session again without closing its apps, and the shim that hides Remote Desktop from apps is off unless a profile turns it on.
 - **Runs**: every launch is a run with its own processes, exit code, output and logs. Use `vink stop --run <id>` to target one run.
@@ -28,6 +28,8 @@ The goal is to let a developer or coding agent run two Windows builds from the s
 - **Steam** games can use the client already running on the main desktop.
 - **Standard rights**: the elevated agent starts apps with your normal user rights. A profile that needs administrator rights sets `elevated = true`.
 - **What a copy needs**: `vink instances discover` runs an app once and proposes the `[instances]` block for its profile.
+- **A session that stays up**: it survives the program that opened it, connects again by itself, and says at once when Windows refuses the sign-in, for example because the account is locked. `vink doctor` checks the session, the account, the GPU that the session sees and Defender.
+- **Fewer MCP tools listed**: 12 by default, and `vink_more` reaches the others.
 - **A demo of two builds**: [examples/demo](../examples/demo/README.md) runs a crash, its diagnosis, `vink bisect` and the fix with `dx11-spin`.
 
 ## Next
