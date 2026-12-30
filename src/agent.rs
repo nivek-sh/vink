@@ -818,7 +818,7 @@ fn serve(
             let mut run = |id, deadline_ms, req| {
                 state.dispatcher.run(id, deadline_ms, req, app_lane, |r| {
                     let input = std::mem::take(&mut input);
-                    let (resp, bin) = handle_request(r, input, &state.config, conn_id);
+                    let (resp, bin) = handle_and_warn(r, input, &state.config, conn_id);
                     attachment = bin;
                     resp
                 })
@@ -956,7 +956,7 @@ fn run_batch(
         let op = crate::dispatch::op_name(&step);
         let t = std::time::Instant::now();
         let resp = match turns::check() {
-            Ok(()) => handle_request(step, Vec::new(), config, conn_id).0,
+            Ok(()) => handle_and_warn(step, Vec::new(), config, conn_id).0,
             Err(refusal) => action_error(refusal.into()),
         };
         let ms = t.elapsed().as_millis() as u64;
@@ -1008,6 +1008,33 @@ fn run_batch(
         elapsed_ms: started.elapsed().as_millis() as u64,
         steps: &results,
     })
+}
+
+/// [`handle_request`], and a `warning` in the answer when the input went to a
+/// window that Windows does not let the agent reach.
+fn handle_and_warn(
+    req: AgentRequest,
+    input: Vec<u8>,
+    config: &AgentConfig,
+    conn_id: u64,
+) -> (AgentResponse, Vec<u8>) {
+    let live = matches!(req, AgentRequest::LiveInput { .. });
+    let (mut resp, bin) = handle_request(req, input, config, conn_id);
+    if let Some(pid) = turns::take_deaf()
+        && !live
+        && let AgentResponse::Ok { data } = &mut resp
+        && let Some(answer) = data.as_object_mut()
+    {
+        let name = crate::process::process_name_for_pid(pid);
+        answer.insert("warning".into(), deaf_window(&name, pid).into());
+    }
+    (resp, bin)
+}
+
+fn deaf_window(name: &str, pid: u32) -> String {
+    format!(
+        "The window belongs to {name} (pid {pid}), which has more rights than the agent, so Windows drops the input sent to it without an error. It probably did nothing: check with a screenshot. If it is an app that runs as administrator, use the elevated agent (`vink autostart install --elevated`). If it is a message of Windows, end the app that caused it"
+    )
 }
 
 /// Runs `req`; `input` is the binary data that came with it. Returns the
@@ -1173,6 +1200,7 @@ fn act(req: AgentRequest, config: &AgentConfig, conn_id: u64) -> AgentResponse {
             log_files,
             crash_monitor,
             handover_ms,
+            linger_ms,
             context,
         } => {
             if config.restrict_launch && !env.is_empty() {
@@ -1247,6 +1275,10 @@ fn act(req: AgentRequest, config: &AgentConfig, conn_id: u64) -> AgentResponse {
                         && !marks.is_empty()
                     {
                         let _ = crate::runs::set_log_marks(run_id, marks);
+                    }
+                    if let (Some(run_id), Some(target)) = (&res.run_id, &wait_process) {
+                        let linger = linger_ms.map(Duration::from_millis);
+                        let _ = crate::runs::set_target(run_id, target, linger);
                     }
                     AgentResponse::ok(ReplyData::Launch(&res))
                 }
@@ -2179,6 +2211,7 @@ mod policy_tests {
                 log_files: vec![],
                 crash_monitor: false,
                 handover_ms: None,
+                linger_ms: None,
                 context: None,
             },
             &c,

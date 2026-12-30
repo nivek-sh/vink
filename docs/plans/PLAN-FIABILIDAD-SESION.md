@@ -74,12 +74,23 @@ No es un fallo de vink, pero deja a vink sin sesión hasta 10 minutos.
 
 ## Fase 3 — Ejecuciones y avisos
 
-- [ ] **FS10 · La ejecución sigue a su proceso principal (M).** Cuando muere `target_process` y quedan otros, la ejecución pasa al estado `target_gone`. `vink run` no la cuenta como copia viva. Con `ends_with_target = true` en el perfil, vink termina lo que quede tras `linger_ms`. `vink kill` y `vink stop` aceptan `--all` para todas las copias de un perfil.
+- [x] **FS10 · La ejecución sigue a su proceso principal (M).** Cuando muere `target_process` y quedan otros, la ejecución pasa al estado `target_gone`. `vink run` no la cuenta como copia viva. Con `ends_with_target = true` en el perfil, vink termina lo que quede tras `linger_ms`. `vink kill` y `vink stop` aceptan `--all` para todas las copias de un perfil.
   - Probar con una app de prueba que deja un proceso auxiliar, y con un lanzador que entrega el control a otro proceso (no debe terminar antes de tiempo).
-- [ ] **FS11 · El mando dice lo que importa (S).** `shim_attached` pasa a `injected_now`. Se añaden `shim_loaded` (si el shim está en el proceso) y `polled_ms_ago` (cuándo leyó el juego ese mando por última vez). Rompe un nombre: anotarlo.
-- [ ] **FS12 · Avisar de la ventana que no acepta entrada (S).** Antes de un clic o una tecla, mirar a qué proceso pertenece la ventana de destino. Si tiene más privilegio que el agente o es del sistema, devolver un aviso en vez de un éxito sin efecto. Confirmar primero el caso con un diálogo de error del sistema.
-- [ ] **FS13 · Avisar de la sesión sin GPU (S).** `vink up`, `vink status` y `vink run` avisan cuando el agente solo ve un adaptador por software y el escritorio tiene uno físico. Confirmar primero cómo se reproduce.
-- [ ] **FS14 · El aviso de tamaño, una vez (S).** Avisar una vez por sesión y perfil. `vink status` lo conserva.
+  - *Hecho (30-dic-2026).* `vink runs` da `target_process`, `target_gone` y `linger_ms`. Una ejecución así no ocupa plaza en `[instances] max` ni gana a la copia viva cuando se elige por perfil. `ends_with_target` y `linger_ms` (5000) van en `[app]`. Mientras el arranque espera a `target_process` no se mira si terminó, así que un lanzador tiene ese tiempo para entregar el control, y una app que se reinicia sola dentro de `linger_ms` sigue.
+  - `vink kill -P <perfil> --all` termina todas las copias. `vink stop -P <perfil>` ya las paraba todas, así que no lleva `--all`: sería una opción sin efecto.
+  - *Probado:* con procesos reales en una prueba unitaria: el auxiliar solo, el principal que se une y muere, con cierre y sin él. *Sin probar en vivo:* un juego con su proceso auxiliar en la sesión.
+- [x] **FS11 · El mando dice lo que importa (S).** `shim_attached` dice si la app tiene el mando, no si se puso en esa llamada. Se añaden `injected_now` (si lo puso esta llamada) y `polled_ms_ago` (cuándo leyó el juego ese mando por última vez, o nulo si nunca).
+  - *Hecho (30-dic-2026).* El plan quería cambiar el nombre `shim_attached`. El contrato de `0.1` no deja quitar un campo, así que conserva el nombre y se corrige el valor.
+  - *Sin probar en vivo:* que un juego actualice `polled_ms_ago`. Necesita el agente y la DLL nuevos.
+- [x] **FS12 · Avisar de la ventana que no acepta entrada (S).** Antes de un clic o una tecla, mirar a qué proceso pertenece la ventana de destino. Si tiene más privilegio que el agente o es del sistema, devolver un aviso en vez de un éxito sin efecto. Confirmar primero el caso con un diálogo de error del sistema.
+  - *Hecho (30-dic-2026).* El aviso va en `warning`, junto al resultado, también en los pasos de `vink act`. Compara el nivel de integridad del proceso de la ventana con el del agente, que es la regla de Windows.
+  - *Probado:* con el proceso del núcleo, uno propio y uno terminado. *Sin probar en vivo:* el diálogo de error del sistema.
+- [x] **FS13 · Avisar de la sesión sin GPU (S).** `vink up`, `vink status` y `vink run` avisan cuando el agente solo ve un adaptador por software y el escritorio tiene uno físico. Confirmar primero cómo se reproduce.
+  - *Hecho (30-dic-2026).* Los avisos de `vink up` pasan de `warning` a la lista `warnings`, como en `status` y `run`. Cambia un nombre de la salida: anotarlo en las notas.
+  - *Probado:* con pruebas unitarias. *Sin reproducir:* no se sabe cómo queda la sesión sin GPU.
+- [x] **FS14 · El aviso de tamaño, una vez (S).** Avisar una vez por sesión y perfil. `vink status` lo conserva.
+  - *Hecho (30-dic-2026).* Se guarda en `sizes-told.json`, junto al estado del host, y vale mientras viva el mismo agente. Un `vink up --width` explícito avisa siempre.
+  - *Probado:* con pruebas unitarias.
 
 ## Fase 4 — Menos trabajo para el agente
 

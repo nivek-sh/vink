@@ -7,7 +7,7 @@
 
 use std::collections::HashMap;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -25,7 +25,7 @@ use windows::Win32::System::Threading::{
 use windows::core::{BOOL, PCWSTR};
 
 use crate::keys::{MAX_LEASE_MS, MIN_LEASE_MS};
-use crate::protocol::{GamepadStep, ReplyData};
+use crate::protocol::{GamepadShim, GamepadStep, ReplyData};
 use crate::turns::{self, Place};
 
 const XINPUT_SHM_MAGIC: u32 = 0x564B_5850; // "VKXP"
@@ -59,6 +59,8 @@ struct XInputShm {
     magic: u32,
     version: u32,
     slots: [XInputSlotWire; MAX_SLOTS],
+    /// When the app last read each slot (`GetTickCount64`), 0 if never.
+    polled: [AtomicU64; MAX_SLOTS],
 }
 
 /// Parse an XInput button name (or hex bitmask like `0x1000`) into its `wButtons` bit.
@@ -192,6 +194,14 @@ impl ShmMapping {
             view,
             shim_injected: false,
         })
+    }
+
+    /// How long ago the app read `slot`, or `None` if it never did.
+    fn polled_ms_ago(&self, slot: usize) -> Option<u64> {
+        // SAFETY: the view lives as long as `self`.
+        let last = unsafe { &(*self.view).polled[slot] }.load(Ordering::Relaxed);
+        let now = unsafe { windows::Win32::System::SystemInformation::GetTickCount64() };
+        (last != 0).then(|| now.saturating_sub(last))
     }
 
     fn write_slot(&self, slot: usize, connected: bool, state: XInputGamepadWire) {
@@ -467,7 +477,7 @@ pub fn execute(params: GamepadParams<'_>) -> Result<ReplyData<'static>> {
         !mapping.shim_injected
     };
 
-    let attached_now = if needs_inject {
+    let injected_now = if needs_inject {
         ensure_xinput_shim(pid)?;
         let mut st = registry().state.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(m) = st.mappings.get_mut(&pid) {
@@ -484,6 +494,15 @@ pub fn execute(params: GamepadParams<'_>) -> Result<ReplyData<'static>> {
             m.write_slot(usize::from(params.slot), connected, wire);
         }
     };
+    let shim = || {
+        let st = registry().state.lock().unwrap_or_else(|e| e.into_inner());
+        let mapping = st.mappings.get(&pid);
+        GamepadShim {
+            injected_now,
+            shim_attached: mapping.is_some_and(|m| m.shim_injected),
+            polled_ms_ago: mapping.and_then(|m| m.polled_ms_ago(usize::from(params.slot))),
+        }
+    };
     let clear_lease = || {
         let mut st = registry().state.lock().unwrap_or_else(|e| e.into_inner());
         st.leases.remove(&(pid, params.slot));
@@ -497,7 +516,7 @@ pub fn execute(params: GamepadParams<'_>) -> Result<ReplyData<'static>> {
             pid,
             slot: params.slot,
             connected: false,
-            shim_attached: attached_now,
+            shim: shim(),
         });
     }
 
@@ -509,7 +528,7 @@ pub fn execute(params: GamepadParams<'_>) -> Result<ReplyData<'static>> {
             slot: params.slot,
             connected: true,
             reset: true,
-            shim_attached: attached_now,
+            shim: shim(),
         });
     }
 
@@ -558,7 +577,7 @@ pub fn execute(params: GamepadParams<'_>) -> Result<ReplyData<'static>> {
         steps_executed: compiled.len(),
         holding: params.hold,
         lease_ms: held_lease_ms,
-        shim_attached: attached_now,
+        shim: shim(),
     })
 }
 

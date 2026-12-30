@@ -327,6 +327,7 @@
       "run_id": "string"
     },
     "vink_kill": {
+      "all": "boolean",
       "instance": "string",
       "pid": "integer",
       "process": "string",

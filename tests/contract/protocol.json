@@ -16,6 +16,7 @@
     "mouse_x_buttons",
     "control_turns",
     "instance_programs",
+    "ends_with_target",
     "run_history",
     "named_objects"
   ],
@@ -133,6 +134,7 @@
       "input": "InputSource",
       "instance": "Instance|null",
       "label": "null|string",
+      "linger_ms": "integer|null",
       "log_files": "[string]",
       "run_as_invoker": "boolean = false",
       "steam": "boolean",
@@ -438,13 +440,17 @@
     },
     "gamepad_disconnected": {
       "connected": "boolean!",
+      "injected_now": "boolean!",
       "pid": "integer!",
+      "polled_ms_ago": "integer|null!",
       "shim_attached": "boolean!",
       "slot": "integer!"
     },
     "gamepad_reset": {
       "connected": "boolean!",
+      "injected_now": "boolean!",
       "pid": "integer!",
+      "polled_ms_ago": "integer|null!",
       "reset": "boolean!",
       "shim_attached": "boolean!",
       "slot": "integer!"
@@ -452,8 +458,10 @@
     "gamepad_steps": {
       "connected": "boolean!",
       "holding": "boolean!",
+      "injected_now": "boolean!",
       "lease_ms": "integer|null!",
       "pid": "integer!",
+      "polled_ms_ago": "integer|null!",
       "shim_attached": "boolean!",
       "slot": "integer!",
       "steps_executed": "integer!"
@@ -1068,6 +1076,7 @@
       "hung_windows": "[HungWindow]",
       "instance": "null|string",
       "label": "null|string",
+      "linger_ms": "integer|null",
       "log_files": "[string]",
       "origin": "Origin|null",
       "output_captured": "boolean!",
@@ -1078,6 +1087,8 @@
       "run_id": "string!",
       "running": "boolean!",
       "started_ms": "integer!",
+      "target_gone": "boolean",
+      "target_process": "null|string",
       "warnings": "[string]"
     },
     "RunOutput": {

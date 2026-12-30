@@ -414,6 +414,8 @@ struct Current {
     aims: Vec<Place>,
     /// Inside [`send`], which already has the lock.
     sending: bool,
+    /// The process of the window it aims at, if Windows drops its input.
+    deaf: Option<u32>,
 }
 
 thread_local! {
@@ -441,6 +443,7 @@ impl Order {
             connection: self.connection,
             aims: Vec::new(),
             sending: false,
+            deaf: None,
         }));
         Entered(())
     }
@@ -539,9 +542,23 @@ pub fn aim_at_pid(pid: u32) -> Result<(), Refusal> {
 /// The same for the app of a window. A window that is gone is no one's.
 pub fn aim_at_window(window: isize) -> Result<(), Refusal> {
     match has_order().then(|| place_of_window(window)).flatten() {
-        Some(place) => aim_at(place),
+        Some(place) => {
+            let deaf = Some(place.pid).filter(|&pid| crate::rights::refuses_input(pid));
+            CURRENT.with_borrow_mut(|c| {
+                if let Some(current) = c {
+                    current.deaf = deaf;
+                }
+            });
+            aim_at(place)
+        }
         None => Ok(()),
     }
+}
+
+/// The process of the last window the order on this thread aimed at, if
+/// Windows drops the input sent to it. Asking forgets it.
+pub fn take_deaf() -> Option<u32> {
+    CURRENT.with_borrow_mut(|c| c.as_mut().and_then(|c| c.deaf.take()))
 }
 
 /// The same for the window in front, which gets keys without a target.

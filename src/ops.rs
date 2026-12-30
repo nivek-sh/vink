@@ -38,7 +38,9 @@ pub fn status_snapshot(port: u16) -> serde_json::Value {
         }
         told
     });
-    let warnings = session_warnings(agent.as_ref());
+    let mut warnings = session_warnings(agent.as_ref());
+    // What `up` and `run` said only once.
+    warnings.extend(agent.iter().flat_map(host_state::sizes_told));
     let mut status = serde_json::json!({
         "host": crate::setup::query_system_status(),
         "host_window": crate::host::control_preview(crate::host::PreviewAction::Status).ok(),
@@ -102,6 +104,7 @@ pub(crate) fn format_running_copies(runs: &[&crate::runs::RunInfo]) -> String {
 /// - Without `instance`:
 ///   - 0 running runs -> `NoRuns` (keep matching by process name).
 ///   - 1 running run -> use it.
+///   - A run whose target process is gone counts only if no other runs.
 ///   - Several -> use the single unnamed copy (`label == profile_name`); if
 ///     there is none (or more than one), fail listing the running copies and
 ///     telling the user to pass `--instance` (or `--run`). Never pick silently.
@@ -125,7 +128,9 @@ pub(crate) fn select_profile_run(
         if let Some(found) = active
             .iter()
             .rev()
-            .find(|r| r.label.as_deref() == Some(wanted.as_str()))
+            .filter(|r| r.label.as_deref() == Some(wanted.as_str()))
+            // The first of those equal: the newest.
+            .min_by_key(|r| r.target_gone)
         {
             return Ok(ProfileRunChoice::Run(found.run_id.clone()));
         }
@@ -140,6 +145,10 @@ pub(crate) fn select_profile_run(
         );
     }
 
+    let mut active = active;
+    if active.iter().any(|r| !r.target_gone) {
+        active.retain(|r| !r.target_gone);
+    }
     match active.as_slice() {
         [] => Ok(ProfileRunChoice::NoRuns),
         [only] => Ok(ProfileRunChoice::Run(only.run_id.clone())),
@@ -295,10 +304,15 @@ pub fn up(default_port: u16, opts: &UpOptions) -> Result<serde_json::Value> {
     if let Some(closed) = repaired {
         res["repaired"] = closed;
     }
-    // Only warn about a size someone asked for, not the 1280x720 fallback.
-    let size_requested = opts.width.is_some() || opts.height.is_some() || prof.is_some();
-    if size_requested && let Some(warning) = size_mismatch_warning(&res, width, height) {
-        res["warning"] = warning.into();
+    let mut warnings = session_warnings(Some(&res["agent"]));
+    // Only about a size someone asked for, not the 1280x720 fallback.
+    if opts.width.is_some() || opts.height.is_some() {
+        warnings.extend(size_mismatch_warning(&res, width, height));
+    } else if let Some(prof) = &prof {
+        warnings.extend(profile_size_warning(&res, prof));
+    }
+    if !warnings.is_empty() {
+        res["warnings"] = json!(warnings);
     }
     Ok(res)
 }
@@ -320,6 +334,13 @@ fn size_mismatch_warning(up: &serde_json::Value, width: i32, height: i32) -> Opt
     Some(format!(
         "The session is already running at {w}x{h}, so {width}x{height} was not applied. Run `vink shutdown` and then `vink up` again to change it (apps running in the session are closed)."
     ))
+}
+
+/// [`size_mismatch_warning`] for a profile, once while the session lasts: it
+/// would be the same at every launch. `vink status` goes on showing it.
+fn profile_size_warning(up: &serde_json::Value, prof: &Profile) -> Option<String> {
+    let warning = size_mismatch_warning(up, prof.session.width, prof.session.height)?;
+    host_state::tell_size(&up["agent"], &prof.app.name, &warning).then_some(warning)
 }
 
 /// `vink run` / `vink_run` options.
@@ -362,12 +383,11 @@ pub fn run_loaded(
 ) -> Result<serde_json::Value> {
     let resolved = prof.resolve_launch(opts.instance.as_deref())?;
 
+    let mut warnings: Vec<String> = Vec::new();
     let up_result = if opts.up {
-        let mut res = ensure_session_up(port, &prof.session, 25_000)?;
-        if let Some(warning) = size_mismatch_warning(&res, prof.session.width, prof.session.height)
-        {
-            res["warning"] = warning.into();
-        }
+        let res = ensure_session_up(port, &prof.session, 25_000)?;
+        warnings.extend(session_warnings(Some(&res["agent"])));
+        warnings.extend(profile_size_warning(&res, prof));
         Some(res)
     } else {
         None
@@ -386,6 +406,7 @@ pub fn run_loaded(
         crash_monitor: prof.app.crash_monitor,
         steam: prof.app.steam,
         instance: opts.instance.is_some(),
+        ends_with_target: prof.app.ends_with_target,
     };
     crate::client::check_launch(port, &uses)?;
 
@@ -450,7 +471,6 @@ pub fn run_loaded(
         }
         None => prof.app.name.clone(),
     };
-    let mut warnings: Vec<String> = Vec::new();
     if let Some(name) = opts.instance.as_deref()
         && own_files.is_some()
         && (generation.is_some() || !opts.fresh)
@@ -604,6 +624,7 @@ pub fn run_loaded(
             log_files: prof.logs.files.clone(),
             crash_monitor: prof.app.crash_monitor,
             handover_ms: opts.handover_ms.or(prof.instances.handover_ms),
+            linger_ms: prof.app.linger(),
             context: Some(Box::new(context)),
         },
     )?
@@ -704,7 +725,8 @@ fn check_instance_limit(
         .as_array()
         .into_iter()
         .flatten()
-        .filter(|r| r["running"] == true)
+        // What an app left running when it ended is not a copy of it.
+        .filter(|r| r["running"] == true && r["target_gone"] != true)
         .filter_map(|r| {
             let label = r["label"].as_str()?;
             let id = r["run_id"].as_str().unwrap_or("?");
@@ -1801,16 +1823,28 @@ pub(crate) fn disconnected_session(agent: &serde_json::Value) -> Option<u32> {
 }
 
 /// What `vink status` says about the session besides the facts.
+/// What is wrong with the session of `agent`, for `status`, `up` and `run`.
 fn session_warnings(agent: Option<&serde_json::Value>) -> Vec<String> {
-    agent
-        .and_then(disconnected_session)
-        .map(|sid| {
-            format!(
-                "Session {sid} is disconnected: its apps keep running, but they get no input until `vink up` connects it again."
-            )
-        })
-        .into_iter()
-        .collect()
+    let disconnected = agent.and_then(disconnected_session).map(|sid| {
+        format!(
+            "Session {sid} is disconnected: its apps keep running, but they get no input until `vink up` connects it again."
+        )
+    });
+    let software = agent
+        .filter(|a| without_gpu(a, crate::setup::has_gpu))
+        .map(|_| {
+            "The session does not see the graphics card, so its apps render in software or fail to start. Run `vink shutdown` and `vink up` (it closes the apps running in the session); `vink doctor` says more if it stays.".to_string()
+        });
+    disconnected.into_iter().chain(software).collect()
+}
+
+/// The agent sees only a software adapter and the desktop has a real one. The
+/// desktop is only asked when it matters.
+fn without_gpu(agent: &serde_json::Value, desktop_has_gpu: impl Fn() -> bool) -> bool {
+    agent["gpu_adapters"]
+        .as_array()
+        .is_some_and(|a| crate::setup::only_software(a))
+        && desktop_has_gpu()
 }
 
 /// Connects the session again, with the apps that are still running in it.
@@ -2124,6 +2158,32 @@ mod tests {
     }
 
     #[test]
+    fn what_an_app_left_behind_is_not_a_copy_of_it() {
+        let gone = |id: &str, label: &str| crate::runs::RunInfo {
+            target_gone: true,
+            ..run_info(id, Some(label), true)
+        };
+        let runs = [
+            gone("r1-1", "mygame"),
+            gone("r1-2", "mygame"),
+            run_info("r1-3", Some("mygame"), true),
+            gone("r1-4", "mygame@b"),
+        ];
+        let chosen = |runs: &[_], instance| select_profile_run(runs, "mygame", instance);
+        let run = |id: &str| ProfileRunChoice::Run(id.into());
+        assert_eq!(chosen(&runs, None).unwrap(), run("r1-3"));
+        // On its own it can still be named, to stop it.
+        assert_eq!(chosen(&runs, Some("b")).unwrap(), run("r1-4"));
+        assert_eq!(chosen(&runs[..1], None).unwrap(), run("r1-1"));
+
+        let listed = serde_json::to_value(&runs[..2]).unwrap();
+        assert!(check_instance_limit("mygame", Some(1), &listed, None).is_ok());
+        let listed = serde_json::to_value(&runs).unwrap();
+        let full = check_instance_limit("mygame", Some(1), &listed, None).unwrap_err();
+        assert!(full.to_string().contains("1 running copy"), "{full}");
+    }
+
+    #[test]
     fn running_session_with_another_size_is_reported() {
         let up = |running: bool| {
             serde_json::json!({
@@ -2135,6 +2195,17 @@ mod tests {
         assert!(warning.contains("1280x720") && warning.contains("vink shutdown"));
         assert_eq!(size_mismatch_warning(&up(true), 1280, 720), None);
         assert_eq!(size_mismatch_warning(&up(false), 1920, 1080), None);
+    }
+
+    #[test]
+    fn a_session_without_the_graphics_card_is_reported() {
+        let software = "Microsoft Basic Render Driver (0 MB VRAM, software)";
+        let card = "Card (8000 MB VRAM, display+render)";
+        let agent = |adapters: &[&str]| serde_json::json!({ "gpu_adapters": adapters });
+        assert!(without_gpu(&agent(&[software]), || true));
+        assert!(!without_gpu(&agent(&[software]), || false), "it has none");
+        assert!(!without_gpu(&agent(&[card, software]), || true));
+        assert!(!without_gpu(&agent(&[]), || true), "an unknown list");
     }
 
     #[test]

@@ -49,6 +49,14 @@ pub struct AppSection {
     pub working_dir: Option<String>,
     #[serde(default)]
     pub target_process: Option<String>,
+    /// End what is left of the run, such as a helper or a crash reporter,
+    /// when `target_process` ends.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ends_with_target: bool,
+    /// With `ends_with_target`: how long the rest may go on after it
+    /// (default 5000). An app that starts itself again has this long.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub linger_ms: Option<u64>,
     #[serde(default = "default_wait_timeout_ms")]
     pub wait_timeout_ms: u64,
     #[serde(default)]
@@ -118,6 +126,27 @@ pub fn default_reconnect_attempts() -> u32 {
     5
 }
 
+impl AppSection {
+    fn check(&self) -> Result<()> {
+        anyhow::ensure!(
+            !self.ends_with_target || self.target_process.is_some(),
+            "[app] ends_with_target needs target_process: the process whose end ends the run"
+        );
+        anyhow::ensure!(
+            self.ends_with_target || self.linger_ms.is_none(),
+            "[app] linger_ms does nothing without ends_with_target = true"
+        );
+        Ok(())
+    }
+
+    /// How long after its target process the rest of a run may go on, if vink
+    /// ends it.
+    pub fn linger(&self) -> Option<u64> {
+        self.ends_with_target
+            .then(|| self.linger_ms.unwrap_or(DEFAULT_LINGER_MS))
+    }
+}
+
 impl Default for SessionSection {
     fn default() -> Self {
         Self {
@@ -164,6 +193,9 @@ pub const DEFAULT_VRAM_MARGIN_MB: u64 = 512;
 /// Default window (ms) for detecting that a second copy handed over to a
 /// running copy and exited with code 0 without showing a window.
 pub const DEFAULT_HANDOVER_MS: u64 = 5_000;
+/// Default time (ms) what an app left running has after it ended
+/// (`[app] linger_ms`).
+pub const DEFAULT_LINGER_MS: u64 = 5_000;
 
 /// What `vink run` does when another copy of the profile would not fit in free VRAM.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
@@ -774,6 +806,10 @@ pub fn load_profile(spec: &str) -> Result<(PathBuf, Profile)> {
         .with_context(|| format!("Failed reading profile {}", path.display()))?;
     let profile = parse_profile(&content)
         .with_context(|| format!("Failed parsing TOML profile {}", path.display()))?;
+    profile
+        .app
+        .check()
+        .with_context(|| format!("Profile {}", path.display()))?;
     Ok((path, profile))
 }
 
@@ -1511,6 +1547,8 @@ files = ["C:\\Games\\sider.log"]
                 elevated: false,
                 stop_processes: vec![],
                 stop_timeout_ms: None,
+                ends_with_target: false,
+                linger_ms: None,
                 crash_monitor: false,
             },
             session: SessionSection::default(),
@@ -1804,6 +1842,8 @@ files = ["C:\\Games\\sider.log"]
                 elevated: false,
                 stop_processes: vec![],
                 stop_timeout_ms: None,
+                ends_with_target: false,
+                linger_ms: None,
                 crash_monitor: false,
             },
             session: SessionSection::default(),

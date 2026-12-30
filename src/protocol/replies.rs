@@ -6,6 +6,21 @@ use super::{
 };
 use crate::dispatch::{LaneStatus, Receipt};
 
+/// What is known of the gamepad inside the app.
+#[derive(Serialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+pub struct GamepadShim {
+    /// This request put vink_shim.dll in the app. False when it was there
+    /// already, which says nothing bad: see `shim_attached`.
+    pub injected_now: bool,
+    /// The app has vink_shim.dll, and with it the virtual gamepad, whoever
+    /// put it there and when.
+    pub shim_attached: bool,
+    /// How long ago the app last read this slot. Null when it never did: the
+    /// game may read gamepads in another way, or have none enabled.
+    pub polled_ms_ago: Option<u64>,
+}
+
 /// Success payloads are untagged on the wire. Give each shape a name in the
 /// generated schema so the contract can track it even when two ops share it.
 #[derive(Serialize)]
@@ -112,14 +127,16 @@ pub enum ReplyData<'a> {
         pid: u32,
         slot: u8,
         connected: bool,
-        shim_attached: bool,
+        #[serde(flatten)]
+        shim: GamepadShim,
     },
     GamepadReset {
         pid: u32,
         slot: u8,
         connected: bool,
         reset: bool,
-        shim_attached: bool,
+        #[serde(flatten)]
+        shim: GamepadShim,
     },
     GamepadSteps {
         pid: u32,
@@ -128,7 +145,8 @@ pub enum ReplyData<'a> {
         steps_executed: usize,
         holding: bool,
         lease_ms: Option<u64>,
-        shim_attached: bool,
+        #[serde(flatten)]
+        shim: GamepadShim,
     },
     RunPerf {
         run_id: &'a str,

@@ -343,6 +343,11 @@ pub fn only_software(labels: &[serde_json::Value]) -> bool {
             .all(|l| l.as_str().is_some_and(|l| l.ends_with("software)")))
 }
 
+/// Whether this session has a graphics card.
+pub fn has_gpu() -> bool {
+    gpu_adapters().iter().any(|a| !a.is_software())
+}
+
 pub fn enumerate_gpu_adapters() -> Vec<String> {
     gpu_adapters().iter().map(GpuAdapter::label).collect()
 }

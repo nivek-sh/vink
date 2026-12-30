@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 
 mod replies;
-pub use replies::{ActionFrame, BatchStep, ErrorCode, ReplyData};
+pub use replies::{ActionFrame, BatchStep, ErrorCode, GamepadShim, ReplyData};
 
 /// Default agent instance number. It selects the agent's named pipe; the name
 /// `port` is kept from the TCP transport used before protocol 2.
@@ -158,6 +158,10 @@ pub enum AgentRequest {
         /// `None` uses the default; `Some(0)` disables the check.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         handover_ms: Option<u64>,
+        /// End what is left of the run this long after `wait_process` ended.
+        /// `None` leaves it running (feature `ends_with_target`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        linger_ms: Option<u64>,
         /// What the client knows of the launch, for the history of runs. The
         /// agent only writes it down (feature `run_history`).
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1259,6 +1263,7 @@ mod tests {
                 log_files: vec![r"C:\Temp\np.log".into()],
                 crash_monitor: false,
                 handover_ms: Some(5_000),
+                linger_ms: Some(5_000),
                 context: Some(Default::default()),
             },
             AgentRequest::Exec {

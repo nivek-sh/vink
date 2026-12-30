@@ -24,6 +24,7 @@ type LPCSTR = *const u8;
 type LPCWSTR = *const u16;
 
 const FILE_MAP_READ: DWORD = 0x0004;
+const FILE_MAP_WRITE: DWORD = 0x0002;
 const ERROR_SUCCESS: DWORD = 0;
 const ERROR_EMPTY: DWORD = 4306;
 const XINPUT_DEVTYPE_GAMEPAD: u8 = 0x01;
@@ -93,6 +94,9 @@ pub struct XInputShm {
     pub magic: u32,
     pub version: u32,
     pub slots: [XInputSlotWire; MAX_SLOTS],
+    /// When the app last read each slot (`GetTickCount64`), 0 if never. The
+    /// only part the shim writes.
+    pub polled: [AtomicU64; MAX_SLOTS],
 }
 
 #[link(name = "kernel32")]
@@ -152,6 +156,8 @@ static HOOKED_LOAD_LIBRARY: AtomicBool = AtomicBool::new(false);
 static ORIG_LOAD_LIBRARY_EX_W: AtomicUsize = AtomicUsize::new(0);
 
 static SHM_PTR: AtomicPtr<XInputShm> = AtomicPtr::new(null_mut());
+/// The view can be written, to say when the app reads.
+static SHM_WRITABLE: AtomicBool = AtomicBool::new(false);
 static LAST_SHM_PROBE_MS: AtomicU64 = AtomicU64::new(0);
 
 /// Lazily map `Local\vink-xinput-<pid>` for read access, rate-limiting failed
@@ -173,20 +179,19 @@ fn shm_view() -> Option<&'static XInputShm> {
     let name: Vec<u16> = format!("Local\\vink-xinput-{pid}\0")
         .encode_utf16()
         .collect();
-    let mapping = unsafe { OpenFileMappingW(FILE_MAP_READ, 0, name.as_ptr()) };
+    // Reading is what the gamepad needs; saying when is an extra.
+    let mut access = FILE_MAP_READ | FILE_MAP_WRITE;
+    let mut mapping = unsafe { OpenFileMappingW(access, 0, name.as_ptr()) };
+    if mapping.is_null() {
+        access = FILE_MAP_READ;
+        mapping = unsafe { OpenFileMappingW(access, 0, name.as_ptr()) };
+    }
     if mapping.is_null() {
         return None;
     }
 
-    let view = unsafe {
-        MapViewOfFile(
-            mapping,
-            FILE_MAP_READ,
-            0,
-            0,
-            std::mem::size_of::<XInputShm>(),
-        )
-    } as *mut XInputShm;
+    let view = unsafe { MapViewOfFile(mapping, access, 0, 0, std::mem::size_of::<XInputShm>()) }
+        as *mut XInputShm;
     // The mapped view keeps a kernel reference after the mapping handle closes.
     unsafe { CloseHandle(mapping) };
     if view.is_null() {
@@ -198,6 +203,9 @@ fn shm_view() -> Option<&'static XInputShm> {
         return None;
     }
 
+    if access & FILE_MAP_WRITE != 0 {
+        SHM_WRITABLE.store(true, Ordering::Release);
+    }
     // Publish atomically; if another thread raced us, keep the winner.
     match SHM_PTR.compare_exchange(null_mut(), view, Ordering::AcqRel, Ordering::Acquire) {
         Ok(_) => Some(unsafe { &*view }),
@@ -212,6 +220,10 @@ fn read_virtual_state(user_index: DWORD, include_guide: bool) -> Option<XInputSt
         return None;
     }
     let shm = shm_view()?;
+    if SHM_WRITABLE.load(Ordering::Acquire) {
+        let now = unsafe { GetTickCount64() };
+        shm.polled[user_index as usize].store(now, Ordering::Relaxed);
+    }
     let slot = &shm.slots[user_index as usize];
     if slot.connected.load(Ordering::Acquire) == 0 {
         return None;
