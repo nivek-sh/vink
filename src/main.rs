@@ -54,6 +54,7 @@ mod input_shm;
 mod instances;
 mod keys;
 mod known;
+mod leave_job;
 mod limits;
 mod live_input;
 mod mcp;

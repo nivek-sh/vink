@@ -77,14 +77,14 @@ No es un fallo de vink, pero deja a vink sin sesión hasta 10 minutos.
 - [x] **FS10 · La ejecución sigue a su proceso principal (M).** Cuando muere `target_process` y quedan otros, la ejecución pasa al estado `target_gone`. `vink run` no la cuenta como copia viva. Con `ends_with_target = true` en el perfil, vink termina lo que quede tras `linger_ms`. `vink kill` y `vink stop` aceptan `--all` para todas las copias de un perfil.
   - Probar con una app de prueba que deja un proceso auxiliar, y con un lanzador que entrega el control a otro proceso (no debe terminar antes de tiempo).
   - *Hecho (30-dic-2026).* `vink runs` da `target_process`, `target_gone` y `linger_ms`. Una ejecución así no ocupa plaza en `[instances] max` ni gana a la copia viva cuando se elige por perfil. `ends_with_target` y `linger_ms` (5000) van en `[app]`. Mientras el arranque espera a `target_process` no se mira si terminó, así que un lanzador tiene ese tiempo para entregar el control, y una app que se reinicia sola dentro de `linger_ms` sigue.
-  - `vink kill -P <perfil> --all` termina todas las copias. `vink stop -P <perfil>` ya las paraba todas, así que no lleva `--all`: sería una opción sin efecto.
+  - `vink kill -P <perfil> --all` termina todas las copias. `vink stop -P <perfil>` ya las paraba todas, así que no lleva `--all`: sería una opción sin efecto. *Probado en vivo* con dos copias.
   - *Probado:* con procesos reales en una prueba unitaria: el auxiliar solo, el principal que se une y muere, con cierre y sin él. *Sin probar en vivo:* un juego con su proceso auxiliar en la sesión.
 - [x] **FS11 · El mando dice lo que importa (S).** `shim_attached` dice si la app tiene el mando, no si se puso en esa llamada. Se añaden `injected_now` (si lo puso esta llamada) y `polled_ms_ago` (cuándo leyó el juego ese mando por última vez, o nulo si nunca).
   - *Hecho (30-dic-2026).* El plan quería cambiar el nombre `shim_attached`. El contrato de `0.1` no deja quitar un campo, así que conserva el nombre y se corrige el valor.
-  - *Sin probar en vivo:* que un juego actualice `polled_ms_ago`. Necesita el agente y la DLL nuevos.
+  - *Probado en vivo* con `alpha.23` y `dx11-spin`: `polled_ms_ago` da 0 mientras la app lee el mando. *Sin probar:* con un juego.
 - [x] **FS12 · Avisar de la ventana que no acepta entrada (S).** Antes de un clic o una tecla, mirar a qué proceso pertenece la ventana de destino. Si tiene más privilegio que el agente o es del sistema, devolver un aviso en vez de un éxito sin efecto. Confirmar primero el caso con un diálogo de error del sistema.
   - *Hecho (30-dic-2026).* El aviso va en `warning`, junto al resultado, también en los pasos de `vink act`. Compara el nivel de integridad del proceso de la ventana con el del agente, que es la regla de Windows.
-  - *Probado:* con el proceso del núcleo, uno propio y uno terminado. *Sin probar en vivo:* el diálogo de error del sistema.
+  - *Probado:* con el proceso del núcleo, uno propio y uno terminado. *Sin probar en vivo:* una ventana real con más privilegio. Un programa al que le falta una DLL no abre el diálogo dentro de vink: termina y su ejecución da `STATUS_DLL_NOT_FOUND`.
 - [x] **FS13 · Avisar de la sesión sin GPU (S).** `vink up`, `vink status` y `vink run` avisan cuando el agente solo ve un adaptador por software y el escritorio tiene uno físico. Confirmar primero cómo se reproduce.
   - *Hecho (30-dic-2026).* Los avisos de `vink up` pasan de `warning` a la lista `warnings`, como en `status` y `run`. Cambia un nombre de la salida: anotarlo en las notas.
   - *Probado:* con pruebas unitarias. *Sin reproducir:* no se sabe cómo queda la sesión sin GPU.
@@ -99,15 +99,27 @@ No es un fallo de vink, pero deja a vink sin sesión hasta 10 minutos.
   - *Probado:* la salida de `vink screenshot`, contra una sesión real.
 - [x] **FS16 · Esperas en `vink act` (S).** Pasos nuevos: `sleep` con `ms`, y `wait_log` con `contains` o `regex` y `timeout_ms`, sobre la salida de la app y los archivos de `[logs]` del perfil. Así nadie usa `wait_window` con un título inventado para hacer una pausa.
   - *Hecho (30-dic-2026).* `wait_log` busca `contains` sin distinguir mayúsculas, como `vink events`. `regex` se deja fuera: pediría una dependencia nueva. Por defecto solo cuentan las líneas escritas desde que empezó el plan; `since: "run"` cuenta todas las del arranque. Un agente anterior no conoce estos pasos y el cliente lo dice antes de enviar el plan (`log_waits`).
-  - *Probado:* con pruebas unitarias. *Sin probar en vivo:* pide reinstalar el agente.
+  - *Probado:* con pruebas unitarias. *Probado en vivo* con `alpha.23`: `sleep`, y `wait_log` con una línea que sale y con una que no.
 - [x] **FS17 · Las mismas opciones en todos los comandos (S).** Un solo bloque de opciones de destino (`-P`, `--instance`, `--run`, `--process`, `--title`, `--hwnd`) para todos los comandos de entrada. `status` y `runs` aceptan `-P`. Una prueba recorre los comandos y comprueba que lo comparten.
   - *Hecho (30-dic-2026).* `--title` y `--hwnd` valen también para teclas, texto y ratón: vink pone delante esa ventana y envía la entrada en la misma petición. `runs` y `status` aceptan `--profile`. Solo en la línea de comandos: en MCP, un plan de `vink_act` con `focus` ya lo hace.
-  - *Probado:* con pruebas unitarias; una recorre los comandos y compara sus opciones. *Sin probar en vivo:* teclas y clics con `--title` y `--hwnd`.
+  - *Probado:* con pruebas unitarias; una recorre los comandos y compara sus opciones. *Probado en vivo* con `alpha.23`: teclas y clics con `--title`, `--hwnd` y `--frame`.
 - [x] **FS18 · Menos herramientas MCP a la vista (M).** Un conjunto principal por defecto, de unas 10 a 12 herramientas, y el resto bajo demanda (`vink mcp --tools`, y la configuración). Se apoya en `tools.listChanged` del diseño de 7.3. Medir los tokens del listado antes y después.
   - *Hecho (30-dic-2026).* `vink mcp --tools core|all|nombres` y la variable `VINK_MCP_TOOLS`. Por defecto se listan 12 herramientas; la última, `vink_more`, nombra, describe y ejecuta las demás. Se eligió en lugar de `tools.listChanged` porque sirve en cualquier cliente. `vink_more` no ejecuta `vink_exec`: hay que nombrarla en la lista. `tools/call` sigue aceptando todas, y los SDK piden la lista completa.
   - *Medido:* el listado pasa de 81 540 a 21 210 bytes, de unos 20 400 a unos 5 300 tokens (4 bytes por token).
   - *Probado:* con pruebas unitarias, y el servidor y los dos SDK con el binario nuevo. *Sin medir:* las tareas de la línea base.
   - Cambia lo que ve un cliente al actualizar: anotarlo en las notas.
+
+## Fase 5 — Lo que salió en las pruebas en vivo de `alpha.23`
+
+- [x] **FS21 · Salir de un job que no deja salir (S).** Algunos clientes ejecutan al agente dentro de un job de Windows que rechaza `CREATE_BREAKAWAY_FROM_JOB`. El host queda atado a ese job y muere si el cliente lo cierra. FS1 solo lo avisaba. Cuando Windows rechace la salida, pedir al escritorio (Explorer) que arranque el host, porque lo que él arranca no hereda ese job. Si no se puede, queda como hoy, con el aviso.
+  - Se descartó el Programador de tareas por lo mismo que en FS1, y suplantar el proceso padre porque es una técnica que los antivirus vigilan.
+  - Prueba en vivo: `vink up` dentro de un job sin salida, terminar el job entero y comprobar que la sesión sigue conectada.
+  - *Hecho (30-dic-2026).* El segundo vink que arranca Explorer recibe los argumentos y las variables `VINK_*` por un archivo en la carpeta del host, y contesta por otro. Solo se pide si el escritorio es del mismo usuario.
+  - *Probado en vivo:* con `alpha.23`, terminar el job mata el host y desconecta la sesión. Con el arreglo, la sesión sigue conectada y no sale el aviso.
+- [x] **FS22 · `vink allow add` con un programa y su perfil (S).** Al permitir a la vez un `.exe` y un perfil que lo arranca con argumentos, el segundo sustituía al primero, aunque la respuesta nombraba los dos. Conservar todo lo que se pide en la misma orden.
+  - *Hecho (30-dic-2026).* *Probado:* con pruebas unitarias.
+- [x] **FS23 · El motivo de `wait_log` (S).** Si la app escribió mensajes de depuración, el aviso de tiempo agotado no puede decir que no se capturó nada.
+  - *Hecho (30-dic-2026).* *Probado:* con pruebas unitarias.
 
 ## Defender
 

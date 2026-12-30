@@ -1857,9 +1857,11 @@ impl LogWatch {
             ),
             false => format!("Run {} ended without a line with '{text}'", self.run_id),
         };
-        if self.files.is_empty() && !self.captured {
+        let whole = Self::new(&self.run_id, LogsFrom::Run).ok();
+        let silent = whole.as_ref().is_none_or(|w| w.find("").is_none());
+        if self.files.is_empty() && !self.captured && silent {
             note.push_str(". The run has no log files and its output was not captured: name them in [logs] of the profile, or launch it with --log-file or --capture-output");
-        } else if let Ok(whole) = Self::new(&self.run_id, LogsFrom::Run)
+        } else if let Some(whole) = whole
             && let Some((_, source)) = whole.find(text)
         {
             note.push_str(&format!(
@@ -2203,6 +2205,8 @@ mod tests {
         let debug = watch(LogsFrom::Plan);
         push_debug_output(pid, "loaded");
         let debug = debug.wait("loaded", long).unwrap();
+        set_log_marks(&id, Vec::new()).unwrap();
+        let wrote = watch(LogsFrom::Plan).wait("ready", short).unwrap();
         let unwritten = watch(LogsFrom::Plan);
         stop(&id, Duration::ZERO).unwrap();
         let ended = unwritten.wait("ready", long).unwrap();
@@ -2215,6 +2219,11 @@ mod tests {
         assert!(!earlier.met, "that line is not of this run");
         assert_eq!(new.line.as_deref(), Some("level READY"));
         assert_eq!(debug.source.as_deref(), Some("debug_output"));
+        let note = wrote.note.unwrap();
+        assert!(
+            !note.contains("not captured"),
+            "it wrote debug output: {note}"
+        );
         assert!(!ended.met && ended.elapsed_ms < 1_000);
         assert!(ended.note.unwrap().contains("ended"));
     }

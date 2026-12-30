@@ -457,6 +457,10 @@ fn dispatch(cli: Cli) -> Result<()> {
         C::Logs {
             host: true, tail, ..
         } => print_json(&crate::host::state::tail(tail)?),
+        C::Host {
+            start: Some(request),
+            ..
+        } => crate::leave_job::answer(&request),
         C::Host { detach: true, .. } => {
             let exe = std::env::current_exe()?;
             let args: Vec<String> = std::env::args()
@@ -481,6 +485,7 @@ fn dispatch(cli: Cli) -> Result<()> {
             shell,
             reconnect_attempts,
             detach: false,
+            start: None,
         } => crate::host::run_child_session_host(crate::host::HostOptions {
             width,
             height,

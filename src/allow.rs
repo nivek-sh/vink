@@ -206,9 +206,10 @@ pub fn add(targets: &[String], instances: &[String]) -> Result<serde_json::Value
         .iter()
         .map(|t| resolve_with_copies(t, instances))
         .collect::<Result<Vec<_>>>()?;
-    let mut allowed = Vec::new();
+    let (mut allowed, mut added) = (Vec::new(), Vec::new());
     for t in resolved.into_iter().flatten() {
-        let entry = policy::allow_app(&t.exe, &t.spec)?;
+        let entry = policy::allow_app(&t.exe, &t.spec, &added)?;
+        added.push(entry.clone());
         allowed.push(serde_json::json!({
             "profile": t.profile,
             "instance": entry.instance,
