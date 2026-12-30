@@ -19,23 +19,24 @@ use windows::Win32::UI::WindowsAndMessaging::{
     ASFW_ANY, AdjustWindowRectEx, AllowSetForegroundWindow, AppendMenuW, BringWindowToTop,
     CS_HREDRAW, CS_VREDRAW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu,
     DestroyWindow, DispatchMessageW, FindWindowW, GWL_EXSTYLE, GWL_STYLE, GWLP_USERDATA,
-    GetClientRect, GetCursorPos, GetMessageW, GetSystemMetrics, GetWindowLongPtrW, HICON,
-    HWND_BOTTOM, HWND_NOTOPMOST, HWND_TOPMOST, ICON_BIG, ICON_SMALL, IDC_ARROW, IDI_APPLICATION,
-    IMAGE_ICON, LR_DEFAULTCOLOR, LWA_ALPHA, LoadCursorW, LoadIconW, LoadImageW, MF_DISABLED,
-    MF_GRAYED, MF_SEPARATOR, MF_STRING, MSG, MoveWindow, PM_REMOVE, PeekMessageW, PostMessageW,
-    PostQuitMessage, RegisterClassW, SM_CXICON, SM_CXSMICON, SM_CYICON, SM_CYSMICON,
-    SMTO_ABORTIFHUNG, SW_HIDE, SW_RESTORE, SW_SHOW, SW_SHOWNOACTIVATE, SWP_FRAMECHANGED,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SendMessageTimeoutW, SendMessageW,
-    SetForegroundWindow, SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowPos, ShowWindow,
-    TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu,
-    TranslateMessage, WINDOW_STYLE, WM_APP, WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_LBUTTONDBLCLK,
-    WM_NULL, WM_RBUTTONUP, WM_SETICON, WM_SIZE, WNDCLASSW, WS_EX_APPWINDOW, WS_EX_LAYERED,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_OVERLAPPEDWINDOW, WS_POPUP,
-    WS_VISIBLE,
+    GetClientRect, GetCursorPos, GetMessageW, GetSystemMetrics, GetWindowLongPtrW,
+    GetWindowThreadProcessId, HICON, HWND_BOTTOM, HWND_NOTOPMOST, HWND_TOPMOST, ICON_BIG,
+    ICON_SMALL, IDC_ARROW, IDI_APPLICATION, IMAGE_ICON, KillTimer, LR_DEFAULTCOLOR, LWA_ALPHA,
+    LoadCursorW, LoadIconW, LoadImageW, MF_DISABLED, MF_GRAYED, MF_SEPARATOR, MF_STRING, MSG,
+    MoveWindow, PM_REMOVE, PeekMessageW, PostMessageW, PostQuitMessage, RegisterClassW, SM_CXICON,
+    SM_CXSMICON, SM_CYICON, SM_CYSMICON, SMTO_ABORTIFHUNG, SW_HIDE, SW_RESTORE, SW_SHOW,
+    SW_SHOWNOACTIVATE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW,
+    SendMessageTimeoutW, SendMessageW, SetForegroundWindow, SetLayeredWindowAttributes, SetTimer,
+    SetWindowLongPtrW, SetWindowPos, ShowWindow, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_NONOTIFY,
+    TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage, WINDOW_STYLE, WM_APP,
+    WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_LBUTTONDBLCLK, WM_NULL, WM_RBUTTONUP, WM_SETICON, WM_SIZE,
+    WNDCLASSW, WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    WS_EX_TRANSPARENT, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_VISIBLE,
 };
 use windows::core::{BOOL, PCWSTR, w};
 
 use super::apps;
+use super::state::log;
 
 const HOST_WINDOW_CLASS: PCWSTR = w!("VinkChildSessionHostWindow");
 const WM_VINK_PREVIEW_SHOW: u32 = WM_APP + 1;
@@ -46,6 +47,8 @@ const WM_VINK_FORCE_CLOSE: u32 = WM_APP + 5;
 const WM_VINK_TRAY_CALLBACK: u32 = WM_APP + 10;
 
 const TRAY_ICON_ID: u32 = 1;
+const TICK_TIMER_ID: usize = 1;
+const TICK_MS: u32 = 250;
 const APP_ICON_RES_ID: usize = 1;
 const IDM_TRAY_SHOW: usize = 1001;
 const IDM_TRAY_HIDE: usize = 1002;
@@ -236,7 +239,7 @@ unsafe fn show_tray_context_menu(hwnd: HWND) {
                 {
                     let port = HOST_PORT.load(Ordering::Relaxed);
                     if let Err(e) = apps::spawn_viewer(action, port) {
-                        eprintln!("[vink-host] Could not open app view: {e:#}");
+                        log(&format!("Could not open app view: {e:#}"));
                     }
                 }
             }
@@ -392,8 +395,8 @@ unsafe extern "system" fn host_wnd_proc(
                 // Closing the window (X button) hides to the system tray instead of killing
                 // the Child Session. Use `vink shutdown` (or Tray -> Shutdown) to terminate.
                 apply_preview_mode(hwnd, false);
-                eprintln!(
-                    "[vink-host] Window hidden to system tray. Right-click tray icon or run `vink preview show` to restore, or `vink shutdown` to terminate everything."
+                log(
+                    "Window hidden to system tray. Right-click tray icon or run `vink preview show` to restore, or `vink shutdown` to terminate everything.",
                 );
                 LRESULT(0)
             }
@@ -416,6 +419,42 @@ pub fn find_running_host_hwnd() -> Option<HWND> {
         let hwnd = FindWindowW(HOST_WINDOW_CLASS, PCWSTR::null()).ok()?;
         if hwnd.0.is_null() { None } else { Some(hwnd) }
     }
+}
+
+/// The process of the running host.
+pub fn running_host_pid() -> Option<u32> {
+    let hwnd = find_running_host_hwnd()?;
+    let mut pid = 0;
+    unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+    (pid != 0).then_some(pid)
+}
+
+/// Closes the running host and waits until it is gone. One that does not
+/// answer is ended. The session and its apps stay.
+pub fn end_running_host(wait: Duration) -> Result<()> {
+    let Some(pid) = running_host_pid() else {
+        return Ok(());
+    };
+    let gone = |wait: Duration| {
+        let deadline = Instant::now() + wait;
+        while Instant::now() < deadline {
+            if running_host_pid() != Some(pid) {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        false
+    };
+    let _ = stop_running_host();
+    if gone(wait) {
+        return Ok(());
+    }
+    crate::process::kill_process(Some(pid), None)
+        .with_context(|| format!("`vink host` (PID {pid}) does not answer, and did not end"))?;
+    if !gone(wait) {
+        bail!("`vink host` (PID {pid}) does not end");
+    }
+    Ok(())
 }
 
 pub fn control_preview(action: PreviewAction) -> Result<serde_json::Value> {
@@ -620,14 +659,22 @@ pub(super) fn activate(hwnd: HWND) {
 
 /// Runs the message loop until the window closes. Returns true when the user
 /// chose Shutdown in the tray menu (stop the agent and log the session off).
-pub(super) fn run_message_loop() -> bool {
+///
+/// `goes_on` runs after each message, and at least every [`TICK_MS`]; the
+/// loop ends when it says no.
+pub(super) fn run_message_loop(hwnd: HWND, mut goes_on: impl FnMut() -> bool) -> bool {
     let mut msg = MSG::default();
+    unsafe { SetTimer(Some(hwnd), TICK_TIMER_ID, TICK_MS, None) };
     while unsafe { GetMessageW(&mut msg, None, 0, 0) }.as_bool() {
         unsafe {
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
+        if !goes_on() {
+            break;
+        }
     }
+    let _ = unsafe { KillTimer(Some(hwnd), TICK_TIMER_ID) };
     ACTIVE_HOST_HWND.store(0, Ordering::SeqCst);
     FULL_SHUTDOWN_FROM_TRAY.load(Ordering::SeqCst)
 }

@@ -8,6 +8,9 @@ Start with `vink doctor`. It checks the setup and prints the command that fixes 
 |---|---|---|
 | `Could not connect to vink agent on \\.\pipe\vink\...` | No session is running, or the agent did not start in it. | `vink up`. If it times out, run `vink doctor` and check `autostart` and `credentials`. `vink preview show` shows the Child Session desktop. If a session is open but its agent is gone, `vink up --repair` logs it off and starts a new one. |
 | `Session N is disconnected: run vink up to connect it again`, a `warnings` entry in `vink status`, or a red bar in `vink view` saying your input did not reach the app | The `vink host` window that keeps the Child Session connected closed, with `vink shutdown --host-only` or because something ended it. The apps keep running and the view still shows them, but Windows refuses input in the session. | `vink up` connects the session again, at the size it had and with its apps still running. |
+| `Your Windows account is locked after too many failed logons` (`account_locked`) | Some program tried to log on with a wrong password too often. vink needs your account to open the session, so it has to wait too. | See [Your Windows account is locked](#your-windows-account-is-locked). |
+| `Windows rejected the user name or password for the session` (`logon_rejected`) | The password saved for vink is not the one of your account any more. | `vink auth save`, then `vink up`. vink does not try again by itself, because failed logons lock the account. |
+| `vink up` returns `host_kept_in_job` | The program that ran vink does not let its processes outlive it, so the session disconnects when that program ends. | Run `vink up` from a terminal of your own first. |
 | `SendInput delivered 0/N events (error: Access is denied ...)` or `Could not bring window ... to the foreground` while the session is connected | Windows refuses input, and keeps windows from the front, while it shows another desktop in the session: the logon screen right after `vink up`, a lock screen, or an administrator prompt. | Right after logon this passes by itself: the agent tries again for up to 3 s (`VINK_INPUT_WAIT_MS`, read when the agent starts). If it lasts, open `vink preview show` to see what the session shows. |
 | `Timed out ... waiting for vink-agent` after `vink up` | Autostart is missing or points to another `vink.exe`, Windows is waiting for a password, or the session is still logging on. | `vink autostart install`, then `vink auth save`. Open `vink preview show` to see a logon prompt. |
 | `Protocol mismatch: ...` | The agent and the CLI (or MCP server) are different vink versions, usually after an update. An MCP client started before the update keeps running the old `vink mcp`. | `vink up --repair` (or `vink shutdown`, then `vink up`). For the elevated agent, also run `vink autostart install --elevated` (Windows asks for administrator approval). |
@@ -55,6 +58,15 @@ Start with `vink doctor`. It checks the setup and prints the command that fixes 
 | `This vink was installed with Scoop` (or winget) from `vink update` | The package manager owns the files. | `scoop update vink` or `winget upgrade nivek-sh.vink`. |
 | `Release ... has no SHA256SUMS.txt.minisig` | The release was published before signing started, up to `v0.1.0-alpha.3`. `vink update` and `install.ps1` refuse it. | Use a newer release. If you need that one, download its ZIP by hand: see [Verify the installer before running it](../README.md#verify-the-installer-before-running-it). |
 | `[vink-supervisor] vink-agent exited ...; restarting` in the agent log | The agent crashed. The supervisor started by `vink host` and autostart restarts it, and gives up after 5 crashes within a minute. | Open an issue with `vink doctor --report` and the steps that crashed it. |
+
+## Your Windows account is locked
+
+Windows locks an account for a while after a number of failed logons, from any program. While it is locked, no session opens. `vink up` says so at once, with the longest wait (`retry_after_s` over MCP).
+
+- **Wait for it.** `vink up --wait-unlock-ms 600000`, or `wait_unlock_ms` in the profile's `[session]`, waits until Windows unlocks the account and then connects.
+- **Find the cause.** Run `vink doctor` in an administrator PowerShell: `account_lockout` names the programs whose logons failed in the last 14 days. `net accounts` shows how many failed logons lock the account, and for how long.
+- **Automated browsers are a common one.** Chrome, Edge and other Chromium browsers check once per profile whether your Windows password is empty, and Windows counts each check as a failed logon. A test tool that starts them with a new profile every time locks the account after a few starts. Give it a fixed profile folder (`--user-data-dir`), which remembers the answer.
+- **Change the policy** if you cannot change the program. For example, `net accounts /lockoutthreshold:50 /lockoutduration:1 /lockoutwindow:1` in an administrator PowerShell. The lock protects your password from guessing, so do this only on a PC where that is acceptable.
 
 ## Known limitations
 

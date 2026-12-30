@@ -1,5 +1,7 @@
 //! `vink doctor`: checks everything vink needs and says how to fix what is missing.
 
+mod session;
+
 use std::fs;
 use std::path::Path;
 use std::time::Duration;
@@ -755,6 +757,55 @@ fn own_input_check(runs: &[RunInfo]) -> Option<Check> {
     })
 }
 
+/// The session, the account that opens it and the GPU it sees.
+fn check_session(port: u16) -> Vec<Check> {
+    let host = crate::host::state::read();
+    let agent =
+        match send_request_with_timeout(port, &AgentRequest::Status, Duration::from_millis(800)) {
+            Ok(AgentResponse::Ok { data }) => Some(data),
+            _ => None,
+        };
+    let host_runs = host
+        .as_ref()
+        .is_some_and(|h| crate::host::running_host_pid() == Some(h.pid));
+    let disconnected = agent.as_ref().and_then(crate::ops::disconnected_session);
+    let culprits = crate::setup::is_current_process_elevated()
+        .then(session::failed_logons)
+        .flatten();
+    let mut checks = Vec::new();
+    checks.extend(session::session_check(
+        host.as_ref(),
+        host_runs,
+        disconnected,
+    ));
+    checks.extend(session::lockout_check(
+        crate::account::lockout_policy(),
+        crate::account::state(),
+        host.as_ref(),
+        culprits.as_ref(),
+        crate::host::state::now_ms(),
+    ));
+    if let Some(agent) = &agent {
+        let has_gpu = gpu_adapters().iter().any(|a| !a.is_software());
+        checks.extend(session::session_gpu_check(agent, has_gpu));
+    }
+    checks
+}
+
+fn check_defender() -> Check {
+    let script = std::env::current_exe()
+        .ok()
+        .and_then(|e| Some(e.parent()?.join(r"scripts\defender-exclusions.ps1")))
+        .filter(|s| s.is_file());
+    session::defender_check(
+        &session::vink_folders(),
+        &session::detections(),
+        session::exclusions().as_deref(),
+        Path::exists,
+        script.as_deref(),
+    )
+}
+
 pub fn run_doctor(port: u16) -> Report {
     let mut checks = vec![
         check_windows(),
@@ -767,10 +818,12 @@ pub fn run_doctor(port: u16) -> Report {
     ];
     checks.extend(check_autostart());
     checks.push(check_install_files());
+    checks.push(check_defender());
     checks.push(check_profiles());
     checks.extend(check_elevated_profiles());
     let (agent, running_elevated) = check_agent(port);
     checks.push(agent);
+    checks.extend(check_session(port));
     checks.extend(check_own_input(port));
     Report {
         vink_version: env!("CARGO_PKG_VERSION"),

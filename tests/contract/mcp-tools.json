@@ -580,6 +580,7 @@
       "startup_apps": "boolean = false",
       "timeout_ms": "integer = 25000",
       "visible": "boolean = false",
+      "wait_unlock_ms": "integer",
       "width": "integer"
     },
     "vink_verify_change": {

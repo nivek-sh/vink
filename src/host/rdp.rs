@@ -2,10 +2,14 @@
 
 use std::ffi::c_void;
 
+use std::sync::mpsc::{Receiver, Sender, channel};
+
 use anyhow::{Context, Result, bail};
-use windows::Win32::Foundation::HWND;
+use windows::Win32::Foundation::{E_NOTIMPL, HWND};
 use windows::Win32::System::Com::{
-    DISPATCH_METHOD, DISPATCH_PROPERTYGET, DISPATCH_PROPERTYPUT, DISPPARAMS, EXCEPINFO, IDispatch,
+    DISPATCH_FLAGS, DISPATCH_METHOD, DISPATCH_PROPERTYGET, DISPATCH_PROPERTYPUT, DISPPARAMS,
+    EXCEPINFO, IConnectionPoint, IConnectionPointContainer, IDispatch, IDispatch_Impl,
+    IDispatch_Vtbl, ITypeInfo,
 };
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
 use windows::Win32::System::Ole::DISPID_PROPERTYPUT;
@@ -13,8 +17,11 @@ use windows::Win32::System::Variant::VARIANT;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, GWLP_USERDATA, SetWindowLongPtrW, WS_CHILD, WS_VISIBLE,
 };
-use windows::core::{BOOL, BSTR, GUID, HRESULT, IUnknown, IUnknown_Vtbl, Interface, PCWSTR, s, w};
+use windows::core::{
+    BOOL, BSTR, GUID, HRESULT, IUnknown, IUnknown_Vtbl, Interface, PCWSTR, implement, s, w,
+};
 
+use super::state::log;
 use crate::auth::load_credentials;
 
 /// COM interface `IMsTscNonScriptable` (`{C1E6743A-41C1-4A74-832A-0DD06C1C7A0E}`).
@@ -35,6 +42,104 @@ unsafe trait IMsRdpExtendedSettings: IUnknown {
     ) -> HRESULT;
     unsafe fn get_property(&self, bstr_property_name: *const u16, p_value: *mut VARIANT)
     -> HRESULT;
+}
+
+/// What the control tells about its connection (`IMsTscAxEvents`), with the
+/// numbers that its type library gives them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RdpEvent {
+    Connecting,
+    Connected,
+    LoginComplete,
+    Disconnected {
+        reason: i32,
+    },
+    FatalError {
+        code: i32,
+    },
+    /// The control connects again by itself.
+    AutoReconnecting {
+        reason: i32,
+    },
+    AutoReconnected,
+    /// Windows shows something about the logon and waits for a person.
+    WarningShown,
+    LogonError {
+        code: i32,
+    },
+}
+
+impl RdpEvent {
+    /// `first` is the event's first argument.
+    fn of(id: i32, first: Option<i32>) -> Option<Self> {
+        let code = first.unwrap_or(0);
+        Some(match id {
+            1 => Self::Connecting,
+            2 => Self::Connected,
+            3 => Self::LoginComplete,
+            4 => Self::Disconnected { reason: code },
+            10 => Self::FatalError { code },
+            17 | 34 => Self::AutoReconnecting { reason: code },
+            18 => Self::WarningShown,
+            22 => Self::LogonError { code },
+            33 => Self::AutoReconnected,
+            _ => return None,
+        })
+    }
+}
+
+/// The dispinterface `IMsTscAxEvents`. It adds nothing to `IDispatch`, but
+/// the control asks its listener for this id.
+#[windows_core::interface("336D5562-EFA8-482E-8CB3-C5C0FC7A7DB6")]
+unsafe trait IMsTscAxEvents: IDispatch {}
+
+#[implement(IMsTscAxEvents)]
+struct EventSink {
+    events: Sender<RdpEvent>,
+}
+
+impl IMsTscAxEvents_Impl for EventSink_Impl {}
+
+impl IDispatch_Impl for EventSink_Impl {
+    fn GetTypeInfoCount(&self) -> windows::core::Result<u32> {
+        Ok(0)
+    }
+
+    fn GetTypeInfo(&self, _: u32, _: u32) -> windows::core::Result<ITypeInfo> {
+        Err(E_NOTIMPL.into())
+    }
+
+    fn GetIDsOfNames(
+        &self,
+        _: *const GUID,
+        _: *const PCWSTR,
+        _: u32,
+        _: u32,
+        _: *mut i32,
+    ) -> windows::core::Result<()> {
+        Err(E_NOTIMPL.into())
+    }
+
+    fn Invoke(
+        &self,
+        id: i32,
+        _: *const GUID,
+        _: u32,
+        _: DISPATCH_FLAGS,
+        params: *const DISPPARAMS,
+        _: *mut VARIANT,
+        _: *mut EXCEPINFO,
+        _: *mut u32,
+    ) -> windows::core::Result<()> {
+        // The arguments come last one first.
+        let first = unsafe { params.as_ref() }
+            .filter(|p| p.cArgs > 0 && !p.rgvarg.is_null())
+            .and_then(|p| i32::try_from(unsafe { &*p.rgvarg.add(p.cArgs as usize - 1) }).ok());
+        if let Some(event) = RdpEvent::of(id, first) {
+            let _ = self.events.send(event);
+        }
+        Ok(())
+    }
 }
 
 type FnAtlAxWinInit = unsafe extern "system" fn() -> BOOL;
@@ -105,7 +210,7 @@ fn dispatch_put_ref(disp: &IDispatch, name: &str, value: &mut VARIANT) -> Result
     Ok(())
 }
 
-fn dispatch_get_object(disp: &IDispatch, name: &str) -> Result<IDispatch> {
+fn dispatch_get(disp: &IDispatch, name: &str) -> Result<VARIANT> {
     let dispid = dispatch_id(disp, name)?;
     let params = DISPPARAMS::default();
     let mut result = VARIANT::default();
@@ -128,14 +233,27 @@ fn dispatch_get_object(disp: &IDispatch, name: &str) -> Result<IDispatch> {
             format_excep_info(&excep)
         );
     }
-    let out = IDispatch::try_from(&result)
-        .with_context(|| format!("Property '{name}' did not return an IDispatch object"))?;
-    Ok(out)
+    Ok(result)
+}
+
+fn dispatch_get_object(disp: &IDispatch, name: &str) -> Result<IDispatch> {
+    IDispatch::try_from(&dispatch_get(disp, name)?)
+        .with_context(|| format!("Property '{name}' did not return an IDispatch object"))
 }
 
 fn dispatch_call_void(disp: &IDispatch, name: &str) -> Result<()> {
+    dispatch_call(disp, name, &mut []).map(drop)
+}
+
+/// Calls a method with its arguments in reverse order.
+fn dispatch_call(disp: &IDispatch, name: &str, args: &mut [VARIANT]) -> Result<VARIANT> {
     let dispid = dispatch_id(disp, name)?;
-    let params = DISPPARAMS::default();
+    let params = DISPPARAMS {
+        rgvarg: args.as_mut_ptr(),
+        cArgs: args.len() as u32,
+        ..Default::default()
+    };
+    let mut result = VARIANT::default();
     let mut excep = EXCEPINFO::default();
     let mut arg_err = 0u32;
     let res = unsafe {
@@ -145,7 +263,7 @@ fn dispatch_call_void(disp: &IDispatch, name: &str) -> Result<()> {
             0,
             DISPATCH_METHOD,
             &params,
-            None,
+            Some(&mut result),
             Some(&mut excep),
             Some(&mut arg_err),
         )
@@ -156,7 +274,7 @@ fn dispatch_call_void(disp: &IDispatch, name: &str) -> Result<()> {
             format_excep_info(&excep)
         );
     }
-    Ok(())
+    Ok(result)
 }
 
 fn set_extended_bool(ext: &IMsRdpExtendedSettings, name: &str, val: bool) -> Result<()> {
@@ -184,6 +302,20 @@ pub struct RdpClient {
     unk: IUnknown,
     disp: IDispatch,
     ext: IMsRdpExtendedSettings,
+    /// What it said since the last look. Never sent without a listener.
+    pub events: Receiver<RdpEvent>,
+    listening: Option<(IConnectionPoint, u32)>,
+}
+
+/// Has the control tell its events. Its answer undoes it.
+fn listen(unk: &IUnknown, events: Sender<RdpEvent>) -> Result<(IConnectionPoint, u32)> {
+    let sink = IMsTscAxEvents::from(EventSink { events }).cast::<IUnknown>()?;
+    let points: IConnectionPointContainer = unk.cast()?;
+    unsafe {
+        let point = points.FindConnectionPoint(&IMsTscAxEvents::IID)?;
+        let cookie = point.Advise(&sink)?;
+        Ok((point, cookie))
+    }
 }
 
 impl RdpClient {
@@ -250,13 +382,27 @@ impl RdpClient {
                 unsafe {
                     SetWindowLongPtrW(parent, GWLP_USERDATA, ax_hwnd.0 as isize);
                 }
-                eprintln!("[vink-host] Created RDP ActiveX control: {label}");
+                log(&format!("Created RDP ActiveX control: {label}"));
                 let unk = unsafe { IUnknown::from_raw(ptr) };
                 let disp: IDispatch = unk.cast().context("Failed to query IDispatch on MsTscAx")?;
                 let ext: IMsRdpExtendedSettings = unk
                     .cast()
                     .context("Failed to query IMsRdpExtendedSettings on MsTscAx")?;
-                return Ok(Self { unk, disp, ext });
+                let (tell, events) = channel();
+                let listening = listen(&unk, tell)
+                    .inspect_err(|e| {
+                        log(&format!(
+                            "Warning: the RDP control tells no events, so a refused connection only shows as a timeout: {e:#}"
+                        ));
+                    })
+                    .ok();
+                return Ok(Self {
+                    unk,
+                    disp,
+                    ext,
+                    events,
+                    listening,
+                });
             }
         }
         bail!("Failed to create MsTscAx ActiveX child window via AtlAxWin")
@@ -277,12 +423,12 @@ impl RdpClient {
                 let _ = dispatch_put(disp, "Domain", VARIANT::from(BSTR::from(dom)));
             }
             if let Err(e) = dispatch_put(disp, "UserName", VARIANT::from(BSTR::from(user))) {
-                eprintln!("[vink-host] Warning: could not set UserName: {e}");
+                log(&format!("Warning: could not set UserName: {e}"));
             }
-            eprintln!(
-                "[vink-host] Loaded saved credentials for '{}' from Windows Credential Manager",
+            log(&format!(
+                "Loaded saved credentials for '{}' from Windows Credential Manager",
                 creds.user
-            );
+            ));
         }
 
         if let Ok(adv) = dispatch_get_object(disp, "AdvancedSettings9")
@@ -291,7 +437,7 @@ impl RdpClient {
             .or_else(|_| dispatch_get_object(disp, "AdvancedSettings"))
         {
             if let Err(e) = dispatch_put(&adv, "EnableCredSspSupport", VARIANT::from(true)) {
-                eprintln!("[vink-host] Warning: EnableCredSspSupport failed: {e}");
+                log(&format!("Warning: EnableCredSspSupport failed: {e}"));
             }
             if let Some(creds) = &saved_creds {
                 let pass_bstr = BSTR::from(creds.password.as_str());
@@ -302,9 +448,9 @@ impl RdpClient {
                 if !adv_ok && let Ok(non_script) = self.unk.cast::<IMsTscNonScriptable>() {
                     let hr = unsafe { non_script.put_clear_text_password(pass_bstr.as_ptr()) };
                     if hr.is_err() {
-                        eprintln!(
-                            "[vink-host] Warning: IMsTscNonScriptable::ClearTextPassword failed: {hr:?}"
-                        );
+                        log(&format!(
+                            "Warning: IMsTscNonScriptable::ClearTextPassword failed: {hr:?}"
+                        ));
                     }
                 }
                 wipe_bstr(&pass_bstr);
@@ -315,6 +461,8 @@ impl RdpClient {
             let _ = dispatch_put(&adv, "SmartSizing", VARIANT::from(true));
             let _ = dispatch_put(&adv, "RedirectClipboard", VARIANT::from(settings.clipboard));
             let _ = dispatch_put(&adv, "RedirectPrinters", VARIANT::from(false));
+            // The host connects again itself, and knows when not to.
+            let _ = dispatch_put(&adv, "EnableAutoReconnect", VARIANT::from(false));
         }
 
         set_extended_bool(&self.ext, "ConnectToChildSession", true)?;
@@ -324,22 +472,22 @@ impl RdpClient {
         {
             let audio_mode = if settings.audio { 0i32 } else { 2i32 };
             if let Err(e) = dispatch_put(&sec, "AudioRedirectionMode", VARIANT::from(audio_mode)) {
-                eprintln!("[vink-host] Warning: AudioRedirectionMode failed: {e}");
+                log(&format!("Warning: AudioRedirectionMode failed: {e}"));
             } else {
-                eprintln!(
-                    "[vink-host] Audio redirection: {}",
+                log(&format!(
+                    "Audio redirection: {}",
                     if settings.audio {
                         "enabled (host speakers)"
                     } else {
                         "muted (use --audio to enable)"
                     }
-                );
+                ));
             }
 
             if let Some(cmd) = settings.start_program {
                 match dispatch_put(&sec, "StartProgram", VARIANT::from(BSTR::from(cmd))) {
-                    Ok(()) => eprintln!("[vink-host] Configured StartProgram: {cmd}"),
-                    Err(e) => eprintln!("[vink-host] Warning: could not set StartProgram: {e}"),
+                    Ok(()) => log(&format!("Configured StartProgram: {cmd}")),
+                    Err(e) => log(&format!("Warning: could not set StartProgram: {e}")),
                 }
                 if let Ok(exe) = std::env::current_exe()
                     && let Some(dir) = exe.parent()
@@ -361,5 +509,89 @@ impl RdpClient {
 
     pub fn disconnect(&self) {
         let _ = dispatch_call_void(&self.disp, "Disconnect");
+    }
+
+    /// Whether [`Self::events`] gets anything.
+    pub fn is_listening(&self) -> bool {
+        self.listening.is_some()
+    }
+
+    /// The control's `ExtendedDisconnectReason`, and Windows' words for it
+    /// with `reason`.
+    pub fn why_disconnected(&self, reason: i32) -> (i32, String) {
+        let extended = dispatch_get(&self.disp, "ExtendedDisconnectReason")
+            .ok()
+            .and_then(|v| i32::try_from(&v).ok())
+            .unwrap_or(0);
+        // Unsigned in the type library, and the last argument goes first.
+        let mut args = [VARIANT::from(extended as u32), VARIANT::from(reason as u32)];
+        let text = dispatch_call(&self.disp, "GetErrorDescription", &mut args)
+            .ok()
+            .and_then(|v| BSTR::try_from(&v).ok())
+            .map(|b| b.to_string())
+            .unwrap_or_default();
+        (
+            extended,
+            text.split_whitespace().collect::<Vec<_>>().join(" "),
+        )
+    }
+}
+
+impl Drop for RdpClient {
+    fn drop(&mut self) {
+        if let Some((point, cookie)) = self.listening.take() {
+            let _ = unsafe { point.Unadvise(cookie) };
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_listener_hears_what_the_control_says() {
+        let (tell, events) = channel();
+        let sink: IMsTscAxEvents = EventSink { events: tell }.into();
+        // As the control finds it: by the id of its events.
+        let sink: IUnknown = sink.cast().unwrap();
+        let sink: IDispatch = sink
+            .cast::<IMsTscAxEvents>()
+            .and_then(|events| events.cast())
+            .unwrap();
+        let say = |id: i32, args: &mut [VARIANT]| {
+            let params = DISPPARAMS {
+                rgvarg: args.as_mut_ptr(),
+                cArgs: args.len() as u32,
+                ..Default::default()
+            };
+            unsafe {
+                sink.Invoke(
+                    id,
+                    &GUID::zeroed(),
+                    0,
+                    DISPATCH_METHOD,
+                    &params,
+                    None,
+                    None,
+                    None,
+                )
+            }
+            .unwrap();
+        };
+        say(1, &mut []);
+        say(4, &mut [VARIANT::from(3335i32)]);
+        // OnRemoteDesktopSizeChange: not about the connection.
+        say(12, &mut [VARIANT::from(720i32), VARIANT::from(1280i32)]);
+        // The reason is the first argument, so the last one here.
+        say(17, &mut [VARIANT::from(1i32), VARIANT::from(2308i32)]);
+        assert_eq!(
+            events.try_iter().collect::<Vec<_>>(),
+            [
+                RdpEvent::Connecting,
+                RdpEvent::Disconnected { reason: 3335 },
+                RdpEvent::AutoReconnecting { reason: 2308 },
+            ]
+        );
     }
 }

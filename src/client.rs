@@ -12,7 +12,8 @@ use std::time::Duration;
 use anyhow::{Context, Result, anyhow, bail};
 use serde_json::Value;
 
-use crate::protocol::{AgentRequest, AgentResponse, RequestEnvelopeRef};
+use crate::failure::Failure;
+use crate::protocol::{AgentRequest, AgentResponse, ErrorCode, RequestEnvelopeRef};
 use crate::transport::{Pipe, pipe_name};
 use crate::wire::{self, Hello};
 
@@ -149,7 +150,29 @@ impl Connection {
         Ok(())
     }
 
+    /// Fails if nobody is connected to the agent's session: an app that
+    /// starts there gets no input, and some games close.
+    fn check_connected(&self) -> Result<()> {
+        let session = self
+            .pipe
+            .server_session()
+            .filter(|s| *s != crate::setup::current_session_id());
+        if let Some(sid) = session
+            && crate::setup::session_disconnected(sid) == Some(true)
+        {
+            return Err(Failure::of_kind(
+                ErrorCode::SessionDisconnected,
+                format!(
+                    "Session {sid} is disconnected, so nothing was started: run `vink up` to connect it again. The apps in it keep running."
+                ),
+            )
+            .into());
+        }
+        Ok(())
+    }
+
     fn check_launch(&self, uses: &LaunchUses) -> Result<()> {
+        self.check_connected()?;
         for (what, feature) in uses.features() {
             self.require(feature)
                 .with_context(|| format!("Cannot launch with {what}"))?;
@@ -304,9 +327,6 @@ impl LaunchUses {
 /// Fails if the agent at `port` would leave out something of a launch. To
 /// know it before anything is stopped or copied for it.
 pub fn check_launch(port: u16, uses: &LaunchUses) -> Result<()> {
-    if uses.features().next().is_none() {
-        return Ok(());
-    }
     let (conn, _) = connection(port, Duration::from_secs(3))?;
     conn.check_launch(uses)
 }

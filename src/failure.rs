@@ -15,6 +15,9 @@ pub struct Details {
     /// `vink_wait_event`: the newest event seen, to go on from there.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub after_seq: Option<u64>,
+    /// How long until trying again can work, at most.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub retry_after_s: Option<u64>,
 }
 
 #[derive(Debug)]
@@ -30,20 +33,35 @@ impl Failure {
             message: format!("Agent error: {message}"),
             details: code.map(|code| Details {
                 code,
-                after_seq: None,
+                ..Details::default()
             }),
         }
     }
 
     /// What was waited for did not come in time.
     pub fn timeout(message: String) -> Self {
+        Self::of_kind(ErrorCode::Timeout, message)
+    }
+
+    pub fn of_kind(code: ErrorCode, message: String) -> Self {
         Self {
             message,
             details: Some(Details {
-                code: ErrorCode::Timeout.name(),
-                after_seq: None,
+                code: code.name(),
+                ..Details::default()
             }),
         }
+    }
+
+    pub fn is(&self, code: ErrorCode) -> bool {
+        self.details.as_ref().is_some_and(|d| d.code == code.name())
+    }
+
+    pub fn retry_after(mut self, seconds: Option<u64>) -> Self {
+        if let Some(details) = &mut self.details {
+            details.retry_after_s = seconds;
+        }
+        self
     }
 
     pub fn after_seq(mut self, seq: u64) -> Self {

@@ -4,9 +4,11 @@ use anyhow::{Context, Result, bail, ensure};
 
 use crate::agent::{send_request, send_request_with_timeout};
 use crate::history::{InitialState, LaunchContext, StartedFrom};
-use crate::host::{find_running_host_hwnd, stop_running_host};
+use crate::host::state::{self as host_state, HostState, Phase};
+use crate::host::{find_running_host_hwnd, running_host_pid, stop_running_host};
+use crate::process::Detached;
 use crate::profile::{Profile, SessionSection, load_profile};
-use crate::protocol::{AgentRequest, AgentResponse, VisualCondition};
+use crate::protocol::{AgentRequest, AgentResponse, ErrorCode, VisualCondition};
 use crate::setup::{find_user_child_sessions, logoff_child_session_safe};
 use serde_json::json;
 use sha2::Digest;
@@ -25,10 +27,22 @@ pub fn status_snapshot(port: u16) -> serde_json::Value {
             Ok(AgentResponse::Ok { data }) => Some(data),
             _ => None,
         };
+    let connection = host_state::read().map(|state| {
+        let running = running_host_pid() == Some(state.pid);
+        // Something ended it, so it could not write that it closed.
+        let killed = !running && state.phase != Phase::Closed;
+        let mut told = serde_json::json!(state);
+        told["running"] = running.into();
+        if killed {
+            told["killed"] = true.into();
+        }
+        told
+    });
     let warnings = session_warnings(agent.as_ref());
     let mut status = serde_json::json!({
         "host": crate::setup::query_system_status(),
         "host_window": crate::host::control_preview(crate::host::PreviewAction::Status).ok(),
+        "connection": connection,
         "agent": agent,
     });
     if !warnings.is_empty() {
@@ -240,6 +254,8 @@ pub struct UpOptions {
     /// Let Windows start the user's startup programs in the session.
     pub startup_apps: bool,
     pub timeout_ms: u64,
+    /// How long to wait for a locked account.
+    pub wait_unlock_ms: Option<u64>,
     /// Close a session whose agent is gone or outdated before starting.
     pub repair: bool,
 }
@@ -256,6 +272,8 @@ impl UpOptions {
             clipboard: base.clipboard || self.clipboard,
             startup_apps: base.startup_apps || self.startup_apps,
             port: base.port,
+            wait_unlock_ms: self.wait_unlock_ms.unwrap_or(base.wait_unlock_ms),
+            reconnect_attempts: base.reconnect_attempts,
         }
     }
 }
@@ -1617,35 +1635,164 @@ pub fn ensure_session_up(
         }));
     }
 
-    let mut host_spawned = false;
-    let mut host_pid = None;
-    if find_running_host_hwnd().is_none() {
-        host_pid = Some(spawn_host(port, session, (session.width, session.height))?);
-        host_spawned = true;
-    }
+    let opening = Opening {
+        port,
+        session,
+        size: (session.width, session.height),
+        disconnected: false,
+        timeout: Duration::from_millis(timeout_ms.max(2_000)),
+    };
+    let (agent, host) = opening.wait(|| probe_agent(port), |state| {
+        format!(
+            "Timed out after {timeout_ms}ms waiting for vink-agent (instance {port}).{state} Check `vink auth status` and `vink autostart status`, or inspect the session with `vink preview show`. If a session is open but its agent is gone, `vink up --repair` restarts it."
+        )
+    })?;
+    let mut up = serde_json::json!({
+        "already_running": false,
+        "host_spawned": host.is_some(),
+        "host_pid": host.map(|h| h.pid),
+        "agent": agent,
+    });
+    say_kept_in_job(&mut up, host);
+    Ok(up)
+}
 
-    let deadline = Instant::now() + Duration::from_millis(timeout_ms.max(2_000));
-    while Instant::now() < deadline {
-        if let Some(data) = probe_agent(port)? {
-            return Ok(serde_json::json!({
-                "already_running": false,
-                "host_spawned": host_spawned,
-                "host_pid": host_pid,
-                "agent": data,
-            }));
+/// How long a host may say that it is connecting before it counts as stuck.
+const STUCK: Duration = Duration::from_secs(120);
+/// A host learns that it is connected a moment before Windows says it of the
+/// session.
+const SETTLING: Duration = Duration::from_secs(3);
+
+/// Opening or connecting the session, by a host that runs or a new one.
+struct Opening<'a> {
+    port: u16,
+    session: &'a SessionSection,
+    size: (i32, i32),
+    /// The session is there, with nobody connected to it.
+    disconnected: bool,
+    timeout: Duration,
+}
+
+impl Opening<'_> {
+    /// Waits until `ready` answers something, and says which host it started.
+    /// A host that cannot connect ends the wait with the reason.
+    fn wait<T>(
+        &self,
+        mut ready: impl FnMut() -> Result<Option<T>>,
+        late: impl FnOnce(&str) -> String,
+    ) -> Result<(T, Option<Detached>)> {
+        let unlock_by = Instant::now() + Duration::from_millis(self.session.wait_unlock_ms);
+        let mut started = None;
+        let mut watched = match running_host_pid() {
+            Some(pid) if self.is_useful(pid) => pid,
+            found => {
+                if found.is_some() {
+                    crate::host::end_running_host(Duration::from_secs(3))?;
+                }
+                let host = self.start_host(unlock_by)?;
+                started = Some(host);
+                host.pid
+            }
+        };
+        let mut deadline = Instant::now() + self.timeout;
+        while Instant::now() < deadline {
+            if let Some(value) = ready()? {
+                return Ok((value, started));
+            }
+            if let Some(why) = gave_up(watched) {
+                // It locked after we looked, or this host is from before.
+                let left = unlock_by.saturating_duration_since(Instant::now());
+                if !why.is(ErrorCode::AccountLocked) || left.is_zero() {
+                    return Err(why.into());
+                }
+                let host = self.start_host(unlock_by)?;
+                (started, watched) = (Some(host), host.pid);
+                deadline = Instant::now() + self.timeout;
+            }
+            std::thread::sleep(Duration::from_millis(250));
         }
-        std::thread::sleep(Duration::from_millis(350));
+        Err(crate::failure::Failure::timeout(late(&host_progress(watched))).into())
     }
 
-    Err(crate::failure::Failure::timeout(format!(
-        "Timed out after {timeout_ms}ms waiting for vink-agent (instance {port}). Check `vink auth status` and `vink autostart status`, or inspect the session with `vink preview show`. If a session is open but its agent is gone, `vink up --repair` restarts it."
-    ))
-    .into())
+    /// Whether the running host will connect the session, or has.
+    fn is_useful(&self, pid: u32) -> bool {
+        let state = host_state_of(pid);
+        host_is_useful(state.as_ref(), self.disconnected, host_state::now_ms())
+    }
+
+    /// Starts `vink host` on its own, so it outlives this command and
+    /// whatever ends it. With the account locked it waits or fails, because
+    /// Windows would refuse the session.
+    fn start_host(&self, unlock_by: Instant) -> Result<Detached> {
+        if crate::account::state().is_some_and(|a| a.locked) {
+            let left = unlock_by.saturating_duration_since(Instant::now());
+            if !crate::account::wait_unlocked(left) {
+                return Err(host_state::locked_failure("").into());
+            }
+        }
+        spawn_host(self.port, self.session, self.size)
+    }
+}
+
+/// What the host with this process says, if it is one that says something.
+fn host_state_of(pid: u32) -> Option<HostState> {
+    host_state::read().filter(|s| s.pid == pid)
+}
+
+/// Whether to wait for this host. An older host tells nothing: then it is
+/// good as long as the session is connected.
+fn host_is_useful(state: Option<&HostState>, disconnected: bool, now_ms: u64) -> bool {
+    let Some(state) = state else {
+        return !disconnected;
+    };
+    let since = Duration::from_millis(now_ms.saturating_sub(state.since_ms));
+    match state.phase {
+        Phase::Connecting | Phase::Reconnecting => since < STUCK,
+        Phase::Connected => !disconnected || since < SETTLING,
+        Phase::Closed => false,
+    }
+}
+
+/// Why the host of this process will not connect any more.
+fn gave_up(pid: u32) -> Option<crate::failure::Failure> {
+    if let Some(why) = host_state_of(pid).and_then(|s| s.given_up()) {
+        return Some(why);
+    }
+    if crate::gamepad::process_alive(pid) {
+        return None;
+    }
+    // It may have written its last words since.
+    let why = host_state_of(pid).and_then(|s| s.given_up());
+    Some(why.unwrap_or_else(|| {
+        crate::failure::Failure::of_kind(
+            ErrorCode::SessionDisconnected,
+            format!("`vink host` (PID {pid}) ended without saying why: something ended it. See `vink logs --host`."),
+        )
+    }))
+}
+
+/// Where the host is, for whoever waited in vain.
+fn host_progress(pid: u32) -> String {
+    let Some(state) = host_state_of(pid) else {
+        return String::new();
+    };
+    match (state.phase, &state.last_disconnect) {
+        (Phase::Connected | Phase::Closed, _) => String::new(),
+        (_, Some(why)) => format!(" `vink host` is still trying: {}", why.failure()),
+        (_, None) => " `vink host` is still connecting: Windows may be waiting for someone to answer it, see `vink preview show`.".into(),
+    }
+}
+
+fn say_kept_in_job(up: &mut serde_json::Value, host: Option<Detached>) {
+    if host.is_some_and(|h| h.kept_in_job) {
+        up["host_kept_in_job"] = true.into();
+        up["host_warning"] = "The program that ran vink does not let what it starts outlive it, so the session disconnects when that program ends. `vink up` from another terminal avoids it.".into();
+    }
 }
 
 /// The session of an agent that runs in a Child Session nobody is connected
 /// to. Its apps keep running, but Windows refuses input there.
-fn disconnected_session(agent: &serde_json::Value) -> Option<u32> {
+pub(crate) fn disconnected_session(agent: &serde_json::Value) -> Option<u32> {
     if agent["is_isolated_session"].as_bool() != Some(true) {
         return None;
     }
@@ -1674,11 +1821,6 @@ fn reconnect_session(
     agent: serde_json::Value,
     timeout_ms: u64,
 ) -> Result<serde_json::Value> {
-    if find_running_host_hwnd().is_some() {
-        bail!(
-            "Session {sid} is disconnected, but a `vink host` is still open. Close it with `vink shutdown --host-only` (the session and its apps stay), then run `vink up` again."
-        );
-    }
     // The apps in it keep the size they have.
     let side = |key: &str, asked: i32| {
         agent[key]
@@ -1690,47 +1832,66 @@ fn reconnect_session(
         side("screen_width", session.width),
         side("screen_height", session.height),
     );
-    let host_pid = spawn_host(port, session, size)?;
-    let deadline = Instant::now() + Duration::from_millis(timeout_ms.max(2_000));
-    while Instant::now() < deadline {
-        if crate::setup::session_disconnected(sid) == Some(false) {
-            return Ok(serde_json::json!({
-                "already_running": true,
-                "reconnected": true,
-                "host_spawned": true,
-                "host_pid": host_pid,
-                "agent": agent,
-            }));
-        }
-        std::thread::sleep(Duration::from_millis(350));
-    }
-    Err(crate::failure::Failure::timeout(format!(
-        "Started `vink host` (PID {host_pid}), but session {sid} did not connect within {timeout_ms}ms. Inspect it with `vink preview show`."
-    ))
-    .into())
+    let opening = Opening {
+        port,
+        session,
+        size,
+        disconnected: true,
+        timeout: Duration::from_millis(timeout_ms.max(2_000)),
+    };
+    let connected = || Ok((crate::setup::session_disconnected(sid) == Some(false)).then_some(()));
+    let ((), host) = opening.wait(connected, |state| {
+        format!(
+            "Session {sid} did not connect within {timeout_ms}ms.{state} Inspect it with `vink preview show`."
+        )
+    })?;
+    let mut up = serde_json::json!({
+        "already_running": true,
+        "reconnected": true,
+        "host_spawned": host.is_some(),
+        "host_pid": host.map(|h| h.pid),
+        "agent": agent,
+    });
+    say_kept_in_job(&mut up, host);
+    Ok(up)
 }
 
-/// Starts `vink host` on its own, so it outlives this command.
-fn spawn_host(port: u16, session: &SessionSection, (width, height): (i32, i32)) -> Result<u32> {
-    let exe = std::env::current_exe().context("Could not locate current vink.exe")?;
-    let (port, width, height) = (port.to_string(), width.to_string(), height.to_string());
-    let mut args = vec![
-        "--port", &port, "host", "--width", &width, "--height", &height,
+/// The arguments of `vink host` for this session.
+fn host_args(port: u16, session: &SessionSection, (width, height): (i32, i32)) -> Vec<String> {
+    let mut args: Vec<String> = [
+        "--port",
+        &port.to_string(),
+        "host",
+        "--detach",
+        "--width",
+        &width.to_string(),
+        "--height",
+        &height.to_string(),
+        "--reconnect-attempts",
+        &session.reconnect_attempts.to_string(),
+    ]
+    .map(String::from)
+    .into();
+    let flags = [
+        (session.background, "--background"),
+        (session.audio, "--audio"),
+        (session.clipboard, "--clipboard"),
+        (session.startup_apps, "--startup-apps"),
     ];
-    if session.background {
-        args.push("--background");
-    }
-    if session.audio {
-        args.push("--audio");
-    }
-    if session.clipboard {
-        args.push("--clipboard");
-    }
-    if session.startup_apps {
-        args.push("--startup-apps");
-    }
-    crate::process::spawn_detached(&exe, &args)
-        .context("Failed to spawn detached `vink host` process")
+    args.extend(
+        flags
+            .into_iter()
+            .filter(|(on, _)| *on)
+            .map(|(_, flag)| flag.to_string()),
+    );
+    args
+}
+
+fn spawn_host(port: u16, session: &SessionSection, size: (i32, i32)) -> Result<Detached> {
+    let exe = std::env::current_exe().context("Could not locate current vink.exe")?;
+    let args = host_args(port, session, size);
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    crate::process::spawn_orphan(&exe, &args).context("Could not start `vink host`")
 }
 
 /// The agent's status if it answers. A version mismatch is an error right
@@ -1856,6 +2017,46 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_host_that_does_not_connect_the_session_is_replaced() {
+        let state = |phase, since_ms| HostState {
+            pid: 1,
+            port: 1,
+            phase,
+            since_ms,
+            attempt: 0,
+            last_disconnect: None,
+            error: None,
+        };
+        let now = 1_000_000_000;
+        let long_ago = now - STUCK.as_millis() as u64;
+        let useful = |phase, since, disconnected| {
+            host_is_useful(Some(&state(phase, since)), disconnected, now)
+        };
+        assert!(useful(Phase::Connecting, now, true));
+        assert!(!useful(Phase::Connecting, long_ago, true));
+        assert!(useful(Phase::Reconnecting, now, true));
+        assert!(useful(Phase::Connected, long_ago, false));
+        // Windows says it a moment later.
+        assert!(useful(Phase::Connected, now, true));
+        assert!(!useful(Phase::Connected, long_ago, true));
+        assert!(!useful(Phase::Closed, now, false));
+        // A host of an older vink tells nothing.
+        assert!(host_is_useful(None, false, now));
+        assert!(!host_is_useful(None, true, now));
+    }
+
+    #[test]
+    fn the_host_starts_apart_with_the_sessions_options() {
+        let session: SessionSection =
+            toml::from_str("audio = true\nreconnect_attempts = 2").unwrap();
+        let args = host_args(7, &session, (800, 600)).join(" ");
+        assert_eq!(
+            args,
+            "--port 7 host --detach --width 800 --height 600 --reconnect-attempts 2 --background --audio"
+        );
+    }
+
+    #[test]
     fn up_options_go_over_the_profiles_session() {
         let alone = UpOptions::default().session(None);
         assert_eq!((alone.width, alone.height), (1280, 720));
@@ -1867,6 +2068,7 @@ mod tests {
             height: Some(900),
             visible: true,
             audio: true,
+            wait_unlock_ms: Some(5),
             ..Default::default()
         };
         let both = opts.session(Some(&profile));

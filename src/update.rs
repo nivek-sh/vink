@@ -453,7 +453,12 @@ pub fn cleanup_stale_update_files() {
     else {
         return;
     };
-    for d in [dir.clone(), dir.join("profiles"), dir.join("assets")] {
+    for d in [
+        dir.clone(),
+        dir.join("profiles"),
+        dir.join("assets"),
+        dir.join("scripts"),
+    ] {
         let Ok(entries) = fs::read_dir(&d) else {
             continue;
         };

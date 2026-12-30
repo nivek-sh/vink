@@ -238,6 +238,32 @@ fn two_copies_take_turns_with_the_session_input() {
     b.shows(&["player 200,240", "click 500,400", "input 3 "]);
 }
 
+/// The host has no parent that runs, so a client that ends its whole process
+/// tree, as some do after each turn, leaves the session connected.
+#[test]
+fn the_session_outlives_the_program_that_opened_it() {
+    if !enabled() {
+        return;
+    }
+    let _session = one_at_a_time();
+    vink(&["up", "--timeout-ms", "60000"]);
+    vink(&["shutdown", "--host-only"]);
+    thread::sleep(Duration::from_secs(1));
+    let up = vink(&["up", "--timeout-ms", "60000"]);
+    let host = up["host_pid"].as_u64().expect("a new host");
+    let query = format!(
+        "$p = (Get-CimInstance Win32_Process -Filter 'ProcessId={host}').ParentProcessId; [bool](Get-Process -Id $p -ErrorAction SilentlyContinue)"
+    );
+    let out = Command::new("powershell")
+        .args(["-NoProfile", "-Command", &query])
+        .output()
+        .expect("failed to run powershell");
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "False");
+    let status = vink(&["status"]);
+    assert_eq!(status["connection"]["phase"], "connected", "{status}");
+    assert_eq!(status["connection"]["running"], true, "{status}");
+}
+
 /// When the window that keeps the session connected closes, the apps keep
 /// running but Windows refuses their input. `vink status` and the refused
 /// input say so, and `vink up` connects the session again with the apps in it.

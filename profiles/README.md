@@ -49,6 +49,8 @@ background = true               # keep the host window behind your other windows
 audio = false
 clipboard = false
 startup_apps = false            # start your own startup programs (Task Manager > Startup apps) in the session too
+# wait_unlock_ms = 600000       # if Windows locked your account, how long to wait for it (default 0: fail at once)
+# reconnect_attempts = 5        # how often `vink host` connects again by itself after losing the session
 # port = 47292                  # use a separate agent instance for this profile
 
 [capture]
@@ -123,7 +125,7 @@ An app whose manifest asks for administrator rights fails to start on the standa
 
 ## Add a profile to the gallery
 
-1. Test the profile: `vink run --profile mygame --up`, then a screenshot, some input and `vink stop --profile mygame`.
+1. Test the profile: `vink run --profile mygame`, then a screenshot, some input and `vink stop --profile mygame`.
 2. Use paths from a default install, and add a comment at the top if users have to change them.
 3. Don't include anything personal: user names in paths, license keys, tokens or save files.
 4. Open a pull request that adds `profiles/<name>.toml`, a row in the table above, and a row in [COMPATIBILITY.md](../COMPATIBILITY.md) with your `vink doctor --report` details.

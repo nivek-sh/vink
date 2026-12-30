@@ -120,7 +120,12 @@ If commands suddenly fail with “access denied” or “not found”, check whe
 
 1. **Check what was blocked.** Open **Windows Security** > **Virus & threat protection** > **Protection history**. The entry should name a file in `%LOCALAPPDATA%\Programs\vink` or, for the elevated agent, `%ProgramFiles%\vink`. If it names something else, do not allow it.
 2. **Check where your copy came from.** Use only [this repository's releases](https://github.com/nivek-sh/vink/releases). `install.ps1` and `vink update` verify the release signature and the SHA-256 checksum of what they download. That is not the Windows signature (Authenticode) that Defender looks at.
-3. **Review the detection before reinstalling.** If you think the alert is a false positive, [submit the file to Microsoft](https://www.microsoft.com/wdsi/filesubmission). Keep protection enabled. A folder exclusion would also cover other programs written there later. If you cannot verify the file, leave it quarantined.
+3. **Review the detection before reinstalling.** If you think the alert is a false positive, [submit the file to Microsoft](https://www.microsoft.com/wdsi/filesubmission). Keep protection enabled. If you cannot verify the file, leave it quarantined.
+4. **If you trust the files, exclude only their folder.** `scripts\defender-exclusions.ps1`, next to `vink.exe`, does it for the folders vink runs from, and `-Restore` brings back what was quarantined there. `-Path` adds others, such as the folder where you build a mod, `-Status` only shows what Defender blocked, and `-Remove` undoes it. Windows asks for administrator approval. Defender then scans nothing in those folders, including what other programs write there later.
+
+   ```powershell
+   & "$env:LOCALAPPDATA\Programs\vink\scripts\defender-exclusions.ps1" -Restore
+   ```
 
 </details>
 
@@ -214,12 +219,14 @@ At a terminal, commands print readable text. When stdout is piped or redirected 
 Open `%APPDATA%\vink\profiles\fl27.toml` and set `launch_exe`, `working_dir`, and the log paths to match your installation. The profile starts the launcher and waits for the `FL_2027.exe` window.
 
 ```powershell
-vink run --profile fl27 --up
+vink run --profile fl27
 vink key Down Return --profile fl27
 vink screenshot --profile fl27 --out fl27.png
 vink logs --profile fl27 --tail 40
 vink stop --profile fl27
 ```
+
+`vink run` opens the session first, or connects it again if it was disconnected. `--no-up` leaves that out.
 
 `vink logs --profile` shows only what the profile's newest run wrote to its `[logs]` files, not lines from earlier runs. With [several copies](#two-copies-of-the-same-app) open it reads the one without a name; `--instance b` reads another, and the answer says which run it is (`run_id`, `label`). vink notes where each file ended at launch and where it ended when the run stopped. A log the app rewrites on start counts as all new. Add `--history` for the end of each file instead.
 

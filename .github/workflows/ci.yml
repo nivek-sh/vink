@@ -40,12 +40,14 @@ jobs:
       - name: Run tests
         run: cargo test --workspace --locked
 
-      - name: Check the installer script
+      - name: Check the scripts
         shell: pwsh
         run: |
-          $errors = $null
-          [System.Management.Automation.Language.Parser]::ParseFile("$PWD/install.ps1", [ref]$null, [ref]$errors) | Out-Null
-          if ($errors) { $errors | ForEach-Object { Write-Error $_ }; exit 1 }
+          foreach ($script in 'install.ps1', 'scripts/defender-exclusions.ps1') {
+            $errors = $null
+            [System.Management.Automation.Language.Parser]::ParseFile("$PWD/$script", [ref]$null, [ref]$errors) | Out-Null
+            if ($errors) { $errors | ForEach-Object { Write-Error "${script}: $_" }; exit 1 }
+          }
 
   coverage:
     runs-on: windows-2022

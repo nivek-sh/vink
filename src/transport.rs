@@ -345,6 +345,13 @@ impl Pipe {
         Ok(Self { handle })
     }
 
+    /// The Windows session of the process that serves it.
+    pub fn server_session(&self) -> Option<u32> {
+        let mut pid = 0;
+        unsafe { GetNamedPipeServerProcessId(self.handle.0, &mut pid) }.ok()?;
+        crate::process::process_session_id(pid)
+    }
+
     /// Runs one overlapped read or write started by `start` and returns the
     /// bytes moved. `None` waits as long as it takes.
     fn transfer(
