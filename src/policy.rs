@@ -590,6 +590,7 @@ mod tests {
                 .is_some()
         );
         assert!(load_allowlist_from(&list_path).apps.is_empty());
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]

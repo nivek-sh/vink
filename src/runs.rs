@@ -653,7 +653,17 @@ impl Run {
     }
 
     fn track(&mut self, pid: u32, ownership: Ownership) {
-        if self.procs.iter().any(|p| p.pid == pid && p.running()) {
+        // The job lists a process until Windows finishes closing it. Its pid
+        // cannot go to another one while vink holds its handle.
+        if self
+            .procs
+            .iter()
+            .any(|p| p.pid == pid && p.handle.is_some())
+        {
+            return;
+        }
+        let proc = Proc::open(pid, ownership);
+        if proc.handle.is_none() && self.procs.iter().any(|p| p.pid == pid) {
             return;
         }
         if self.procs.len() >= KEEP_PROCESSES {
@@ -664,7 +674,6 @@ impl Run {
                 return;
             }
         }
-        let proc = Proc::open(pid, ownership);
         if proc.running() {
             // A launcher may be gone before the app it started joins.
             (self.ended_ms, self.result, self.result_note) = (None, None, None);
@@ -2177,6 +2186,31 @@ mod tests {
             let said = last.warnings.iter().any(|w| w.contains("waitfor"));
             assert_eq!(said, ends, "{:?}", last.warnings);
         }
+    }
+
+    #[test]
+    fn a_process_the_job_still_lists_after_its_end_is_not_added_again() {
+        let (id, _) = start_run("waitfor", &["/t", "60", "VinkTestListedTwice"]);
+        let mut app = std::process::Command::new("ping")
+            .args(["-n", "60", "127.0.0.1"])
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let pid = app.id();
+        adopt(&id, pid).expect("it started after the run");
+        app.kill().unwrap();
+        app.wait().unwrap();
+        // What each question about the run does while the job lists it.
+        for _ in 0..3 {
+            info(&id).unwrap();
+            registry().get(&id).unwrap().track(pid, Ownership::Job);
+        }
+        let after = info(&id).unwrap();
+        stop(&id, Duration::ZERO).unwrap();
+
+        let entries: Vec<_> = after.processes.iter().filter(|p| p.pid == pid).collect();
+        assert_eq!(entries.len(), 1, "{entries:?}");
+        assert!(!entries[0].name.is_empty() && !entries[0].running);
     }
 
     #[test]
