@@ -95,7 +95,11 @@ export class Vink {
   /** Starts `vink mcp` and checks that it speaks MCP 2026-07-28. */
   static async start(opts: StartOptions = {}): Promise<Vink> {
     const args = opts.port ? ["--port", String(opts.port), "mcp"] : ["mcp"];
-    const child = spawn(opts.exe ?? "vink", args, { stdio: ["pipe", "pipe", "pipe"] });
+    const child = spawn(opts.exe ?? "vink", args, {
+      stdio: ["pipe", "pipe", "pipe"],
+      // `tools()` is for programs, not for a model's context.
+      env: { ...process.env, VINK_MCP_TOOLS: "all" },
+    });
     const vink = new Vink(child);
     await new Promise<void>((resolve, reject) => {
       child.once("spawn", () => resolve());

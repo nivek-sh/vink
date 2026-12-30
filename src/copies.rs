@@ -18,6 +18,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
 
+use crate::history::Whose;
 use crate::ops::{
     ProfileRunChoice, WindowTarget, fetch_runs, format_running_copies, is_label_of,
     select_profile_run,
@@ -36,6 +37,23 @@ fn profile_and_port(spec: Option<&str>, default_port: u16) -> Result<(Option<Pro
         .as_ref()
         .map_or(default_port, |p| p.effective_port(default_port));
     Ok((prof, port))
+}
+
+/// Which runs `vink runs` is asked for, and the agent that has them.
+pub fn whose_runs(
+    default_port: u16,
+    profile: Option<&str>,
+    instance: Option<&str>,
+    label: Option<String>,
+) -> Result<(Whose, u16)> {
+    check_choice(profile, instance, None)?;
+    let (prof, port) = profile_and_port(profile, default_port)?;
+    let whose = match (prof.map(|p| p.app.name), instance, label) {
+        (Some(name), Some(instance), _) => Whose::Label(format!("{name}@{instance}")),
+        (Some(name), None, _) => Whose::Profile(name),
+        (None, _, label) => Whose::labelled(label),
+    };
+    Ok((whose, port))
 }
 
 /// `instance` names a copy of a profile, and `run_id` one of any.

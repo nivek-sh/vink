@@ -430,15 +430,15 @@ fn the_agent_knows_better_than_the_history() {
         runs.map(|r| r["run_id"].as_str().unwrap().to_string())
             .collect()
     };
-    let all = merge(live.clone(), past.clone(), None, 10).unwrap();
+    let all = merge(live.clone(), past.clone(), &Whose::Everyone, 10).unwrap();
     assert_eq!(ids(&all), ["r1-1", "r1-2", "r2-1"]);
     assert_eq!(all["runs"][2]["running"], true);
-    let last = merge(live, past.clone(), None, 1).unwrap();
+    let last = merge(live, past.clone(), &Whose::Everyone, 1).unwrap();
     assert_eq!(
         (ids(&last), &last["older"]),
         (vec!["r2-1".into()], &json!(2))
     );
-    let one = merge(Vec::new(), past, Some("game@b"), 10).unwrap();
+    let one = merge(Vec::new(), past, &Whose::Label("game@b".into()), 10).unwrap();
     assert_eq!(ids(&one), ["r1-2"]);
     let text = render_list_text(&one).unwrap();
     assert!(text.contains("r1-2") && text.contains("exited"), "{text}");

@@ -48,6 +48,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::BOOL;
 
 use crate::history::{Evidence, Keep, LogSpan, Origin, RunResult};
+use crate::protocol::LogsFrom;
 
 // Job notifications (winnt.h).
 const MSG_ACTIVE_PROCESS_ZERO: u32 = 4;
@@ -240,16 +241,27 @@ pub struct StopResult {
 struct Ring {
     bytes: VecDeque<u8>,
     dropped: bool,
+    /// Bytes it ever got, the dropped ones included.
+    total: u64,
 }
 
 impl Ring {
     fn push(&mut self, data: &[u8]) {
         self.bytes.extend(data);
+        self.total += data.len() as u64;
         let excess = self.bytes.len().saturating_sub(OUTPUT_CAP);
         if excess > 0 {
             self.bytes.drain(..excess);
             self.dropped = true;
         }
+    }
+
+    /// What came after the first `from` bytes, as far as it is kept.
+    fn since(&self, from: u64) -> String {
+        let first = self.total - self.bytes.len() as u64;
+        let skip = usize::try_from(from.saturating_sub(first)).unwrap_or(usize::MAX);
+        let bytes: Vec<u8> = self.bytes.iter().skip(skip).copied().collect();
+        String::from_utf8_lossy(&bytes).into_owned()
     }
 
     fn tail(&self, lines: usize) -> Vec<String> {
@@ -1715,6 +1727,149 @@ pub fn output_best_effort(run_id: &str, tail_lines: usize) -> Result<RunOutput> 
     ))
 }
 
+/// What a wait for a log line found.
+#[derive(Debug, Clone, Default, Serialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+pub struct WaitLogResult {
+    /// The line came before the timeout.
+    pub met: bool,
+    pub elapsed_ms: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub line: Option<String>,
+    /// The log file it is in, or `stdout`, `stderr` or `debug_output`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
+/// What a run writes from some moment on.
+pub struct LogWatch {
+    run_id: String,
+    files: Vec<crate::profile::LogMark>,
+    /// Each stream, its name and how much it had then.
+    streams: Vec<(&'static str, Stream, u64)>,
+    captured: bool,
+}
+
+enum Stream {
+    Stdout(Arc<Output>),
+    Stderr(Arc<Output>),
+    Debug(Arc<Mutex<Ring>>),
+}
+
+impl Stream {
+    fn ring(&self) -> MutexGuard<'_, Ring> {
+        let ring = match self {
+            Self::Stdout(output) => &output.stdout,
+            Self::Stderr(output) => &output.stderr,
+            Self::Debug(ring) => ring,
+        };
+        ring.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+impl LogWatch {
+    pub fn new(run_id: &str, since: LogsFrom) -> Result<Self> {
+        let mut reg = registry();
+        let run = reg.get(run_id)?;
+        let mut streams = vec![("debug_output", Stream::Debug(run.debug_output.clone()))];
+        if let Some(output) = &run.output {
+            streams.push(("stdout", Stream::Stdout(output.clone())));
+            streams.push(("stderr", Stream::Stderr(output.clone())));
+        }
+        let marks = run.logs.clone();
+        let captured = run.output.is_some();
+        drop(reg);
+        let whole = since == LogsFrom::Run;
+        Ok(Self {
+            run_id: run_id.into(),
+            files: match whole {
+                true => marks,
+                false => marks
+                    .iter()
+                    .map(|m| crate::profile::LogMark::now(&m.path))
+                    .collect(),
+            },
+            streams: streams
+                .into_iter()
+                .map(|(name, stream)| {
+                    let had = stream.ring().total;
+                    (name, stream, if whole { 0 } else { had })
+                })
+                .collect(),
+            captured,
+        })
+    }
+
+    /// The first line with `text` in it, in any case, and where it is.
+    fn find(&self, text: &str) -> Option<(String, String)> {
+        let text = text.to_lowercase();
+        let has = |line: &str| line.to_lowercase().contains(&text);
+        let in_files = self.files.iter().find_map(|mark| {
+            let lines = crate::profile::lines_since_mark(mark, usize::MAX).lines;
+            Some((lines.into_iter().find(|l| has(l))?, mark.path.clone()))
+        });
+        in_files.or_else(|| {
+            self.streams.iter().find_map(|(name, stream, from)| {
+                let new = stream.ring().since(*from);
+                Some((new.lines().find(|l| has(l))?.to_string(), name.to_string()))
+            })
+        })
+    }
+
+    pub fn wait(&self, text: &str, timeout: Duration) -> Result<WaitLogResult> {
+        const POLL: Duration = Duration::from_millis(100);
+        let started = Instant::now();
+        let elapsed = || started.elapsed().as_millis() as u64;
+        loop {
+            // Asked before looking, so that its last lines are not missed.
+            let running = registry().get(&self.run_id).is_ok_and(|run| {
+                run.refresh();
+                run.running()
+            });
+            if let Some((line, source)) = self.find(text) {
+                return Ok(WaitLogResult {
+                    met: true,
+                    elapsed_ms: elapsed(),
+                    line: Some(line),
+                    source: Some(source),
+                    note: None,
+                });
+            }
+            let left = timeout.saturating_sub(started.elapsed());
+            if !running || left.is_zero() {
+                return Ok(WaitLogResult {
+                    elapsed_ms: elapsed(),
+                    note: Some(self.why_not(text, running, timeout)),
+                    ..Default::default()
+                });
+            }
+            crate::turns::pause(left.min(POLL))?;
+        }
+    }
+
+    fn why_not(&self, text: &str, running: bool, timeout: Duration) -> String {
+        let mut note = match running {
+            true => format!(
+                "No line with '{text}' came within {} ms",
+                timeout.as_millis()
+            ),
+            false => format!("Run {} ended without a line with '{text}'", self.run_id),
+        };
+        if self.files.is_empty() && !self.captured {
+            note.push_str(". The run has no log files and its output was not captured: name them in [logs] of the profile, or launch it with --log-file or --capture-output");
+        } else if let Ok(whole) = Self::new(&self.run_id, LogsFrom::Run)
+            && let Some((_, source)) = whole.find(text)
+        {
+            note.push_str(&format!(
+                ". There is one in {source} from before: pass since = run to accept it"
+            ));
+        }
+        note
+    }
+}
+
 /// The last `tail_lines` of everything a run wrote.
 fn written(
     run_id: &str,
@@ -2020,6 +2175,61 @@ mod tests {
             let said = last.warnings.iter().any(|w| w.contains("waitfor"));
             assert_eq!(said, ends, "{:?}", last.warnings);
         }
+    }
+
+    #[test]
+    fn a_wait_for_a_log_line_starts_when_its_plan_does() {
+        let log = std::env::temp_dir().join(format!("vink-wait-log-{}.txt", std::process::id()));
+        let path = log.display().to_string();
+        std::fs::write(&log, "before the run\n").unwrap();
+        let write = |line: &str| {
+            use std::io::Write;
+            let mut file = std::fs::File::options().append(true).open(&log).unwrap();
+            writeln!(file, "{line}").unwrap();
+        };
+        let (id, pid) = start_run("waitfor", &["/t", "60", "VinkTestNeverSentEither"]);
+        set_log_marks(&id, vec![crate::profile::LogMark::now(&path)]).unwrap();
+        write("Menu READY");
+        let (short, long) = (Duration::from_millis(150), Duration::from_secs(5));
+        let watch = |since| LogWatch::new(&id, since).unwrap();
+
+        let old = watch(LogsFrom::Plan).wait("ready", short).unwrap();
+        let whole = watch(LogsFrom::Run).wait("ready", long).unwrap();
+        let earlier = watch(LogsFrom::Run).wait("before the run", short).unwrap();
+        // It comes between the start of the plan and the step that waits.
+        let started = watch(LogsFrom::Plan);
+        write("level READY");
+        let new = started.wait("ready", long).unwrap();
+        let debug = watch(LogsFrom::Plan);
+        push_debug_output(pid, "loaded");
+        let debug = debug.wait("loaded", long).unwrap();
+        let unwritten = watch(LogsFrom::Plan);
+        stop(&id, Duration::ZERO).unwrap();
+        let ended = unwritten.wait("ready", long).unwrap();
+        std::fs::remove_file(&log).unwrap();
+
+        assert!(!old.met);
+        assert!(old.note.unwrap().contains("since = run"));
+        assert_eq!(whole.line.as_deref(), Some("Menu READY"));
+        assert_eq!(whole.source.as_deref(), Some(path.as_str()));
+        assert!(!earlier.met, "that line is not of this run");
+        assert_eq!(new.line.as_deref(), Some("level READY"));
+        assert_eq!(debug.source.as_deref(), Some("debug_output"));
+        assert!(!ended.met && ended.elapsed_ms < 1_000);
+        assert!(ended.note.unwrap().contains("ended"));
+    }
+
+    #[test]
+    fn a_ring_gives_what_came_after_a_position() {
+        let mut r = Ring::default();
+        r.push(b"one\n");
+        let from = r.total;
+        assert_eq!(r.since(from), "");
+        r.push(b"two\n");
+        assert_eq!(r.since(from), "two\n");
+        assert_eq!(r.since(0), "one\ntwo\n");
+        r.push(&vec![b'x'; OUTPUT_CAP - 2]);
+        assert!(r.since(from).starts_with("o\nx"), "the start was dropped");
     }
 
     /// Set for the copy of this test binary that plays the launched app.

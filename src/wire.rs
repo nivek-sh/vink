@@ -45,6 +45,7 @@ pub const FEATURES: &[&str] = &[
     "control_turns",
     "instance_programs",
     "ends_with_target",
+    "log_waits",
     crate::history::FEATURE,
     crate::named_objects::FEATURE,
 ];

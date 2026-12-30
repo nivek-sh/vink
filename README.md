@@ -292,6 +292,7 @@ Every `launch` and `run` returns a `run_id`. The agent puts the process in a Win
 ```powershell
 vink launch "C:\Tools\build.exe" --capture-output --label build   # returns run_id, e.g. rmlq2z8f1-1
 vink runs                                   # every run: state, exit code, process tree with memory and CPU
+vink runs --profile fl27                        # the runs of one profile
 vink process-status --run rmlq2z8f1-1
 vink logs --run rmlq2z8f1-1 --tail 50           # stdout/stderr (--capture-output) and new lines of each --log-file
 vink stop --run rmlq2z8f1-1                     # WM_CLOSE first, then terminate after --grace-ms (default 3000)
@@ -484,6 +485,8 @@ vink act --profile fl27 @plan.json --continue-on-error
 | `gamepad` | `buttons`, `lx`, `ly`, `rx`, `ry`, `lt`, `rt`, `hold_ms`, `delay_ms`, `slot`, `hold`, `lease_ms`, `reset`, `disconnect` |
 | `focus`, `ui` | `ui` acts on a control by `name`/`control_type` with `action` and `value` |
 | `wait`, `wait_window` | `until`: `stable`, `changed` or `non_black` (with `quiet_ms`, `threshold`, `timeout_ms`); `gone` |
+| `wait_log` | `contains` (in any case), `since` (`plan`, the default, or `run`), `timeout_ms` (15000): waits for a line in the output or log files of the run given with `--run` or `--profile` |
+| `sleep` | `ms` |
 
 The answer lists each step with how long it took, `completed` and `failed_step`. A step that could reach another window than the one you named is refused: a click with only `--title`, or a key with only `--title` or `--hwnd` and no `focus` step before it. MCP clients call `vink_act`, which reports only what the waits saw and why a step failed, and with `screenshot: true` also returns the final frame. A plan that used to take one tool call per action takes one.
 
@@ -570,6 +573,8 @@ vink verify --profile mygame --instance b --out copy-b.png
 When you pass `--profile` alone and the agent knows running copies of that profile: one running copy → vink uses it; several → vink uses the copy without an instance name; if only named instances are running, vink fails and lists them so you can pass `--instance` (it never picks one silently). When no run of that profile is known (the app was started outside vink), vink falls back to matching by process name. `vink run --instance b --restart` restarts only that copy, `vink stop --profile mygame --instance b` stops only that copy, and `vink stop --profile mygame` stops them all. `vink kill --profile mygame --instance b` and `vink bench --profile mygame --instance b` are for that copy too.
 
 `vink health` and `vink logs` also answer about a copy that has ended. Without `--instance` they take the newest run of the copy without a name, also when it crashed and another copy is still open. When only named copies are known, they take the only one, or fail and list them if there are several.
+
+The commands also take `--process`, `--title` and `--hwnd` for a window that belongs to no run. With `--title` or `--hwnd`, keys and mouse input first bring that window to the front.
 
 `--run` says which copy by itself. `--profile` next to it only gives the port of its agent, and options that contradict it (`--instance`, `--pid`, `--process`) are refused.
 
@@ -816,6 +821,14 @@ A client started before you installed vink does not see the new `PATH` until you
 vink speaks MCP revision 2026-07-28, where each request carries its protocol version and there is no `initialize` handshake. Claude Code 2.1.339 and later support it. A client that only knows older revisions gets an "Unsupported protocol version" error that lists the supported one.
 
 The client can start apps, capture screenshots, send keyboard and mouse input, run commands, and read logs. `vink_screenshot` returns the image directly to the MCP client, as PNG or, with `format: "jpeg"`, as a smaller JPEG.
+
+`vink mcp` lists only the tools that most work needs, because every definition takes room in the model's context: about 5,300 tokens instead of 20,400 for all of them. The last one, `vink_more`, names the others, describes them and runs them. `--tools`, or the `VINK_MCP_TOOLS` environment variable, changes the list:
+
+```json
+"args": ["mcp", "--tools", "core,ocr,exec"]
+```
+
+It takes `core` (the default), `all`, and tool names, separated by commas. `vink_exec` runs shell commands, so `vink_more` does not run it: name it in the list to use it. The list saves context and is not a permission: a client can still call any tool by its name.
 
 Every screenshot has a frame id (`capture.frame.id`). Pass it as `frame_id` to `vink_click`, `vink_drag`, `vink_scroll` or `vink_mouse_move` and give x/y in that image's pixels, even when it was downscaled; `coord_space: "image"` does the same with the last screenshot of the target. Before sending input, vink checks that the window is still the one in the frame: same process, same place and size, in front, and not covered at that point. If anything changed it sends nothing and returns a `stale_frame` error, so the agent looks again instead of clicking blind. `vink_key` and `vink_type` take `frame_id` too, to type only into that window. On the CLI the option is `--frame <id>`.
 

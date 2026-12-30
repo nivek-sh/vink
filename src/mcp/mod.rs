@@ -1,11 +1,14 @@
 //! MCP stdio server (JSON-RPC 2.0). Tools live in [`tools`].
 
+mod listing;
 mod observe;
 mod resources;
 pub(crate) mod tools;
 
 #[cfg(test)]
 mod names_tests;
+
+pub use listing::Listing;
 
 use std::io::{self, BufRead, Write};
 
@@ -28,7 +31,7 @@ const INTERNAL_ERROR: i64 = -32603;
 const UNSUPPORTED_PROTOCOL_VERSION: i64 = -32022;
 
 /// How long clients may cache `server/discover` and `tools/list`: they only
-/// change with a new vink, which restarts the server.
+/// change with a new vink or other options, which restart the server.
 const CACHE_TTL_MS: u64 = 3_600_000;
 
 const INSTRUCTIONS: &str = "Use vink_up or vink_run to start and automate Windows GPU apps/games inside an isolated Child Session without disturbing the user's primary desktop. Call vink_screenshot to inspect rendered frames inline.";
@@ -130,7 +133,7 @@ fn read_resource(id: Value, params: &Value, default_port: u16) -> Value {
     }
 }
 
-pub fn handle_jsonrpc_message(msg: &Value, default_port: u16) -> Option<Value> {
+pub fn handle_jsonrpc_message(msg: &Value, default_port: u16, listing: &Listing) -> Option<Value> {
     let method = msg.get("method").and_then(|v| v.as_str()).unwrap_or("");
     let params = msg.get("params").cloned().unwrap_or_else(|| json!({}));
     if method == "notifications/cancelled" {
@@ -160,7 +163,7 @@ pub fn handle_jsonrpc_message(msg: &Value, default_port: u16) -> Option<Value> {
             json!({
                 "supportedVersions": PROTOCOL_VERSIONS,
                 "capabilities": { "tools": {}, "resources": { "subscribe": true } },
-                "instructions": INSTRUCTIONS,
+                "instructions": listing.instructions(INSTRUCTIONS),
                 "ttlMs": CACHE_TTL_MS,
                 "cacheScope": "public",
                 "_meta": { META_SERVER_INFO: server_info() },
@@ -169,7 +172,7 @@ pub fn handle_jsonrpc_message(msg: &Value, default_port: u16) -> Option<Value> {
         "tools/list" => result(
             id,
             json!({
-                "tools": tools::TOOLS.iter().map(|t| t.definition()).collect::<Vec<_>>(),
+                "tools": listing.definitions(),
                 "ttlMs": CACHE_TTL_MS,
                 "cacheScope": "public",
             }),
@@ -200,7 +203,7 @@ pub fn handle_jsonrpc_message(msg: &Value, default_port: u16) -> Option<Value> {
     Some(response)
 }
 
-pub fn run_mcp_stdio_server(default_port: u16) -> Result<()> {
+pub fn run_mcp_stdio_server(default_port: u16, listing: &Listing) -> Result<()> {
     let stdin = io::stdin();
 
     for line in stdin.lock().lines() {
@@ -211,7 +214,7 @@ pub fn run_mcp_stdio_server(default_port: u16) -> Result<()> {
         }
 
         let resp = match serde_json::from_str::<Value>(trimmed) {
-            Ok(val) => handle_jsonrpc_message(&val, default_port),
+            Ok(val) => handle_jsonrpc_message(&val, default_port, listing),
             Err(e) => Some(json!({
                 "jsonrpc": "2.0",
                 "id": Value::Null,
@@ -240,7 +243,7 @@ mod tests {
             "io.modelcontextprotocol/clientCapabilities": {},
         });
         let req = json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params });
-        handle_jsonrpc_message(&req, 47291).unwrap()
+        handle_jsonrpc_message(&req, 47291, &Listing::default()).unwrap()
     }
 
     #[test]
@@ -264,7 +267,7 @@ mod tests {
             "io.modelcontextprotocol/protocolVersion": "2099-01-01",
             "io.modelcontextprotocol/clientCapabilities": {},
         }}});
-        let resp = handle_jsonrpc_message(&req, 47291).unwrap();
+        let resp = handle_jsonrpc_message(&req, 47291, &Listing::default()).unwrap();
         assert_eq!(resp["error"]["code"], -32022);
         assert_eq!(resp["error"]["data"]["requested"], "2099-01-01");
         assert_eq!(resp["error"]["data"]["supported"], json!(["2026-07-28"]));
@@ -272,18 +275,18 @@ mod tests {
         let req = json!({ "jsonrpc": "2.0", "id": 3, "method": "tools/list", "params": { "_meta": {
             "io.modelcontextprotocol/protocolVersion": "2026-07-28",
         }}});
-        let resp = handle_jsonrpc_message(&req, 47291).unwrap();
+        let resp = handle_jsonrpc_message(&req, 47291, &Listing::default()).unwrap();
         assert_eq!(resp["error"]["code"], -32602);
 
         let req = json!({ "jsonrpc": "2.0", "id": 4, "method": "tools/list" });
-        let resp = handle_jsonrpc_message(&req, 47291).unwrap();
+        let resp = handle_jsonrpc_message(&req, 47291, &Listing::default()).unwrap();
         assert_eq!(resp["error"]["code"], -32602);
     }
 
     #[test]
     fn initialize_is_answered_with_the_supported_versions() {
         let req = json!({ "jsonrpc": "2.0", "id": 5, "method": "initialize", "params": { "protocolVersion": "2025-06-18" } });
-        let resp = handle_jsonrpc_message(&req, 47291).unwrap();
+        let resp = handle_jsonrpc_message(&req, 47291, &Listing::default()).unwrap();
         assert_eq!(resp["error"]["code"], -32022);
         assert_eq!(resp["error"]["data"]["requested"], "2025-06-18");
         assert_eq!(resp["error"]["data"]["supported"], json!(["2026-07-28"]));
@@ -292,20 +295,27 @@ mod tests {
     #[test]
     fn notifications_get_no_response() {
         let notif = json!({ "jsonrpc": "2.0", "method": "notifications/cancelled" });
-        assert!(handle_jsonrpc_message(&notif, 47291).is_none());
+        assert!(handle_jsonrpc_message(&notif, 47291, &Listing::default()).is_none());
     }
 
     #[test]
-    fn tools_list_is_complete_and_cacheable() {
+    fn tools_list_is_cacheable_and_offers_the_rest() {
         let resp = request(6, "tools/list", json!({}));
         let r = &resp["result"];
         assert_eq!(r["resultType"], "complete");
         assert_eq!(r["cacheScope"], "public");
         let tools = r["tools"].as_array().unwrap();
-        assert!(tools.len() >= 20);
         assert!(tools.iter().any(|t| t["name"] == "vink_screenshot"));
-        assert!(tools.iter().any(|t| t["name"] == "vink_exec"));
         assert!(tools.iter().any(|t| t["name"] == "vink_run"));
+        assert!(tools.iter().any(|t| t["name"] == "vink_more"));
+        assert!(!tools.iter().any(|t| t["name"] == "vink_profiles"));
+        // The SDKs, and clients that know its name, call it anyway.
+        let resp = request(
+            7,
+            "tools/call",
+            json!({ "name": "vink_profiles", "arguments": {} }),
+        );
+        assert_eq!(resp["result"]["isError"], false);
     }
 
     #[test]

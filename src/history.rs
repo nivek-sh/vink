@@ -1231,9 +1231,32 @@ pub fn show(port: u16, run_id: &str) -> Result<Value> {
     Ok(run)
 }
 
+/// Which runs a list is about.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Whose {
+    Everyone,
+    Label(String),
+    /// Every copy of this profile.
+    Profile(String),
+}
+
+impl Whose {
+    pub fn labelled(label: Option<String>) -> Self {
+        label.map_or(Self::Everyone, Self::Label)
+    }
+
+    pub fn has(&self, label: Option<&str>) -> bool {
+        match self {
+            Self::Everyone => true,
+            Self::Label(wanted) => label == Some(wanted),
+            Self::Profile(name) => label.is_some_and(|l| crate::ops::is_label_of(name, l)),
+        }
+    }
+}
+
 /// The runs of the history and the ones the agent has, the newest `limit`.
-pub fn list(port: u16, label: Option<&str>, limit: usize) -> Result<Value> {
-    let (live, note) = match ask(port, None, label) {
+pub fn list(port: u16, whose: &Whose, limit: usize) -> Result<Value> {
+    let (live, note) = match ask(port, None, None) {
         Ok(data) => (data["runs"].as_array().cloned().unwrap_or_default(), None),
         Err(e) if crate::instances::no_agent(&e) => {
             (Vec::new(), Some("No agent is running".to_string()))
@@ -1241,7 +1264,7 @@ pub fn list(port: u16, label: Option<&str>, limit: usize) -> Result<Value> {
         Err(e) => (Vec::new(), Some(format!("The agent did not answer: {e:#}"))),
     };
     let past = past()?;
-    let mut out = merge(live, past.runs, label, limit)?;
+    let mut out = merge(live, past.runs, whose, limit)?;
     let failed_states = crate::state::failed_states();
     for run in out["runs"].as_array_mut().into_iter().flatten() {
         complete(run, &failed_states);
@@ -1257,14 +1280,10 @@ pub fn list(port: u16, label: Option<&str>, limit: usize) -> Result<Value> {
 
 /// The runs of both, newest last. What the agent says of a run wins: it has
 /// its processes.
-fn merge(
-    mut runs: Vec<Value>,
-    past: Vec<RunInfo>,
-    label: Option<&str>,
-    limit: usize,
-) -> Result<Value> {
+fn merge(mut runs: Vec<Value>, past: Vec<RunInfo>, whose: &Whose, limit: usize) -> Result<Value> {
+    runs.retain(|r| whose.has(r["label"].as_str()));
     for run in past {
-        if label.is_none_or(|l| run.label.as_deref() == Some(l))
+        if whose.has(run.label.as_deref())
             && !runs.iter().any(|r| r["run_id"] == run.run_id.as_str())
         {
             runs.push(serde_json::to_value(run)?);

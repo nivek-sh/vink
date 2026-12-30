@@ -50,6 +50,10 @@ pub enum ReplyData<'a> {
         gone: bool,
     },
     WaitVisual(&'a crate::visual::WaitVisualResult),
+    WaitLog(&'a crate::runs::WaitLogResult),
+    Pause {
+        paused_ms: u64,
+    },
     ProcessStatus(&'a ProcessStatusResult),
     Screenshot(&'a CaptureResult),
     ClipboardGet(&'a crate::clipboard::Contents),

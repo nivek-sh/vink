@@ -93,6 +93,18 @@ impl Instance {
     }
 }
 
+/// Which lines count for a [`AgentRequest::WaitLog`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum LogsFrom {
+    /// Those written since the plan started, or since this request.
+    #[default]
+    Plan,
+    /// Every line of the run, also the ones it wrote before.
+    Run,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(tag = "op", rename_all = "snake_case")]
@@ -222,6 +234,22 @@ pub enum AgentRequest {
         threshold: Option<f64>,
         #[serde(default = "default_timeout_ms")]
         timeout_ms: u64,
+    },
+    /// Wait until a run writes a line: in its log files, its captured output
+    /// or `OutputDebugString`. The answer says whether it did before the
+    /// timeout (feature `log_waits`).
+    WaitLog {
+        run_id: String,
+        /// Text the line contains, in any case.
+        contains: String,
+        #[serde(default)]
+        since: LogsFrom,
+        #[serde(default = "default_timeout_ms")]
+        timeout_ms: u64,
+    },
+    /// Do nothing for a while, as a step of a batch (feature `log_waits`).
+    Pause {
+        ms: u64,
     },
     ProcessStatus {
         #[serde(default)]
@@ -1312,6 +1340,13 @@ mod tests {
                 threshold: Some(0.01),
                 timeout_ms: 2_000,
             },
+            AgentRequest::WaitLog {
+                run_id: "r1-2".into(),
+                contains: "ready".into(),
+                since: LogsFrom::Run,
+                timeout_ms: 2_000,
+            },
+            AgentRequest::Pause { ms: 5 },
             AgentRequest::Batch {
                 steps: vec![
                     AgentRequest::Focus {
@@ -1623,7 +1658,7 @@ mod tests {
     #[test]
     fn every_request_round_trips_through_the_envelope() {
         let reqs = all_requests();
-        assert_eq!(reqs.len(), 39, "add new request kinds to all_requests()");
+        assert_eq!(reqs.len(), 41, "add new request kinds to all_requests()");
         for req in reqs {
             let sent = wire(&req);
             assert_eq!(sent["seq"], 7);
@@ -1653,6 +1688,8 @@ mod tests {
                 "process_status",
                 "screenshot",
                 "wait_visual",
+                "wait_log",
+                "pause",
                 "batch",
                 "clipboard_get",
                 "clipboard_set",

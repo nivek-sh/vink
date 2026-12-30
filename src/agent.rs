@@ -915,12 +915,29 @@ fn batchable(req: &AgentRequest) -> bool {
             | R::UiAct { .. }
             | R::WaitWindow { .. }
             | R::WaitVisual { .. }
+            | R::WaitLog { .. }
+            | R::Pause { .. }
             | R::ClipboardSet { image: false, .. }
             | R::KeyDown { .. }
             | R::KeyUp { .. }
             | R::MouseMoveRelative { .. }
             | R::Gamepad { .. }
     )
+}
+
+fn wait_log(watch: Result<crate::runs::LogWatch>, req: &AgentRequest) -> AgentResponse {
+    let AgentRequest::WaitLog {
+        contains,
+        timeout_ms,
+        ..
+    } = req
+    else {
+        return AgentResponse::err("This is not a wait for a log line");
+    };
+    match watch.and_then(|w| w.wait(contains, Duration::from_millis(*timeout_ms))) {
+        Ok(result) => AgentResponse::ok(ReplyData::WaitLog(&result)),
+        Err(e) => action_error(e),
+    }
 }
 
 /// Runs the steps of a batch in order, reporting each one. It ends at the step
@@ -948,6 +965,17 @@ fn run_batch(
             return action_error(refusal.into());
         }
     }
+    // Before the first step: the line that a step waits for may come while the
+    // steps before it are still running.
+    let mut watches: Vec<_> = steps
+        .iter()
+        .map(|step| match step {
+            AgentRequest::WaitLog { run_id, since, .. } => {
+                Some(crate::runs::LogWatch::new(run_id, *since))
+            }
+            _ => None,
+        })
+        .collect();
     let started = std::time::Instant::now();
     let mut results = Vec::with_capacity(steps.len());
     let mut failed_step = None;
@@ -956,6 +984,7 @@ fn run_batch(
         let op = crate::dispatch::op_name(&step);
         let t = std::time::Instant::now();
         let resp = match turns::check() {
+            Ok(()) if let Some(watch) = watches[i].take() => wait_log(watch, &step),
             Ok(()) => handle_and_warn(step, Vec::new(), config, conn_id).0,
             Err(refusal) => action_error(refusal.into()),
         };
@@ -1371,6 +1400,13 @@ fn act(req: AgentRequest, config: &AgentConfig, conn_id: u64) -> AgentResponse {
                 Err(e) => action_error(e),
             }
         }
+        AgentRequest::WaitLog {
+            ref run_id, since, ..
+        } => wait_log(crate::runs::LogWatch::new(run_id, since), &req),
+        AgentRequest::Pause { ms } => match turns::pause(Duration::from_millis(ms)) {
+            Ok(()) => AgentResponse::ok(ReplyData::Pause { paused_ms: ms }),
+            Err(refusal) => action_error(refusal.into()),
+        },
         AgentRequest::ProcessStatus { pid, process_name } => {
             match query_process_status(pid, process_name.as_deref()) {
                 Ok(res) => AgentResponse::ok(ReplyData::ProcessStatus(&res)),

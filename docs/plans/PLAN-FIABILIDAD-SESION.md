@@ -94,10 +94,20 @@ No es un fallo de vink, pero deja a vink sin sesión hasta 10 minutos.
 
 ## Fase 4 — Menos trabajo para el agente
 
-- [ ] **FS15 · Que se encuentre `--frame` (S).** La salida de `vink screenshot` y la descripción de `vink_screenshot` dicen que los clics pueden usar los píxeles de esa imagen con su `frame_id`. Un ejemplo en la ayuda de `click`. No añadir `--image-width`: sería una segunda forma de hacer lo mismo.
-- [ ] **FS16 · Esperas en `vink act` (S).** Pasos nuevos: `sleep` con `ms`, y `wait_log` con `contains` o `regex` y `timeout_ms`, sobre la salida de la app y los archivos de `[logs]` del perfil. Así nadie usa `wait_window` con un título inventado para hacer una pausa.
-- [ ] **FS17 · Las mismas opciones en todos los comandos (S).** Un solo bloque de opciones de destino (`-P`, `--instance`, `--run`, `--process`, `--title`, `--hwnd`) para todos los comandos de entrada. `status` y `runs` aceptan `-P`. Una prueba recorre los comandos y comprueba que lo comparten.
-- [ ] **FS18 · Menos herramientas MCP a la vista (M).** Un conjunto principal por defecto, de unas 10 a 12 herramientas, y el resto bajo demanda (`vink mcp --tools`, y la configuración). Se apoya en `tools.listChanged` del diseño de 7.3. Medir los tokens del listado antes y después.
+- [x] **FS15 · Que se encuentre `--frame` (S).** La salida de `vink screenshot` y la descripción de `vink_screenshot` dicen que los clics pueden usar los píxeles de esa imagen con su `frame_id`. Un ejemplo en la ayuda de `click`. No añadir `--image-width`: sería una segunda forma de hacer lo mismo.
+  - *Hecho (30-dic-2026).* `vink screenshot` añade `click_with` con el comando para esa imagen, y la ayuda de `click` trae el ejemplo.
+  - *Probado:* la salida de `vink screenshot`, contra una sesión real.
+- [x] **FS16 · Esperas en `vink act` (S).** Pasos nuevos: `sleep` con `ms`, y `wait_log` con `contains` o `regex` y `timeout_ms`, sobre la salida de la app y los archivos de `[logs]` del perfil. Así nadie usa `wait_window` con un título inventado para hacer una pausa.
+  - *Hecho (30-dic-2026).* `wait_log` busca `contains` sin distinguir mayúsculas, como `vink events`. `regex` se deja fuera: pediría una dependencia nueva. Por defecto solo cuentan las líneas escritas desde que empezó el plan; `since: "run"` cuenta todas las del arranque. Un agente anterior no conoce estos pasos y el cliente lo dice antes de enviar el plan (`log_waits`).
+  - *Probado:* con pruebas unitarias. *Sin probar en vivo:* pide reinstalar el agente.
+- [x] **FS17 · Las mismas opciones en todos los comandos (S).** Un solo bloque de opciones de destino (`-P`, `--instance`, `--run`, `--process`, `--title`, `--hwnd`) para todos los comandos de entrada. `status` y `runs` aceptan `-P`. Una prueba recorre los comandos y comprueba que lo comparten.
+  - *Hecho (30-dic-2026).* `--title` y `--hwnd` valen también para teclas, texto y ratón: vink pone delante esa ventana y envía la entrada en la misma petición. `runs` y `status` aceptan `--profile`. Solo en la línea de comandos: en MCP, un plan de `vink_act` con `focus` ya lo hace.
+  - *Probado:* con pruebas unitarias; una recorre los comandos y compara sus opciones. *Sin probar en vivo:* teclas y clics con `--title` y `--hwnd`.
+- [x] **FS18 · Menos herramientas MCP a la vista (M).** Un conjunto principal por defecto, de unas 10 a 12 herramientas, y el resto bajo demanda (`vink mcp --tools`, y la configuración). Se apoya en `tools.listChanged` del diseño de 7.3. Medir los tokens del listado antes y después.
+  - *Hecho (30-dic-2026).* `vink mcp --tools core|all|nombres` y la variable `VINK_MCP_TOOLS`. Por defecto se listan 12 herramientas; la última, `vink_more`, nombra, describe y ejecuta las demás. Se eligió en lugar de `tools.listChanged` porque sirve en cualquier cliente. `vink_more` no ejecuta `vink_exec`: hay que nombrarla en la lista. `tools/call` sigue aceptando todas, y los SDK piden la lista completa.
+  - *Medido:* el listado pasa de 81 540 a 21 210 bytes, de unos 20 400 a unos 5 300 tokens (4 bytes por token).
+  - *Probado:* con pruebas unitarias, y el servidor y los dos SDK con el binario nuevo. *Sin medir:* las tareas de la línea base.
+  - Cambia lo que ve un cliente al actualizar: anotarlo en las notas.
 
 ## Defender
 

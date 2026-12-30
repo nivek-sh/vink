@@ -3,6 +3,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail, ensure};
 
 use crate::agent::{send_request, send_request_with_timeout};
+use crate::failure::Failure;
 use crate::history::{InitialState, LaunchContext, StartedFrom};
 use crate::host::state::{self as host_state, HostState, Phase};
 use crate::host::{find_running_host_hwnd, running_host_pid, stop_running_host};
@@ -1594,6 +1595,46 @@ fn drop_nulls(v: &mut serde_json::Value) {
 
 /// Replaces what the session's clipboard holds with `text`, a PNG image,
 /// or both; with `paste`, then presses Ctrl+V in the target window.
+/// Sends keys, or another input that goes to the window in front. `request`
+/// gets the process and the run it names. A window with a title or a handle,
+/// which such a request cannot name, is brought to the front first, in one
+/// batch, so that nothing comes in between.
+pub fn send_to_window(
+    t: &ResolvedTarget,
+    request: impl FnOnce(Option<String>, Option<String>) -> AgentRequest,
+) -> Result<serde_json::Value> {
+    if t.title.is_none() && t.hwnd.is_none() {
+        let request = request(t.process.clone(), t.run_id.clone());
+        return send_request(t.port, &request)?.into_data();
+    }
+    let focus = AgentRequest::Focus {
+        hwnd: t.hwnd,
+        process_name: t.process.clone(),
+        title_contains: t.title.clone(),
+        run_id: t.run_id.clone(),
+    };
+    let batch = AgentRequest::Batch {
+        steps: vec![focus, request(None, None)],
+        stop_on_error: true,
+    };
+    last_step(send_request(t.port, &batch)?.into_data()?)
+}
+
+/// What the last step of a batch answered, or the error of the one that failed.
+fn last_step(mut batch: serde_json::Value) -> Result<serde_json::Value> {
+    let steps = batch["steps"].as_array_mut().map(std::mem::take);
+    let mut steps = steps.unwrap_or_default();
+    if let Some(failed) = steps.iter().find(|s| s["ok"] != true) {
+        let why = failed["error"]
+            .as_str()
+            .unwrap_or("The agent did not do it");
+        let code = failed["code"].as_str().map(str::to_string);
+        return Err(Failure::of_agent(why, code).into());
+    }
+    let mut last = steps.pop().context("The agent answered nothing")?;
+    Ok(last["data"].take())
+}
+
 pub fn clipboard_set(
     t: &ResolvedTarget,
     text: Option<String>,
@@ -1616,17 +1657,15 @@ pub fn clipboard_set(
     )?;
     let mut data = reply.resp.into_data()?;
     if paste {
-        let key = AgentRequest::Key {
+        let pasted = send_to_window(t, |focus_process, run_id| AgentRequest::Key {
             keys: vec!["Ctrl+V".into()],
             hold_ms: 60,
             delay_ms: 60,
-            focus_process: t.process.clone(),
-            run_id: t.run_id.clone(),
+            focus_process,
+            run_id,
             frame_id: None,
-        };
-        data["pasted"] = send_request(t.port, &key)?
-            .into_data()
-            .context("Copied, but pasting failed")?;
+        });
+        data["pasted"] = pasted.context("Copied, but pasting failed")?;
     }
     Ok(data)
 }

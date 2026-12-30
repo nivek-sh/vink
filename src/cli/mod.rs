@@ -110,15 +110,7 @@ fn diff(
 
 fn record_expect(port: u16, a: ExpectArgs) -> Result<serde_json::Value> {
     use crate::recorder::Expect;
-    let target = crate::ops::WindowTarget {
-        profile: a.profile,
-        instance: a.instance,
-        run_id: a.run,
-        process: a.process,
-        title: a.title,
-        hwnd: a.hwnd,
-        client_area: a.client_area.then_some(true),
-    };
+    let target = control::window(a.target, a.client_area);
     let on = match (a.text, a.state) {
         (Some(text), _) => Expect::Text { text, lang: a.lang },
         (None, Some(state)) => Expect::Health { state },
@@ -241,12 +233,7 @@ fn dispatch(cli: Cli) -> Result<()> {
         }
         C::Ocr {
             image,
-            profile,
-            instance,
-            run,
-            process,
-            title,
-            hwnd,
+            target,
             client_area,
             lang,
             find,
@@ -254,16 +241,7 @@ fn dispatch(cli: Cli) -> Result<()> {
             let source = match image {
                 Some(path) => crate::ocr::OcrSource::File(path),
                 None => {
-                    let t = crate::ops::WindowTarget {
-                        profile,
-                        instance,
-                        run_id: run,
-                        process,
-                        title,
-                        hwnd,
-                        client_area: client_area.then_some(true),
-                    }
-                    .resolve(port)?;
+                    let t = control::window(target, client_area).resolve(port)?;
                     let mut shot = crate::frames::Shot::new(&t, None, Default::default());
                     // Full resolution: OCR needs the pixels, and coordinates
                     // then match click coordinates.
@@ -366,10 +344,14 @@ fn dispatch(cli: Cli) -> Result<()> {
             })?,
             crate::update::render_text,
         ),
-        C::Mcp => crate::mcp::run_mcp_stdio_server(port),
+        C::Mcp { tools } => crate::mcp::run_mcp_stdio_server(port, &tools),
 
         // Session lifecycle and profiles.
-        C::Status => print_json(&crate::ops::status_snapshot(port)),
+        C::Status { profile } => {
+            let prof = crate::ops::load_optional_profile(profile.as_deref())?;
+            let port = prof.map_or(port, |p| p.effective_port(port));
+            print_json(&crate::ops::status_snapshot(port))
+        }
         C::Up {
             profile,
             width,

@@ -45,6 +45,37 @@ pub struct Cli {
     pub command: Commands,
 }
 
+// Not a doc comment: clap would show it as the help of each command.
+//
+// The app or window a command acts on. Every command that sends input, looks
+// at a window or waits for one takes all of these.
+#[derive(clap::Args, Debug, Default, Clone)]
+pub struct Target {
+    /// Profile of the app (name or path): its process, its agent and its defaults
+    #[arg(short = 'P', long)]
+    pub profile: Option<String>,
+    /// With --profile: the running copy launched as this instance (e.g. b)
+    #[arg(
+        long,
+        value_name = "NAME",
+        requires = "profile",
+        conflicts_with = "run"
+    )]
+    pub instance: Option<String>,
+    /// Only windows of this run (from `vink launch` or `vink run`)
+    #[arg(long = "run", value_name = "RUN_ID")]
+    pub run: Option<String>,
+    /// Only windows of this process (e.g. game.exe)
+    #[arg(long)]
+    pub process: Option<String>,
+    /// Only windows whose title contains this
+    #[arg(long)]
+    pub title: Option<String>,
+    /// This window, by the handle `vink windows` shows
+    #[arg(long)]
+    pub hwnd: Option<isize>,
+}
+
 #[derive(Subcommand)]
 pub enum Commands {
     /// First-time setup in one step: enable Child Sessions (one UAC prompt), register autostart, save credentials, run doctor
@@ -78,7 +109,11 @@ pub enum Commands {
     },
 
     /// Show Windows Child Session status, RDP GPU policies, DXGI adapters, host preview, and live agent status
-    Status,
+    Status {
+        /// Ask the agent of this profile, when it has one of its own ([session] port)
+        #[arg(short = 'P', long)]
+        profile: Option<String>,
+    },
 
     /// Install or remove automatic vink-agent startup for Child Sessions (no-op in main console session)
     Autostart {
@@ -216,25 +251,8 @@ pub enum Commands {
     Act {
         /// The steps as JSON, or @file.json to read them from a file
         steps: String,
-        #[arg(short = 'P', long)]
-        profile: Option<String>,
-        /// With --profile: act on the running copy launched as this instance (e.g. b)
-        #[arg(
-            long,
-            value_name = "NAME",
-            requires = "profile",
-            conflicts_with = "run"
-        )]
-        instance: Option<String>,
-        /// Act only on windows belonging to this run (from `vink launch` or `vink run`)
-        #[arg(long = "run", value_name = "RUN_ID")]
-        run: Option<String>,
-        #[arg(long)]
-        process: Option<String>,
-        #[arg(long)]
-        title: Option<String>,
-        #[arg(long)]
-        hwnd: Option<isize>,
+        #[command(flatten)]
+        target: Target,
         /// Run the remaining steps after one fails
         #[arg(long)]
         continue_on_error: bool,
@@ -438,8 +456,14 @@ pub enum Commands {
         #[command(subcommand)]
         action: Option<RunsCommand>,
         /// Show only this run, from the agent or from the history
-        #[arg(long = "run", value_name = "RUN_ID", conflicts_with_all = ["label", "history"])]
+        #[arg(long = "run", value_name = "RUN_ID", conflicts_with_all = ["label", "history", "profile"])]
         run: Option<String>,
+        /// Show only the runs of this profile, every copy
+        #[arg(short = 'P', long, conflicts_with = "label")]
+        profile: Option<String>,
+        /// With --profile: show only the runs of this copy (e.g. b)
+        #[arg(long, value_name = "NAME", requires = "profile")]
+        instance: Option<String>,
         /// Show only runs with this label
         #[arg(long)]
         label: Option<String>,
@@ -547,25 +571,8 @@ pub enum Commands {
         /// stable: nothing changes for --quiet-ms; changed: it differs from the start;
         /// non-black: it shows something, not just one flat color (black or an unpainted white)
         condition: crate::protocol::VisualCondition,
-        #[arg(short = 'P', long)]
-        profile: Option<String>,
-        /// With --profile: wait on the running copy launched as this instance (e.g. b)
-        #[arg(
-            long,
-            value_name = "NAME",
-            requires = "profile",
-            conflicts_with = "run"
-        )]
-        instance: Option<String>,
-        /// Only consider windows belonging to this run (from `vink launch` or `vink run`)
-        #[arg(long = "run", value_name = "RUN_ID")]
-        run: Option<String>,
-        #[arg(long)]
-        process: Option<String>,
-        #[arg(long)]
-        title: Option<String>,
-        #[arg(long)]
-        hwnd: Option<isize>,
+        #[command(flatten)]
+        target: Target,
         /// For stable: how long nothing may change
         #[arg(long, default_value_t = 500)]
         quiet_ms: u64,
@@ -632,27 +639,10 @@ pub enum Commands {
     Control {
         #[arg(value_enum, default_value_t = crate::protocol::ControlAction::Status)]
         action: crate::protocol::ControlAction,
-        #[arg(short = 'P', long)]
-        profile: Option<String>,
-        /// With --profile: the running copy launched as this instance (e.g. b)
-        #[arg(
-            long,
-            value_name = "NAME",
-            requires = "profile",
-            conflicts_with = "run"
-        )]
-        instance: Option<String>,
-        /// The app of this run (from `vink launch` or `vink run`)
-        #[arg(long = "run", value_name = "RUN_ID")]
-        run: Option<String>,
+        #[command(flatten)]
+        target: Target,
         #[arg(long)]
         pid: Option<u32>,
-        #[arg(long)]
-        hwnd: Option<isize>,
-        #[arg(long)]
-        process: Option<String>,
-        #[arg(long)]
-        title: Option<String>,
         /// With `status`: wait up to this long for the person to give control back, and fail if they do not
         #[arg(long, value_name = "MS", default_value_t = 0)]
         wait: u64,
@@ -660,25 +650,8 @@ pub enum Commands {
 
     /// Focus a window inside the Child Session
     Focus {
-        #[arg(short = 'P', long)]
-        profile: Option<String>,
-        /// With --profile: act on the running copy launched as this instance (e.g. b)
-        #[arg(
-            long,
-            value_name = "NAME",
-            requires = "profile",
-            conflicts_with = "run"
-        )]
-        instance: Option<String>,
-        /// Only consider windows belonging to this run (from `vink launch` or `vink run`)
-        #[arg(long = "run", value_name = "RUN_ID")]
-        run: Option<String>,
-        #[arg(long)]
-        hwnd: Option<isize>,
-        #[arg(long)]
-        process: Option<String>,
-        #[arg(long)]
-        title: Option<String>,
+        #[command(flatten)]
+        target: Target,
     },
 
     /// Capture a screenshot from inside the Child Session (Windows.Graphics.Capture, with PrintWindow / GDI / DXGI fallbacks)
@@ -686,26 +659,8 @@ pub enum Commands {
         /// Output path; a .jpg or .jpeg extension selects JPEG
         #[arg(short, long, default_value = "frame.png")]
         out: String,
-        /// Optional profile name/path (uses target_process, client_area, and max_width defaults)
-        #[arg(short = 'P', long)]
-        profile: Option<String>,
-        /// With --profile: capture the running copy launched as this instance (e.g. b)
-        #[arg(
-            long,
-            value_name = "NAME",
-            requires = "profile",
-            conflicts_with = "run"
-        )]
-        instance: Option<String>,
-        /// Only consider windows belonging to this run (from `vink launch` or `vink run`)
-        #[arg(long = "run", value_name = "RUN_ID")]
-        run: Option<String>,
-        #[arg(long)]
-        hwnd: Option<isize>,
-        #[arg(long)]
-        process: Option<String>,
-        #[arg(long)]
-        title: Option<String>,
+        #[command(flatten)]
+        target: Target,
         /// Capture only the window's client area (excludes Windows titlebar/borders)
         #[arg(long)]
         client_area: bool,
@@ -731,28 +686,14 @@ pub enum Commands {
         /// Keys or combos to press in sequence (e.g. Return Down Down Return Alt+Return)
         #[arg(required = true)]
         keys: Vec<String>,
-        #[arg(short = 'P', long)]
-        profile: Option<String>,
-        /// With --profile: act on the running copy launched as this instance (e.g. b)
-        #[arg(
-            long,
-            value_name = "NAME",
-            requires = "profile",
-            conflicts_with = "run"
-        )]
-        instance: Option<String>,
-        /// Focus a window belonging to this run before sending keys
-        #[arg(long = "run", value_name = "RUN_ID")]
-        run: Option<String>,
+        #[command(flatten)]
+        target: Target,
         /// How long to hold each key down in ms (games need ~60-100ms)
         #[arg(long, default_value_t = 80)]
         hold_ms: u64,
         /// Delay between consecutive keys in ms
         #[arg(long, default_value_t = 80)]
         delay_ms: u64,
-        /// Optional process name to focus before sending keys
-        #[arg(long)]
-        process: Option<String>,
         /// A frame id from `vink screenshot`: its window gets the input, which is
         /// refused (stale_frame) if that window changed or something is in front
         #[arg(long = "frame", value_name = "ID")]
@@ -763,26 +704,12 @@ pub enum Commands {
     Type {
         /// Text string to type
         text: String,
-        #[arg(short = 'P', long)]
-        profile: Option<String>,
-        /// With --profile: act on the running copy launched as this instance (e.g. b)
-        #[arg(
-            long,
-            value_name = "NAME",
-            requires = "profile",
-            conflicts_with = "run"
-        )]
-        instance: Option<String>,
-        /// Focus a window belonging to this run before typing
-        #[arg(long = "run", value_name = "RUN_ID")]
-        run: Option<String>,
+        #[command(flatten)]
+        target: Target,
         #[arg(long, default_value_t = 20)]
         hold_ms: u64,
         #[arg(long, default_value_t = 25)]
         delay_ms: u64,
-        /// Optional process name to focus before typing
-        #[arg(long)]
-        process: Option<String>,
         /// A frame id from `vink screenshot`: its window gets the input, which is
         /// refused (stale_frame) if that window changed or something is in front
         #[arg(long = "frame", value_name = "ID")]
@@ -793,23 +720,8 @@ pub enum Commands {
     MouseMove {
         x: i32,
         y: i32,
-        #[arg(short = 'P', long)]
-        profile: Option<String>,
-        /// With --profile: act on the running copy launched as this instance (e.g. b)
-        #[arg(
-            long,
-            value_name = "NAME",
-            requires = "profile",
-            conflicts_with = "run"
-        )]
-        instance: Option<String>,
-        /// Only consider windows belonging to this run (from `vink launch` or `vink run`)
-        #[arg(long = "run", value_name = "RUN_ID")]
-        run: Option<String>,
-        #[arg(long)]
-        process: Option<String>,
-        #[arg(long)]
-        hwnd: Option<isize>,
+        #[command(flatten)]
+        target: Target,
         /// Interpret x,y relative to the window's client area (matches `screenshot --client-area`)
         #[arg(long)]
         client_area: bool,
@@ -820,31 +732,21 @@ pub enum Commands {
     },
 
     /// Send a mouse click inside the Child Session
+    ///
+    /// To click what a screenshot shows, pass its `frame.id` and that image's
+    /// own pixels, even when it was downscaled with --max-width:
+    ///
+    ///   vink click 412 230 --frame 1234-5
+    #[command(verbatim_doc_comment)]
     Click {
         x: i32,
         y: i32,
-        #[arg(short = 'P', long)]
-        profile: Option<String>,
-        /// With --profile: act on the running copy launched as this instance (e.g. b)
-        #[arg(
-            long,
-            value_name = "NAME",
-            requires = "profile",
-            conflicts_with = "run"
-        )]
-        instance: Option<String>,
-        /// Only consider windows belonging to this run (from `vink launch` or `vink run`)
-        #[arg(long = "run", value_name = "RUN_ID")]
-        run: Option<String>,
+        #[command(flatten)]
+        target: Target,
         #[arg(long, value_enum, default_value_t = MouseButton::Left)]
         button: MouseButton,
         #[arg(long)]
         double: bool,
-        /// Interpret x,y relative to a window
-        #[arg(long)]
-        process: Option<String>,
-        #[arg(long)]
-        hwnd: Option<isize>,
         /// Interpret x,y relative to the window's client area (matches `screenshot --client-area`)
         #[arg(long)]
         client_area: bool,
@@ -862,29 +764,14 @@ pub enum Commands {
         y1: i32,
         x2: i32,
         y2: i32,
-        #[arg(short = 'P', long)]
-        profile: Option<String>,
-        /// With --profile: act on the running copy launched as this instance (e.g. b)
-        #[arg(
-            long,
-            value_name = "NAME",
-            requires = "profile",
-            conflicts_with = "run"
-        )]
-        instance: Option<String>,
-        /// Only consider windows belonging to this run (from `vink launch` or `vink run`)
-        #[arg(long = "run", value_name = "RUN_ID")]
-        run: Option<String>,
+        #[command(flatten)]
+        target: Target,
         #[arg(long, value_enum, default_value_t = MouseButton::Left)]
         button: MouseButton,
         #[arg(long, default_value_t = 15)]
         steps: u32,
         #[arg(long, default_value_t = 250)]
         duration_ms: u64,
-        #[arg(long)]
-        process: Option<String>,
-        #[arg(long)]
-        hwnd: Option<isize>,
         #[arg(long)]
         client_area: bool,
         /// A frame id from `vink screenshot`: x/y are pixels of that image, and
@@ -898,19 +785,8 @@ pub enum Commands {
         /// Number of wheel detents (e.g. -3 to scroll down, 3 to scroll up)
         #[arg(allow_hyphen_values = true)]
         delta: i32,
-        #[arg(short = 'P', long)]
-        profile: Option<String>,
-        /// With --profile: act on the running copy launched as this instance (e.g. b)
-        #[arg(
-            long,
-            value_name = "NAME",
-            requires = "profile",
-            conflicts_with = "run"
-        )]
-        instance: Option<String>,
-        /// Only consider windows belonging to this run (from `vink launch` or `vink run`)
-        #[arg(long = "run", value_name = "RUN_ID")]
-        run: Option<String>,
+        #[command(flatten)]
+        target: Target,
         #[arg(long)]
         horizontal: bool,
         /// Optional x coordinate to move cursor to before scrolling
@@ -919,10 +795,6 @@ pub enum Commands {
         /// Optional y coordinate to move cursor to before scrolling
         #[arg(long)]
         y: Option<i32>,
-        #[arg(long)]
-        process: Option<String>,
-        #[arg(long)]
-        hwnd: Option<isize>,
         #[arg(long)]
         client_area: bool,
         /// A frame id from `vink screenshot`: x/y are pixels of that image, and
@@ -933,25 +805,8 @@ pub enum Commands {
 
     /// List a window's controls (UI Automation): names, types and click points
     UiTree {
-        #[arg(short = 'P', long)]
-        profile: Option<String>,
-        /// With --profile: act on the running copy launched as this instance (e.g. b)
-        #[arg(
-            long,
-            value_name = "NAME",
-            requires = "profile",
-            conflicts_with = "run"
-        )]
-        instance: Option<String>,
-        /// Only consider windows belonging to this run (from `vink launch` or `vink run`)
-        #[arg(long = "run", value_name = "RUN_ID")]
-        run: Option<String>,
-        #[arg(long)]
-        process: Option<String>,
-        #[arg(long)]
-        title: Option<String>,
-        #[arg(long)]
-        hwnd: Option<isize>,
+        #[command(flatten)]
+        target: Target,
         /// Only controls whose name contains this text
         #[arg(long)]
         name: Option<String>,
@@ -980,25 +835,8 @@ pub enum Commands {
         /// Text for --action set-value
         #[arg(long)]
         value: Option<String>,
-        #[arg(short = 'P', long)]
-        profile: Option<String>,
-        /// With --profile: act on the running copy launched as this instance (e.g. b)
-        #[arg(
-            long,
-            value_name = "NAME",
-            requires = "profile",
-            conflicts_with = "run"
-        )]
-        instance: Option<String>,
-        /// Only consider windows belonging to this run (from `vink launch` or `vink run`)
-        #[arg(long = "run", value_name = "RUN_ID")]
-        run: Option<String>,
-        #[arg(long)]
-        process: Option<String>,
-        #[arg(long)]
-        title: Option<String>,
-        #[arg(long)]
-        hwnd: Option<isize>,
+        #[command(flatten)]
+        target: Target,
     },
 
     /// Read the text in a window or screenshot with Windows OCR; with --find, print where a text is so you can click it
@@ -1006,25 +844,8 @@ pub enum Commands {
         /// Read this PNG instead of capturing the session
         #[arg(long)]
         image: Option<std::path::PathBuf>,
-        #[arg(short = 'P', long)]
-        profile: Option<String>,
-        /// With --profile: capture the running copy launched as this instance (e.g. b)
-        #[arg(
-            long,
-            value_name = "NAME",
-            requires = "profile",
-            conflicts_with = "run"
-        )]
-        instance: Option<String>,
-        /// Only consider windows belonging to this run (from `vink launch` or `vink run`)
-        #[arg(long = "run", value_name = "RUN_ID")]
-        run: Option<String>,
-        #[arg(long)]
-        process: Option<String>,
-        #[arg(long)]
-        title: Option<String>,
-        #[arg(long)]
-        hwnd: Option<isize>,
+        #[command(flatten)]
+        target: Target,
         /// Capture only the client area (coordinates then match `vink click --client-area`)
         #[arg(long)]
         client_area: bool,
@@ -1114,7 +935,18 @@ pub enum Commands {
     },
 
     /// Start the Model Context Protocol (MCP) server over stdio for AI agents (T3 Code, Claude, Codex, etc.)
-    Mcp,
+    Mcp {
+        /// Tools to list, separated by commas: `core`, `all`, or names such as
+        /// `ocr` (vink_ocr). Fewer tools leave the model more context; with
+        /// `core`, the rest is reached through vink_more
+        #[arg(
+            long,
+            env = "VINK_MCP_TOOLS",
+            value_name = "LIST",
+            default_value = "core"
+        )]
+        tools: crate::mcp::Listing,
+    },
 
     /// Opt-in local usage metrics: command names, results and durations, kept in %LOCALAPPDATA%\vink and never sent anywhere
     Metrics {
@@ -1186,21 +1018,8 @@ pub enum Commands {
         /// Auto-release lease in ms if `vink key-up` is not called (100..=60000)
         #[arg(long, default_value_t = 5000)]
         lease_ms: u64,
-        #[arg(short = 'P', long)]
-        profile: Option<String>,
-        /// With --profile: act on the running copy launched as this instance (e.g. b)
-        #[arg(
-            long,
-            value_name = "NAME",
-            requires = "profile",
-            conflicts_with = "run"
-        )]
-        instance: Option<String>,
-        /// Focus a window belonging to this run before holding keys
-        #[arg(long = "run", value_name = "RUN_ID")]
-        run: Option<String>,
-        #[arg(long)]
-        process: Option<String>,
+        #[command(flatten)]
+        target: Target,
         #[arg(long = "frame", value_name = "ID")]
         frame: Option<String>,
     },
@@ -1209,19 +1028,8 @@ pub enum Commands {
     KeyUp {
         /// Keys to release; leave empty to release all held keys
         keys: Vec<String>,
-        #[arg(short = 'P', long)]
-        profile: Option<String>,
-        /// With --profile: select the running copy launched as this instance (e.g. b)
-        #[arg(
-            long,
-            value_name = "NAME",
-            requires = "profile",
-            conflicts_with = "run"
-        )]
-        instance: Option<String>,
-        /// Run id (from `vink launch` or `vink run`)
-        #[arg(long = "run", value_name = "RUN_ID")]
-        run: Option<String>,
+        #[command(flatten)]
+        target: Target,
     },
 
     /// Move the mouse by a relative delta (MOUSEEVENTF_MOVE without ABSOLUTE), for 3D game cameras
@@ -1238,46 +1046,16 @@ pub enum Commands {
         /// Spread multi-step movement over this many milliseconds
         #[arg(long, default_value_t = 0)]
         duration_ms: u64,
-        #[arg(short = 'P', long)]
-        profile: Option<String>,
-        /// With --profile: act on the running copy launched as this instance (e.g. b)
-        #[arg(
-            long,
-            value_name = "NAME",
-            requires = "profile",
-            conflicts_with = "run"
-        )]
-        instance: Option<String>,
-        /// Focus a window belonging to this run before moving
-        #[arg(long = "run", value_name = "RUN_ID")]
-        run: Option<String>,
-        #[arg(long)]
-        process: Option<String>,
+        #[command(flatten)]
+        target: Target,
         #[arg(long = "frame", value_name = "ID")]
         frame: Option<String>,
     },
 
     /// Drive a virtual XInput gamepad for a target app inside the Child Session (buttons, sticks, triggers, sequences)
     Gamepad {
-        #[arg(short = 'P', long)]
-        profile: Option<String>,
-        /// With --profile: drive the running copy launched as this instance (e.g. b)
-        #[arg(
-            long,
-            value_name = "NAME",
-            requires = "profile",
-            conflicts_with = "run"
-        )]
-        instance: Option<String>,
-        /// Only consider processes/windows belonging to this run (from `vink launch` or `vink run`)
-        #[arg(long = "run", value_name = "RUN_ID")]
-        run: Option<String>,
-        #[arg(long)]
-        process: Option<String>,
-        #[arg(long)]
-        title: Option<String>,
-        #[arg(long)]
-        hwnd: Option<isize>,
+        #[command(flatten)]
+        target: Target,
         #[arg(long)]
         pid: Option<u32>,
         /// Controller slot 0..=3 (default 0)
@@ -1631,22 +1409,8 @@ pub enum ClipboardCommand {
         /// Then press Ctrl+V in the target window
         #[arg(long)]
         paste: bool,
-        #[arg(short = 'P', long)]
-        profile: Option<String>,
-        /// With --profile: paste into the running copy launched as this instance (e.g. b)
-        #[arg(
-            long,
-            value_name = "NAME",
-            requires = "profile",
-            conflicts_with = "run"
-        )]
-        instance: Option<String>,
-        /// Paste into a window belonging to this run (from `vink launch` or `vink run`)
-        #[arg(long = "run", value_name = "RUN_ID")]
-        run: Option<String>,
-        /// Window to paste into (focused first)
-        #[arg(long)]
-        process: Option<String>,
+        #[command(flatten)]
+        target: Target,
     },
 }
 
@@ -1721,25 +1485,8 @@ pub enum MetricsAction {
 #[derive(clap::Args)]
 #[command(group(clap::ArgGroup::new("check").required(true).args(["text", "ui", "ui_type", "image", "state"]).multiple(true)))]
 pub struct ExpectArgs {
-    #[arg(short = 'P', long)]
-    pub profile: Option<String>,
-    /// With --profile: the running copy launched as this instance (e.g. b)
-    #[arg(
-        long,
-        value_name = "NAME",
-        requires = "profile",
-        conflicts_with = "run"
-    )]
-    pub instance: Option<String>,
-    /// Only consider windows belonging to this run
-    #[arg(long = "run", value_name = "RUN_ID")]
-    pub run: Option<String>,
-    #[arg(long)]
-    pub process: Option<String>,
-    #[arg(long)]
-    pub title: Option<String>,
-    #[arg(long)]
-    pub hwnd: Option<isize>,
+    #[command(flatten)]
+    pub target: Target,
     /// Text that OCR finds in the window
     #[arg(long, conflicts_with_all = ["ui", "ui_type", "image", "state"])]
     pub text: Option<String>,
@@ -2211,6 +1958,8 @@ mod tests {
         for good in [
             &[][..],
             &["--label", "game"],
+            &["-P", "game", "--instance", "b"],
+            &["-P", "game", "--history"],
             &["--run", "r1-1"],
             &["--history"],
             &["--history", "--limit", "5", "--label", "game@b"],
@@ -2223,6 +1972,8 @@ mod tests {
         for bad in [
             &["--limit", "5"][..],
             &["--run", "r1-1", "--history"],
+            &["--instance", "b"],
+            &["-P", "game", "--label", "game"],
             &["rm"],
             &["rm", "r1-1", "--all"],
             &["--history", "rm", "--all"],
@@ -2234,6 +1985,75 @@ mod tests {
     #[test]
     fn the_cli_definition_is_consistent() {
         Cli::command().debug_assert();
+    }
+
+    /// A command that takes some ways to name a window takes all of them, with
+    /// the same words, so that what works with one works with the next.
+    #[test]
+    fn commands_name_their_target_in_the_same_way() {
+        const ALL: [&str; 6] = ["profile", "instance", "run", "process", "title", "hwnd"];
+        // They name something else than one window: a run, a process, a
+        // launch, or several windows at once.
+        const OTHERS: [&str; 9] = [
+            "launch",
+            "kill",
+            "process-status",
+            "wait-window",
+            "events",
+            "view",
+            "bench",
+            "compare",
+            "health",
+        ];
+        fn check(cmd: &clap::Command, path: &str, shared: &mut Vec<String>) {
+            for sub in cmd.get_subcommands() {
+                let path = format!("{path} {}", sub.get_name());
+                let help = |id: &str| {
+                    let arg = sub.get_arguments().find(|a| a.get_id() == id)?;
+                    Some(arg.get_help().map(|h| h.to_string()))
+                };
+                let has: Vec<&str> = ALL.into_iter().filter(|id| help(id).is_some()).collect();
+                let by_window = has.contains(&"process") || has.contains(&"hwnd");
+                if by_window && !OTHERS.contains(&sub.get_name()) {
+                    assert_eq!(has, ALL, "{path}");
+                    let helps: Vec<_> = ALL.iter().map(|id| help(id)).collect();
+                    let click = Cli::command();
+                    let click = click.find_subcommand("click").unwrap();
+                    for (id, help) in ALL.iter().zip(helps) {
+                        let same = click.get_arguments().find(|a| a.get_id() == id).unwrap();
+                        let same = Some(same.get_help().map(|h| h.to_string()));
+                        assert_eq!(help, same, "{path} --{id}");
+                    }
+                    shared.push(path.clone());
+                }
+                check(sub, &path, shared);
+            }
+        }
+        let mut shared = Vec::new();
+        check(&Cli::command(), "vink", &mut shared);
+        for input in [
+            "key",
+            "type",
+            "click",
+            "drag",
+            "scroll",
+            "mouse-move",
+            "mouse-move-relative",
+            "key-down",
+            "key-up",
+            "gamepad",
+            "act",
+            "ui-act",
+            "ui-tree",
+            "ocr",
+            "focus",
+            "screenshot",
+            "wait-visual",
+            "control",
+            "clipboard set",
+        ] {
+            assert!(shared.contains(&format!("vink {input}")), "{input}");
+        }
     }
 
     #[test]

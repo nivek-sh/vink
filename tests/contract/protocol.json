@@ -17,6 +17,7 @@
     "control_turns",
     "instance_programs",
     "ends_with_target",
+    "log_waits",
     "run_history",
     "named_objects"
   ],
@@ -172,6 +173,9 @@
       "held_only": "boolean",
       "run_id": "null|string"
     },
+    "pause": {
+      "ms": "integer!"
+    },
     "ping": {},
     "process_status": {
       "pid": "integer|null",
@@ -279,6 +283,12 @@
     },
     "unsubscribe": {
       "sub": "integer!"
+    },
+    "wait_log": {
+      "contains": "string!",
+      "run_id": "string!",
+      "since": "LogsFrom = \"plan\"",
+      "timeout_ms": "integer = 15000"
     },
     "wait_visual": {
       "condition": "VisualCondition!",
@@ -388,6 +398,9 @@
       "text.text": "string!",
       "wheel.horizontal": "boolean",
       "wheel.units": "integer!"
+    },
+    "LogsFrom": {
+      "(value)": "\"plan\"|\"run\""
     },
     "MouseButton": {
       "(value)": "\"left\"|\"middle\"|\"right\"|\"x1\"|\"x2\""
@@ -509,6 +522,9 @@
     "named_objects": {
       "(value)": "NamedObjectsReport"
     },
+    "pause": {
+      "paused_ms": "integer!"
+    },
     "ping": {
       "pong": "boolean!"
     },
@@ -591,6 +607,9 @@
     },
     "unsubscribe": {
       "unsubscribed": "integer!"
+    },
+    "wait_log": {
+      "(value)": "WaitLogResult"
     },
     "wait_visual": {
       "(value)": "WaitVisualResult"
@@ -941,6 +960,9 @@
       "path": "string!",
       "to": "integer|null"
     },
+    "LogsFrom": {
+      "(value)": "\"plan\"|\"run\""
+    },
     "MouseButton": {
       "(value)": "\"left\"|\"middle\"|\"right\"|\"x1\"|\"x2\""
     },
@@ -1153,6 +1175,13 @@
     },
     "VisualCondition": {
       "(value)": "\"changed\"|\"non_black\"|\"stable\""
+    },
+    "WaitLogResult": {
+      "elapsed_ms": "integer!",
+      "line": "null|string",
+      "met": "boolean!",
+      "note": "null|string",
+      "source": "null|string"
     },
     "WaitVisualResult": {
       "change": "null|number",

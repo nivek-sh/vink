@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import base64
 import json
+import os
 import queue
 import subprocess
 import threading
@@ -50,6 +51,8 @@ class Vink:
         args = [exe] + (["--port", str(port)] if port else []) + ["mcp"]
         self._proc = subprocess.Popen(
             args,
+            # `tools()` is for programs, not for a model's context.
+            env={**os.environ, "VINK_MCP_TOOLS": "all"},
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
