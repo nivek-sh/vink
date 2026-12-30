@@ -607,10 +607,36 @@ pub struct Detached {
 /// The new process would keep it open, and whoever reads it (`vink up | tee`,
 /// CI, the SDKs) would wait until that process exits.
 ///
-/// It leaves our job too, if that is allowed: some programs end everything
-/// they started by closing its job. It still has us as its parent, so
+/// It leaves our job too: some programs end everything they started by ending
+/// its job. If the job does not allow that, the desktop starts it instead, and
+/// if that fails it stays in the job. It may still have us as its parent, so
 /// `taskkill /T` on us ends it; see [`spawn_orphan`].
 pub fn spawn_detached(exe: &Path, args: &[&str]) -> Result<Detached> {
+    if let Some(started) = create_detached(exe, args, true)? {
+        return Ok(started);
+    }
+    let outside = crate::host::state::dir()
+        .context("LOCALAPPDATA is not set")
+        .and_then(|dir| crate::leave_job::spawn(exe, args, &dir));
+    match outside {
+        Ok(started) => Ok(started),
+        Err(e) => {
+            crate::host::state::log(&format!("Could not leave the job: {e:#}"));
+            spawn_detached_from_here(exe, args)
+        }
+    }
+}
+
+/// [`spawn_detached`] without the desktop's help.
+pub fn spawn_detached_from_here(exe: &Path, args: &[&str]) -> Result<Detached> {
+    if let Some(started) = create_detached(exe, args, true)? {
+        return Ok(started);
+    }
+    create_detached(exe, args, false)?.context("CreateProcess answered nothing")
+}
+
+/// Nothing when it had to `leave` our job and that is not allowed.
+fn create_detached(exe: &Path, args: &[&str], leave: bool) -> Result<Option<Detached>> {
     let exe = exe.to_string_lossy();
     let line = std::iter::once(exe.as_ref()).chain(args.iter().copied());
     let line = line.map(quote_win_arg).collect::<Vec<_>>().join(" ");
@@ -623,7 +649,11 @@ pub fn spawn_detached(exe: &Path, args: &[&str]) -> Result<Detached> {
         ..Default::default()
     };
     let mut pi = PROCESS_INFORMATION::default();
-    let mut create = |more: PROCESS_CREATION_FLAGS| unsafe {
+    let more = match leave {
+        true => CREATE_BREAKAWAY_FROM_JOB,
+        false => PROCESS_CREATION_FLAGS(0),
+    };
+    let created = unsafe {
         CreateProcessW(
             PCWSTR(exe.as_ptr()),
             Some(PWSTR(line.as_mut_ptr())),
@@ -637,22 +667,18 @@ pub fn spawn_detached(exe: &Path, args: &[&str]) -> Result<Detached> {
             &mut pi,
         )
     };
-    let kept_in_job = match create(CREATE_BREAKAWAY_FROM_JOB) {
-        Ok(()) => false,
-        Err(e) if e.code() == ERROR_ACCESS_DENIED.to_hresult() => {
-            create(PROCESS_CREATION_FLAGS(0))?;
-            true
-        }
-        Err(e) => return Err(e.into()),
-    };
+    match created {
+        Err(e) if leave && e.code() == ERROR_ACCESS_DENIED.to_hresult() => return Ok(None),
+        created => created?,
+    }
     unsafe {
         let _ = CloseHandle(pi.hThread);
         let _ = CloseHandle(pi.hProcess);
     }
-    Ok(Detached {
+    Ok(Some(Detached {
         pid: pi.dwProcessId,
-        kept_in_job,
-    })
+        kept_in_job: !leave,
+    }))
 }
 
 /// Starts this vink with `args`, which must make it print what

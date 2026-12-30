@@ -230,7 +230,7 @@ fn write(state: &HostState) -> Result<()> {
     write_json(&state_path().context("LOCALAPPDATA is not set")?, state)
 }
 
-fn write_json(path: &Path, value: &impl Serialize) -> Result<()> {
+pub fn write_json(path: &Path, value: &impl Serialize) -> Result<()> {
     fs::create_dir_all(path.parent().context("It has no folder")?)?;
     // Readers see the old file or the new one, never half of it.
     let new = path.with_extension(format!("{}.tmp", std::process::id()));

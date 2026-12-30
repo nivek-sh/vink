@@ -105,6 +105,21 @@ fn current_token_user() -> Result<Vec<u8>> {
     token_user_sid(token.0)
 }
 
+/// Whether the process runs as the same account as this one.
+pub fn is_our_user(pid: u32) -> Result<bool> {
+    let theirs = unsafe {
+        let process = OwnedHandle(
+            OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid)
+                .context("OpenProcess failed")?,
+        );
+        let mut token = HANDLE::default();
+        OpenProcessToken(process.0, TOKEN_QUERY, &mut token).context("OpenProcessToken failed")?;
+        token_user_sid(OwnedHandle(token).0)?
+    };
+    let ours = current_token_user()?;
+    Ok(unsafe { EqualSid(sid_ptr(&theirs), sid_ptr(&ours)) }.is_ok())
+}
+
 /// String SID (`S-1-5-21-...`) of the account running this process.
 pub fn current_user_sid_string() -> Result<String> {
     let tu = current_token_user()?;

@@ -193,8 +193,15 @@ fn open_locked(path: &str) -> Result<File> {
 ///
 /// Each copy (`spec.instance`) keeps its own entry. All the entries of the
 /// executable get its current SHA-256: it is the same file, and it was just
-/// approved.
-fn allow_app_in(list_path: &Path, exe: &Path, spec: &LaunchSpec) -> Result<AllowedApp> {
+/// approved. `keep` are entries that it must not replace: those of the same
+/// `vink allow add`, which may name an executable and a profile that starts it
+/// with arguments.
+fn allow_app_in(
+    list_path: &Path,
+    exe: &Path,
+    spec: &LaunchSpec,
+    keep: &[AllowedApp],
+) -> Result<AllowedApp> {
     let path = canonical(exe)?;
     let working_dir = match &spec.working_dir {
         Some(d) => Some(canonical(Path::new(d))?),
@@ -210,6 +217,7 @@ fn allow_app_in(list_path: &Path, exe: &Path, spec: &LaunchSpec) -> Result<Allow
     let mut list = load_allowlist_from(list_path);
     list.apps.retain(|a| {
         !(a.path.eq_ignore_ascii_case(&entry.path) && same_instance(&a.instance, &entry.instance))
+            || (keep.contains(a) && a.args != entry.args)
     });
     for app in &mut list.apps {
         if app.path.eq_ignore_ascii_case(&entry.path) {
@@ -233,8 +241,8 @@ fn same_instance(a: &Option<String>, b: &Option<String>) -> bool {
 }
 
 /// Allows `exe` with the arguments and working folder in `spec`.
-pub fn allow_app(exe: &Path, spec: &LaunchSpec) -> Result<AllowedApp> {
-    allow_app_in(&allowlist_path(), exe, spec)
+pub fn allow_app(exe: &Path, spec: &LaunchSpec, keep: &[AllowedApp]) -> Result<AllowedApp> {
+    allow_app_in(&allowlist_path(), exe, spec, keep)
 }
 
 /// Removes `exe`, with all its copies, from the allow list at `list_path`.
@@ -382,7 +390,7 @@ mod tests {
         fs::write(&other, b"other").unwrap();
         let list_path = dir.join(ALLOWLIST_FILE);
 
-        allow_app_in(&list_path, &app, &none()).unwrap();
+        allow_app_in(&list_path, &app, &none(), &[]).unwrap();
         let list = load_allowlist_from(&list_path);
         assert!(check_launch_in(&list, &app, &[], None).is_ok());
 
@@ -398,7 +406,7 @@ mod tests {
         assert!(err.contains("changed since"), "{err}");
 
         // Allowing it again pins the new hash and keeps a single entry.
-        allow_app_in(&list_path, &app, &none()).unwrap();
+        allow_app_in(&list_path, &app, &none(), &[]).unwrap();
         let list = load_allowlist_from(&list_path);
         assert_eq!(list.apps.len(), 1);
         assert!(check_launch_in(&list, &app, &[], None).is_ok());
@@ -422,7 +430,7 @@ mod tests {
         let list_path = dir.join(ALLOWLIST_FILE);
 
         // An executable: no arguments.
-        allow_app_in(&list_path, &app, &none()).unwrap();
+        allow_app_in(&list_path, &app, &none(), &[]).unwrap();
         let list = load_allowlist_from(&list_path);
         let err = check_launch_in(&list, &app, &["/c".into(), "calc".into()], None)
             .unwrap_err()
@@ -434,7 +442,7 @@ mod tests {
             args: vec!["-windowed".into()],
             ..none()
         };
-        allow_app_in(&list_path, &app, &spec).unwrap();
+        allow_app_in(&list_path, &app, &spec, &[]).unwrap();
         let list = load_allowlist_from(&list_path);
         assert!(check_launch_in(&list, &app, &["-windowed".into()], None).is_ok());
         assert!(check_launch_in(&list, &app, &[], None).is_err());
@@ -458,15 +466,26 @@ mod tests {
             check_launch_in(&load_allowlist_from(&list_path), &app, &args, None)
         };
 
-        allow_app_in(&list_path, &app, &none()).unwrap();
-        allow_app_in(&list_path, &app, &copy("b", "-save=b")).unwrap();
+        allow_app_in(&list_path, &app, &none(), &[]).unwrap();
+        allow_app_in(&list_path, &app, &copy("b", "-save=b"), &[]).unwrap();
         assert!(ok(&[]).is_ok());
         assert!(ok(&["-save=b"]).is_ok());
         let err = ok(&["-save=c"]).unwrap_err().to_string();
         assert!(err.contains(r#"([] or ["-save=b"])"#), "{err}");
 
+        // One `allow add` may name the app and a profile that starts it.
+        let profile = LaunchSpec {
+            args: vec!["-profile".into()],
+            ..none()
+        };
+        let plain = allow_app_in(&list_path, &app, &none(), &[]).unwrap();
+        allow_app_in(&list_path, &app, &profile, &[plain]).unwrap();
+        assert!(ok(&[]).is_ok() && ok(&["-profile"]).is_ok());
+        allow_app_in(&list_path, &app, &none(), &[]).unwrap();
+        assert!(ok(&["-profile"]).is_err(), "it was not asked for this time");
+
         // Allowing a copy again replaces only its arguments.
-        allow_app_in(&list_path, &app, &copy("B", "-save=new")).unwrap();
+        allow_app_in(&list_path, &app, &copy("B", "-save=new"), &[]).unwrap();
         assert!(ok(&["-save=b"]).is_err());
         assert!(ok(&["-save=new"]).is_ok());
         assert!(ok(&[]).is_ok());
@@ -474,7 +493,7 @@ mod tests {
         // After an update, allowing the app covers its copies too.
         fs::write(&app, b"updated").unwrap();
         assert!(ok(&["-save=new"]).is_err());
-        allow_app_in(&list_path, &app, &none()).unwrap();
+        allow_app_in(&list_path, &app, &none(), &[]).unwrap();
         assert!(ok(&["-save=new"]).is_ok());
 
         // Removing it removes every copy.
@@ -495,7 +514,7 @@ mod tests {
         let list_path = dir.join(ALLOWLIST_FILE);
         let s = |p: &Path| p.display().to_string();
 
-        allow_app_in(&list_path, &app, &none()).unwrap();
+        allow_app_in(&list_path, &app, &none(), &[]).unwrap();
         let list = load_allowlist_from(&list_path);
         assert!(check_launch_in(&list, &app, &[], Some(&s(&dir))).is_ok());
         assert!(check_launch_in(&list, &app, &[], Some(&s(&elsewhere))).is_err());
@@ -504,7 +523,7 @@ mod tests {
             working_dir: Some(s(&data)),
             ..none()
         };
-        allow_app_in(&list_path, &app, &spec).unwrap();
+        allow_app_in(&list_path, &app, &spec, &[]).unwrap();
         let list = load_allowlist_from(&list_path);
         assert!(check_launch_in(&list, &app, &[], Some(&s(&data))).is_ok());
         assert!(check_launch_in(&list, &app, &[], Some(&s(&elsewhere))).is_err());
@@ -517,7 +536,7 @@ mod tests {
         let app = dir.join("game.exe");
         fs::write(&app, b"original").unwrap();
         let list_path = dir.join(ALLOWLIST_FILE);
-        allow_app_in(&list_path, &app, &none()).unwrap();
+        allow_app_in(&list_path, &app, &none(), &[]).unwrap();
         let list = load_allowlist_from(&list_path);
 
         let guard = check_launch_in(&list, &app, &[], None).unwrap();
@@ -552,8 +571,8 @@ mod tests {
         let other = dir.join("tool.exe");
         fs::write(&app, b"game").unwrap();
         fs::write(&other, b"tool").unwrap();
-        allow_app_in(&list_path, &app, &none()).unwrap();
-        allow_app_in(&list_path, &other, &none()).unwrap();
+        allow_app_in(&list_path, &app, &none(), &[]).unwrap();
+        allow_app_in(&list_path, &other, &none(), &[]).unwrap();
 
         assert!(disallow_app_in(&list_path, &app).unwrap().is_some());
         assert!(disallow_app_in(&list_path, &app).unwrap().is_none());

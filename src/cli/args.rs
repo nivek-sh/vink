@@ -985,6 +985,9 @@ pub enum Commands {
         /// Start the host as a process of its own, print its PID and exit
         #[arg(long)]
         detach: bool,
+        /// Start the host that this file asks for (see leave_job.rs)
+        #[arg(long, hide = true, value_name = "FILE")]
+        start: Option<std::path::PathBuf>,
     },
 
     /// Run the automation daemon INSIDE the Child Session
