@@ -124,8 +124,8 @@ function coordinateError(nativeW: number, imageW: number, clickXInImage: number)
 async function notepad(vink: Vink) {
   const target = { process: "notepad.exe", client_area: true };
   await vink.call("vink_run", { profile: "notepad", restart: true });
-  await vink.call("vink_wait_window", { ...target, timeout_ms: 15000 });
-  await vink.call("vink_key", { ...target, keys: ["Ctrl+N"] });
+  await vink.call("vink_wait_window", { process: target.process, timeout_ms: 15000 });
+  await vink.call("vink_key", { process: target.process, keys: ["Ctrl+N"] });
   await sleep(500);
 
   // Input → first changed frame: type one character, then poll diff screenshots.
@@ -134,7 +134,7 @@ async function notepad(vink: Vink) {
   await vink.call("vink_screenshot", { ...target, diff: true });
   for (let i = 0; i < Math.min(runs, 20); i++) {
     const t0 = performance.now();
-    await vink.call("vink_type", { ...target, text: "x" });
+    await vink.call("vink_type", { process: target.process, text: "x" });
     let seen = false;
     while (performance.now() - t0 < 2000) {
       const r = await vink.call("vink_screenshot", { ...target, diff: true });
@@ -150,7 +150,7 @@ async function notepad(vink: Vink) {
   // Same, with one call: vink_type + observe.
   const observe: number[] = [];
   for (let i = 0; i < Math.min(runs, 10); i++) {
-    const { ms } = await timed(() => vink.call("vink_type", { ...target, text: "y", observe: true }));
+    const { ms } = await timed(() => vink.call("vink_type", { process: target.process, text: "y", observe: true }));
     observe.push(ms);
   }
 
@@ -189,7 +189,7 @@ async function notepad(vink: Vink) {
     };
   }
 
-  await vink.call("vink_key", { ...target, keys: ["Ctrl+A", "Delete"] });
+  await vink.call("vink_key", { process: target.process, keys: ["Ctrl+A", "Delete"] });
   await vink.call("vink_kill", { process: "notepad.exe" });
 
   return {
@@ -245,7 +245,7 @@ async function dx11(vink: Vink) {
   const { ms: launch } = await timed(() =>
     vink.call("vink_launch", { exe: dx11Exe, wait_process: "dx11-spin.exe", timeout_ms: 15000 }),
   );
-  await vink.call("vink_wait_window", { ...target, timeout_ms: 15000 });
+  await vink.call("vink_wait_window", { process: target.process, timeout_ms: 15000 });
   await sleep(2000);
   const status = (await vink.call("vink_status")).data as any;
   const native = await captureSeries(vink, "window, native width", { ...target, max_width: status?.agent?.screen_width ?? 1920 });
@@ -259,7 +259,7 @@ async function dx11(vink: Vink) {
   for (let i = 0; i < Math.min(runs, 20); i++) {
     const before = (await spinTitle(vink))?.inputs ?? 0;
     const t0 = performance.now();
-    await vink.call("vink_key", { ...target, keys: [i % 2 ? "Left" : "Right"] });
+    await vink.call("vink_key", { process: target.process, keys: [i % 2 ? "Left" : "Right"] });
     const ms = await untilTitle(vink, t0, (t) => t.inputs > before);
     if (ms === null) keyTimeouts++;
     else keyMs.push(ms);
