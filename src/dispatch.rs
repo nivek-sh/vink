@@ -77,6 +77,8 @@ pub fn lane_of(req: &AgentRequest) -> Lane {
         | R::Launch { .. }
         | R::WaitWindow { .. }
         | R::WaitVisual { .. }
+        | R::WaitLog { .. }
+        | R::Pause { .. }
         | R::ClipboardGet { .. }
         | R::ProcessStatus { .. }
         | R::Screenshot { .. }

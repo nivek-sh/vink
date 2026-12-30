@@ -7,7 +7,9 @@ use serde_json::Value;
 
 use crate::failure::Details;
 use crate::ops::ResolvedTarget;
-use crate::protocol::{AgentRequest, ErrorCode, GamepadStep, MouseButton, VisualCondition};
+use crate::protocol::{
+    AgentRequest, ErrorCode, GamepadStep, LogsFrom, MouseButton, VisualCondition,
+};
 use crate::uia::UiAction;
 
 /// Which pixels x/y refer to.
@@ -51,6 +53,8 @@ const TAKES: &[(&str, &[&str])] = &[
     ("ui", &["name", "control_type", "action", "value", "exact"]),
     ("wait", &["until", "quiet_ms", "threshold", "timeout_ms"]),
     ("wait_window", &["gone", "timeout_ms"]),
+    ("wait_log", &["contains", "since", "timeout_ms"]),
+    ("sleep", &["ms"]),
     ("key_down", &["keys", "lease_ms"]),
     ("key_up", &["keys"]),
     ("mouse_move_relative", &["dx", "dy", "steps", "duration_ms"]),
@@ -162,6 +166,17 @@ pub enum Step {
     WaitWindow {
         gone: Option<bool>,
         timeout_ms: Option<u64>,
+    },
+    /// Waits until the target's run writes a line with this text.
+    WaitLog {
+        contains: String,
+        #[serde(default)]
+        since: LogsFrom,
+        timeout_ms: Option<u64>,
+    },
+    /// Does nothing for a while. Prefer a wait for what should happen.
+    Sleep {
+        ms: u64,
     },
     /// Press and hold keys with a lease (default 5000 ms).
     KeyDown {
@@ -371,6 +386,27 @@ pub fn requests(
                     timeout_ms: timeout_ms.unwrap_or(15_000),
                 })
             }
+            Step::WaitLog {
+                contains,
+                since,
+                timeout_ms,
+            } => {
+                let Some(run_id) = t.run_id.clone() else {
+                    bail!(
+                        "Step {i}: wait_log reads what a run writes. Pass run_id, or the profile of an app that `vink run` launched."
+                    );
+                };
+                if contains.is_empty() {
+                    bail!("Step {i}: wait_log needs the text to look for in contains");
+                }
+                push(AgentRequest::WaitLog {
+                    run_id,
+                    contains,
+                    since,
+                    timeout_ms: timeout_ms.unwrap_or(15_000),
+                })
+            }
+            Step::Sleep { ms } => push(AgentRequest::Pause { ms }),
             Step::KeyDown { keys, lease_ms } => {
                 if keys.is_empty() {
                     bail!("Step {i}: key_down needs at least one key name");
@@ -499,6 +535,12 @@ pub fn run(
     frame: &dyn Fn(&Coords) -> Result<Option<String>>,
 ) -> Result<serde_json::Value> {
     let (steps, origin) = requests(t, steps, frame)?;
+    if steps
+        .iter()
+        .any(|s| matches!(s, AgentRequest::WaitLog { .. } | AgentRequest::Pause { .. }))
+    {
+        crate::client::require(t.port, "log_waits")?;
+    }
     let req = AgentRequest::Batch {
         steps,
         stop_on_error,

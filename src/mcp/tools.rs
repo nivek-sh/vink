@@ -138,6 +138,12 @@ fn agent(port: u16, req: AgentRequest) -> Result<Value> {
 struct NoArgs {}
 
 #[derive(Deserialize)]
+struct MoreArgs {
+    tool: Option<String>,
+    arguments: Option<serde_json::Map<String, Value>>,
+}
+
+#[derive(Deserialize)]
 struct UpArgs {
     profile: Option<String>,
     width: Option<i32>,
@@ -1639,7 +1645,7 @@ fn history(args: Value, ctx: &Ctx) -> Result<Value> {
     use crate::history as h;
     let a: HistoryArgs = parse(args)?;
     Ok(text_result(match a.action {
-        HistoryAction::List => h::list(ctx.default_port, a.label.as_deref(), a.limit)?,
+        HistoryAction::List => h::list(ctx.default_port, &h::Whose::labelled(a.label), a.limit)?,
         HistoryAction::Remove => {
             let what = h::Selector::new(a.run_ids, a.older_than_days, a.all)?;
             serde_json::to_value(h::forget(ctx.default_port, &what)?)?
@@ -1892,6 +1898,52 @@ fn shadow(args: Value, ctx: &Ctx) -> Result<Value> {
 // Registry
 // ---------------------------------------------------------------------------
 
+/// The first sentence of a description.
+fn summary(description: &str) -> &str {
+    description
+        .split_once(". ")
+        .map_or(description, |(first, _)| first)
+        .trim_end_matches('.')
+}
+
+/// Every tool behind one: what is not listed can still be found and used by
+/// clients that only call listed tools.
+fn more(args: Value, ctx: &Ctx) -> Result<Value> {
+    let a: MoreArgs = parse(args)?;
+    let Some(name) = a.tool else {
+        if a.arguments.is_some() {
+            bail!("arguments needs tool: the tool to run with them");
+        }
+        let tools: BTreeMap<_, _> = TOOLS
+            .iter()
+            .filter(|t| t.name != MORE)
+            .map(|t| (t.name, summary(t.description)))
+            .collect();
+        return Ok(text_result(json!({ "tools": tools })));
+    };
+    let name = super::listing::full_name(&name);
+    if name == MORE {
+        bail!("{MORE} cannot run itself");
+    }
+    let tool = find(&name).ok_or_else(|| super::listing::unknown(&name))?;
+    let Some(arguments) = a.arguments else {
+        return Ok(text_result(tool.definition()));
+    };
+    // Who lets a client call this tool without asking did not agree to
+    // shell commands by that.
+    if name == EXEC {
+        bail!(
+            "{EXEC} runs shell commands, so it is not available through {MORE}. Start the server with `vink mcp --tools core,exec` to list it"
+        );
+    }
+    call(&name, Value::Object(arguments), ctx.default_port)
+}
+
+/// The tool that reaches the ones that are not listed.
+pub const MORE: &str = "vink_more";
+/// The tool that runs any command.
+const EXEC: &str = "vink_exec";
+
 macro_rules! tool {
     ($name:literal, $args:ty, $handler:path, $desc:literal, [$($req:literal),*], $props:tt) => {
         Tool {
@@ -1922,6 +1974,17 @@ pub static TOOLS: &[Tool] = &[
         "Diagnose the vink installation: Windows edition, Child Session setup, GPU policy, autostart, credentials, profiles and the agent. Returns each check with a fix command.",
         [],
         {}
+    ),
+    tool!(
+        "vink_more",
+        MoreArgs,
+        more,
+        "Use a vink tool that is not in your tool list. With tool: its description and arguments. With tool and arguments ({} for none): run it and return its result.",
+        [],
+        {
+            "tool": { "type": "string", "description": "Name of the tool, e.g. vink_doctor. Without it: every tool and what it does" },
+            "arguments": { "type": "object", "description": "Run the tool with these arguments" }
+        }
     ),
     tool!(
         "vink_profiles",
@@ -2154,11 +2217,11 @@ pub static TOOLS: &[Tool] = &[
         "vink_act",
         ActArgs,
         act,
-        "Run a short plan of input and waits on one window in a single call, instead of one tool call per action: e.g. focus, click, wait until it changed, paste text, press Return, wait until stable. Steps run in order with no other client's input in between, and stop at the first failure (stop_on_error, default true; a wait that timed out counts). Returns each step's result; screenshot: true also returns the final frame. Steps: click/move (x, y), drag (x1, y1, x2, y2), scroll (delta), key (keys), type (text), paste (text: copied and pasted with Ctrl+V, fast for long text), focus, ui (name/control_type, action, value), wait (until: stable | changed | non_black), wait_window (gone). x/y are window pixels, or pixels of a frame with frame_id or coord_space: image.",
+        "Run a short plan of input and waits on one window in a single call, instead of one tool call per action: e.g. focus, click, wait until it changed, paste text, press Return, wait until stable. Steps run in order with no other client's input in between, and stop at the first failure (stop_on_error, default true; a wait that timed out counts). Returns each step's result; screenshot: true also returns the final frame. Steps: click/move (x, y), drag (x1, y1, x2, y2), scroll (delta), key (keys), type (text), paste (text: copied and pasted with Ctrl+V, fast for long text), focus, ui (name/control_type, action, value), wait (until: stable | changed | non_black), wait_window (gone), wait_log (contains: a line the run writes; needs run_id or profile), sleep (ms). x/y are window pixels, or pixels of a frame with frame_id or coord_space: image.",
         ["steps"],
         {
             "steps": { "type": "array", "items": { "type": "object", "required": ["do"], "properties": {
-                "do": { "type": "string", "enum": ["click", "move", "drag", "scroll", "key", "type", "paste", "focus", "ui", "wait", "wait_window", "key_down", "key_up", "mouse_move_relative", "gamepad"] },
+                "do": { "type": "string", "enum": ["click", "move", "drag", "scroll", "key", "type", "paste", "focus", "ui", "wait", "wait_window", "wait_log", "sleep", "key_down", "key_up", "mouse_move_relative", "gamepad"] },
                 "x": { "type": "integer" },
                 "y": { "type": "integer" },
                 "x1": { "type": "integer" },
@@ -2179,7 +2242,10 @@ pub static TOOLS: &[Tool] = &[
                 "until": { "type": "string", "enum": ["stable", "changed", "non_black"], "description": "wait: what to wait for" },
                 "quiet_ms": { "type": "integer", "description": "wait stable: how long nothing may change (default 500)" },
                 "threshold": { "type": "number" },
-                "timeout_ms": { "type": "integer", "description": "wait: default 10000; wait_window: default 15000" },
+                "timeout_ms": { "type": "integer", "description": "wait: default 10000; wait_window and wait_log: default 15000" },
+                "contains": { "type": "string", "description": "wait_log: text to find in a line of the run's output or log files, in any case" },
+                "since": { "type": "string", "enum": ["plan", "run"], "description": "wait_log: only lines written since this plan began (default), or since the run was launched" },
+                "ms": { "type": "integer", "description": "sleep: how long; prefer a wait step when there is something to wait for" },
                 "gone": { "type": "boolean" },
                 "frame_id": { "type": "string" },
                 "coord_space": { "type": "string", "enum": ["window", "image"] },
@@ -2295,7 +2361,7 @@ pub static TOOLS: &[Tool] = &[
         "vink_screenshot",
         ScreenshotArgs,
         screenshot,
-        "Capture a screenshot of the Child Session desktop or a specific window/profile and return the image inline plus metadata. Pass the metadata's capture.frame.id to input tools as frame_id to click what you see in this image.",
+        "Capture a screenshot of the Child Session desktop or a specific window/profile and return the image inline plus metadata. To click what you see, give x/y in this image's own pixels, even when it was downscaled, and pass the metadata's capture.frame.id as frame_id to vink_click or to a step of vink_act: no scaling to do yourself.",
         [],
         {
             "profile": { "type": "string", "description": "Optional profile name (applies target_process, client_area, max_width)" },
