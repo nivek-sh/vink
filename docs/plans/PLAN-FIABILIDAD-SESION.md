@@ -117,7 +117,7 @@ No es un fallo de vink, pero deja a vink sin sesión hasta 10 minutos.
   - *Hecho (30-dic-2026).* El segundo vink que arranca Explorer recibe los argumentos y las variables `VINK_*` por un archivo en la carpeta del host, y contesta por otro. Solo se pide si el escritorio es del mismo usuario.
   - *Probado en vivo:* con `alpha.23`, terminar el job mata el host y desconecta la sesión. Con el arreglo, la sesión sigue conectada y no sale el aviso.
 - [x] **FS22 · `vink allow add` con un programa y su perfil (S).** Al permitir a la vez un `.exe` y un perfil que lo arranca con argumentos, el segundo sustituía al primero, aunque la respuesta nombraba los dos. Conservar todo lo que se pide en la misma orden.
-  - *Hecho (30-dic-2026).* *Probado:* con pruebas unitarias.
+  - *Hecho (30-dic-2026).* *Probado:* con pruebas unitarias, y en vivo con `alpha.24`.
 - [x] **FS23 · El motivo de `wait_log` (S).** Si la app escribió mensajes de depuración, el aviso de tiempo agotado no puede decir que no se capturó nada.
   - *Hecho (30-dic-2026).* *Probado:* con pruebas unitarias.
 
